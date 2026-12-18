@@ -367,6 +367,8 @@ login_text "sandbox-probe: console input refused, also to what this program star
 sh_line "console-probe=42"
 # a file that was just written has today's date, from the real-time clock (either day, over midnight)
 sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
+# the `date` program prints the real-time clock's date and time (either day, over midnight)
+sh_re "^($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
 ! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"

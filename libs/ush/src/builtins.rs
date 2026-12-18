@@ -16,7 +16,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 }
 
 const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
-    programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime true false cksum df\n\
+    programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
     not supported: exported variables, ${NAME}, command substitution, job suspension\n";

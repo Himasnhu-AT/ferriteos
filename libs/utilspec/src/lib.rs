@@ -26,7 +26,7 @@ use alloc::{string::String, vec::Vec};
 pub const UTILITIES: &[&str] = &[
     "ls", "cat", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "echo", "wc", "head", "tail", "grep",
     "ps", "kill", "pwd", "stat", "sleep", "uptime", "true", "false", "ln", "readlink", "cksum",
-    "df",
+    "df", "date",
 ];
 
 pub fn is_utility(name: &str) -> bool {

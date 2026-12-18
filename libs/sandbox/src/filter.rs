@@ -28,6 +28,7 @@ pub const SANDBOX_INFO: u64 = 21;
 pub const STREAM_READ: u64 = 23;
 pub const STREAM_WRITE: u64 = 24;
 pub const SHM_UNMAP: u64 = 27;
+pub const CLOCK: u64 = 51;
 pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
@@ -80,6 +81,7 @@ pub const fn for_utility(name: &str) -> u64 {
         b"ps" => UTILITY | mask(&[PS]),
         b"kill" => UTILITY | mask(&[KILL]),
         b"sleep" => UTILITY | mask(&[SLEEP]),
+        b"date" => UTILITY | mask(&[CLOCK]),
         _ => UTILITY,
     }
 }
@@ -107,8 +109,13 @@ mod tests {
 
     #[test]
     fn a_utility_gets_its_own_call_and_no_other() {
-        for (name, own) in [("ps", PS), ("kill", KILL), ("sleep", SLEEP)] {
-            for call in [PS, KILL, SLEEP] {
+        for (name, own) in [
+            ("ps", PS),
+            ("kill", KILL),
+            ("sleep", SLEEP),
+            ("date", CLOCK),
+        ] {
+            for call in [PS, KILL, SLEEP, CLOCK] {
                 assert_eq!(
                     allows(for_utility(name), call),
                     call == own,
@@ -116,7 +123,7 @@ mod tests {
                 );
             }
         }
-        for call in [PS, KILL, SLEEP] {
+        for call in [PS, KILL, SLEEP, CLOCK] {
             assert!(!allows(for_utility("cat"), call));
         }
     }
@@ -145,7 +152,7 @@ mod tests {
             48,
             60,
         ];
-        for name in ["cat", "ps", "kill", "sleep"] {
+        for name in ["cat", "ps", "kill", "sleep", "date"] {
             for n in denied {
                 assert!(!allows(for_utility(name), n), "{name} {n}");
             }

@@ -126,6 +126,8 @@ pub trait Sys {
     fn kill(&mut self, pid: u64) -> Res<()>;
     fn ps(&mut self) -> Res<Vec<PsEntry>>;
     fn uptime_ms(&mut self) -> u64;
+    /// Seconds since the Unix epoch (UTC) from the real-time clock; 0 when the machine has none.
+    fn unix_time(&mut self) -> u64;
     fn sleep_ms(&mut self, ms: u64) -> Res<()>;
 }
 

@@ -114,7 +114,7 @@ const _: () = {
     assert!(f::SLEEP == SYS_SLEEP && f::KILL == SYS_KILL && f::PS == SYS_PS);
     assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
-    assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE);
+    assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK);
     // the highest call number there is; a number past the mask would not be filtered
     assert!(SYS_BLK_FLUSH < f::LIMIT);
 };

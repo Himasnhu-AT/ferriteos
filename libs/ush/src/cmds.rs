@@ -93,10 +93,10 @@ impl<'a, S: Sys> Cx<'a, S> {
 }
 
 /// The utilities, in the order of their ids (the const parameter of `dispatch`).
-pub(crate) const NAMES: [&str; 25] = [
+pub(crate) const NAMES: [&str; 26] = [
     "echo", "cat", "ls", "cp", "mv", "rm", "mkdir", "rmdir", "touch", "pwd", "stat", "wc", "head",
     "tail", "grep", "ps", "kill", "sleep", "uptime", "true", "false", "ln", "readlink", "cksum",
-    "df",
+    "df", "date",
 ];
 
 /// The id of a utility, usable in constants.
@@ -151,6 +151,7 @@ pub(crate) fn dispatch<S: Sys, const ID: usize>(cx: &mut Cx<'_, S>, args: &[Stri
         22 => readlink(cx, args),
         23 => cksum(cx, args),
         24 => df(cx, args),
+        25 => date(cx, args),
         _ => {
             cx.err("sh", "not a utility");
             127
@@ -1602,6 +1603,19 @@ fn sleep<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Prints the date and time, like `stat` prints a modification time: `2026-12-17 09:05:00 UTC`. A machine
+/// without a real-time clock says so instead of printing 1970.
+fn date<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
+    let secs = cx.sys.unix_time();
+    no_args_then(cx, "date", args, |cx| {
+        if secs == 0 {
+            cx.err("date", "this machine has no real-time clock");
+            return false;
+        }
+        cx.put_str(&format!("{}\n", utc(secs)))
+    })
 }
 
 fn uptime<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {

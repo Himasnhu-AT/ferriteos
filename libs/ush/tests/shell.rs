@@ -19,6 +19,8 @@ struct TestSys {
     alive: Vec<(u64, String)>,
     exited: VecDeque<(u64, i64)>,
     slept: Vec<u64>,
+    /// what the real-time clock reads (0 = the machine has none)
+    clock: u64,
     /// read errors injected after this many successful reads (None = never)
     fail_write_after: Option<usize>,
     fail_read_after: Option<usize>,
@@ -47,6 +49,7 @@ impl TestSys {
             alive: Vec::new(),
             exited: Default::default(),
             slept: Vec::new(),
+            clock: 1_700_000_000,
             fail_write_after: None,
             fail_read_after: None,
             ident: Some((1000, 100)),
@@ -214,6 +217,9 @@ impl Sys for TestSys {
     }
     fn uptime_ms(&mut self) -> u64 {
         1234
+    }
+    fn unix_time(&mut self) -> u64 {
+        self.clock
     }
     fn sleep_ms(&mut self, ms: u64) -> Res<()> {
         self.slept.push(ms);
@@ -1162,6 +1168,15 @@ fn processes() {
     assert_eq!(t.sh.live_children(), 0);
     assert_eq!(t.run("wait").0, 0);
     t.fails("ps x", 2, "no arguments");
+}
+
+#[test]
+fn date_prints_the_clock_and_refuses_what_it_cannot_tell() {
+    let mut t = T::new();
+    assert_eq!(t.out("date"), "2023-11-14 22:13:20 UTC\n");
+    t.fails("date now", 2, "takes no arguments");
+    t.sys.clock = 0;
+    t.fails("date", 1, "no real-time clock");
 }
 
 #[test]

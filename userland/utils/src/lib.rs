@@ -148,6 +148,9 @@ impl<'a> Sys for UserSys<'a> {
     fn uptime_ms(&mut self) -> u64 {
         uptime_ms()
     }
+    fn unix_time(&mut self) -> u64 {
+        clock_secs()
+    }
     fn sleep_ms(&mut self, ms: u64) -> Res<()> {
         status(syscall(SYS_SLEEP, ms, 0, 0)).map(|_| ())
     }

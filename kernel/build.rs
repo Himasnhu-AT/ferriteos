@@ -68,6 +68,7 @@ fn main() {
         "readlink",
         "cksum",
         "df",
+        "date",
     ];
     if selftest {
         names.extend([
