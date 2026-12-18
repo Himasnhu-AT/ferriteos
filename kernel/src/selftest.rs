@@ -685,6 +685,19 @@ fn ipc_selftest() {
         ok0 + 20,
         "capfill/stress did not all succeed"
     );
+    // a process can only kill what it started: the parent, a stranger and a helper exit with 0
+    // (the victim, the helper's child and nothing else is killed, and collected)
+    let ok_kr = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("killrules").unwrap_or_else(|e| panic!("spawn killrules: {e}"));
+    let t_kr = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_kr + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_kr + 3 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_kr + 3,
+        "the kill rules test did not finish (see its output above)"
+    );
     // the shell runs a script from the file service: sh-demo + sh + the `hello` program the script
     // runs exit with status 0 (vfsd is killed)
     let ok_sh = syscall::EXITS_OK.load(Relaxed);

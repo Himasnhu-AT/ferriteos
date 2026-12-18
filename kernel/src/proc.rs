@@ -399,6 +399,7 @@ pub static PROGRAMS: &[(&str, &[u8])] = programs!(
 #[cfg(feature = "selftest")]
 static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "hello",
+    "killrules",
     "ptrcheck",
     "init",
     "ipc-demo",

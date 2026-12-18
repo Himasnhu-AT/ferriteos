@@ -73,6 +73,7 @@ fn main() {
     if selftest {
         names.extend([
             "hello",
+            "killrules",
             "ptrcheck",
             "init",
             "ipc-demo",

@@ -259,6 +259,8 @@ echo "$out" | grep -q "echo-client: capabilities, IPC and shared memory OK"
 echo "$out" | grep -q "stress: 200 messages from 4 senders OK"
 echo "$out" | grep -q "capfill: table limits enforced"
 echo "$out" | grep -q "timeouts: recv/send/wait timeouts and kill rules OK"
+# a process cannot kill what it did not start (a sibling, its parent, a grandchild, itself): refused, and the victim lives on
+echo "$out" | grep -q "killrules: a process can only kill its own children OK"
 echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
 echo "$out" | grep -q "vfs-client: file API OK"
