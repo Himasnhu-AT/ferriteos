@@ -676,13 +676,13 @@ fn ipc_selftest() {
     }
     let t0 = desktop::uptime_ms();
     // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
-    // + contest (1) + args-demo (1) + its 7 argcheck children
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 19 {
+    // + contest (1) + args-demo (1) + its 8 argcheck children
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 20 {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 19,
+        ok0 + 20,
         "capfill/stress did not all succeed"
     );
     // the shell runs a script from the file service: sh-demo + sh + the `hello` program the script

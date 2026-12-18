@@ -279,9 +279,11 @@ fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) 
                 "arguments too long (at most {} bytes in all, counting one per argument)",
                 spawnargs::MAX_BYTES
             ),
-            spawnargs::ArgsError::BadString | spawnargs::ArgsError::Unterminated => {
-                "invalid argument".into()
-            }
+            // no environment is encoded here; the arms are for the arguments only
+            spawnargs::ArgsError::BadString
+            | spawnargs::ArgsError::Unterminated
+            | spawnargs::ArgsError::TooManyEnv
+            | spawnargs::ArgsError::BadEnv => "invalid argument".into(),
         };
         Shell::err(sys, who, &why);
         return None;

@@ -275,6 +275,8 @@ echo "$out" | grep -q "args-demo: spawn arguments OK"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck: [empty-arg] [] [x] []"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck: [utf8] [héllo] [日本]"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck: [one]"
+# a child reads the variables its parent set (argcheck exits 1 otherwise, which args-demo reports)
+echo "$out" | tr -d '\r' | grep -qxF "argcheck: env [GREETING=hello] [EMPTY=] [A=b=c]"
 echo "$out" | tr -d '\r' | grep -qxF "argcheck:"
 # headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
 echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"

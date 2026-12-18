@@ -667,6 +667,19 @@ pub fn spawn_args(name: &str, args: &[&str], cap: u64, mask: u64) -> i64 {
     }
 }
 
+/// Like [spawn_args], with an environment: `NAME=value` entries the child reads with
+/// [spawnargs::Args::env_get] from the block its entry point receives. Fails with -EINVAL when an
+/// entry is not `NAME=value` (or a name repeats), -E2BIG when arguments and environment together
+/// do not fit the limits of [spawnargs].
+pub fn spawn_args_env(name: &str, args: &[&str], env: &[&str], cap: u64, mask: u64) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode_env(args, env, &mut blob) {
+        Ok(n) => spawn_blob(name, cap, mask, &blob[..n]),
+        Err(spawnargs::ArgsError::TooLong | spawnargs::ArgsError::TooMany) => -7, // E2BIG
+        Err(_) => -22,                                                            // EINVAL
+    }
+}
+
 /// Starts a program from the bytes of an executable file, as [spawn_args] starts an embedded one.
 /// `argv[0]` must be the file's absolute path and becomes the new process's name; the program
 /// receives the arguments after it.

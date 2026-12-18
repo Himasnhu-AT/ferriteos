@@ -29,7 +29,30 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         put(b"]");
     }
     put(b"\n");
+    // the environment, in a line of its own (the boot test compares it)
+    if a.env_len() > 0 {
+        put(b"argcheck: env");
+        for (name, value) in a.env() {
+            put(b" [");
+            put(name.as_bytes());
+            put(b"=");
+            put(value.as_bytes());
+            put(b"]");
+        }
+        put(b"\n");
+    }
     write(1, &line[..n]);
+    // the environment case: the parent set these variables, nothing else may be there
+    if a.get(0) == Some("env") {
+        let ok = a.len() == 2
+            && a.get(1) == Some("x")
+            && a.env_len() == 3
+            && a.env_get("GREETING") == Some("hello")
+            && a.env_get("EMPTY") == Some("")
+            && a.env_get("A") == Some("b=c")
+            && a.env_get("MISSING").is_none();
+        exit(if ok { 0 } else { 1 })
+    }
     let sixteen = [
         "sixteen", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
     ];
