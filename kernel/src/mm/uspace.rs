@@ -4,11 +4,16 @@ use super::{PAGE, frame, mmu, phys_to_virt};
 use alloc::{sync::Arc, vec::Vec};
 use sandbox::quota::{Charge, Meter, Refused};
 
-/// First user virtual address (L1 index 4 = 4 GiB). Everything else in the low half is unmapped.
+/// First user virtual address of the image window (L1 index 4 = 4 GiB): the program, its stack and
+/// shared memory. The rest of the user half is mapped only by `mmap` (see [lazy]).
 pub const USER_BASE: usize = 0x1_0000_0000;
 /// One past the last user address (one 1 GiB L1 slot).
 pub const USER_END: usize = USER_BASE + (1 << 30);
 
+mod lazy;
+pub use lazy::*;
+
+const L2_SPAN: usize = 1 << 21;
 const AP_EL0_RW: u64 = 0b01 << 6;
 const AP_EL0_RO: u64 = 0b11 << 6;
 
@@ -82,7 +87,7 @@ impl Drop for Shm {
     fn drop(&mut self) {
         LIVE_SHM.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         for &f in &self.frames {
-            frame::free(f);
+            frame::release(f);
         }
     }
 }
@@ -104,6 +109,12 @@ pub struct AddrSpace {
     /// Level-3 tables created for shared-memory mappings; freed when the last mapping in them goes,
     /// or on drop.
     shm_tables: Vec<ShmTable>,
+    /// Ranges mapped by `mmap`, sorted, which fill with pages when they are touched.
+    regions: Vec<Region>,
+    /// Where the pages mapped lazily are charged (and whether the frame reserve applies).
+    meter: Option<(Arc<Meter>, bool)>,
+    /// Pages charged to `meter` by this space, not counting those of its image.
+    lazy_pages: usize,
 }
 
 struct ShmTable {
@@ -157,6 +168,9 @@ impl AddrSpace {
             pins: Vec::new(),
             owned: alloc::vec![l1],
             shm_tables: Vec::new(),
+            regions: Vec::new(),
+            meter: None,
+            lazy_pages: 0,
         })
     }
 
@@ -191,7 +205,7 @@ impl AddrSpace {
 
     /// Maps one page at va to the physical frame pa with the given user permissions.
     pub fn map_page(&mut self, va: usize, pa: usize, perm: Perm) -> Result<(), MapError> {
-        if !(USER_BASE..USER_END).contains(&va) || !va.is_multiple_of(PAGE) {
+        if !(USER_LO..USER_HI).contains(&va) || !va.is_multiple_of(PAGE) {
             return Err(MapError::BadAddress);
         }
         let l1i = (va >> 30) & 0x1ff;
@@ -431,7 +445,7 @@ impl AddrSpace {
 
     /// Physical address of a mapped user page, and whether it is writable.
     pub fn translate(&self, va: usize) -> Option<(usize, bool)> {
-        if !(USER_BASE..USER_END).contains(&va) {
+        if !(USER_LO..USER_HI).contains(&va) {
             return None;
         }
         let mut t = self.l1;
@@ -456,57 +470,11 @@ impl AddrSpace {
         }
         None
     }
-
-    /// Copies len bytes from user memory; fails unless every page is mapped for EL0.
-    pub fn read(&self, va: usize, len: usize) -> Option<Vec<u8>> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(len).ok()?;
-        let mut cur = va;
-        let end = va.checked_add(len)?;
-        while cur < end {
-            let (pa, _) = self.translate(cur)?;
-            let n = (PAGE - (cur & (PAGE - 1))).min(end - cur);
-            // SAFETY: pa..pa+n is inside a mapped user frame (RAM, linear-mapped for the kernel).
-            out.extend_from_slice(unsafe {
-                core::slice::from_raw_parts(phys_to_virt(pa) as *const u8, n)
-            });
-            cur += n;
-        }
-        Some(out)
-    }
-
-    /// Copies bytes into user memory; fails unless every page is mapped writable for EL0.
-    pub fn write(&self, va: usize, data: &[u8]) -> bool {
-        let mut cur = va;
-        let mut off = 0;
-        while off < data.len() {
-            let Some((pa, w)) = self.translate(cur) else {
-                return false;
-            };
-            if !w {
-                return false;
-            }
-            let n = (PAGE - (cur & (PAGE - 1))).min(data.len() - off);
-            // SAFETY: pa..pa+n is inside a writable user frame.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(off),
-                    phys_to_virt(pa) as *mut u8,
-                    n,
-                )
-            };
-            cur += n;
-            off += n;
-        }
-        true
-    }
 }
 
 impl Drop for AddrSpace {
     fn drop(&mut self) {
-        for &f in &self.owned {
-            frame::free(f);
-        }
+        release_space(self);
         for t in &self.shm_tables {
             frame::free(t.frame);
         }

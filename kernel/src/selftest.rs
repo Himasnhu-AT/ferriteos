@@ -340,6 +340,8 @@ fn user_selftest() {
     confinement_selftest();
     exec_selftest();
     settle();
+    mm_selftest();
+    settle();
     mm::heap::selftest();
     settle();
     assert_eq!(
@@ -567,6 +569,48 @@ fn confinement_selftest() {
 
 /// Programs started from bytes in memory, checked from EL0 by exec-probe: once as a system process
 /// (which starts its own unprivileged half) and once confined, under a utility's name.
+/// Runs the test program `name` (a system process) to its end and checks that it and its helpers
+/// left nothing behind: no frame, no shared hold on a frame.
+fn run_probe(name: &str, exits_ok: u32, what: &str) {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    let id = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot()
+        .iter()
+        .any(|t| t.0 == id && t.2 != sched::State::Dead)
+    {
+        assert!(
+            desktop::uptime_ms() < t0 + 60_000,
+            "{name} did not finish (see its output above)"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    settle();
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + exits_ok,
+        "{name} failed (see its output above): {what}"
+    );
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "{name} leaked frames: {what}"
+    );
+    assert_eq!(mm::frame::shared_holds(), 0, "{name} leaked shared holds");
+}
+
+/// Memory management seen from user programs: mmap, demand paging, copy-on-write.
+fn mm_selftest() {
+    run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
+    println!(
+        "selftest: mmap OK (lazy mapping above 1 GiB at low addresses, munmap, mprotect, private and shared views, faults end the process, quota, no leaks)"
+    );
+}
+
 fn exec_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     settle();

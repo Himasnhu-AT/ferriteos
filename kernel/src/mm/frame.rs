@@ -160,6 +160,58 @@ pub fn alloc() -> Option<usize> {
     alloc_contig(1)
 }
 
+/// Frames that more than one owner holds (a private page shared by a fork, a page of a file
+/// mapped private): their number of holders beyond the first. A frame that is not in this table has
+/// one holder. Kept apart from the bitmap so the common case costs nothing.
+static EXTRA_HOLDERS: Mutex<alloc::collections::BTreeMap<usize, u32>> =
+    Mutex::new(alloc::collections::BTreeMap::new());
+static SHARED_FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn with_holders<R>(f: impl FnOnce(&mut alloc::collections::BTreeMap<usize, u32>) -> R) -> R {
+    crate::sched::without_irq(|| f(&mut EXTRA_HOLDERS.lock()))
+}
+
+/// Adds a holder to a frame that is in use.
+pub fn share(addr: usize) {
+    with_holders(|m| {
+        *m.entry(addr).or_insert(0) += 1;
+        SHARED_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    })
+}
+
+/// Whether anyone else holds the frame (so a writer has to copy it first).
+pub fn is_shared(addr: usize) -> bool {
+    SHARED_FRAMES.load(core::sync::atomic::Ordering::Relaxed) != 0
+        && with_holders(|m| m.contains_key(&addr))
+}
+
+/// Gives up one hold on a frame: the last holder frees it. Whoever adds holders with [share] gives
+/// them up with this; a frame with one holder is freed by it as by [free].
+pub fn release(addr: usize) {
+    let last = SHARED_FRAMES.load(core::sync::atomic::Ordering::Relaxed) == 0
+        || with_holders(|m| match m.get_mut(&addr) {
+            None => true,
+            Some(n) => {
+                SHARED_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                if *n == 1 {
+                    m.remove(&addr);
+                } else {
+                    *n -= 1;
+                }
+                false
+            }
+        });
+    if last {
+        free(addr);
+    }
+}
+
+/// How many extra holds the frames in use have (boot test: all given back).
+#[cfg(feature = "selftest")]
+pub fn shared_holds() -> usize {
+    SHARED_FRAMES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn free(addr: usize) {
     with_frames(|f| {
         let i = (addr - RAM_BASE) / PAGE;

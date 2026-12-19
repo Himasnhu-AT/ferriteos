@@ -78,6 +78,21 @@ pub const SYS_FILTER: u64 = 33;
 /// handle 0 (or -1), a5 = rights mask in its low 8 bits and [SPAWN_NO_NET]. The child is what
 /// SYS_SPAWN would start for the same caller: same policy, uid, quotas and confinement.
 pub const SYS_SPAWN_IMAGE: u64 = 35;
+/// a0 = the address (when bit 8 of a2 asks for exactly it; else 0), a1 = length in bytes, a2 =
+/// protection (bit 0 read, 1 write, 2 execute) | [MAP_FIXED] | [MAP_SHARED], a3 = a shared-memory
+/// capability to map pages of (NONE: zeroed memory), a4 = offset into the object in bytes. The pages
+/// get frames when they are first touched. Returns the address, or the negative error.
+pub const SYS_MMAP: u64 = 34;
+/// a0 = address, a1 = length (both multiples of the page size): unmaps what `mmap` mapped there.
+/// What is not mapped is skipped.
+pub const SYS_MUNMAP: u64 = 36;
+/// a0 = address, a1 = length, a2 = protection: changes it for pages `mmap` mapped.
+pub const SYS_MPROTECT: u64 = 37;
+/// SYS_MMAP flag: map at exactly the address (never over something that is mapped).
+pub const MAP_FIXED: u64 = 1 << 8;
+/// SYS_MMAP flag: with a shared-memory capability, writes reach the object (else the mapping is
+/// private and copy-on-write).
+pub const MAP_SHARED: u64 = 1 << 9;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -162,6 +177,9 @@ const _: () = {
         SYS_RECV_REPLY,
         SYS_FILTER,
         SYS_SPAWN_IMAGE,
+        SYS_MMAP,
+        SYS_MUNMAP,
+        SYS_MPROTECT,
         SYS_SOCKET,
         SYS_CONNECT,
         SYS_BIND,
@@ -234,6 +252,7 @@ const ESRCH: u64 = (-3i64) as u64;
 const ERANGE: u64 = (-34i64) as u64;
 const EIO: u64 = (-5i64) as u64;
 const EBUSY: u64 = (-16i64) as u64;
+const EEXIST: u64 = (-17i64) as u64;
 const ENODEV: u64 = (-19i64) as u64;
 const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
@@ -447,12 +466,8 @@ fn user_readable(ptr: u64, len: u64) -> bool {
     let (Some(space), Some(end)) = (current_space(), ptr.checked_add(len)) else {
         return false;
     };
-    let space = space.lock();
-    let first = ptr & !0xfff;
-    len == 0
-        || (first..end)
-            .step_by(4096)
-            .all(|page| space.translate(page as usize).is_some())
+    let mut space = space.lock();
+    len == 0 || space.ensure(ptr as usize, len as usize, false) && end > ptr
 }
 
 fn user_write(ptr: u64, data: &[u8]) -> bool {
@@ -799,6 +814,69 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = EPERM;
             }
             map_shm_for_caller(a1, &shm, rights & ipc::R_WRITE != 0)
+        }
+        SYS_MMAP => {
+            let (a4, prot) = (f.x[4], (a2 & 7) as u8);
+            if a1 == 0 || a1 > (1 << 38) || a2 & !(7 | MAP_FIXED | MAP_SHARED) != 0 {
+                return f.x[0] = EINVAL;
+            }
+            if !a4.is_multiple_of(4096) || (a2 & MAP_FIXED == 0 && a0 != 0) {
+                return f.x[0] = EINVAL;
+            }
+            let backing = if a3 == NONE {
+                if a2 & MAP_SHARED != 0 || a4 != 0 {
+                    return f.x[0] = EINVAL;
+                }
+                crate::mm::uspace::Backing::Anon
+            } else {
+                let Some(Cap {
+                    obj: Obj::Shm(shm),
+                    rights,
+                    ..
+                }) = cap_of(a3)
+                else {
+                    return f.x[0] = EBADF;
+                };
+                let shared = a2 & MAP_SHARED != 0;
+                if rights & ipc::R_MAP == 0 || shared && prot & 2 != 0 && rights & ipc::R_WRITE == 0
+                {
+                    return f.x[0] = EPERM;
+                }
+                crate::mm::uspace::Backing::Shm {
+                    shm,
+                    first: (a4 / 4096) as usize,
+                    shared,
+                }
+            };
+            let Some(space) = current_space() else {
+                return f.x[0] = EINVAL;
+            };
+            let fixed = (a2 & MAP_FIXED != 0).then_some(a0 as usize);
+            let r = space
+                .lock()
+                .mmap(fixed, a1.div_ceil(4096) as usize, prot, backing);
+            match r {
+                Ok(at) => at as u64,
+                Err(e) => vm_errno(e),
+            }
+        }
+        SYS_MUNMAP | SYS_MPROTECT => {
+            if !a0.is_multiple_of(4096) || a1 == 0 || a1 > (1 << 38) {
+                return f.x[0] = EINVAL;
+            }
+            let Some(space) = current_space() else {
+                return f.x[0] = EINVAL;
+            };
+            let pages = a1.div_ceil(4096) as usize;
+            let r = if call == SYS_MUNMAP {
+                space.lock().munmap(a0 as usize, pages)
+            } else {
+                space.lock().mprotect(a0 as usize, pages, (a2 & 7) as u8)
+            };
+            match r {
+                Ok(()) => 0,
+                Err(e) => vm_errno(e),
+            }
         }
         SYS_CAP_CLOSE => {
             // the capability is dropped here, after the scheduler lock is released
@@ -1508,6 +1586,34 @@ fn dispatch(f: &mut Frame) {
     };
 }
 
+fn vm_errno(e: crate::mm::uspace::VmError) -> u64 {
+    use crate::mm::uspace::VmError;
+    match e {
+        VmError::Invalid => EINVAL,
+        VmError::NoSpace => ENOMEM,
+        VmError::Exists => EEXIST,
+        VmError::NotMapped => ENOMEM,
+    }
+}
+
+/// Tries to answer a fault of the current process by mapping the page it touched (see
+/// [crate::mm::uspace::AddrSpace::resolve]); true if the instruction can run again.
+fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
+    use crate::mm::uspace::Access;
+    // a translation fault (0b0001xx) or a permission fault (0b0011xx), and for data aborts what it was
+    let dfsc = esr & 0x3f;
+    if dfsc & 0x3c != 0x04 && dfsc & 0x3c != 0x0c {
+        return false;
+    }
+    let acc = match ec {
+        0x20 => Access::Exec,
+        0x24 if esr & (1 << 6) != 0 => Access::Write,
+        0x24 => Access::Read,
+        _ => return false,
+    };
+    current_space().is_some_and(|s| s.lock().resolve(far as usize, acc))
+}
+
 /// Called from the lower-EL synchronous vector with a pointer to the saved registers.
 #[unsafe(no_mangle)]
 extern "C" fn lower_sync_handler(f: *mut Frame) {
@@ -1528,6 +1634,12 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     let far: u64;
     // SAFETY: reading FAR_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
+    if resolve_fault(ec, esr, far) {
+        if sched::killed_user() {
+            sched::exit_current(sched::EXIT_KILLED);
+        }
+        return;
+    }
     crate::println!(
         "user fault in pid {}: EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} - process killed",
         500 + current_id(),

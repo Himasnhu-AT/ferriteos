@@ -170,7 +170,17 @@ pub const TABLE: &[Rule] = &[
     rule(31, "SPAWN_CAPS_USER", Open, &[System, SpawnPolicy, Grant]),
     rule(32, "RECV_REPLY", Open, &[Held("endpoint, receive")]),
     rule(33, "FILTER", Open, &[]),
+    rule(
+        34,
+        "MMAP",
+        Open,
+        &[Held(
+            "shared memory, map; write for a writable shared mapping",
+        )],
+    ),
     rule(35, "SPAWN_IMAGE", Open, &[SpawnPolicy, Grant]),
+    rule(36, "MUNMAP", Open, &[]),
+    rule(37, "MPROTECT", Open, &[]),
     rule(40, "SOCKET", Gate::Network, &[]),
     rule(
         41,

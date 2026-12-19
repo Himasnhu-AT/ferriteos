@@ -703,6 +703,11 @@ fn spawn_inner(
         t.sp = sp;
         t._stack = Some(stack);
         t.ttbr = root.unwrap_or_else(mmu::empty_root);
+        if let Some(sp) = &space {
+            // pages the process maps later are charged to its job like its image
+            sp.lock()
+                .set_meter(meter.clone(), t.ident.class != sandbox::Class::System);
+        }
         t.space = space;
         t.user_entry = user_entry;
         t.user_sp = user_sp;

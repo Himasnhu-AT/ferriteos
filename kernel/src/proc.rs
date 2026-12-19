@@ -401,6 +401,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "hello",
     "killrules",
     "fpcheck",
+    "mmapcheck",
     "ptrcheck",
     "init",
     "ipc-demo",

@@ -49,6 +49,9 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_FILTER: u64 = 33;
 pub const SYS_SPAWN_IMAGE: u64 = 35;
+pub const SYS_MMAP: u64 = 34;
+pub const SYS_MUNMAP: u64 = 36;
+pub const SYS_MPROTECT: u64 = 37;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -529,6 +532,39 @@ pub fn shm_map_exact(h: u64, va: u64, pages: u64, writable: bool) -> i64 {
 /// no live process or was not started by the caller.
 pub fn kill_job(pid: i64) -> i64 {
     syscall(SYS_KILL_JOB, pid as u64, 0, 0)
+}
+
+/// Protection bits of [mmap] and [mprotect].
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+/// [mmap] flag: at exactly the address given, if nothing is mapped there.
+pub const MAP_FIXED: u64 = 1 << 8;
+/// [mmap] flag: for a shared-memory object, writes reach the object (else a private copy-on-write view).
+pub const MAP_SHARED: u64 = 1 << 9;
+/// Page size of the mapping calls.
+pub const PAGE_SIZE: u64 = 4096;
+
+/// Maps `len` bytes lazily: zeroed memory (`shm` = NO_CAP) or pages of a shared-memory object from
+/// byte `offset`. `addr` is used only with [MAP_FIXED]. Returns the address or a negative error:
+/// EINVAL (bad argument), ENOMEM (no room), EEXIST (a fixed range that is taken), EBADF, EPERM.
+pub fn mmap(addr: u64, len: u64, prot_flags: u64, shm: u64, offset: u64) -> i64 {
+    syscall5(SYS_MMAP, [addr, len, prot_flags, shm, offset]).0
+}
+
+/// Maps `len` bytes of zeroed memory wherever there is room.
+pub fn mmap_anon(len: u64, prot: u64) -> i64 {
+    mmap(0, len, prot, NO_CAP, 0)
+}
+
+/// Unmaps what `mmap` mapped in [addr, addr + len) (both multiples of the page size).
+pub fn munmap(addr: u64, len: u64) -> i64 {
+    syscall(SYS_MUNMAP, addr, len, 0)
+}
+
+/// Changes the protection of pages `mmap` mapped.
+pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    syscall(SYS_MPROTECT, addr, len, prot)
 }
 
 /// Removes the mapping of a shared-memory object that starts at va.
