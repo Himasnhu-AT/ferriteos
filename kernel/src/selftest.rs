@@ -21,11 +21,14 @@ fn ram_selftest() {
         "the frame allocator does not cover all of RAM"
     );
     let top = mm::frame::highest_free().expect("no free frame at all");
-    assert!(
-        top >= mm::RAM_BASE + size - mm::PAGE,
-        "the last frame of RAM ({:#x}) is not free (highest free: {top:#x})",
+    // the last frame of RAM, or with nothing past the boot RAM, the one below the stack arena that
+    // ends it
+    let last = if size > mm::BOOT_RAM_SIZE {
         mm::RAM_BASE + size - mm::PAGE
-    );
+    } else {
+        mm::kstack::ARENA_BASE - mm::PAGE
+    };
+    assert_eq!(top, last, "the last usable frame of RAM is not free");
     let free = mm::frame::free_count();
     assert!(
         mm::frame::take(top),
@@ -59,6 +62,71 @@ pub fn scheduling() {
     sched_selftest();
     smp_selftest();
     mm::kstack::selftest();
+    thread_limit_selftest();
+}
+
+static LIMIT_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+extern "C" fn limit_thread(_: usize) {
+    LIMIT_RAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // stays alive until every thread has started, so that all of them exist at once
+    sched::sleep_ms(1500);
+}
+
+/// The scheduler holds [sched::MAX_THREADS] threads at once, all of them run, and the next spawn is
+/// refused (for a kernel thread and for a user program alike); finished threads give everything back.
+fn thread_limit_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let base = sched::snapshot().len();
+    let (frames, slots) = (mm::frame::free_count(), mm::kstack::free_slots());
+    LIMIT_RAN.store(0, Relaxed);
+    let mut spawned = 0;
+    while sched::spawn("limit", limit_thread, spawned).is_some() {
+        spawned += 1;
+    }
+    assert_eq!(
+        base + spawned,
+        sched::MAX_THREADS,
+        "the scheduler stopped at {} threads, not {}",
+        base + spawned,
+        sched::MAX_THREADS
+    );
+    assert_eq!(sched::snapshot().len(), sched::MAX_THREADS);
+    // the next spawn fails, however it is asked for
+    assert!(sched::spawn("limit", limit_thread, 0).is_none());
+    assert!(
+        matches!(
+            proc::spawn_program_args("hello", &[]),
+            Err(proc::SpawnError::TooManyProcesses)
+        ),
+        "a user program started with {} threads alive",
+        sched::MAX_THREADS
+    );
+    // every one of them gets to run
+    let t0 = desktop::uptime_ms();
+    while LIMIT_RAN.load(Relaxed) < spawned && desktop::uptime_ms() < t0 + 1200 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        LIMIT_RAN.load(Relaxed),
+        spawned,
+        "not all of the threads ran"
+    );
+    // they end by themselves and are reaped; stacks and frames come back
+    let t1 = desktop::uptime_ms();
+    while sched::snapshot().len() > base && desktop::uptime_ms() < t1 + 8000 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(sched::snapshot().len(), base, "threads were not reaped");
+    assert_eq!(mm::kstack::free_slots(), slots, "kernel stack slots leaked");
+    assert_eq!(mm::frame::free_count(), frames, "frames leaked");
+    println!(
+        "selftest: thread limit OK ({} threads ran at once, the next spawn was refused, everything came back)",
+        base + spawned
+    );
 }
 
 /// The disk's self-test, which is also what brings the disk up in this build.

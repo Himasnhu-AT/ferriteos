@@ -281,8 +281,10 @@ pub fn busy_ticks(cpu: usize) -> u64 {
     BUSY_TICKS[cpu].load(Ordering::Relaxed)
 }
 
-/// Upper bound on live threads so a spawn loop cannot exhaust kernel memory.
-pub const MAX_THREADS: usize = 128;
+/// Upper bound on live threads so a spawn loop cannot exhaust kernel memory. Each one has a
+/// kernel stack slot (see [crate::mm::kstack]), which is the real limit: 1024 slots of 68 KiB are
+/// 68 MiB of the boot RAM.
+pub const MAX_THREADS: usize = 1024;
 
 extern "C" fn idle_main(_: usize) {
     loop {

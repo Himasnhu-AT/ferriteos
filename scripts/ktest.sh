@@ -240,7 +240,9 @@ else
   echo "$out" | grep -q "^smp: $smp CPUs online "
 fi
 echo "$out" | grep -q "selftest: smp OK ($smp CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU "
-echo "$out" | grep -q "selftest: kernel stack guard pages OK"
+echo "$out" | grep -q "selftest: kernel stack guard pages OK (1024 slots, boot stack guarded)"
+# 1024 threads exist at once and run, the next spawn is refused, and stacks and frames come back
+echo "$out" | grep -q "selftest: thread limit OK (1024 threads ran at once, the next spawn was refused, everything came back)"
 echo "$out" | grep -q "selftest: shared-memory mapping OK (all or nothing on table allocation failure, page tables charged and released)"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"

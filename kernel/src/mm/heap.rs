@@ -5,8 +5,11 @@
 //! system calls that create something that lives on in the heap fail with ENOMEM for every process
 //! that is not a system process. System processes and kernel threads keep the reserve.
 //!
-//! What unprivileged processes can still take once that has happened, at most (with
-//! MAX_THREADS = 128 processes of 64 capability slots each, so fewer than 8500 live objects):
+//! What unprivileged processes can still take once that has happened, at most (with 128
+//! unprivileged processes of 64 capability slots each, so fewer than 8500 live objects: an
+//! unprivileged process lives in a job that a system process started, and a job has at most
+//! sandbox::MAX_JOB_PROCS = 32 processes, so this is four full jobs; the scheduler itself holds
+//! MAX_THREADS = 1024, the rest being system processes, which keep the reserve):
 //! - a call that was admitted just before, on each of the 8 CPUs: the largest is a spawn from a
 //!   file, the 1 MiB image plus bookkeeping: about 9 MiB (and the image copy is fallible);
 //! - one I/O buffer of at most 64 KiB per process that is inside a read, write, send or receive:
@@ -18,7 +21,7 @@
 //!
 //! That is under 30 MiB. The one structure that grew with neither a capability slot nor a quota
 //! page was an address space's list of shared-memory mappings, which is why those are limited
-//! ([super::uspace::MAX_SHM_MAPPINGS]: 128 processes x 1024 mappings x 16 bytes = 2 MiB).
+//! ([super::uspace::MAX_SHM_MAPPINGS]: 128 unprivileged processes x 1024 mappings x 16 bytes = 2 MiB).
 //!
 //! Free bytes are not contiguous bytes. Buffers whose size a caller chooses above 64 KiB (user
 //! memory copied in, program images) are therefore allocated fallibly as well.
