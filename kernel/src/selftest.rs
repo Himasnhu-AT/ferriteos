@@ -809,6 +809,19 @@ fn ipc_selftest() {
         ok_kr + 3,
         "the kill rules test did not finish (see its output above)"
     );
+    // hardware floating point and SIMD in two programs at once, each with registers of its own: the
+    // parent and its two workers exit with 0
+    let ok_fp = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("fpcheck").unwrap_or_else(|e| panic!("spawn fpcheck: {e}"));
+    let t_fp = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_fp + 60_000 && syscall::EXITS_OK.load(Relaxed) < ok_fp + 3 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_fp + 3,
+        "the floating-point test did not finish (see its output above)"
+    );
     // the shell runs a script from the file service: sh-demo + sh + the `hello` program the script
     // runs exit with status 0 (vfsd is killed)
     let ok_sh = syscall::EXITS_OK.load(Relaxed);

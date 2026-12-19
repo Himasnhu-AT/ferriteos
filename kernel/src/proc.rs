@@ -400,6 +400,7 @@ pub static PROGRAMS: &[(&str, &[u8])] = programs!(
 static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "hello",
     "killrules",
+    "fpcheck",
     "ptrcheck",
     "init",
     "ipc-demo",

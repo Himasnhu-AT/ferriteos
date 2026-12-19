@@ -271,6 +271,8 @@ echo "$out" | grep -q "echo-client: capabilities, IPC and shared memory OK"
 echo "$out" | grep -q "stress: 200 messages from 4 senders OK"
 echo "$out" | grep -q "capfill: table limits enforced"
 echo "$out" | grep -q "timeouts: recv/send/wait timeouts and kill rules OK"
+# FP/SIMD at EL0: two programs at once, each with its own registers (a wrong result exits non-zero and the boot test panics)
+echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, each got its own result and registers"
 # a process cannot kill what it did not start (a sibling, its parent, a grandchild, itself): refused, and the victim lives on
 echo "$out" | grep -q "killrules: a process can only kill its own children OK"
 echo "$out" | grep -q "vfsd: serving"

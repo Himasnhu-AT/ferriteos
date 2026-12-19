@@ -65,9 +65,88 @@ thread_trampoline:
 "#
 );
 
+// FP/SIMD state of a user thread: the 32 vector registers, FPCR and FPSR (528 bytes, see FpState).
+// The kernel is soft-float and never uses these registers, so the hardware holds the state of
+// the last user thread that ran on the CPU until [schedule] saves it.
+global_asm!(
+    r#"
+    .arch_extension fp
+    .arch_extension simd
+    .section .text
+    .global fp_save
+fp_save:
+    stp     q0, q1, [x0, #0]
+    stp     q2, q3, [x0, #32]
+    stp     q4, q5, [x0, #64]
+    stp     q6, q7, [x0, #96]
+    stp     q8, q9, [x0, #128]
+    stp     q10, q11, [x0, #160]
+    stp     q12, q13, [x0, #192]
+    stp     q14, q15, [x0, #224]
+    stp     q16, q17, [x0, #256]
+    stp     q18, q19, [x0, #288]
+    stp     q20, q21, [x0, #320]
+    stp     q22, q23, [x0, #352]
+    stp     q24, q25, [x0, #384]
+    stp     q26, q27, [x0, #416]
+    stp     q28, q29, [x0, #448]
+    stp     q30, q31, [x0, #480]
+    mrs     x1, fpcr
+    mrs     x2, fpsr
+    add     x0, x0, #512
+    stp     x1, x2, [x0]
+    ret
+
+    .global fp_restore
+fp_restore:
+    ldp     q0, q1, [x0, #0]
+    ldp     q2, q3, [x0, #32]
+    ldp     q4, q5, [x0, #64]
+    ldp     q6, q7, [x0, #96]
+    ldp     q8, q9, [x0, #128]
+    ldp     q10, q11, [x0, #160]
+    ldp     q12, q13, [x0, #192]
+    ldp     q14, q15, [x0, #224]
+    ldp     q16, q17, [x0, #256]
+    ldp     q18, q19, [x0, #288]
+    ldp     q20, q21, [x0, #320]
+    ldp     q22, q23, [x0, #352]
+    ldp     q24, q25, [x0, #384]
+    ldp     q26, q27, [x0, #416]
+    ldp     q28, q29, [x0, #448]
+    ldp     q30, q31, [x0, #480]
+    add     x0, x0, #512
+    ldp     x1, x2, [x0]
+    msr     fpcr, x1
+    msr     fpsr, x2
+    ret
+"#
+);
+
+/// The FP/SIMD registers of a user thread, saved when it is switched out and restored when it is
+/// switched in. A new thread has all of them zero, so nothing of a previous program is visible.
+#[repr(C, align(16))]
+pub struct FpState {
+    v: [u128; 32],
+    fpcr: u64,
+    fpsr: u64,
+}
+
+impl FpState {
+    const ZERO: FpState = FpState {
+        v: [0; 32],
+        fpcr: 0,
+        fpsr: 0,
+    };
+}
+
+const _: () = assert!(core::mem::size_of::<FpState>() == 528);
+
 unsafe extern "C" {
     fn switch_to(prev_sp_slot: *mut usize, next_sp: usize, prev_on_cpu: *const AtomicBool);
     fn thread_trampoline();
+    fn fp_save(into: *mut FpState);
+    fn fp_restore(from: *const FpState);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +173,8 @@ pub struct Thread {
     sp_el0: u64,
     /// The thread's TPIDR_EL0, which EL0 can read and write: it must not carry over to another process.
     tpidr_el0: u64,
+    /// FP/SIMD registers while the thread is not running (user threads only).
+    fp: FpState,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -166,6 +247,7 @@ impl Thread {
             ttbr: mmu::empty_root(),
             sp_el0: 0,
             tpidr_el0: 0,
+            fp: FpState::ZERO,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -755,6 +837,20 @@ fn schedule() {
         };
         s.threads[cur].sp_el0 = sp_el0;
         s.threads[cur].tpidr_el0 = tpidr_el0;
+        // The vector registers still hold what the outgoing user thread left in them (the kernel
+        // never touches them): save them with it, and load the incoming user thread's. A kernel
+        // thread has no FP state: it neither saves nor restores, and the registers keep the last
+        // user thread's values only until the next user thread is switched in, who loads its own.
+        if s.threads[cur].space.is_some() {
+            // SAFETY: the pointer is the outgoing thread's own record, which lives in a Box and is
+            // not touched by anyone else (the scheduler lock is held); FP is enabled at EL1.
+            unsafe { fp_save(&raw mut s.threads[cur].fp) };
+        }
+        if s.threads[next].space.is_some() {
+            // SAFETY: the incoming thread's record, same reasons; its registers were saved by
+            // whichever CPU switched it out, before the on_cpu flag that let this CPU take it.
+            unsafe { fp_restore(&raw const s.threads[next].fp) };
+        }
         let (nt, ns, ntp) = (
             s.threads[next].ttbr,
             s.threads[next].sp_el0,

@@ -74,6 +74,7 @@ fn main() {
         names.extend([
             "hello",
             "killrules",
+            "fpcheck",
             "ptrcheck",
             "init",
             "ipc-demo",
