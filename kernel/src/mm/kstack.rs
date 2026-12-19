@@ -14,7 +14,7 @@
 //!
 //! Limitation: a single frame larger than one page can step over the guard page without touching it
 //! (no stack probes); such a frame would land in the slot below.
-use super::{PAGE, RAM_BASE, RAM_SIZE, phys_to_virt};
+use super::{BOOT_RAM_SIZE, PAGE, RAM_BASE, phys_to_virt};
 use spin::Mutex;
 
 /// Usable stack pages per thread (64 KiB).
@@ -28,7 +28,7 @@ const L2_SPAN: usize = 2 * 1024 * 1024;
 /// The arena as the host-tested layout crate sees it (physical addresses).
 pub const ARENA: kvm::Arena = kvm::Arena {
     ram_base: RAM_BASE as u64,
-    ram_size: RAM_SIZE as u64,
+    ram_size: BOOT_RAM_SIZE as u64,
     slots: SLOTS as u64,
     slot_pages: SLOT_PAGES as u64,
 };

@@ -18,6 +18,7 @@ fn layout() -> Layout {
     Layout {
         ram_base: RAM_BASE,
         ram_size: RAM_SIZE,
+        extra_ram: 0,
         text: (k, k + 0x10_0000),
         rodata: (k + 0x10_0000, k + 0x14_0000),
         kernel_end: k + 0x14_0000 + 0x8_0000 + 0x1000 + 0x4_0000,
@@ -48,6 +49,9 @@ impl VecMem {
             add(Table::Arena(k));
         }
         add(Table::BootL1);
+        for g in 2..8 {
+            add(Table::Ram(g)); // tables for RAM that is mapped after boot (zeroed by the kernel)
+        }
         VecMem { tables }
     }
     fn built() -> Self {
@@ -349,13 +353,122 @@ fn built_map_passes_the_audit() {
     assert_eq!(r.pages_checked, RAM_SIZE / PAGE - r.guards_checked);
 }
 
+/// A machine with 4 GiB of RAM: the boot map covers the first 512 MiB, the rest is added later.
+fn big_layout(extra: u64) -> Layout {
+    Layout {
+        extra_ram: extra,
+        ..layout()
+    }
+}
+
+/// The built boot map, then the extra RAM on top of it, the way the kernel does it.
+fn built_with_extra(extra: u64) -> VecMem {
+    let mut m = VecMem::built();
+    // the kernel's new tables start zeroed
+    for (t, _, e) in m.tables.iter_mut() {
+        if matches!(t, Table::Ram(_)) {
+            e.fill(0);
+        }
+    }
+    build_extra_ram(&big_layout(extra), &mut m).unwrap();
+    m
+}
+
+const FOUR_GIB: u64 = 4 * L1_SPAN;
+
+#[test]
+fn four_gigabytes_of_ram_are_mapped_and_audited() {
+    // 4 GiB from 1 GiB: 512 MiB at boot and 3.5 GiB extra, up to PA 5 GiB
+    let extra = FOUR_GIB - RAM_SIZE;
+    assert_eq!(big_layout(extra).validate(), Ok(()));
+    assert_eq!(big_layout(extra).ram_end(), RAM_BASE + FOUR_GIB);
+    assert_eq!(extra_ram_gigabytes(&big_layout(extra)), 2..5);
+    let m = built_with_extra(extra);
+    let r = audit_kernel_map(&big_layout(extra), &m, m.pa(Table::L1)).unwrap();
+    // every page of the extra RAM is counted, none of it is a guard
+    assert_eq!(r.guards_checked, 1 + 128);
+    assert_eq!(r.pages_checked, FOUR_GIB / PAGE - r.guards_checked);
+    // the first and the last byte of RAM, and the rest of the RAM gigabyte, translate linearly
+    for pa in [
+        RAM_BASE + RAM_SIZE,
+        RAM_BASE + RAM_SIZE + L2_SPAN,
+        2 * L1_SPAN,
+        3 * L1_SPAN + 12345,
+        RAM_BASE + FOUR_GIB - 1,
+    ] {
+        let t = walk(&m, KBASE + pa).unwrap_or_else(|f| panic!("{pa:#x}: {f:?}"));
+        assert_eq!(t.pa, pa);
+        assert!(t.leaf.attr_index == ATTR_NORMAL && !t.leaf.read_only && !t.leaf.el1_exec);
+    }
+    // not one byte more
+    for pa in [
+        RAM_BASE + FOUR_GIB,
+        RAM_BASE + FOUR_GIB + L2_SPAN,
+        SPACE - 1,
+    ] {
+        assert!(walk(&m, KBASE + pa).is_err(), "{pa:#x}");
+    }
+}
+
+#[test]
+fn extra_ram_that_ends_inside_a_gigabyte_or_fits_the_ram_gigabyte() {
+    // 512 MiB boot + 256 MiB: all in the gigabyte that already has a table
+    let m = built_with_extra(256 << 20);
+    assert!(extra_ram_gigabytes(&big_layout(256 << 20)).is_empty());
+    audit_kernel_map(&big_layout(256 << 20), &m, m.pa(Table::L1)).unwrap();
+    assert!(walk(&m, KBASE + RAM_BASE + RAM_SIZE + (256 << 20) - 1).is_ok());
+    assert!(walk(&m, KBASE + RAM_BASE + RAM_SIZE + (256 << 20)).is_err());
+    // 2 MiB into the third gigabyte
+    let extra = L1_SPAN - RAM_SIZE + L2_SPAN;
+    assert_eq!(extra_ram_gigabytes(&big_layout(extra)), 2..3);
+    let m = built_with_extra(extra);
+    audit_kernel_map(&big_layout(extra), &m, m.pa(Table::L1)).unwrap();
+    assert!(walk(&m, KBASE + 2 * L1_SPAN + L2_SPAN - 1).is_ok());
+    assert!(walk(&m, KBASE + 2 * L1_SPAN + L2_SPAN).is_err());
+    // no extra RAM: nothing to do
+    assert!(extra_ram_gigabytes(&big_layout(0)).is_empty());
+    let mut m = VecMem::built();
+    assert_eq!(build_extra_ram(&big_layout(0), &mut m), Ok(0));
+}
+
+#[test]
+fn extra_ram_is_checked() {
+    let bad = |extra: u64| big_layout(extra).validate();
+    assert_eq!(bad(PAGE), Err(LayoutError::BadExtraRam));
+    assert_eq!(bad(L2_SPAN + PAGE), Err(LayoutError::BadExtraRam));
+    assert_eq!(bad(SPACE), Err(LayoutError::BadExtraRam));
+    assert_eq!(bad(L2_SPAN), Ok(()));
+    // the audit catches a gap, a wrong permission and a mapping past the end in the extra RAM
+    let extra = FOUR_GIB - RAM_SIZE;
+    let mut m = built_with_extra(extra);
+    *m.entry(Table::Ram(3), 7) = 0;
+    assert!(matches!(
+        audit_kernel_map(&big_layout(extra), &m, m.pa(Table::L1)),
+        Err(AuditError::Fault { .. })
+    ));
+    let mut m = built_with_extra(extra);
+    *m.entry(Table::Ram(2), 0) = leaf(2, 2 * L1_SPAN, Perm::Rodata).unwrap();
+    assert!(matches!(
+        audit_kernel_map(&big_layout(extra), &m, m.pa(Table::L1)),
+        Err(AuditError::WrongPerm { .. })
+    ));
+    let mut m = built_with_extra(extra);
+    *m.entry(Table::Ram(5), 0) = leaf(2, 5 * L1_SPAN, Perm::Data).unwrap();
+    *m.entry(Table::L1, 5) = table(m.pa(Table::Ram(5))).unwrap();
+    assert!(matches!(
+        audit_kernel_map(&big_layout(extra), &m, m.pa(Table::L1)),
+        Err(AuditError::Stray { .. })
+    ));
+}
+
 #[test]
 fn builder_does_not_depend_on_zeroed_tables() {
     let a = VecMem::built();
     let mut b = VecMem::new(0);
     build_kernel_map(&layout(), &mut b).unwrap();
     for (x, y) in a.tables.iter().zip(&b.tables) {
-        if x.0 != Table::BootL1 {
+        // the boot map leaves the tables of later RAM alone
+        if x.0 != Table::BootL1 && !matches!(x.0, Table::Ram(_)) {
             assert_eq!(x.2, y.2, "{:?}", x.0);
         }
     }

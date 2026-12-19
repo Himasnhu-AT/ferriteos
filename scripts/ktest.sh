@@ -92,6 +92,13 @@ PYEOF
     fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
   fi
 fi
+# KTEST_RAM=4G boots with that much RAM (QEMU -m); the kernel must take its size from the device tree and use all of it.
+ram=${KTEST_RAM:-512M}
+case $ram in
+  *G) ram_mib=$((${ram%G} * 1024)) ;;
+  *M) ram_mib=${ram%M} ;;
+  *) echo "ktest: KTEST_RAM must be a size like 512M or 4G, got '$ram'"; exit 1 ;;
+esac
 # KTEST_SMP=N boots with N CPUs (QEMU -smp N); the kernel must bring them all up with PSCI and the
 # SMP self-test must see threads run on every one. Default: one CPU.
 smp=${KTEST_SMP:-1}
@@ -107,7 +114,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m "$ram" -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -222,6 +229,9 @@ if echo "$out" | grep -q '^\*\*\* \(EXCEPTION\|KERNEL PANIC\)'; then
   exit 1
 fi
 echo "$out" | grep -q "selftest: frame allocator + heap OK"
+# all the RAM the device tree reports is the kernel's: the boot line, the allocator, and data in the last frame
+echo "$out" | grep -q "^mm: higher-half kernel at .*, $ram_mib MiB RAM, "
+echo "$out" | grep -q "selftest: RAM OK ($ram_mib MiB from the device tree, all of it in the allocator, the last frame 0x[0-9a-f]* holds data)"
 echo "$out" | grep -q "selftest: timer IRQ OK"
 echo "$out" | grep -q "selftest: scheduler OK"
 if [ "$smp" = 1 ]; then

@@ -17,6 +17,7 @@ if [ "${1:-}" = --one ]; then
     no-disk) set -- KTEST_NO_DISK=1 ;;
     no-net) set -- KTEST_NO_NET=1 ;;
     no-rng) set -- KTEST_NO_RNG=1 ;;
+    ram4g) set -- KTEST_RAM=4G ;;
     *) echo "ktest-all: unknown configuration '$name'"; exit 1 ;;
   esac
   log=$logs/$profile-$name.log
@@ -44,10 +45,10 @@ jobs=${KTEST_JOBS:-$((cpus / 2))}
 [ "$jobs" -ge 1 ] || jobs=1
 [ "${KTEST_JOBS:-}" ] || [ "$jobs" -le 4 ] || jobs=4
 mkdir -p "$logs"
-all="default smp2 no-net no-rng no-disk smp4"
+all="default smp2 no-net no-rng no-disk ram4g smp4"
 for n in $all; do rm -f "$logs/$profile-$n.failed"; done
 echo "ktest-all: $profile, $jobs at a time"
-printf '%s\n' default smp2 no-net no-rng no-disk | xargs -P "$jobs" -I{} sh scripts/ktest-all.sh --one "$profile" {}
+printf '%s\n' default smp2 no-net no-rng no-disk ram4g | xargs -P "$jobs" -I{} sh scripts/ktest-all.sh --one "$profile" {}
 sh scripts/ktest-all.sh --one "$profile" smp4
 
 failed=0

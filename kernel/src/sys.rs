@@ -75,7 +75,8 @@ pub fn login() -> bool {
 /// was built for. QEMU passes the blob when the kernel is booted as an arm64 Image (see boot.rs); a
 /// missing or different layout is a configuration error, so this panics instead of guessing.
 pub fn probe_dtb(x0: usize) {
-    let (ram_lo, ram_hi) = (mm::RAM_BASE, mm::RAM_BASE + mm::RAM_SIZE);
+    // the blob sits in the RAM the boot code mapped, wherever the rest of the RAM ends
+    let (ram_lo, ram_hi) = (mm::RAM_BASE, mm::RAM_BASE + mm::BOOT_RAM_SIZE);
     assert!(
         x0 != 0,
         "no device tree: x0 is 0 (boot the kernel image with QEMU -kernel; ELF boots pass no DTB)"
@@ -137,9 +138,19 @@ pub fn probe_dtb(x0: usize) {
         (base, size)
     );
     assert!(
-        base as usize == mm::RAM_BASE && size as usize == mm::RAM_SIZE,
-        "RAM layout {base:#x}+{size:#x} differs from the built-in {:#x}+{:#x}: run QEMU with -m 512M (dynamic RAM sizing is not implemented)",
+        base as usize == mm::RAM_BASE && size as usize >= mm::BOOT_RAM_SIZE,
+        "RAM layout {base:#x}+{size:#x} does not fit the kernel: it needs RAM from {:#x} and at least {} MiB (QEMU: -m 512M or more)",
         mm::RAM_BASE,
-        mm::RAM_SIZE
+        mm::BOOT_RAM_SIZE >> 20
     );
+    // whole 2 MiB blocks (what the map uses), and no more than the allocator has room for
+    let usable = (size as usize & !((2 << 20) - 1)).min(mm::MAX_RAM_SIZE);
+    if usable < size as usize {
+        crate::println!(
+            "mm: using {} MiB of the {} MiB of RAM (the kernel's limit, or a partial 2 MiB block)",
+            usable >> 20,
+            size >> 20
+        );
+    }
+    mm::set_ram_size(usable);
 }

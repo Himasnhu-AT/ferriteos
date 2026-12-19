@@ -7,7 +7,50 @@ use crate::{sched, semihosting, sys, syscall, virtio_blk};
 pub fn memory() {
     selftest();
     mm::mmu::selftest();
+    ram_selftest();
     mm::uspace::selftest();
+}
+
+/// All the RAM the device tree reported is the kernel's: the allocator counts it, and the last frame
+/// of it can be taken, written through the linear map, read back and given back.
+fn ram_selftest() {
+    let size = mm::ram_size();
+    assert_eq!(
+        mm::frame::total() * mm::PAGE,
+        size,
+        "the frame allocator does not cover all of RAM"
+    );
+    let top = mm::frame::highest_free().expect("no free frame at all");
+    assert!(
+        top >= mm::RAM_BASE + size - mm::PAGE,
+        "the last frame of RAM ({:#x}) is not free (highest free: {top:#x})",
+        mm::RAM_BASE + size - mm::PAGE
+    );
+    let free = mm::frame::free_count();
+    assert!(
+        mm::frame::take(top),
+        "the highest free frame cannot be taken"
+    );
+    let page = mm::phys_to_virt(top) as *mut u64;
+    for i in 0..mm::PAGE / 8 {
+        // SAFETY: the frame was just taken, so it is ours; RAM is mapped read-write in the linear map.
+        unsafe { page.add(i).write_volatile(0x5eed_0000_0000_0000 | i as u64) };
+    }
+    for i in 0..mm::PAGE / 8 {
+        // SAFETY: as above.
+        let v = unsafe { page.add(i).read_volatile() };
+        assert_eq!(
+            v,
+            0x5eed_0000_0000_0000 | i as u64,
+            "RAM at {top:#x} does not hold what was written"
+        );
+    }
+    mm::frame::free(top);
+    assert_eq!(mm::frame::free_count(), free);
+    println!(
+        "selftest: RAM OK ({} MiB from the device tree, all of it in the allocator, the last frame {top:#x} holds data)",
+        size >> 20
+    );
 }
 
 /// Checks of the timer, the scheduler and the CPUs, once all of them are running.
