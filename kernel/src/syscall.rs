@@ -428,7 +428,12 @@ fn spawn_image(f: &Frame) -> u64 {
         );
     }
     let Some(image) = user_read(ptr, len) else {
-        return EFAULT;
+        // the range was checked above, so what failed is the copy: there is no room for it
+        return if user_readable(ptr, len) {
+            ENOMEM
+        } else {
+            EFAULT
+        };
     };
     let net = child_net_ok(name, a5 & SPAWN_NO_NET != 0);
     // the program sees the arguments after its path, as an embedded program sees those after its name
@@ -1855,7 +1860,13 @@ fn exec_current(f: &mut Frame) -> u64 {
                 image = i;
                 &image
             }
-            None => return EFAULT,
+            None => {
+                return if user_readable(ptr, len) {
+                    ENOMEM
+                } else {
+                    EFAULT
+                };
+            }
         }
     };
     let rest = &args[name.len() + 1..];

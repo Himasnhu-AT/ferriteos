@@ -13,7 +13,7 @@ case "$profile" in
   release) [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo kbuild-selftest --release ;;
   *) echo "ktest: KTEST_PROFILE must be debug or release, got '$profile'"; exit 1 ;;
 esac
-# A zeroed 8 MiB raw disk is attached as virtio-blk. The first boot formats it (the file service keeps
+# A zeroed raw disk (64 MiB: the login scenario stores programs of 3 and 20 MiB on it) is attached as virtio-blk. The first boot formats it (the file service keeps
 # the login scenario's files there) and a second boot on the same image checks that they survived (see
 # the end of this script). KTEST_NO_DISK=1 boots without a disk instead and then requires the kernel's
 # explicit "virtio-blk SKIPPED" line; there is no other way to skip the disk test.
@@ -21,8 +21,10 @@ dir=$(mktemp -d)
 log=$dir/log
 disk=$dir/disk.img
 srv=""
-trap 'rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
-dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
+# KTEST_KEEP_LOG=FILE keeps the serial log of the last boot (for finding out why a check failed)
+trap '[ -z "${KTEST_KEEP_LOG:-}" ] || cp "$log" "$KTEST_KEEP_LOG" 2>/dev/null; rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
+disk_mb=64
+dd if=/dev/zero of="$disk" bs=1048576 count=$disk_mb 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
 # the disk is scratch, so the virtio-blk self-test may write to it (no other boot passes this)
@@ -197,6 +199,9 @@ feeder() {
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a program of over 3 MiB: the shell reads all of it and the kernel starts it
+  await '$ ' && feed 'run /bin/pad3\n'
+  await '$ ' && feed 'echo pad-status=$?\n'
   # a program the session's shell starts is not given the console the shell reads
   await '$ ' && feed 'run sandbox-probe no-console\n'
   await '$ ' && feed 'echo console-probe=$?\n'
@@ -384,6 +389,8 @@ sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
 sh_line "disk-status=7"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
+sh_line "padprog: all of the file's data arrived"
+sh_line "pad-status=3"
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
@@ -426,6 +433,7 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"
 ! echo "$out" | grep -q "escape: FAILED" || { echo "boot test FAILED: the sandboxed application reported a failed check"; exit 1; }
 # per-job memory quota: the user's memory bomb ends at the limit, in an error
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
@@ -448,10 +456,10 @@ else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
   echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
-  echo "$out" | grep -q "^vfsd: formatted a blank disk (2048 blocks of 4096 bytes)"
+  echo "$out" | grep -q "^vfsd: formatted a blank disk ($((disk_mb * 256)) blocks of 4096 bytes)"
   ! echo "$out" | grep -q "^vfsd: mounted the disk"
   echo "$out" | grep -q "^virtio-blk: flushed at shutdown"
-  [ "$(cksum <"$disk")" != "$(head -c 8388608 /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
+  [ "$(cksum <"$disk")" != "$(head -c $((disk_mb * 1048576)) /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
 fi
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"

@@ -1050,12 +1050,15 @@ fn run_starts_an_executable_file() {
     );
     t.fails("run /bin/none", 2, "no such file or directory");
     t.fails("run /bin", 2, "is a directory");
-    t.put("/bin/huge", &vec![0x7f; (1 << 20) + 1]);
+    t.put("/bin/huge", &vec![0x7f; spawnargs::MAX_IMAGE + 1]);
     t.sys.chmod("/bin/huge", 0o755).unwrap();
     t.fails(
         "run /bin/huge",
         2,
-        "larger than the 1048576-byte limit for programs",
+        &format!(
+            "larger than the {}-byte limit for programs",
+            spawnargs::MAX_IMAGE
+        ),
     );
     let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
     // the kernel names the process after the path, and takes less than the file service does

@@ -9,7 +9,9 @@ use sandbox::quota::{Charge, Meter};
 
 /// 128 KiB: the filesystem (ffs) keeps several 4 KiB blocks on the stack at once.
 pub const STACK_PAGES: usize = 32;
-pub const STACK_TOP: usize = USER_BASE + 0x80_0000;
+/// The top of the stack, 128 MiB into the window: an image of up to [spawnargs::MAX_IMAGE] (32 MiB,
+/// plus what it zero-fills) sits below it, and the shared-memory window starts 256 MiB in.
+pub const STACK_TOP: usize = USER_BASE + 0x0800_0000;
 
 global_asm!(
     r#"

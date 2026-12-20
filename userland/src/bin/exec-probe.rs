@@ -109,7 +109,7 @@ fn hostile() {
     );
     let ptr = DISKPROG.as_ptr() as u64;
     check(
-        raw(ptr, 1024 * 1024 + 1) == E2BIG,
+        raw(ptr, spawnargs::MAX_IMAGE as u64 + 1) == E2BIG,
         "an image over the size limit",
     );
     check(raw(ptr, u64::MAX) == E2BIG, "an image of u64::MAX bytes");

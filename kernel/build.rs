@@ -16,6 +16,7 @@ fn main() {
         "../userland/vfsd",
         "../userland/utils",
         "../userland/diskprog",
+        "../userland/padprog",
         "../userland/build.rs",
         "../userland/Cargo.lock",
         "../libs",
@@ -27,7 +28,7 @@ fn main() {
 
     // The programs of the product image, and the ones only the boot self-tests run (the `selftest`
     // feature). Both lists match the ones in src/proc.rs. A product build compiles and embeds only the
-    // first, without their test code (userland/build.rs still compiles diskprog, which nothing in a
+    // first, without their test code (userland/build.rs still compiles diskprog and padprog, which nothing in a
     // product build includes).
     let selftest = env::var_os("CARGO_FEATURE_SELFTEST").is_some();
     let mut names = vec![

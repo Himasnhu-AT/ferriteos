@@ -26,8 +26,9 @@ pub const MAX_ENV: usize = 64;
 pub const ENV_MARK: &str = "\u{1}";
 
 /// Largest program file the kernel starts from a caller's memory (and so the largest the shell
-/// `run`s from the filesystem).
-pub const MAX_IMAGE: usize = 1024 * 1024;
+/// `run`s from the filesystem). The image and its stack have to fit below the shared-memory window
+/// (see `proc::STACK_TOP`); the kernel copies the image before it looks at it.
+pub const MAX_IMAGE: usize = 32 * 1024 * 1024;
 /// Longest path a program can be started under.
 pub const MAX_PATH: usize = 128;
 
