@@ -195,6 +195,13 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 
 #[cfg(feature = "selftest")]
+/// Whether the file service has a disk behind it (without one its files live in 1 MiB of memory,
+/// too little for the big programs).
+fn has_disk(fs: &Fs) -> bool {
+    matches!(fs.statfs(), Ok(Some(_)))
+}
+
+#[cfg(feature = "selftest")]
 /// Stores padprog as `path` with `pad` bytes (a multiple of the page size) of file-backed data added
 /// to the end of its last segment: the file becomes that much bigger, and the program loads and
 /// checks the data. Returns the file's size. A file that is already there is kept.
@@ -272,6 +279,10 @@ fn stage_padded(fs: &Fs, path: &str, pad: usize) -> usize {
 /// checks all of its data and says how many MiB it found.
 fn big_program_test(fs: &Fs) {
     const PAD: usize = 20 * MIB;
+    if !has_disk(fs) {
+        uprintln!("login-demo: no disk: the big program test is skipped");
+        return;
+    }
     let size = stage_padded(fs, "/bin/pad20", PAD);
     check(size > 20 * MIB, "the big program is not over 20 MiB");
     check(
@@ -325,7 +336,9 @@ fn stage_programs(fs: &Fs) {
         );
     }
     // a program of over 3 MiB, which the session's shell reads into memory and starts
-    stage_padded(fs, "/bin/pad3", 3 * MIB);
+    if has_disk(fs) {
+        stage_padded(fs, "/bin/pad3", 3 * MIB);
+    }
 }
 
 #[cfg(feature = "selftest")]

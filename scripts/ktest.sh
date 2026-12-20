@@ -390,8 +390,11 @@ sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
 sh_line "disk-status=7"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
-sh_line "padprog: all of the file's data arrived"
-sh_line "pad-status=3"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  # a program of over 3 MiB read from the disk by the shell, checked byte for byte by the program
+  sh_line "padprog: all of the file's data arrived"
+  sh_line "pad-status=3"
+fi
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
@@ -434,7 +437,11 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
-echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"
+else
+  echo "$out" | grep -q "login-demo: no disk: the big program test is skipped"
+fi
 ! echo "$out" | grep -q "escape: FAILED" || { echo "boot test FAILED: the sandboxed application reported a failed check"; exit 1; }
 # per-job memory quota: the user's memory bomb ends at the limit, in an error
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
@@ -518,7 +525,7 @@ echo "$out" | grep -q "selftest: user mode OK"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   echo "$out" | grep -q "selftest: service supervision OK"
 fi
-echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
+echo "$out" | grep -q "dtb: .*memory (1073741824, $((ram_mib * 1048576)))"
 echo "$out" | grep -q "Hello Ferrite"
 # Second boot on the same disk image: the accounts the installer made and the files alice wrote are
 # still there, nothing is formatted, the installer sees it already ran, and alice can log in with the
