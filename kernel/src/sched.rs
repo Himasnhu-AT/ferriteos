@@ -211,6 +211,9 @@ pub struct Thread {
     pub ctx: Option<Box<UserCtx>>,
     /// Address that gets a 0 (and a futex wake) when this thread ends, for the thread that joins it.
     pub clear_tid: u64,
+    /// Signals sent to this thread and not run yet, and the ones it blocks (bit n = signal n).
+    pub sig_pending: u64,
+    pub sig_blocked: u64,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -288,6 +291,8 @@ impl Thread {
             is_thread: false,
             ctx: None,
             clear_tid: 0,
+            sig_pending: 0,
+            sig_blocked: 0,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -1084,7 +1089,8 @@ pub fn sleep_ms(ms: u64) {
         let mut s = SCHED.lock();
         let c = s.current();
         let t = &mut s.threads[c];
-        if t.may_wait() {
+        // not when a signal is waiting: it cuts the sleep short, and must not arrive before it starts
+        if t.may_wait() && t.sig_pending & !t.sig_blocked == 0 {
             t.state = State::Sleeping(until);
         }
     }
@@ -1451,6 +1457,49 @@ pub fn kill_child(caller: u32, child: u32) -> bool {
     allowed && kill(child)
 }
 
+/// Sends signal `sig` to `target`, a process `caller` may signal: its own child, a sibling for a
+/// utility (as for [kill_child]), or itself. The signal waits until the target returns to user mode
+/// (a sleeping target is woken). False if the caller may not.
+pub fn signal_process(caller: u32, target: u32, sig: u64) -> bool {
+    let (ok, cpus) = without_irq(|| {
+        let mut s = SCHED.lock();
+        let find = |s: &Sched, id: u32| s.threads.iter().position(|t| t.id == id);
+        let (Some(ci), Some(ti)) = (find(&s, caller), find(&s, target)) else {
+            return (false, 0);
+        };
+        let (c, t) = (&s.threads[ci], &s.threads[ti]);
+        let allowed = t.space.is_some()
+            && t.state != State::Dead
+            && !t.is_thread
+            && (target == caller
+                || if c.acts_for_parent {
+                    c.parent.is_some()
+                        && t.parent == c.parent
+                        && sandbox::may_end_sibling(&c.ident, &t.ident)
+                } else {
+                    t.parent == Some(caller)
+                });
+        if !allowed {
+            return (false, 0);
+        }
+        let now = crate::irq::ticks();
+        let t = &mut s.threads[ti];
+        t.sig_pending |= 1 << sig;
+        let mut cpus = 0;
+        match t.state {
+            State::Blocked | State::Sleeping(_) if t.sig_blocked >> sig & 1 == 0 => t.wake_up(now),
+            State::Running if t.cpu != cpu::cpu_id() => cpus = 1 << t.cpu,
+            _ => {}
+        }
+        (true, cpus)
+    });
+    if ok {
+        notify_cpus(cpus);
+        kick_idle();
+    }
+    ok
+}
+
 /// The syscall filter of the live process `child`, if `caller` started it.
 pub fn filter_of_child(caller: u32, child: u32) -> Option<u64> {
     without_irq(|| {
@@ -1519,6 +1568,24 @@ pub fn set_blocked(deadline: Option<u64>) {
             t.state = State::Blocked;
             t.deadline = deadline;
         }
+    })
+}
+
+/// Like [set_blocked], but only if no signal is waiting for the calling thread: a wait that a signal is
+/// to cut short must not start after the signal arrived (it would wait through it). False: it did not block.
+pub fn set_blocked_unless_signal(deadline: Option<u64>) -> bool {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        let t = &mut s.threads[c];
+        if t.sig_pending & !t.sig_blocked != 0 {
+            return false;
+        }
+        if t.may_wait() {
+            t.state = State::Blocked;
+            t.deadline = deadline;
+        }
+        true
     })
 }
 

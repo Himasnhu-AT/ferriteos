@@ -10,8 +10,10 @@ global_asm!(
 exception_vectors:
     .macro ventry kind
     .balign 0x80
-    .if \kind == 5 || \kind == 9
+    .if \kind == 5
     b       irq_entry
+    .elseif \kind == 9
+    b       lower_irq_entry
     .elseif \kind == 8
     b       lower_sync_entry
     .else
@@ -37,7 +39,7 @@ exception_entry:
 1:  wfe
     b       1b
 
-lower_sync_entry:
+    .macro save_user
     sub     sp, sp, #272
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
@@ -58,8 +60,9 @@ lower_sync_entry:
     mrs     x0, elr_el1
     mrs     x1, spsr_el1
     stp     x0, x1, [sp, #248]
-    mov     x0, sp
-    bl      lower_sync_handler
+    .endm
+
+    .macro restore_user
     ldp     x0, x1, [sp, #248]
     msr     elr_el1, x0
     msr     spsr_el1, x1
@@ -81,6 +84,22 @@ lower_sync_entry:
     ldp     x0, x1, [sp, #0]
     add     sp, sp, #272
     eret
+    .endm
+
+lower_sync_entry:
+    save_user
+    mov     x0, sp
+    bl      lower_sync_handler
+    restore_user
+
+// An interrupt taken in user mode: the same full frame as a system call, so that a signal can be
+// delivered on the way out (see signal.rs) and the handler can return to exactly this state.
+lower_irq_entry:
+    save_user
+    bl      irq_handler
+    mov     x0, sp
+    bl      lower_irq_tail
+    restore_user
 
 irq_entry:
     sub     sp, sp, #192

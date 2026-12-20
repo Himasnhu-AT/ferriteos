@@ -613,6 +613,8 @@ fn mm_selftest() {
         3,
         "threads, futexes, mutexes, condition variables",
     );
+    // the parent and the children that end by themselves: spin, sleep, futex, ignore, registers, forged-spsr, no-frame
+    run_probe("sigcheck", 8, "signals");
     let t0 = desktop::uptime_ms();
     while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
         sched::yield_now();

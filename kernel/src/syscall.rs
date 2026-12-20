@@ -2,6 +2,7 @@
 use crate::ipc::{self, Cap, Obj};
 use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
+use crate::signal;
 use alloc::sync::Arc;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -105,6 +106,17 @@ pub const SYS_FORK: u64 = 53;
 /// the program's name). The process keeps its pid, capabilities and place in its job, and starts
 /// the new program with x0/x1 = the argument block. Not for a process that has other threads.
 pub const SYS_EXEC: u64 = 54;
+/// Signals. a0 = the signal (1..31), a1 = the handler (0 = the default action, 1 = ignore, else a
+/// function the signal is delivered to: it gets the signal number in x0 and a pointer to the saved
+/// state in x1), a2 = the restorer, code that calls SYS_SIGRETURN and which the handler returns to,
+/// a3 = signals to block while the handler runs. Returns the previous handler. SIGKILL (9) and
+/// SIGSTOP (19) cannot be caught.
+pub const SYS_SIGACTION: u64 = 55;
+/// Ends a signal handler: restores what was interrupted. Only for the restorer.
+pub const SYS_SIGRETURN: u64 = 56;
+/// a0 = 0 block, 1 unblock, 2 set the blocked signals to the set a1 (bit n = signal n). Returns the
+/// previous set.
+pub const SYS_SIGPROCMASK: u64 = 57;
 /// SYS_MMAP flag: map at exactly the address (never over something that is mapped).
 pub const MAP_FIXED: u64 = 1 << 8;
 /// SYS_MMAP flag: with a shared-memory capability, writes reach the object (else the mapping is
@@ -201,6 +213,9 @@ const _: () = {
         SYS_FUTEX,
         SYS_FORK,
         SYS_EXEC,
+        SYS_SIGACTION,
+        SYS_SIGRETURN,
+        SYS_SIGPROCMASK,
         SYS_SOCKET,
         SYS_CONNECT,
         SYS_BIND,
@@ -1279,20 +1294,46 @@ fn dispatch(f: &mut Frame) {
             if a0 > MAX_TIMEOUT_MS {
                 return f.x[0] = EINVAL;
             }
+            // a signal that arrives meanwhile ends the sleep: the handler runs on the way out
+            if signal::pending() {
+                return f.x[0] = EINTR;
+            }
             sched::sleep_ms(a0);
-            0
+            if signal::pending() { EINTR } else { 0 }
         }
         SYS_KILL => {
-            // a0 = pid of a process this one spawned
+            // a0 = pid of a process this one spawned, a1 = the signal: 0 or 9 ends the process (it
+            // cannot refuse); another signal (1..31) is sent to it, and may be sent to the caller itself
             let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
                 return f.x[0] = ESRCH;
             };
-            if sched::kill_child(current_id(), id) {
-                0
-            } else {
-                ESRCH
+            match a1 {
+                0 | signal::SIGKILL => {
+                    if sched::kill_child(current_id(), id) {
+                        0
+                    } else {
+                        ESRCH
+                    }
+                }
+                s if s < signal::NSIG as u64 && s != signal::SIGSTOP => {
+                    if sched::signal_process(current_id(), id, s) {
+                        0
+                    } else {
+                        ESRCH
+                    }
+                }
+                _ => EINVAL,
             }
         }
+        SYS_SIGACTION => match signal::set_action(a0, a1, a2, a3) {
+            Ok(old) => old,
+            Err(_) => EINVAL,
+        },
+        SYS_SIGRETURN => signal::sigreturn(f),
+        SYS_SIGPROCMASK => match signal::set_mask(a0, a1) {
+            Ok(old) => old,
+            Err(_) => EINVAL,
+        },
         SYS_KILL_JOB => {
             // a0 = pid of the head of a job this process started
             let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
@@ -1886,6 +1927,18 @@ fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
     current_space().is_some_and(|s| s.lock().resolve(far as usize, acc))
 }
 
+/// Called from the vector of interrupts taken in user mode, after the interrupt was handled, with the
+/// registers it saved: a signal that arrived for a program that makes no system calls runs now.
+#[unsafe(no_mangle)]
+extern "C" fn lower_irq_tail(f: *mut Frame) {
+    // SAFETY: the vector stub passes a pointer to the register frame it just saved on this stack.
+    let f = unsafe { &mut *f };
+    if sched::killed_user() {
+        sched::exit_current(sched::EXIT_KILLED);
+    }
+    signal::deliver(f);
+}
+
 /// Called from the lower-EL synchronous vector with a pointer to the saved registers.
 #[unsafe(no_mangle)]
 extern "C" fn lower_sync_handler(f: *mut Frame) {
@@ -1901,6 +1954,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         if sched::killed_user() {
             sched::exit_current(sched::EXIT_KILLED);
         }
+        signal::deliver(f);
         return;
     }
     let far: u64;
@@ -1910,6 +1964,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         if sched::killed_user() {
             sched::exit_current(sched::EXIT_KILLED);
         }
+        signal::deliver(f);
         return;
     }
     crate::println!(

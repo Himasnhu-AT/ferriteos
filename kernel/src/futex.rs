@@ -93,9 +93,12 @@ pub fn wait(
         if w.len() >= MAX_WAITERS || w.try_reserve(1).is_err() {
             return Err(WaitError::Full);
         }
-        w.push(Waiter { key, thread: me });
         // blocked before the lock is let go: a wake that removes the entry finds this thread asleep
-        sched::set_blocked(deadline);
+        // (and a signal that is already waiting means no wait at all)
+        if !sched::set_blocked_unless_signal(deadline) {
+            return Err(WaitError::Killed);
+        }
+        w.push(Waiter { key, thread: me });
         Ok(())
     });
     registered?;
@@ -106,7 +109,7 @@ pub fn wait(
             let Some(i) = w.iter().position(|x| x.thread == me && x.key == key) else {
                 return Some(Ok(()));
             };
-            if sched::killed_user() {
+            if sched::killed_user() || crate::signal::pending() {
                 w.remove(i);
                 return Some(Err(WaitError::Killed));
             }
@@ -114,7 +117,10 @@ pub fn wait(
                 w.remove(i);
                 return Some(Err(WaitError::TimedOut));
             }
-            sched::set_blocked(deadline);
+            if !sched::set_blocked_unless_signal(deadline) {
+                w.remove(i);
+                return Some(Err(WaitError::Killed));
+            }
             None
         });
         if let Some(r) = state {

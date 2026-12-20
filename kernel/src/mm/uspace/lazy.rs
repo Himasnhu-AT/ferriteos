@@ -641,6 +641,7 @@ impl AddrSpace {
         child.regions.extend(self.regions.iter().cloned());
         child.pins.try_reserve(self.pins.len()).ok()?;
         child.pins.extend(self.pins.iter().cloned());
+        child.sig = self.sig;
         let mut ok = true;
         'walk: for i1 in 0..512usize {
             // SAFETY: l1 is a table frame owned by this space.

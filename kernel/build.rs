@@ -78,6 +78,7 @@ fn main() {
             "mmapcheck",
             "forkcheck",
             "threadcheck",
+            "sigcheck",
             "ptrcheck",
             "init",
             "ipc-demo",

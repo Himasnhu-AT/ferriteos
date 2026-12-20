@@ -34,6 +34,7 @@ mod sched;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod semihosting;
+mod signal;
 mod sys;
 mod syscall;
 mod trap;

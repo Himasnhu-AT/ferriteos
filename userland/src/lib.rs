@@ -50,6 +50,9 @@ pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_FILTER: u64 = 33;
 pub const SYS_SPAWN_IMAGE: u64 = 35;
 pub const SYS_MMAP: u64 = 34;
+pub const SYS_SIGACTION: u64 = 55;
+pub const SYS_SIGRETURN: u64 = 56;
+pub const SYS_SIGPROCMASK: u64 = 57;
 pub const SYS_THREAD: u64 = 38;
 pub const SYS_FUTEX: u64 = 39;
 pub const SYS_FORK: u64 = 53;
@@ -536,6 +539,60 @@ pub fn shm_map_exact(h: u64, va: u64, pages: u64, writable: bool) -> i64 {
 /// no live process or was not started by the caller.
 pub fn kill_job(pid: i64) -> i64 {
     syscall(SYS_KILL_JOB, pid as u64, 0, 0)
+}
+
+// Where a signal handler returns to: it ends the handler with SYS_SIGRETURN.
+core::arch::global_asm!(
+    ".section .text.__sigreturn_restorer, \"ax\"",
+    ".global __sigreturn_restorer",
+    "__sigreturn_restorer:",
+    "mov x8, #56",
+    "svc #0",
+    "b .",
+);
+
+/// Signal numbers, as on Linux.
+pub const SIGHUP: u64 = 1;
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGUSR2: u64 = 12;
+pub const SIGTERM: u64 = 15;
+
+/// SIG_DFL and SIG_IGN for [sigaction].
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
+
+/// Address of the code a handler returns to, which calls SYS_SIGRETURN.
+pub fn sigreturn_restorer() -> usize {
+    unsafe extern "C" {
+        fn __sigreturn_restorer();
+    }
+    __sigreturn_restorer as usize
+}
+
+/// Sets what happens when `sig` arrives: `handler` is SIG_DFL, SIG_IGN or the address of an
+/// `extern "C" fn(signal: u64, saved_state: u64)`. `block`: signals held back while it runs, besides
+/// its own. Returns the previous handler or a negative error (EINVAL: SIGKILL, a bad number).
+pub fn sigaction(sig: u64, handler: usize, block: u64) -> i64 {
+    syscall5(
+        SYS_SIGACTION,
+        [sig, handler as u64, sigreturn_restorer() as u64, block, 0],
+    )
+    .0
+}
+
+/// Blocks (how 0), unblocks (1) or sets (2) the signals in `set` (bit n = signal n); returns the
+/// previous set.
+pub fn sigprocmask(how: u64, set: u64) -> i64 {
+    syscall(SYS_SIGPROCMASK, how, set, 0)
+}
+
+/// Sends signal `sig` to `pid`: a child of this process, or this process itself. Signal 0 or 9 ends
+/// the process; the others run its handler (or the default: ending it, except SIGCHLD, SIGCONT,
+/// SIGURG and SIGWINCH, which do nothing).
+pub fn kill_signal(pid: i64, sig: u64) -> i64 {
+    syscall(SYS_KILL, pid as u64, sig, 0)
 }
 
 /// Starts a copy of this process (memory shared copy-on-write, same registers and capabilities).
