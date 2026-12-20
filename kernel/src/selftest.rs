@@ -67,10 +67,17 @@ pub fn scheduling() {
 
 static LIMIT_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Set by the test when it has seen all the threads alive at once and ran its checks.
+static LIMIT_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 extern "C" fn limit_thread(_: usize) {
-    LIMIT_RAN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // stays alive until every thread has started, so that all of them exist at once
-    sched::sleep_ms(1500);
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    LIMIT_RAN.fetch_add(1, Relaxed);
+    // stays alive until the test lets it go, however long that takes, so that all of them exist at
+    // once (and a slow machine cannot make the test fail by being slow)
+    while !LIMIT_RELEASE.load(Acquire) {
+        sched::sleep_ms(20);
+    }
 }
 
 /// The scheduler holds [sched::MAX_THREADS] threads at once, all of them run, and the next spawn is
@@ -81,6 +88,7 @@ fn thread_limit_selftest() {
     let base = sched::snapshot().len();
     let (frames, slots) = (mm::frame::free_count(), mm::kstack::free_slots());
     LIMIT_RAN.store(0, Relaxed);
+    LIMIT_RELEASE.store(false, Relaxed);
     let mut spawned = 0;
     while sched::spawn("limit", limit_thread, spawned).is_some() {
         spawned += 1;
@@ -103,9 +111,9 @@ fn thread_limit_selftest() {
         "a user program started with {} threads alive",
         sched::MAX_THREADS
     );
-    // every one of them gets to run
+    // every one of them gets to run while the others are alive (they wait for the release below)
     let t0 = desktop::uptime_ms();
-    while LIMIT_RAN.load(Relaxed) < spawned && desktop::uptime_ms() < t0 + 1200 {
+    while LIMIT_RAN.load(Relaxed) < spawned && desktop::uptime_ms() < t0 + 60_000 {
         sched::yield_now();
         irq::wait();
     }
@@ -114,6 +122,8 @@ fn thread_limit_selftest() {
         spawned,
         "not all of the threads ran"
     );
+    assert_eq!(sched::snapshot().len(), sched::MAX_THREADS);
+    LIMIT_RELEASE.store(true, core::sync::atomic::Ordering::Release);
     // they end by themselves and are reaped; stacks and frames come back
     let t1 = desktop::uptime_ms();
     while sched::snapshot().len() > base && desktop::uptime_ms() < t1 + 8000 {
@@ -607,7 +617,7 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
 fn mm_selftest() {
     let slots = mm::kstack::free_slots();
     run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
-    run_probe("forkcheck", 4, "fork, copy-on-write, exec, the job limit");
+    run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
     run_probe(
         "threadcheck",
         3,

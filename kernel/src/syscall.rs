@@ -427,6 +427,10 @@ fn spawn_image(f: &Frame) -> u64 {
             },
         );
     }
+    let system = sched::with_current(|t| t.ident.class == sandbox::Class::System);
+    let Some(_permit) = crate::mm::heap::admit_copy(len as usize, system) else {
+        return ENOMEM;
+    };
     let Some(image) = user_read(ptr, len) else {
         // the range was checked above, so what failed is the copy: there is no room for it
         return if user_readable(ptr, len) {
@@ -1848,6 +1852,10 @@ fn exec_current(f: &mut Frame) -> u64 {
     if sched::thread_count(tgid) != 1 {
         return EBUSY;
     }
+    let _permit = match crate::mm::heap::admit_copy(len as usize, system) {
+        Some(p) => p,
+        None => return ENOMEM,
+    };
     let image;
     let data: &[u8] = if len == 0 {
         match crate::proc::find_program(name) {

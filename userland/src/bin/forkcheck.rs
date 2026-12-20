@@ -23,6 +23,10 @@ static mut WORD: u64 = 0xa0a0_a0a0;
 /// - `execd ...`: what `child` becomes through exec: sees the new arguments, no old memory and no
 ///   FP registers, and the capabilities it had.
 /// - `bomb`: forks until the kernel says no.
+/// - `holder N`: like `bomb`, but keeps its children alive until the parent says so, and reports how
+///   many it got. The parent starts five of them at once: together they would hold more than the
+///   kernel allows unprivileged processes in all (sched::MAX_UNPRIVILEGED), though each is within its
+///   own job's limit.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
@@ -30,6 +34,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     match a.get(0) {
         Some("execd") => execd(&a),
         Some("bomb") => bomb(),
+        Some("holder") => holder(a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0)),
         _ => parent(),
     }
 }
@@ -205,6 +210,7 @@ fn parent() -> ! {
         16,
         "the fork bomb was not stopped by the job limit",
     );
+    fleet();
     munmap(s, PAGE_SIZE);
     cap_close(shm as u64);
     munmap(anon, 2 * PAGE_SIZE);
@@ -326,4 +332,125 @@ fn bomb() -> ! {
         check(pid > 0, 43, "wait failed");
     }
     exit(0)
+}
+
+/// What the holders and the parent share: a count and an error for each holder, how many have
+/// reported and whether they may let go.
+const HOLDERS: usize = 5;
+const LIMIT_UNPRIVILEGED: u32 = 128;
+
+fn shared_word(base: u64, index: usize) -> &'static core::sync::atomic::AtomicU32 {
+    // SAFETY: base is a page of shared memory this process mapped; atomics are the only way it is used.
+    unsafe { core::sync::atomic::AtomicU32::from_ptr((base as *mut u32).add(index)) }
+}
+
+fn holder(i: usize) -> ! {
+    let base = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE | MAP_SHARED, 0, 0);
+    check(base > 0, 50, "a holder cannot map the shared page");
+    let base = base as u64;
+    let mut children = [0i64; 64];
+    let mut n = 0;
+    let err = loop {
+        let pid = fork();
+        if pid == 0 {
+            // killed by the holder; the sleep is only as long as the call allows
+            sleep_ms(30_000);
+            exit(0);
+        }
+        if pid < 0 {
+            break pid;
+        }
+        children[n] = pid;
+        n += 1;
+        if n == children.len() {
+            uprintln!("forkcheck: holder {i} forked {n} times, pid {}", getpid());
+            exit(51);
+        }
+    };
+    shared_word(base, 8 + i).store(n as u32, Ordering::Release);
+    shared_word(base, 16 + i).store((-err) as u32, Ordering::Release);
+    shared_word(base, 0).fetch_add(1, Ordering::AcqRel);
+    let t0 = uptime_ms();
+    while shared_word(base, 1).load(Ordering::Acquire) == 0 {
+        check(
+            uptime_ms() < t0 + 120_000,
+            52,
+            "the holder was never released",
+        );
+        sleep_ms(10);
+    }
+    for &c in &children[..n] {
+        check(kill(c) == 0, 53, "a holder cannot end a child");
+    }
+    for _ in 0..n {
+        check(wait().0 > 0, 54, "a holder's wait failed");
+    }
+    exit(0)
+}
+
+/// Five holders at once: each is within its job's limit of 32, together they are over what the
+/// kernel lets unprivileged processes be in all, and the last forks must be refused.
+fn fleet() {
+    let shm = shm_create(1);
+    check(shm >= 0, 60, "shm_create failed");
+    let base = mmap(
+        0,
+        PAGE_SIZE,
+        PROT_READ | PROT_WRITE | MAP_SHARED,
+        shm as u64,
+        0,
+    );
+    check(base > 0, 61, "cannot map the holders' page");
+    let base = base as u64;
+    let mut pids = [0i64; HOLDERS];
+    for (i, pid) in pids.iter_mut().enumerate() {
+        let arg = ["0", "1", "2", "3", "4"][i];
+        *pid = spawn_args("forkcheck", &["holder", arg], shm as u64, R_MAP | R_WRITE);
+        check(*pid > 0, 62, "cannot start a holder");
+    }
+    let t0 = uptime_ms();
+    while shared_word(base, 0).load(Ordering::Acquire) < HOLDERS as u32 {
+        check(
+            uptime_ms() < t0 + 120_000,
+            63,
+            "the holders did not all report",
+        );
+        sleep_ms(10);
+    }
+    let counts: [u32; HOLDERS] =
+        core::array::from_fn(|i| shared_word(base, 8 + i).load(Ordering::Acquire));
+    let errs: [u32; HOLDERS] =
+        core::array::from_fn(|i| shared_word(base, 16 + i).load(Ordering::Acquire));
+    let total: u32 = counts.iter().sum::<u32>() + HOLDERS as u32;
+    shared_word(base, 1).store(1, Ordering::Release);
+    for _ in 0..HOLDERS {
+        let (p, code) = wait();
+        check(
+            p > 0 && code == 0,
+            64,
+            "a holder failed (see its line above)",
+        );
+    }
+    check(
+        total <= LIMIT_UNPRIVILEGED,
+        65,
+        "unprivileged processes went over the kernel's limit",
+    );
+    check(
+        total >= LIMIT_UNPRIVILEGED - 16,
+        66,
+        "the holders got far fewer processes than the limit allows",
+    );
+    check(
+        counts.iter().any(|c| *c < 31),
+        67,
+        "no holder was stopped by the limit before its job's",
+    );
+    check(
+        errs.iter().all(|e| *e == 11),
+        68,
+        "a refusal was not EAGAIN",
+    );
+    munmap(base, PAGE_SIZE);
+    cap_close(shm as u64);
 }

@@ -605,6 +605,21 @@ pub struct UserInit {
     pub table: Option<CapTable>,
 }
 
+/// Most processes and threads that are not system processes at once. The heap's reserve (see
+/// [crate::mm::heap]) is sized for this many: each can hold buffers and queue entries in the heap,
+/// so the bound on what they can take together grows with their number.
+pub const MAX_UNPRIVILEGED: usize = 128;
+
+/// How many live user processes and threads are not system processes.
+fn unprivileged_live(s: &Sched) -> usize {
+    s.threads
+        .iter()
+        .filter(|t| {
+            t.space.is_some() && t.ident.class != sandbox::Class::System && t.state != State::Dead
+        })
+        .count()
+}
+
 /// Whether the calling process may have a child `name` as things are: the thread table has room,
 /// the process has not been killed and the sandbox policy agrees. Returns the child's identity.
 fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, SpawnFail> {
@@ -614,6 +629,9 @@ fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, Spa
     let p = &s.threads[s.current()];
     if p.killed {
         return Err(SpawnFail::Killed);
+    }
+    if p.ident.class != sandbox::Class::System && unprivileged_live(s) >= MAX_UNPRIVILEGED {
+        return Err(SpawnFail::Full);
     }
     let load = sandbox::Load {
         total: s.threads.len(),
@@ -744,6 +762,7 @@ fn spawn_inner(
                 let system = p.ident.class == sandbox::Class::System;
                 // the same limits as for a process: the table (less the system's reserve) and the job
                 if s.threads.len() >= MAX_THREADS - if system { 0 } else { sandbox::SYSTEM_RESERVE }
+                    || !system && unprivileged_live(&s) >= MAX_UNPRIVILEGED
                 {
                     return Err((SpawnFail::Full, caps));
                 }
