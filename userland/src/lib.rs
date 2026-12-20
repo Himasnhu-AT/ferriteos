@@ -50,6 +50,10 @@ pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_FILTER: u64 = 33;
 pub const SYS_SPAWN_IMAGE: u64 = 35;
 pub const SYS_MMAP: u64 = 34;
+pub const SYS_THREAD: u64 = 38;
+pub const SYS_FUTEX: u64 = 39;
+pub const SYS_FORK: u64 = 53;
+pub const SYS_EXEC: u64 = 54;
 pub const SYS_MUNMAP: u64 = 36;
 pub const SYS_MPROTECT: u64 = 37;
 pub const SYS_SOCKET: u64 = 40;
@@ -532,6 +536,94 @@ pub fn shm_map_exact(h: u64, va: u64, pages: u64, writable: bool) -> i64 {
 /// no live process or was not started by the caller.
 pub fn kill_job(pid: i64) -> i64 {
     syscall(SYS_KILL_JOB, pid as u64, 0, 0)
+}
+
+/// Starts a copy of this process (memory shared copy-on-write, same registers and capabilities).
+/// Returns the child's pid in the parent, 0 in the child, or a negative error.
+pub fn fork() -> i64 {
+    syscall(SYS_FORK, 0, 0, 0)
+}
+
+/// Replaces this process's program with the embedded program `name` (arguments as for [spawn_args]);
+/// capabilities are kept. Returns only on an error (negative).
+pub fn exec_embedded(name: &str, args: &[&str]) -> i64 {
+    let mut all = [""; spawnargs::MAX_ARGS];
+    all[0] = name;
+    let n = args.len().min(spawnargs::MAX_ARGS - 1);
+    all[1..=n].copy_from_slice(&args[..n]);
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode(&all[..=n], &mut blob) {
+        Ok(len) => syscall6(SYS_EXEC, [0, 0, blob.as_ptr() as u64, len as u64, 0, 0]),
+        Err(_) => -22,
+    }
+}
+
+/// Starts a thread of this process that runs `entry(arg)` on the stack that ends at `stack_top`
+/// (16-byte aligned, memory the caller mapped). `entry` must end the thread with [thread_exit].
+/// If `tid_word` is not null it is set to 0 and woken when the thread ends: [thread_join] waits on it.
+/// Returns the thread's id or a negative error.
+pub fn thread_create(
+    entry: extern "C" fn(usize) -> !,
+    stack_top: u64,
+    arg: usize,
+    tid_word: *mut u32,
+) -> i64 {
+    syscall5(
+        SYS_THREAD,
+        [
+            0,
+            entry as usize as u64,
+            stack_top,
+            arg as u64,
+            tid_word as u64,
+        ],
+    )
+    .0
+}
+
+/// Ends the calling thread (not the first one of a process: that one uses [exit]).
+pub fn thread_exit() -> ! {
+    syscall(SYS_THREAD, 1, 0, 0);
+    exit(1)
+}
+
+/// The id of the calling thread.
+pub fn gettid() -> u64 {
+    syscall(SYS_THREAD, 2, 0, 0) as u64
+}
+
+/// Waits until the thread that was started with `tid_word` has ended.
+pub fn thread_join(tid_word: &core::sync::atomic::AtomicU32, tid: u32) {
+    use core::sync::atomic::Ordering;
+    // the word holds the thread's id until the kernel clears it at the end of the thread
+    while tid_word.load(Ordering::Acquire) == tid {
+        futex_wait(tid_word, tid, FOREVER);
+    }
+}
+
+/// Sleeps while `word` holds `expected`, until woken or for `timeout_ms`. Returns 0 when woken,
+/// EAGAIN (-11) if the word did not hold `expected`, ETIMEDOUT (-110), EINTR (-4).
+pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32, timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_FUTEX,
+        [
+            0,
+            word as *const _ as u64,
+            u64::from(expected),
+            timeout_ms,
+            0,
+        ],
+    )
+    .0
+}
+
+/// Wakes at most `count` threads that wait on `word`; returns how many.
+pub fn futex_wake(word: &core::sync::atomic::AtomicU32, count: u32) -> i64 {
+    syscall5(
+        SYS_FUTEX,
+        [1, word as *const _ as u64, u64::from(count), 0, 0],
+    )
+    .0
 }
 
 /// Protection bits of [mmap] and [mprotect].

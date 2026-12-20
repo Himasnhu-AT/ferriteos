@@ -16,6 +16,7 @@ mod deskd_selftest;
 mod desktop;
 mod display;
 mod entropy;
+mod futex;
 mod fwcfg;
 mod gfx;
 mod gpu;

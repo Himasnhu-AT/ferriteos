@@ -181,6 +181,13 @@ pub const TABLE: &[Rule] = &[
     rule(35, "SPAWN_IMAGE", Open, &[SpawnPolicy, Grant]),
     rule(36, "MUNMAP", Open, &[]),
     rule(37, "MPROTECT", Open, &[]),
+    rule(
+        38,
+        "THREAD",
+        Open,
+        &[Relation("the caller's own address space")],
+    ),
+    rule(39, "FUTEX", Open, &[]),
     rule(40, "SOCKET", Gate::Network, &[]),
     rule(
         41,
@@ -212,6 +219,8 @@ pub const TABLE: &[Rule] = &[
     rule(50, "GETRANDOM", Open, &[]),
     rule(51, "CLOCK", Open, &[]),
     rule(52, "PEER_DEAD", Open, &[Held("endpoint, send")]),
+    rule(53, "FORK", Open, &[SpawnPolicy]),
+    rule(54, "EXEC", Open, &[SpawnPolicy]),
     rule(60, "BLK_OPEN", FileService, &[]),
     rule(61, "BLK_READ", FileService, &[DiskClaim]),
     rule(62, "BLK_WRITE", FileService, &[DiskClaim]),

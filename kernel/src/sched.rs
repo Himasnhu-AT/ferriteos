@@ -126,6 +126,7 @@ fp_restore:
 /// The FP/SIMD registers of a user thread, saved when it is switched out and restored when it is
 /// switched in. A new thread has all of them zero, so nothing of a previous program is visible.
 #[repr(C, align(16))]
+#[derive(Clone)]
 pub struct FpState {
     v: [u128; 32],
     fpcr: u64,
@@ -133,7 +134,7 @@ pub struct FpState {
 }
 
 impl FpState {
-    const ZERO: FpState = FpState {
+    pub const ZERO: FpState = FpState {
         v: [0; 32],
         fpcr: 0,
         fpsr: 0,
@@ -141,6 +142,31 @@ impl FpState {
 }
 
 const _: () = assert!(core::mem::size_of::<FpState>() == 528);
+
+/// The whole user-mode state a thread starts with when it is the copy of another one (a forked
+/// process): the registers as they were at the system call, with the result 0 in x0.
+#[repr(C)]
+pub struct UserCtx {
+    pub x: [u64; 31],
+    pub elr: u64,
+    pub spsr: u64,
+    pub sp_el0: u64,
+    pub tpidr_el0: u64,
+    pub fp: FpState,
+}
+
+/// Saves the live FP/SIMD registers of the calling user thread (the kernel never changes them, so
+/// they are the ones the thread had at its last system call or interrupt).
+pub fn fp_capture(into: &mut FpState) {
+    // SAFETY: into is a valid, aligned FpState; FP is enabled at EL1.
+    unsafe { fp_save(into) };
+}
+
+/// Loads FP/SIMD registers into the CPU for the calling user thread.
+pub fn fp_load(from: &FpState) {
+    // SAFETY: from is a valid, aligned FpState; FP is enabled at EL1.
+    unsafe { fp_restore(from) };
+}
 
 unsafe extern "C" {
     fn switch_to(prev_sp_slot: *mut usize, next_sp: usize, prev_on_cpu: *const AtomicBool);
@@ -175,6 +201,16 @@ pub struct Thread {
     tpidr_el0: u64,
     /// FP/SIMD registers while the thread is not running (user threads only).
     fp: FpState,
+    /// The process this thread belongs to: its own id for a process, the first thread's id for the
+    /// others (see [Origin::Thread]).
+    pub tgid: u32,
+    /// A thread that was started by another thread of the same process: it shares the address space,
+    /// job and limits, ends alone (see [thread_exit]) and is not a process of its own to ps, kill or wait.
+    pub is_thread: bool,
+    /// Registers to start with instead of an entry point (a forked process).
+    pub ctx: Option<Box<UserCtx>>,
+    /// Address that gets a 0 (and a futex wake) when this thread ends, for the thread that joins it.
+    pub clear_tid: u64,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -248,6 +284,10 @@ impl Thread {
             sp_el0: 0,
             tpidr_el0: 0,
             fp: FpState::ZERO,
+            tgid: id,
+            is_thread: false,
+            ctx: None,
+            clear_tid: 0,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -465,6 +505,10 @@ pub enum Origin {
     /// The calling process, through SYS_SPAWN_USER: like [Origin::Process], but the child runs as
     /// this uid. Only a system process is allowed to ask (the sandbox policy checks).
     ProcessAs(u32),
+    /// The calling process, through SYS_THREAD: another thread of the same process. It shares the
+    /// address space and has the identity, job, limits and filter of the process; nothing is checked
+    /// by the spawn policy but the limits on threads and on the size of the job.
+    Thread,
 }
 
 /// Why a process could not be created.
@@ -516,6 +560,20 @@ pub fn spawn_user(
     )
 }
 
+/// Creates another thread of the calling process, running in its address space (see [Origin::Thread]).
+/// `init` names the entry point, the stack and the argument; `init.share` is the space.
+pub fn spawn_thread(name: &str, init: UserInit) -> Result<u32, SpawnFail> {
+    spawn_inner(
+        name,
+        crate::proc::user_main,
+        0,
+        None,
+        init,
+        Vec::new(),
+        Origin::Thread,
+    )
+}
+
 /// Where and how a user process starts.
 #[derive(Default)]
 pub struct UserInit {
@@ -531,6 +589,15 @@ pub struct UserInit {
     pub net_ok: bool,
     /// Pages of the image and stack, charged to the job's meter; 0 for kernel threads.
     pub image_pages: usize,
+    /// Registers to start with instead of the entry point and stack (a forked process).
+    pub ctx: Option<Box<UserCtx>>,
+    /// An address space to run in that already exists ([Origin::Thread]).
+    pub share: Option<Arc<Mutex<AddrSpace>>>,
+    /// Address that is cleared when the thread ends.
+    pub clear_tid: u64,
+    /// The capability table to start with, handle for handle (a forked process); else `caps` are
+    /// inserted in order.
+    pub table: Option<CapTable>,
 }
 
 /// Whether the calling process may have a child `name` as things are: the thread table has room,
@@ -612,6 +679,10 @@ fn spawn_inner(
         confined,
         net_ok,
         image_pages,
+        ctx,
+        share,
+        clear_tid,
+        table,
     } = user;
     // read before the scheduler lock: a slightly stale count only makes the reserve check conservative
     // or lets one spawn past it; the job limit is exact
@@ -622,8 +693,16 @@ fn spawn_inner(
         return Err(SpawnFail::NoMemory);
     };
     let top = stack.top();
-    let root = space.as_ref().map(|s| s.root());
-    let space = space.map(|s| Arc::new(Mutex::new(*s)));
+    let fresh_space = space.is_some();
+    let root = match (&space, &share) {
+        (Some(s), _) => Some(s.root()),
+        (None, Some(a)) => Some(a.lock().root()),
+        _ => None,
+    };
+    let space = match (space, share) {
+        (Some(s), _) => Some(Arc::new(Mutex::new(*s))),
+        (None, shared) => shared,
+    };
     let sp = top - 96;
     // SAFETY: sp..sp+96 lies inside the freshly allocated, 16-byte aligned stack; the frame layout
     // matches what switch_to pops (x19=entry, x20=arg, x29=0, x30=trampoline).
@@ -652,6 +731,35 @@ fn spawn_inner(
                 false,
                 sandbox::filter::ALL,
             ),
+            Origin::Thread => {
+                let p = &s.threads[s.current()];
+                if p.killed {
+                    return Err((SpawnFail::Killed, caps));
+                }
+                let system = p.ident.class == sandbox::Class::System;
+                // the same limits as for a process: the table (less the system's reserve) and the job
+                if s.threads.len() >= MAX_THREADS - if system { 0 } else { sandbox::SYSTEM_RESERVE }
+                {
+                    return Err((SpawnFail::Full, caps));
+                }
+                let job_live = s
+                    .threads
+                    .iter()
+                    .filter(|t| t.job == p.job && t.state != State::Dead)
+                    .count();
+                if !system && job_live >= sandbox::MAX_JOB_PROCS {
+                    return Err((SpawnFail::Denied(sandbox::Deny::JobFull), caps));
+                }
+                (
+                    p.ident,
+                    p.job,
+                    None,
+                    p.meter.clone(),
+                    p.job_owner,
+                    p.confined,
+                    p.filter,
+                )
+            }
             Origin::Process | Origin::ProcessAs(_) => {
                 // checked under the lock kill() and kill_job() take: nothing is started behind them
                 let ident = match admit(&s, name, origin) {
@@ -703,7 +811,7 @@ fn spawn_inner(
         t.sp = sp;
         t._stack = Some(stack);
         t.ttbr = root.unwrap_or_else(mmu::empty_root);
-        if let Some(sp) = &space {
+        if let Some(sp) = space.as_ref().filter(|_| fresh_space) {
             // pages the process maps later are charged to its job like its image
             sp.lock()
                 .set_meter(meter.clone(), t.ident.class != sandbox::Class::System);
@@ -712,15 +820,17 @@ fn spawn_inner(
         t.user_entry = user_entry;
         t.user_sp = user_sp;
         t.user_args = user_args;
+        t.ctx = ctx;
+        t.clear_tid = clear_tid;
         t.kstack_top = top;
-        t.caps = {
+        t.caps = table.unwrap_or_else(|| {
             let mut c = CapTable::default();
             for cap in caps {
                 // the callers check that they fit (at most 8, the table holds 64)
                 assert!(c.insert(cap).is_ok(), "spawn: capability table too small");
             }
             c
-        };
+        });
         // confinement is inherited: what a confined process starts is confined too
         t.confined = confined || parent_confined;
         t.acts_for_parent = confined && !parent_confined && parent.is_some();
@@ -731,6 +841,13 @@ fn spawn_inner(
         t.net_ok = net_ok;
         t.meter = meter;
         t._image = image;
+        if origin == Origin::Thread {
+            let p = &s.threads[s.current()];
+            t.tgid = p.tgid;
+            t.is_thread = true;
+            t.acts_for_parent = p.acts_for_parent;
+            t.child_filter = p.child_filter;
+        }
         s.threads.push(Box::new(t));
         Ok(id)
     })
@@ -996,6 +1113,11 @@ extern "C" fn thread_exit() -> ! {
         )
     });
     drop((caps, mail));
+    // a thread that is joined: its word is cleared and whoever waits on it is woken
+    let (clear, space) = with_current(|t| (core::mem::take(&mut t.clear_tid), t.space.clone()));
+    if let (true, Some(space)) = (clear != 0, space) {
+        crate::futex::thread_ended(&space, clear as usize);
+    }
     // senders waiting on an endpoint this thread was the last to serve get an error
     for ep in serving.iter().filter_map(|w| w.upgrade()) {
         crate::ipc::receiver_gone(&ep, me);
@@ -1004,6 +1126,7 @@ extern "C" fn thread_exit() -> ! {
     // The process's memory is released here, on its own exit, and not when the scheduler later
     // reaps the thread: a finished process holds no frames, endpoints or shared memory from the
     // moment it is Dead, whenever the next schedule() call happens.
+    let mut group_cpus = 0u64;
     let (space, caps) = {
         let mut s = SCHED.lock();
         let c = s.current();
@@ -1014,6 +1137,10 @@ extern "C" fn thread_exit() -> ! {
             core::mem::take(&mut s.threads[c].caps),
         );
         let (me, code, parent) = (s.threads[c].id, s.threads[c].exit_code, s.threads[c].parent);
+        // the end of a process is the end of its threads: they are told to die like a killed process
+        if !s.threads[c].is_thread {
+            group_cpus = mark_group(&mut s, me);
+        }
         // children of a dead process can no longer be collected
         s.exits.retain(|e| e.parent != me);
         if let Some(p) = parent
@@ -1042,9 +1169,91 @@ extern "C" fn thread_exit() -> ! {
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    notify_cpus(group_cpus);
     schedule();
     loop {
         crate::irq::wait();
+    }
+}
+
+/// Live threads of the process `tgid`, itself included.
+pub fn thread_count(tgid: u32) -> usize {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .filter(|t| t.tgid == tgid && t.space.is_some() && t.state != State::Dead)
+            .count()
+    })
+}
+
+/// Puts a new program image in the place of the calling process's: the thread keeps its id, parent,
+/// job, capabilities and limits, and gets the new space, the name and a charge for it. Everything of
+/// the old image goes (the registers of the FP unit included). A utility (see [utilspec]) comes out
+/// confined with the filter of its kind. Returns the old space, to be dropped outside the lock.
+pub fn replace_image(
+    space: Box<AddrSpace>,
+    name: &str,
+    image: Option<Charge<Arc<Meter>>>,
+    utility_filter: Option<u64>,
+) -> Option<Arc<Mutex<AddrSpace>>> {
+    let root = space.root();
+    let new = Arc::new(Mutex::new(*space));
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        let t = &mut s.threads[c];
+        new.lock()
+            .set_meter(t.meter.clone(), t.ident.class != sandbox::Class::System);
+        let old = t.space.replace(new);
+        t.ttbr = root;
+        t._image = image;
+        t.name = name.into();
+        t.tpidr_el0 = 0;
+        t.fp = FpState::ZERO;
+        if let Some(m) = utility_filter {
+            t.confined = true;
+            t.filter &= m;
+            t.child_filter &= m;
+        }
+        // the old space is not the one in use after this: nothing of it is reachable from here on
+        mmu::switch_root(root);
+        // SAFETY: clears the user's thread pointer; the FP registers are loaded from a zero state.
+        unsafe { asm!("msr tpidr_el0, xzr", options(nomem, nostack)) };
+        fp_load(&FpState::ZERO);
+        old
+    })
+}
+
+/// Marks every other thread of process `tgid` as killed (they unwind and end by themselves), and
+/// returns the CPUs that run one of them. The caller holds the scheduler lock.
+fn mark_group(s: &mut Sched, tgid: u32) -> u64 {
+    let (now, me) = (crate::irq::ticks(), cpu::cpu_id());
+    let mut running = 0u64;
+    for t in s.threads.iter_mut() {
+        if !t.is_thread || t.tgid != tgid || t.state == State::Dead || t.killed {
+            continue;
+        }
+        t.killed = true;
+        match t.state {
+            State::Blocked | State::Sleeping(_) => t.wake_up(now),
+            State::Running if t.cpu != me => running |= 1 << t.cpu,
+            _ => {}
+        }
+    }
+    running
+}
+
+/// Tells the CPUs in the mask to look at their kill flags now.
+fn notify_cpus(mask: u64) {
+    for c in (0..MAX_CPUS).filter(|c| mask >> c & 1 == 1) {
+        if cpu::is_online(c) {
+            crate::irq::send_ipi(c);
+        }
+    }
+    if mask != 0 {
+        kick_idle();
     }
 }
 
@@ -1068,7 +1277,7 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
         let viewer = s.threads[s.current()].ident;
         s.threads
             .iter()
-            .filter(|t| t.space.is_some() && t.state != State::Dead)
+            .filter(|t| t.space.is_some() && t.state != State::Dead && !t.is_thread)
             .filter(|t| sandbox::may_see(&viewer, &t.ident))
             .map(|t| (t.id, t.name.clone(), t.state, t.ticks))
             .collect()
@@ -1093,7 +1302,7 @@ pub fn live_named(name: &str) -> Vec<(u32, u32)> {
 /// so nothing it holds (endpoint locks, capability Arcs) is leaked. Kernel threads cannot be killed:
 /// they may be preempted holding a non-IRQ lock, which would then never be released.
 pub fn kill(id: u32) -> bool {
-    let (ok, ipi_to) = without_irq(|| {
+    let (ok, cpus) = without_irq(|| {
         let mut s = SCHED.lock();
         let cur = s.current();
         match s.threads.iter().position(|t| t.id == id) {
@@ -1106,16 +1315,15 @@ pub fn kill(id: u32) -> bool {
                 // a victim running on another CPU is told to look at its kill flag now instead of at
                 // its next tick, so a kill takes effect promptly whichever CPU the victim is on
                 let target = (t.state == State::Running && t.cpu != cpu::cpu_id()).then_some(t.cpu);
-                (true, target)
+                let others = mark_group(&mut s, id);
+                (true, target.map_or(0, |c| 1u64 << c) | others)
             }
-            _ => (false, None),
+            _ => (false, 0),
         }
     });
     if ok {
-        match ipi_to {
-            Some(c) if cpu::is_online(c) => crate::irq::send_ipi(c),
-            _ => kick_idle(),
-        }
+        notify_cpus(cpus);
+        kick_idle();
     }
     ok
 }

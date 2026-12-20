@@ -44,6 +44,8 @@ fn creates(call: u64) -> bool {
             | syscall::SYS_SPAWN_CAPS
             | syscall::SYS_SPAWN_CAPS_USER
             | syscall::SYS_SPAWN_IMAGE
+            | syscall::SYS_THREAD
+            | syscall::SYS_FORK
             | syscall::SYS_PIPE
             | syscall::SYS_SOCKET
             | syscall::SYS_ACCEPT

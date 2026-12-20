@@ -88,6 +88,23 @@ pub const SYS_MMAP: u64 = 34;
 pub const SYS_MUNMAP: u64 = 36;
 /// a0 = address, a1 = length, a2 = protection: changes it for pages `mmap` mapped.
 pub const SYS_MPROTECT: u64 = 37;
+/// Threads of the calling process. a0 = the operation: 0 = start a thread at the entry point a1 with
+/// the stack pointer a2 (16-byte aligned) and the argument a3 in x0; a4 = an address that is set to 0
+/// and woken (see futexes) when the thread ends, or 0. Returns its id. 1 = end this thread (not
+/// allowed for the first thread, which ends the process with SYS_EXIT). 2 = this thread's id.
+pub const SYS_THREAD: u64 = 38;
+/// Futexes. a0 = the operation: 0 = wait on the 4-byte word at a1 while it holds a2, at most a3
+/// milliseconds (FOREVER = no limit): returns 0 when woken, EAGAIN if the word did not hold a2,
+/// ETIMEDOUT; 1 = wake at most a2 of the threads waiting on the word at a1, returns how many.
+pub const SYS_FUTEX: u64 = 39;
+/// Starts a copy of the calling process: the same memory (copy-on-write), registers and capabilities.
+/// Returns the child's pid in the parent and 0 in the child.
+pub const SYS_FORK: u64 = 53;
+/// Replaces the calling process's program: a0/a1 = the image in memory (length 0: the embedded
+/// program named by the first argument), a2/a3 = the arguments as for SYS_SPAWN_IMAGE (the first is
+/// the program's name). The process keeps its pid, capabilities and place in its job, and starts
+/// the new program with x0/x1 = the argument block. Not for a process that has other threads.
+pub const SYS_EXEC: u64 = 54;
 /// SYS_MMAP flag: map at exactly the address (never over something that is mapped).
 pub const MAP_FIXED: u64 = 1 << 8;
 /// SYS_MMAP flag: with a shared-memory capability, writes reach the object (else the mapping is
@@ -180,6 +197,10 @@ const _: () = {
         SYS_MMAP,
         SYS_MUNMAP,
         SYS_MPROTECT,
+        SYS_THREAD,
+        SYS_FUTEX,
+        SYS_FORK,
+        SYS_EXEC,
         SYS_SOCKET,
         SYS_CONNECT,
         SYS_BIND,
@@ -604,6 +625,10 @@ fn dispatch(f: &mut Frame) {
     if !unfiltered {
         return f.x[0] = EPERM;
     }
+    // what concerns the children and the image of a process is the first thread's alone
+    if first_thread_only(call) && sched::with_current(|t| t.is_thread) {
+        return f.x[0] = EPERM;
+    }
     if crate::mm::heap::refuses(call) {
         return f.x[0] = ENOMEM;
     }
@@ -667,7 +692,7 @@ fn dispatch(f: &mut Frame) {
             sched::yield_now();
             0
         }
-        SYS_GETPID => 500 + current_id() as u64,
+        SYS_GETPID => 500 + sched::with_current(|t| t.tgid) as u64,
         SYS_UPTIME => crate::desktop::uptime_ms(),
         SYS_CLOCK => crate::sys::unix_time(),
         SYS_PEER_DEAD => {
@@ -878,6 +903,10 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => vm_errno(e),
             }
         }
+        SYS_THREAD => thread_call(f),
+        SYS_FUTEX => futex_call(f),
+        SYS_FORK => fork_current(f),
+        SYS_EXEC => exec_current(f),
         SYS_CAP_CLOSE => {
             // the capability is dropped here, after the scheduler lock is released
             if sched::with_current(|t| t.caps.remove(a0)).is_some() {
@@ -1584,6 +1613,249 @@ fn dispatch(f: &mut Frame) {
         }
         _ => ENOSYS,
     };
+}
+
+/// The calls only the first thread of a process makes: what concerns its children and its image.
+fn first_thread_only(call: u64) -> bool {
+    matches!(
+        call,
+        SYS_SPAWN
+            | SYS_SPAWN_USER
+            | SYS_SPAWN_CAPS
+            | SYS_SPAWN_CAPS_USER
+            | SYS_SPAWN_IMAGE
+            | SYS_WAIT
+            | SYS_KILL
+            | SYS_KILL_JOB
+            | SYS_FORK
+            | SYS_EXEC
+    )
+}
+
+fn spawn_fail_errno(name: &str, why: sched::SpawnFail) -> u64 {
+    spawn_error(
+        name,
+        match why {
+            sched::SpawnFail::Full => crate::proc::SpawnError::TooManyProcesses,
+            sched::SpawnFail::NoMemory => crate::proc::SpawnError::NoMemory,
+            sched::SpawnFail::Denied(d) => crate::proc::SpawnError::Denied(d),
+            sched::SpawnFail::Quota(r) => crate::proc::SpawnError::Quota(r),
+            sched::SpawnFail::Killed => crate::proc::SpawnError::Killed,
+        },
+    )
+}
+
+/// SYS_THREAD (see the constant).
+fn thread_call(f: &Frame) -> u64 {
+    let (op, a1, a2, a3, a4) = (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4]);
+    match op {
+        0 => {
+            let in_user = |a: u64| {
+                (crate::mm::uspace::USER_LO as u64..crate::mm::uspace::USER_HI as u64).contains(&a)
+            };
+            if !in_user(a1) || !in_user(a2) || !a2.is_multiple_of(16) || a1 % 4 != 0 {
+                return EINVAL;
+            }
+            let Some(space) = current_space() else {
+                return EINVAL;
+            };
+            // the word that is cleared at the end must be writable now: an error there is the caller's
+            if a4 != 0 && (!a4.is_multiple_of(4) || !space.lock().ensure(a4 as usize, 4, true)) {
+                return EFAULT;
+            }
+            let (name, net_ok) = sched::with_current(|t| (t.name.clone(), t.net_ok));
+            match sched::spawn_thread(
+                &name,
+                sched::UserInit {
+                    entry: a1 as usize,
+                    sp: a2 as usize,
+                    args: (a3 as usize, 0),
+                    net_ok,
+                    share: Some(space),
+                    clear_tid: a4,
+                    ..Default::default()
+                },
+            ) {
+                Ok(id) => 500 + id as u64,
+                Err(sched::SpawnFail::Full | sched::SpawnFail::Denied(_)) => EAGAIN,
+                Err(sched::SpawnFail::Killed) => EINTR,
+                Err(_) => ENOMEM,
+            }
+        }
+        1 => {
+            if !sched::with_current(|t| t.is_thread) {
+                return EINVAL;
+            }
+            sched::exit_current(0)
+        }
+        2 => 500 + current_id() as u64,
+        _ => EINVAL,
+    }
+}
+
+/// SYS_FUTEX (see the constant).
+fn futex_call(f: &Frame) -> u64 {
+    let (op, addr, v, timeout) = (f.x[0], f.x[1] as usize, f.x[2], f.x[3]);
+    let Some(space) = current_space() else {
+        return EINVAL;
+    };
+    match op {
+        0 => {
+            let deadline = match deadline_arg(timeout) {
+                Ok(d) => d,
+                Err(e) => return e,
+            };
+            match crate::futex::wait(&space, addr, v as u32, deadline) {
+                Ok(()) => 0,
+                Err(crate::futex::WaitError::Fault) => EFAULT,
+                Err(crate::futex::WaitError::Changed) => EAGAIN,
+                Err(crate::futex::WaitError::TimedOut) => ETIMEDOUT,
+                Err(crate::futex::WaitError::Killed) => EINTR,
+                Err(crate::futex::WaitError::Full) => ENOMEM,
+            }
+        }
+        1 => match crate::futex::wake(&space, addr, v.min(u32::MAX as u64) as usize) {
+            Some(n) => n as u64,
+            None => EFAULT,
+        },
+        _ => EINVAL,
+    }
+}
+
+/// SYS_FORK (see the constant). The child goes through the same checks as a spawn: the spawn policy,
+/// the job's limits, and its memory is charged to the job like a new image.
+fn fork_current(f: &Frame) -> u64 {
+    let name = sched::with_current(|t| t.name.clone());
+    if let Err(why) = sched::spawn_precheck(&name, sched::Origin::Process) {
+        return spawn_fail_errno(&name, why);
+    }
+    let Some(space) = current_space() else {
+        return EINVAL;
+    };
+    let Some(child) = space.lock().fork() else {
+        return ENOMEM;
+    };
+    let mut ctx = alloc::boxed::Box::new(sched::UserCtx {
+        x: [0; 31],
+        elr: f.elr,
+        spsr: f.spsr,
+        sp_el0: 0,
+        tpidr_el0: 0,
+        fp: sched::FpState::ZERO,
+    });
+    ctx.x.copy_from_slice(&f.x);
+    ctx.x[0] = 0;
+    // SAFETY: reads the user stack pointer and thread pointer registers of the calling thread.
+    unsafe {
+        core::arch::asm!("mrs {}, sp_el0", out(reg) ctx.sp_el0, options(nomem, nostack));
+        core::arch::asm!("mrs {}, tpidr_el0", out(reg) ctx.tpidr_el0, options(nomem, nostack));
+    }
+    sched::fp_capture(&mut ctx.fp);
+    let (net_ok, table) = sched::with_current(|t| (t.net_ok, t.caps.duplicate()));
+    let pages = child.owned_pages();
+    match sched::spawn_user(
+        &name,
+        alloc::boxed::Box::new(child),
+        sched::UserInit {
+            net_ok,
+            image_pages: pages,
+            ctx: Some(ctx),
+            table: Some(table),
+            ..Default::default()
+        },
+        alloc::vec::Vec::new(),
+        sched::Origin::Process,
+    ) {
+        Ok(id) => 500 + id as u64,
+        Err(why) => spawn_fail_errno(&name, why),
+    }
+}
+
+/// SYS_EXEC (see the constant).
+fn exec_current(f: &mut Frame) -> u64 {
+    let (ptr, len, args_ptr, args_len) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    if len > spawnargs::MAX_IMAGE as u64 || args_len > spawnargs::MAX_BYTES as u64 {
+        return E2BIG;
+    }
+    let Some(args) = user_read(args_ptr, args_len) else {
+        return EFAULT;
+    };
+    // an image from memory is named by an absolute path, which keeps it from claiming the name of an
+    // embedded program; an embedded program is named by its own name
+    let parsed = spawnargs::parse(&args).ok();
+    let name = if len == 0 {
+        parsed
+            .as_ref()
+            .and_then(|a| a.get(0))
+            .filter(|n| !n.is_empty() && !n.chars().any(char::is_control))
+    } else {
+        parsed.as_ref().and_then(spawnargs::image_name)
+    };
+    let Some(name) = name else {
+        return EINVAL;
+    };
+    let (system, tgid) = sched::with_current(|t| (t.ident.class == sandbox::Class::System, t.tgid));
+    if sandbox::is_system_program(name) && !system {
+        return EPERM;
+    }
+    // another thread would go on running in the space that is about to go
+    if sched::thread_count(tgid) != 1 {
+        return EBUSY;
+    }
+    let image;
+    let data: &[u8] = if len == 0 {
+        match crate::proc::find_program(name) {
+            Some(d) => d,
+            None => return ENOENT,
+        }
+    } else {
+        match user_read(ptr, len) {
+            Some(i) => {
+                image = i;
+                &image
+            }
+            None => return EFAULT,
+        }
+    };
+    let rest = &args[name.len() + 1..];
+    let elf = match crate::proc::parse_image(data) {
+        Ok(e) => e,
+        Err(e) => return spawn_error(name, e),
+    };
+    let mut img = match crate::proc::build_image(&elf, rest, sched::Origin::Process) {
+        Ok(i) => i,
+        Err(e) => return spawn_error(name, e),
+    };
+    // the exact size of the new image replaces the old one's charge
+    let (meter, class) = sched::with_current(|t| (t.meter.clone(), t.ident.class));
+    let charge = match sandbox::quota::Charge::new(
+        meter,
+        img.pages,
+        crate::mm::frame::free_count(),
+        class != sandbox::Class::System,
+    ) {
+        Ok(c) => c,
+        Err(r) => return spawn_error(name, crate::proc::SpawnError::Quota(r)),
+    };
+    img.hold = None;
+    let filter = utilspec::is_utility(name).then(|| sandbox::filter::for_utility(name));
+    let crate::proc::Image {
+        space,
+        sp,
+        args,
+        entry,
+        ..
+    } = img;
+    let old = sched::replace_image(space, name, Some(charge), filter);
+    // the return enters the new program, with the argument block in x0 and x1 and nothing else
+    f.x = [0; 31];
+    f.x[1] = args.1 as u64;
+    f.elr = entry as u64;
+    f.spsr = 0;
+    // SAFETY: sets the user stack pointer the return will use; sp is in the new, mapped stack.
+    unsafe { core::arch::asm!("msr sp_el0, {}", in(reg) sp as u64, options(nomem, nostack)) };
+    drop(old);
+    args.0 as u64
 }
 
 fn vm_errno(e: crate::mm::uspace::VmError) -> u64 {

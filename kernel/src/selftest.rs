@@ -605,7 +605,21 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
 
 /// Memory management seen from user programs: mmap, demand paging, copy-on-write.
 fn mm_selftest() {
+    let slots = mm::kstack::free_slots();
     run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
+    run_probe("forkcheck", 4, "fork, copy-on-write, exec, the job limit");
+    run_probe(
+        "threadcheck",
+        3,
+        "threads, futexes, mutexes, condition variables",
+    );
+    let t0 = desktop::uptime_ms();
+    while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(mm::kstack::free_slots(), slots, "kernel stacks leaked");
+    assert_eq!(crate::futex::waiting(), 0, "futex waiters leaked");
     println!(
         "selftest: mmap OK (lazy mapping above 1 GiB at low addresses, munmap, mprotect, private and shared views, faults end the process, quota, no leaks)"
     );

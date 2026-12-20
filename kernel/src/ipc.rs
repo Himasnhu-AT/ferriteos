@@ -275,6 +275,13 @@ pub struct CapTable {
 }
 
 impl CapTable {
+    /// A copy with every capability at the same handle and with the same rights: what a forked process
+    /// or a new thread holds.
+    pub fn duplicate(&self) -> CapTable {
+        CapTable {
+            slots: self.slots.clone(),
+        }
+    }
     pub fn has_free(&self) -> bool {
         self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
     }

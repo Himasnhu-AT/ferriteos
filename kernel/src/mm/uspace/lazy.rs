@@ -558,6 +558,11 @@ impl AddrSpace {
         None
     }
 
+    /// The physical address behind `va`, mapping the page first if it is not there yet.
+    pub fn pa_of(&mut self, va: usize, write: bool) -> Option<usize> {
+        self.user_pa(va, write)
+    }
+
     /// Makes every page of [va, va + len) present (and writable if `write`), for a system call that
     /// is about to use the range.
     pub fn ensure(&mut self, va: usize, len: usize, write: bool) -> bool {
@@ -617,7 +622,7 @@ impl AddrSpace {
     }
 
     /// Is `va` a page whose frame belongs to a shared-memory object (so a copy shares it for real)?
-    fn is_shared_page(&self, va: usize) -> bool {
+    pub(crate) fn is_shared_page(&self, va: usize) -> bool {
         self.region_index(va)
             .is_some_and(|i| self.regions[i].backing.is_shared())
             || self

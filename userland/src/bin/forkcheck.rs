@@ -1,0 +1,329 @@
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU8, Ordering};
+use userland::*;
+
+/// A whole page of initialised data: part of the program image, so it is shared copy-on-write by a
+/// fork like the rest of the writable image.
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+static mut FILLED: Page = Page([0xaa; 4096]);
+static mut WORD: u64 = 0xa0a0_a0a0;
+
+/// fork, copy-on-write and exec. One program in four roles:
+///
+/// - no argument: the parent. It starts children (below) and checks what each of them saw and what
+///   it could change.
+/// - `child`: made by fork. Waits until the parent has written first and checks that it still reads the
+///   old values (a parent whose write reached the child, through a page that stayed shared or a stale
+///   cached translation, fails this), then changes everything itself; asks the kernel to fill
+///   a page of its copy (a system call that writes into a copy-on-write page must not reach the parent).
+/// - `execd ...`: what `child` becomes through exec: sees the new arguments, no old memory and no
+///   FP registers, and the capabilities it had.
+/// - `bomb`: forks until the kernel says no.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    let Ok(a) = args(ptr, len) else { exit(100) };
+    match a.get(0) {
+        Some("execd") => execd(&a),
+        Some("bomb") => bomb(),
+        _ => parent(),
+    }
+}
+
+fn check(ok: bool, code: u64, what: &str) {
+    if !ok {
+        print("forkcheck: ");
+        print(what);
+        print("\n");
+        exit(code);
+    }
+}
+
+fn rd(a: u64) -> u8 {
+    // SAFETY: only used on addresses the program mapped.
+    unsafe { (a as *const u8).read_volatile() }
+}
+
+fn wr(a: u64, v: u8) {
+    // SAFETY: as above.
+    unsafe { (a as *mut u8).write_volatile(v) }
+}
+
+fn flag(a: u64) -> &'static AtomicU8 {
+    // SAFETY: a is a byte of shared memory this process mapped; atomics are the only way it is used.
+    unsafe { AtomicU8::from_ptr(a as *mut u8) }
+}
+
+fn wait_for(a: u64, value: u8, code: u64, what: &str) {
+    let t0 = uptime_ms();
+    while flag(a).load(Ordering::Acquire) != value {
+        check(uptime_ms() < t0 + 20_000, code, what);
+        yield_now();
+    }
+}
+
+fn set_v8(v: u64) {
+    // SAFETY: only writes vector register v8 (a callee-saved register, so the compiler keeps no
+    // value of its own in it: the target has no FP).
+    unsafe {
+        asm!(".arch_extension fp", ".arch_extension simd", "dup v8.2d, {v}", v = in(reg) v, options(nostack))
+    };
+}
+
+fn get_v8() -> u64 {
+    let v: u64;
+    // SAFETY: only reads vector register v8.
+    unsafe {
+        asm!(".arch_extension fp", ".arch_extension simd", "mov {v}, v8.d[0]", v = out(reg) v, options(nostack))
+    };
+    v
+}
+
+fn num(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+fn parent() -> ! {
+    // memory of four kinds: the image (FILLED, WORD), lazily mapped private memory, shared memory
+    let anon = mmap_anon(2 * PAGE_SIZE, PROT_READ | PROT_WRITE);
+    check(anon > 0, 1, "mmap failed");
+    let anon = anon as u64;
+    wr(anon, 0xa1);
+    wr(anon + PAGE_SIZE, 0xa2);
+    let shm = shm_create(1);
+    check(shm >= 0, 2, "shm_create failed");
+    let s = mmap(
+        0,
+        PAGE_SIZE,
+        PROT_READ | PROT_WRITE | MAP_SHARED,
+        shm as u64,
+        0,
+    );
+    check(s > 0, 3, "mapping shared memory failed");
+    let s = s as u64;
+    // s[0] counts, s[1] = parent has written, s[2] = child has written
+    // SAFETY: the statics are only used by this one thread.
+    unsafe {
+        (&raw mut WORD).write_volatile(0xa0a0_a0a0);
+        (&raw mut FILLED).cast::<u8>().write_volatile(0xaa);
+    }
+    set_v8(0x1234_5678_9abc_def0);
+    let pid = fork();
+    check(pid >= 0, 4, "fork failed");
+    if pid == 0 {
+        child(anon, s);
+    }
+    // the parent writes first
+    // SAFETY: as above.
+    unsafe { (&raw mut WORD).write_volatile(0xb0b0_b0b0) };
+    wr(anon, 0xb1);
+    flag(s + 1).store(1, Ordering::Release);
+    wait_for(s + 2, 1, 5, "the child did not finish");
+    // the child's writes did not reach us; what was shared did
+    // SAFETY: as above.
+    let word = unsafe { (&raw const WORD).read_volatile() };
+    check(
+        word == 0xb0b0_b0b0,
+        6,
+        "the child's write to the image reached the parent",
+    );
+    check(
+        rd(anon) == 0xb1 && rd(anon + PAGE_SIZE) == 0xa2,
+        7,
+        "the child's write to private memory reached the parent",
+    );
+    // SAFETY: as above.
+    let filled = unsafe { core::slice::from_raw_parts((&raw const FILLED).cast::<u8>(), 4096) };
+    check(
+        filled.iter().all(|&b| b == 0xaa),
+        8,
+        "a system call of the child changed a page of the parent",
+    );
+    check(
+        rd(s) == 1,
+        9,
+        "a write to shared memory did not stay shared across fork",
+    );
+    check(
+        get_v8() == 0x1234_5678_9abc_def0,
+        10,
+        "the parent's FP registers changed",
+    );
+    let (got, code) = wait();
+    check(
+        got == pid && code == 0,
+        11,
+        "the child failed (see its line above)",
+    );
+
+    // fork then exec: arguments, no old memory, no FP registers, capabilities kept
+    let pid = fork();
+    check(pid >= 0, 12, "second fork failed");
+    if pid == 0 {
+        let (mut b1, mut b2) = ([0u8; 20], [0u8; 20]);
+        let r = exec_embedded(
+            "forkcheck",
+            &["execd", "arg", num(anon, &mut b1), num(shm as u64, &mut b2)],
+        );
+        print("forkcheck: exec failed\n");
+        exit((-r) as u64 + 1000);
+    }
+    let (got, code) = wait();
+    check(
+        got == pid && code == 0,
+        13,
+        "the exec'd child failed (see its line above)",
+    );
+
+    // a missing program leaves the process as it was
+    let r = exec_embedded("no-such-program", &[]);
+    check(
+        r == -2,
+        14,
+        "exec of a missing program did not fail with ENOENT",
+    );
+
+    // the kernel limits what forks can do
+    let pid = spawn_args("forkcheck", &["bomb"], NO_CAP, 0);
+    check(pid > 0, 15, "cannot start the bomb");
+    let (got, code) = wait();
+    check(
+        got == pid && code == 0,
+        16,
+        "the fork bomb was not stopped by the job limit",
+    );
+    munmap(s, PAGE_SIZE);
+    cap_close(shm as u64);
+    munmap(anon, 2 * PAGE_SIZE);
+    print("forkcheck: fork, copy-on-write and exec OK\n");
+    exit(0)
+}
+
+fn child(anon: u64, s: u64) -> ! {
+    // until the parent has written, both see the same; after, the child must still see the old values
+    wait_for(s + 1, 1, 20, "the parent did not write");
+    // SAFETY: the statics are only used by this thread of this process.
+    let word = unsafe { (&raw const WORD).read_volatile() };
+    check(
+        word == 0xa0a0_a0a0,
+        21,
+        "the child sees the parent's write to the image",
+    );
+    check(
+        rd(anon) == 0xa1 && rd(anon + PAGE_SIZE) == 0xa2,
+        22,
+        "the child sees the parent's write to private memory",
+    );
+    check(
+        get_v8() == 0x1234_5678_9abc_def0,
+        23,
+        "the FP registers were not copied",
+    );
+    // the child's own writes
+    // SAFETY: as above.
+    unsafe { (&raw mut WORD).write_volatile(0xc0c0_c0c0) };
+    wr(anon, 0xc1);
+    wr(anon + PAGE_SIZE, 0xc2);
+    // a system call fills a page of the copy that was never written here
+    // SAFETY: as above.
+    let page = unsafe { core::slice::from_raw_parts_mut((&raw mut FILLED).cast::<u8>(), 4096) };
+    check(
+        page.iter().all(|&b| b == 0xaa),
+        24,
+        "the child's copy of the data changed",
+    );
+    let n = ps(page);
+    check(
+        n >= 1 && page.iter().any(|&b| b != 0xaa),
+        25,
+        "ps did not fill the child's page",
+    );
+    // shared memory stays shared
+    wr(s, rd(s) + 1);
+    flag(s + 2).store(1, Ordering::Release);
+    exit(0)
+}
+
+fn execd(a: &spawnargs::Args) -> ! {
+    let parse = |i: usize| -> u64 {
+        let mut v = 0u64;
+        for b in a.get(i).unwrap_or("").bytes() {
+            v = v * 10 + u64::from(b - b'0');
+        }
+        v
+    };
+    check(
+        a.get(1) == Some("arg"),
+        30,
+        "the exec'd program got other arguments",
+    );
+    let (anon, shm) = (parse(2), parse(3));
+    check(
+        get_v8() == 0,
+        31,
+        "the exec'd program sees FP registers of the old image",
+    );
+    // what the old image had mapped is gone: the same range is free
+    check(
+        mmap(anon, 2 * PAGE_SIZE, PROT_READ | MAP_FIXED, NO_CAP, 0) == anon as i64,
+        32,
+        "the old image's mappings survived exec",
+    );
+    check(
+        cap_derive(shm, 8) >= 0,
+        33,
+        "a capability did not survive exec",
+    );
+    check(getpid() != 0, 34, "no pid");
+    exit(0)
+}
+
+/// Forks until the kernel refuses. The children only wait to be killed.
+fn bomb() -> ! {
+    let mut children = [0i64; 64];
+    let mut n = 0;
+    let err = loop {
+        let pid = fork();
+        if pid == 0 {
+            sleep_ms(30_000);
+            exit(0);
+        }
+        if pid < 0 {
+            break pid;
+        }
+        children[n] = pid;
+        n += 1;
+        if n == children.len() {
+            print("forkcheck: 64 forks and no limit\n");
+            exit(1);
+        }
+    };
+    // the job holds at most 32 processes: this one and the children
+    check(
+        (8..=32).contains(&n),
+        40,
+        "the job limit did not stop the forks where it should",
+    );
+    check(err == -11, 41, "the refusal is not EAGAIN");
+    for &c in &children[..n] {
+        check(kill(c) == 0, 42, "cannot end a child");
+    }
+    for _ in 0..n {
+        let (pid, _) = wait();
+        check(pid > 0, 43, "wait failed");
+    }
+    exit(0)
+}

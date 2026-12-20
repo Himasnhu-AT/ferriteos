@@ -13,6 +13,38 @@ pub const STACK_TOP: usize = USER_BASE + 0x80_0000;
 
 global_asm!(
     r#"
+    // Starts a thread in the state of another one (a forked process): x0 = the saved registers
+    // (sched::UserCtx), x1 = the top of this thread's kernel stack. Nothing is pushed on the way.
+    .global enter_user_ctx
+enter_user_ctx:
+    msr     daifset, #2
+    ldr     x2, [x0, #248]
+    msr     elr_el1, x2
+    ldr     x2, [x0, #256]
+    msr     spsr_el1, x2
+    ldr     x2, [x0, #264]
+    msr     sp_el0, x2
+    ldr     x2, [x0, #272]
+    msr     tpidr_el0, x2
+    mov     sp, x1
+    ldp     x2, x3, [x0, #16]
+    ldp     x4, x5, [x0, #32]
+    ldp     x6, x7, [x0, #48]
+    ldp     x8, x9, [x0, #64]
+    ldp     x10, x11, [x0, #80]
+    ldp     x12, x13, [x0, #96]
+    ldp     x14, x15, [x0, #112]
+    ldp     x16, x17, [x0, #128]
+    ldp     x18, x19, [x0, #144]
+    ldp     x20, x21, [x0, #160]
+    ldp     x22, x23, [x0, #176]
+    ldp     x24, x25, [x0, #192]
+    ldp     x26, x27, [x0, #208]
+    ldp     x28, x29, [x0, #224]
+    ldr     x30, [x0, #240]
+    ldp     x0, x1, [x0, #0]
+    eret
+
     .global enter_user
 enter_user:
     // New threads start with IRQs unmasked. An interrupt taken between the writes to ELR/SPSR and
@@ -112,6 +144,7 @@ user_badwrite_end:
 
 unsafe extern "C" {
     fn enter_user(entry: usize, user_sp: usize, kstack_top: usize, a0: usize, a1: usize) -> !;
+    fn enter_user_ctx(ctx: *const sched::UserCtx, kstack_top: usize) -> !;
     #[cfg(feature = "selftest")]
     static user_hello_start: u8;
     #[cfg(feature = "selftest")]
@@ -128,8 +161,24 @@ unsafe extern "C" {
 
 /// Entry point of every user process's kernel thread: drops to EL0.
 pub extern "C" fn user_main(_arg: usize) {
-    let (entry, sp, ktop, (a0, a1)) =
-        sched::with_current(|t| (t.user_entry, t.user_sp, t.kstack_top, t.user_args));
+    let (entry, sp, ktop, (a0, a1), ctx) = sched::with_current(|t| {
+        (
+            t.user_entry,
+            t.user_sp,
+            t.kstack_top,
+            t.user_args,
+            t.ctx.take(),
+        )
+    });
+    if let Some(ctx) = ctx {
+        // a forked process continues where its parent was; the registers are copied out of the heap
+        // because this function never returns
+        let ctx = *ctx;
+        sched::fp_load(&ctx.fp);
+        // SAFETY: the address space is active; ctx holds the registers of a thread that was running
+        // in this (copied) space, with SPSR as the hardware saved it; ktop is this thread's kernel stack top.
+        unsafe { enter_user_ctx(&ctx, ktop & !15) }
+    }
     // SAFETY: the address space is active (the scheduler switched TTBR0 before running this thread),
     // entry/sp are mapped user addresses, a0/a1 are an argument block inside the user stack (or 0, 0),
     // and ktop is this thread's kernel stack top.
@@ -223,6 +272,18 @@ fn sync_icache(space: &AddrSpace, va: usize, len: usize) {
     unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
 }
 
+/// A process image that is built and not yet running.
+pub struct Image {
+    pub space: Box<AddrSpace>,
+    pub entry: usize,
+    pub sp: usize,
+    pub args: (usize, usize),
+    /// Frames of the space: the page tables, the program and the stack.
+    pub pages: usize,
+    /// What the job is charged while the image is built; give it up once the real charge is made.
+    pub hold: Option<Charge<Arc<Meter>>>,
+}
+
 /// Loads a validated ELF executable into a new address space and starts it.
 pub fn spawn_elf(
     name: &str,
@@ -232,10 +293,51 @@ pub fn spawn_elf(
     origin: sched::Origin,
     net_ok: bool,
 ) -> Result<u32, SpawnError> {
-    let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
-    let elf = elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)?;
     // the size of the image is the file's to say: a spawn the policy refuses must not build it first
+    let elf = parse_image(data)?;
     sched::spawn_precheck(name, origin).map_err(spawn_fail)?;
+    let img = build_image(&elf, args, origin)?;
+    let Image {
+        space,
+        entry,
+        sp,
+        args,
+        pages,
+        hold,
+    } = img;
+    // the scheduler charges the exact size, page tables included, to the child's job
+    drop(hold);
+    sched::spawn_user(
+        name,
+        space,
+        sched::UserInit {
+            entry,
+            sp,
+            args,
+            confined: utilspec::is_utility(name),
+            net_ok,
+            image_pages: pages,
+            ..Default::default()
+        },
+        caps,
+        origin,
+    )
+    .map_err(spawn_fail)
+}
+
+/// Checks an ELF file against the layout every process has.
+pub fn parse_image(data: &[u8]) -> Result<elf::Elf<'_>, SpawnError> {
+    let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
+    elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)
+}
+
+/// Builds the address space of a program: its segments, the stack and the argument block.
+pub fn build_image(
+    elf: &elf::Elf<'_>,
+    args: &[u8],
+    origin: sched::Origin,
+) -> Result<Image, SpawnError> {
+    let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     // Building the image of a process's child is a long system call: interrupts get in on the way,
     // and a caller that is killed meanwhile stops, which frees what was built.
     let mut go_on = || {
@@ -280,7 +382,7 @@ pub fn spawn_elf(
         .map_err(SpawnError::Map)?;
     // The argument block (already validated) sits at the very top of the stack; the initial stack
     // pointer is below it, 16-byte aligned.
-    let (user_sp, user_args) = if args.is_empty() {
+    let (sp, user_args) = if args.is_empty() {
         (STACK_TOP, (0, 0))
     } else {
         let at = STACK_TOP - args.len().next_multiple_of(16);
@@ -289,24 +391,15 @@ pub fn spawn_elf(
         }
         (at, (at, args.len()))
     };
-    let image_pages = space.owned_pages();
-    // the scheduler charges the exact size, page tables included, to the child's job
-    drop(hold);
-    sched::spawn_user(
-        name,
+    let pages = space.owned_pages();
+    Ok(Image {
         space,
-        sched::UserInit {
-            entry: elf.entry as usize,
-            sp: user_sp,
-            args: user_args,
-            confined: utilspec::is_utility(name),
-            net_ok,
-            image_pages,
-        },
-        caps,
-        origin,
-    )
-    .map_err(spawn_fail)
+        entry: elf.entry as usize,
+        sp,
+        args: user_args,
+        pages,
+        hold,
+    })
 }
 
 /// Charges an image to the calling process's job while it is being built. How large it is comes
@@ -402,6 +495,8 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "killrules",
     "fpcheck",
     "mmapcheck",
+    "forkcheck",
+    "threadcheck",
     "ptrcheck",
     "init",
     "ipc-demo",

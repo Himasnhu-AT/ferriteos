@@ -76,6 +76,8 @@ fn main() {
             "killrules",
             "fpcheck",
             "mmapcheck",
+            "forkcheck",
+            "threadcheck",
             "ptrcheck",
             "init",
             "ipc-demo",
