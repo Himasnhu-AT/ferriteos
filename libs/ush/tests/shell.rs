@@ -38,7 +38,10 @@ struct TestSys {
 
 impl TestSys {
     fn new() -> TestSys {
-        let mut server = Server::new(1 << 20);
+        TestSys::with_capacity(1 << 20)
+    }
+    fn with_capacity(capacity: usize) -> TestSys {
+        let mut server = Server::new(capacity);
         let slot = server.open_session(1, perm::Cred::ROOT).unwrap();
         TestSys {
             server,
@@ -1050,9 +1053,15 @@ fn run_starts_an_executable_file() {
     );
     t.fails("run /bin/none", 2, "no such file or directory");
     t.fails("run /bin", 2, "is a directory");
-    t.put("/bin/huge", &vec![0x7f; spawnargs::MAX_IMAGE + 1]);
-    t.sys.chmod("/bin/huge", 0o755).unwrap();
-    t.fails(
+    // a file over the limit is refused (it needs a file service with room for it)
+    let mut big = T {
+        sys: TestSys::with_capacity(spawnargs::MAX_IMAGE + (1 << 20)),
+        sh: Shell::new(),
+    };
+    big.sys.mkdir("/bin").unwrap();
+    big.put("/bin/huge", &vec![0x7f; spawnargs::MAX_IMAGE + 1]);
+    big.sys.chmod("/bin/huge", 0o755).unwrap();
+    big.fails(
         "run /bin/huge",
         2,
         &format!(

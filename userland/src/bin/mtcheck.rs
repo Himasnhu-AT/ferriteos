@@ -192,7 +192,7 @@ extern "C" fn worker(i: usize) -> ! {
         unsafe { *W.plain.get() += 1 };
         unlock();
         rounds += 1;
-        if rounds % 500 == 0 {
+        if rounds.is_multiple_of(500) {
             // memory of its own, mapped and unmapped while the others do the same
             let at = mmap_anon(REGION, PROT_READ | PROT_WRITE);
             if at <= 0 {
@@ -235,7 +235,7 @@ fn child(page: u64) -> ! {
     );
     mine.fill(CHILD_FILL);
     check(
-        sigaction(SIGUSR1, on_signal as usize, 0) == 0,
+        sigaction(SIGUSR1, on_signal as *const () as usize, 0) == 0,
         21,
         "sigaction failed",
     );

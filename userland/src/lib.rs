@@ -568,7 +568,7 @@ pub fn sigreturn_restorer() -> usize {
     unsafe extern "C" {
         fn __sigreturn_restorer();
     }
-    __sigreturn_restorer as usize
+    __sigreturn_restorer as *const () as usize
 }
 
 /// Sets what happens when `sig` arrives: `handler` is SIG_DFL, SIG_IGN or the address of an

@@ -173,7 +173,7 @@ fn parent() -> ! {
 
 /// What one process can do to itself.
 fn own_signals() {
-    let handler = on_signal as usize;
+    let handler = on_signal as *const () as usize;
     check(
         sigaction(SIGKILL, handler, 0) == -22,
         1,
@@ -267,7 +267,7 @@ fn child(kind: &str) -> ! {
         // a program that makes no system calls: only the timer interrupt brings the signal in
         "spin" => {
             check(
-                sigaction(SIGUSR2, on_signal_slow as usize, 0) == 0,
+                sigaction(SIGUSR2, on_signal_slow as *const () as usize, 0) == 0,
                 30,
                 "sigaction failed",
             );
@@ -280,7 +280,7 @@ fn child(kind: &str) -> ! {
         }
         "sleep" => {
             check(
-                sigaction(SIGUSR2, on_signal_slow as usize, 0) == 0,
+                sigaction(SIGUSR2, on_signal_slow as *const () as usize, 0) == 0,
                 32,
                 "sigaction failed",
             );
@@ -297,7 +297,7 @@ fn child(kind: &str) -> ! {
         }
         "futex" => {
             check(
-                sigaction(SIGUSR2, on_signal_slow as usize, 0) == 0,
+                sigaction(SIGUSR2, on_signal_slow as *const () as usize, 0) == 0,
                 35,
                 "sigaction failed",
             );
@@ -329,7 +329,7 @@ fn child(kind: &str) -> ! {
         // the interrupted code's registers, general and FP, come back exactly as they were
         "registers" => {
             check(
-                sigaction(SIGUSR2, on_signal as usize, 0) == 0,
+                sigaction(SIGUSR2, on_signal as *const () as usize, 0) == 0,
                 39,
                 "sigaction failed",
             );
@@ -440,7 +440,7 @@ fn child(kind: &str) -> ! {
         // the process is ended (and nothing leaks)
         "no-room" => {
             check(
-                sigaction(SIGUSR2, on_signal_slow as usize, 0) == 0,
+                sigaction(SIGUSR2, on_signal_slow as *const () as usize, 0) == 0,
                 45,
                 "sigaction failed",
             );

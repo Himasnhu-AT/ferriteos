@@ -145,16 +145,6 @@ impl AddrSpace {
         self.meter = Some((meter, reserve));
     }
 
-    /// Number of regions (boot test).
-    pub fn region_count(&self) -> usize {
-        self.regions.len()
-    }
-
-    /// Pages this space charged lazily and has not credited yet (boot test).
-    pub fn lazy_pages(&self) -> usize {
-        self.lazy_pages
-    }
-
     fn region_index(&self, va: usize) -> Option<usize> {
         let i = self.regions.partition_point(|r| r.end <= va);
         (i < self.regions.len() && self.regions[i].start <= va).then_some(i)
@@ -363,11 +353,7 @@ impl AddrSpace {
         while at < end {
             let i = self.region_index(at).ok_or(VmError::NotMapped)?;
             let r = &self.regions[i];
-            if let Backing::Shm {
-                shared: true,
-                shm: _,
-                ..
-            } = r.backing
+            if let Backing::Shm { shared: true, .. } = r.backing
                 && prot & PROT_WRITE != 0
                 && r.prot & PROT_WRITE == 0
             {

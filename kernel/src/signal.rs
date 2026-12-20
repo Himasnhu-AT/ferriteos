@@ -59,7 +59,7 @@ const MAGIC: u64 = 0x5349_4746_5241_4d45; // "SIGFRAME"
 const FRAME_BYTES: usize = core::mem::size_of::<SigFrame>();
 
 const _: () = assert!(core::mem::size_of::<Frame>() == 34 * 8);
-const _: () = assert!(FRAME_BYTES % 16 == 0);
+const _: () = assert!(FRAME_BYTES.is_multiple_of(16));
 
 fn user_address(a: u64) -> bool {
     (USER_LO as u64..USER_HI as u64).contains(&a) && a.is_multiple_of(4)

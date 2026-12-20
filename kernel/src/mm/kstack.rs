@@ -75,6 +75,7 @@ impl Used {
     fn clear(&mut self, slot: usize) {
         self.0[slot / 64] &= !(1 << (slot % 64));
     }
+    #[cfg(feature = "selftest")]
     fn count(&self) -> usize {
         self.0.iter().map(|w| w.count_ones() as usize).sum()
     }

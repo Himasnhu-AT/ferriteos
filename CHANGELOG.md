@@ -6,12 +6,20 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
+  - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
+  - **fork and exec** (`SYS_FORK` 53, `SYS_EXEC` 54): fork shares every private page copy-on-write; exec replaces the image (an embedded program or bytes in memory) and keeps pid, job and capabilities.
+  - **Threads** (`SYS_THREAD` 38) that share the address space of their process, and **futexes** (`SYS_FUTEX` 39), also between processes over shared memory: mutexes and condition variables are built in user space.
+  - **Signals** (`SYS_SIGACTION` 55, `SYS_SIGRETURN` 56, `SYS_SIGPROCMASK` 57; `SYS_KILL` takes a signal number): handlers run on the way back to user mode, also for a program that never makes a system call; a sleep or futex wait that a signal reaches returns EINTR.
+  - **Floating point and SIMD** registers are saved and restored per thread, so two user programs can do float math at once on several CPUs.
+  - The kernel reads the RAM size from the device tree (`-m 4G` gives 4 GiB), has 1024 threads (it had 128; unprivileged processes and threads are limited to 128 together), keeps programs of up to 32 MiB (it was 1 MiB) when they are run from the filesystem, and has `date` (the clock) and environment variables for spawned programs (`spawn_args_env`).
+  - Tests: `mmapcheck`, `forkcheck`, `threadcheck`, `sigcheck`, `fpcheck`, `killrules` (a process cannot kill what it did not start) and `mtcheck` (threads, mmap, fork and signals together) run in the boot test on 1, 2 and 4 CPUs; the boot-test disk is 64 MiB and holds a 3 MiB and a 20 MiB program that run from it.
 - A new filesystem (`ffs` version 2): copy-on-write, every block checksummed, files stored individually behind a page cache and limited by the size of the disk. **Disks formatted by earlier builds are refused** (and left untouched); delete `target/disk.img` to get a new one. A disk attached with `readonly=on` is served read-only.
 - Symbolic and hard links (`ln`, `ln -s`, `readlink`), names up to 255 bytes and paths up to 4096, advisory file locks, modification times from the real-time clock, `cksum` and `df`. New system calls: `SYS_CLOCK` (51), `SYS_PEER_DEAD` (52).
 - Tests: QEMU is killed in the middle of replacing a file (`scripts/powercut-test.sh`), a large file is compared across a reboot (`scripts/bigfile-test.sh`), and the disk format is fuzzed (`ffs` target).
 - Files saved at the desktop are kept on the virtio-blk disk and survive a reboot. The console login and the desktop check the same `/etc/shadow` through `authd`.
 - First boot without built-in passwords: an image built without the `dev-accounts` feature has only a root account and asks for its password at the login screen or the console login.
-- `run /path args` in the shell starts a program from a file on the file service (at most 1 MiB; the shell checks the execute bit). New system calls behind it and the items under Security: `SYS_SPAWN_IMAGE` (35), `SYS_FILTER` (33), `SYS_RECV_REPLY` (32), `SYS_SHM_MAP_EXACT` (29), `SYS_KILL_JOB` (30), `SYS_SPAWN_CAPS_USER` (31).
+- `run /path args` in the shell starts a program from a file on the file service (at most 32 MiB; the shell checks the execute bit). New system calls behind it and the items under Security: `SYS_SPAWN_IMAGE` (35), `SYS_FILTER` (33), `SYS_RECV_REPLY` (32), `SYS_SHM_MAP_EXACT` (29), `SYS_KILL_JOB` (30), `SYS_SPAWN_CAPS_USER` (31).
 - The desktop restarts `vfsd`, `authd` and its session daemon when one of them dies, with a growing pause, and gives up after five failures in a row (an image without `dev-accounts` and without a disk is not restarted).
 - `scripts/desktop-test.sh`: a boot test of the product kernel (desktop sign-in, lock, unlock and log out over QMP; unusable disks; the console login).
 - `libs/virtq`: one host-tested split virtqueue shared by the virtio-blk, net, rng, gpu and input drivers.

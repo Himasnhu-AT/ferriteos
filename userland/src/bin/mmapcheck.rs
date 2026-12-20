@@ -120,7 +120,7 @@ fn parent() -> ! {
 fn anonymous() {
     let a = mmap_anon(4 * PAGE_SIZE, PROT_READ | PROT_WRITE);
     check(
-        a >= 0x1000_0000 && a < 0x1_0000_0000,
+        (0x1000_0000..0x1_0000_0000).contains(&a),
         1,
         "anonymous memory is not in the low gigabytes",
     );
@@ -244,6 +244,7 @@ fn anonymous() {
     );
     // the kernel itself writes into lazily mapped memory (a system call fills a page nothing has touched)
     let b = mmap_anon(2 * PAGE_SIZE, PROT_READ | PROT_WRITE) as u64;
+    // SAFETY: the two pages at b are mapped for this process; the range stays inside them.
     let n = ps(unsafe { core::slice::from_raw_parts_mut((b + PAGE_SIZE - 8) as *mut u8, 4096) });
     check(
         n >= 1,

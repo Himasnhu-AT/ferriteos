@@ -50,6 +50,7 @@ fn mapped(layout: &core::alloc::Layout) -> bool {
 // aligned for any layout that passes `mapped`) and unmapped only here, with the length they were
 // mapped with, which is computed the same way from the layout.
 unsafe impl core::alloc::GlobalAlloc for ShellAlloc {
+    // SAFETY: the contract of GlobalAlloc::alloc, kept as described on the impl.
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         if mapped(&layout) {
             let len = (layout.size() as u64).next_multiple_of(PAGE_SIZE);
@@ -64,6 +65,7 @@ unsafe impl core::alloc::GlobalAlloc for ShellAlloc {
             unsafe { self.small.alloc(layout) }
         }
     }
+    // SAFETY: the contract of GlobalAlloc::dealloc, kept as described on the impl.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
         if mapped(&layout) {
             munmap(

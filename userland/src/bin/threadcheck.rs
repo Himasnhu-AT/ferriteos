@@ -65,10 +65,6 @@ impl Cond<'_> {
         futex_wait(self.0, seen, FOREVER);
         m.lock();
     }
-    fn signal(&self) {
-        self.0.fetch_add(1, Release);
-        futex_wake(self.0, 1);
-    }
     fn broadcast(&self) {
         self.0.fetch_add(1, Release);
         futex_wake(self.0, u32::MAX);
