@@ -500,6 +500,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "forkcheck",
     "threadcheck",
     "sigcheck",
+    "mtcheck",
     "ptrcheck",
     "init",
     "ipc-demo",

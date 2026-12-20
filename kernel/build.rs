@@ -80,6 +80,7 @@ fn main() {
             "forkcheck",
             "threadcheck",
             "sigcheck",
+            "mtcheck",
             "ptrcheck",
             "init",
             "ipc-demo",
