@@ -605,6 +605,14 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
         ok0 + exits_ok,
         "{name} failed (see its output above): {what}"
     );
+    // a parent can collect a child that is still giving back its memory on another CPU: wait for it
+    let t0 = desktop::uptime_ms();
+    while (mm::frame::free_count() != frames || mm::frame::shared_holds() != 0)
+        && desktop::uptime_ms() < t0 + 5000
+    {
+        sched::yield_now();
+        irq::wait();
+    }
     assert_eq!(
         mm::frame::free_count(),
         frames,

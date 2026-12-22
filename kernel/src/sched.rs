@@ -1214,13 +1214,14 @@ extern "C" fn thread_exit() -> ! {
         }
         released
     };
-    if let Some(p) = ended_child {
-        crate::signal::raise(p, crate::signal::SIGCHLD);
-    }
     // leave the address space before its frames are freed
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    // after the memory is back: the parent's handler need not find it still held
+    if let Some(p) = ended_child {
+        crate::signal::raise(p, crate::signal::SIGCHLD);
+    }
     notify_cpus(group_cpus);
     schedule();
     loop {

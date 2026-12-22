@@ -305,12 +305,14 @@ echo "$out" | grep -q "contest: console read argument and timeout checks OK"
 # spawn arguments reach the program exactly as sent; hostile ones are refused (the exit status of
 # argcheck is the real check, the lines show the console side)
 echo "$out" | grep -q "args-demo: spawn arguments OK"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: [empty-arg] [] [x] []"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: [utf8] [héllo] [日本]"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: [one]"
+echo "$out" | tr -d '\r' | grep -q 'argcheck: \[empty-arg\] \[\] \[x\] \[\]$'
+echo "$out" | tr -d '\r' | grep -q 'argcheck: \[utf8\] \[héllo\] \[日本\]$'
+echo "$out" | tr -d '\r' | grep -q 'argcheck: \[one\]$'
+# the programs run at once, and one of them prints a line long enough to be written in pieces, so another
+# line can land in the middle of it: these are matched at the end of a line, not as whole lines
 # a child reads the variables its parent set (argcheck exits 1 otherwise, which args-demo reports)
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: env [GREETING=hello] [EMPTY=] [A=b=c]"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck:"
+echo "$out" | tr -d '\r' | grep -q 'argcheck: env \[GREETING=hello\] \[EMPTY=\] \[A=b=c\]$'
+echo "$out" | tr -d '\r' | grep -q 'argcheck:$'
 # headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
 echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"
 # the desktop (deskui: anti-aliased fonts, windows, dock, pointer) rendered on aarch64; same checksum as the host test
