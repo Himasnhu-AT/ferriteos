@@ -119,6 +119,8 @@ fn main() {
     }
 
     // Build the user programs (separate workspace, own target dir) and expose them as OUT_DIR/<name>.elf.
+    // They are built for the hard-float target: the kernel saves and restores the FP/SIMD registers of
+    // every user thread. The kernel itself stays soft-float, so that it never touches them.
     let user = manifest.join("../userland");
     let target_dir = out.join("user-target");
     let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
@@ -128,7 +130,7 @@ fn main() {
             "--release",
             "--workspace",
             "--target",
-            "aarch64-unknown-none-softfloat",
+            "aarch64-unknown-none",
             "--target-dir",
         ])
         .arg(&target_dir);
@@ -160,7 +162,7 @@ fn main() {
     }
     let st = cmd.status().expect("failed to run cargo for userland");
     assert!(st.success(), "building userland failed");
-    let rel = target_dir.join("aarch64-unknown-none-softfloat/release");
+    let rel = target_dir.join("aarch64-unknown-none/release");
     for name in names {
         fs::copy(rel.join(name), out.join(format!("{name}.elf")))
             .unwrap_or_else(|e| panic!("copy {name}: {e}"));

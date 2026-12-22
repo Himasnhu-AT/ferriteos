@@ -1013,3 +1013,30 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     print("user panic\n");
     exit(101)
 }
+
+/// Defines the program's entry point for a program that checks what it finds in the FP/SIMD registers
+/// when it starts: `$main(ptr, len, fp)` gets the arguments and, in `fp`, every bit set in any
+/// vector register, FPCR or FPSR (0 if all of them are zero). It has to be assembly: compiled code is
+/// free to use these registers before it could look.
+#[macro_export]
+macro_rules! entry_with_fp {
+    ($main:ident) => {
+        core::arch::global_asm!(
+            ".section .text._start, \"ax\"",
+            ".global _start",
+            "_start:",
+            ".irp r, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+            r"orr v0.16b, v0.16b, v\r\().16b",
+            ".endr",
+            "umov x2, v0.d[0]",
+            "umov x3, v0.d[1]",
+            "orr x2, x2, x3",
+            "mrs x3, fpcr",
+            "orr x2, x2, x3",
+            "mrs x3, fpsr",
+            "orr x2, x2, x3",
+            "b {main}",
+            main = sym $main,
+        );
+    };
+}

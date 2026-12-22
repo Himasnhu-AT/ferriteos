@@ -17,12 +17,15 @@ use userland::*;
 ///   exact, so any register that was not theirs for a moment gives a different number.
 const ITERS: u64 = 4_000_000;
 
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+// userland is built for the hard-float target: the compiler may use these registers anywhere
+const _: () = assert!(cfg!(target_feature = "neon"));
+
+entry_with_fp!(run);
+
+extern "C" fn run(ptr: usize, len: usize, fp: u64) -> ! {
     let Ok(a) = args(ptr, len) else { exit(100) };
     match (a.get(0), a.get(1)) {
-        (Some("worker"), Some(which)) => worker(which == "B"),
+        (Some("worker"), Some(which)) => worker(which == "B", fp),
         _ => parent(),
     }
 }
@@ -35,80 +38,93 @@ struct Regs {
     fpsr: u64,
 }
 
-fn read_regs() -> Regs {
-    let mut r = Regs {
-        v: [0; 512],
-        fpcr: 0,
-        fpsr: 0,
-    };
-    // SAFETY: stores the registers into r, which is 16-byte aligned and large enough; no other
-    // memory or register is touched (x1, x2 are scratch and declared).
-    unsafe {
-        asm!(
-            ".arch_extension fp",
-            ".arch_extension simd",
-            "stp q0, q1, [x0, #0]",
-            "stp q2, q3, [x0, #32]",
-            "stp q4, q5, [x0, #64]",
-            "stp q6, q7, [x0, #96]",
-            "stp q8, q9, [x0, #128]",
-            "stp q10, q11, [x0, #160]",
-            "stp q12, q13, [x0, #192]",
-            "stp q14, q15, [x0, #224]",
-            "stp q16, q17, [x0, #256]",
-            "stp q18, q19, [x0, #288]",
-            "stp q20, q21, [x0, #320]",
-            "stp q22, q23, [x0, #352]",
-            "stp q24, q25, [x0, #384]",
-            "stp q26, q27, [x0, #416]",
-            "stp q28, q29, [x0, #448]",
-            "stp q30, q31, [x0, #480]",
-            "mrs x1, fpcr",
-            "mrs x2, fpsr",
-            "add x3, x0, #512",
-            "stp x1, x2, [x3]",
-            in("x0") &mut r as *mut Regs,
-            out("x1") _,
-            out("x2") _,
-            out("x3") _,
-            options(nostack)
-        );
-    }
-    r
-}
-
 /// The pattern the parent keeps in its registers: every byte 0x5a, rounding toward zero in FPCR,
 /// the cumulative saturation flag set in FPSR.
 const PATTERN_FPCR: u64 = 0b11 << 22;
 const PATTERN_FPSR: u64 = 1 << 27;
 
-fn fill_pattern() {
-    // SAFETY: writes only vector registers, FPCR and FPSR.
+/// Fills every vector register, FPCR and FPSR with the pattern, waits for two children and stores the
+/// registers in `r`; returns what each wait returned (pid, exit code). One block of assembly: compiled
+/// code is free to use these registers, so none may run while the pattern is held.
+fn wait_twice_keeping_pattern(r: &mut Regs) -> [(i64, i64); 2] {
+    let (pid_a, code_a, pid_b, code_b): (u64, u64, u64, u64);
+    // SAFETY: stores the registers into r, which is 16-byte aligned and large enough. The two system
+    // calls (wait) set only x0 and x1. FPCR and FPSR are put back to zero, as compiled code expects
+    // them, and every register written is declared.
     unsafe {
         asm!(
-            ".arch_extension fp",
-            ".arch_extension simd",
             ".irp r, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
             r"movi v\r\().16b, #0x5a",
             ".endr",
             "msr fpcr, {c}",
             "msr fpsr, {s}",
+            "mov x8, #14", // SYS_WAIT, with no timeout
+            "mov x0, #-1",
+            "mov x1, xzr",
+            "mov x2, xzr",
+            "mov x3, xzr",
+            "mov x4, xzr",
+            "svc #0",
+            "mov x9, x0",
+            "mov x10, x1",
+            "mov x0, #-1",
+            "mov x1, xzr",
+            "svc #0",
+            "mov x11, x0",
+            "mov x12, x1",
+            "stp q0, q1, [{r}, #0]",
+            "stp q2, q3, [{r}, #32]",
+            "stp q4, q5, [{r}, #64]",
+            "stp q6, q7, [{r}, #96]",
+            "stp q8, q9, [{r}, #128]",
+            "stp q10, q11, [{r}, #160]",
+            "stp q12, q13, [{r}, #192]",
+            "stp q14, q15, [{r}, #224]",
+            "stp q16, q17, [{r}, #256]",
+            "stp q18, q19, [{r}, #288]",
+            "stp q20, q21, [{r}, #320]",
+            "stp q22, q23, [{r}, #352]",
+            "stp q24, q25, [{r}, #384]",
+            "stp q26, q27, [{r}, #416]",
+            "stp q28, q29, [{r}, #448]",
+            "stp q30, q31, [{r}, #480]",
+            "mrs x13, fpcr",
+            "mrs x14, fpsr",
+            "add x15, {r}, #512",
+            "stp x13, x14, [x15]",
+            "msr fpcr, xzr",
+            "msr fpsr, xzr",
+            r = in(reg) r as *mut Regs,
             c = in(reg) PATTERN_FPCR,
             s = in(reg) PATTERN_FPSR,
+            out("x0") _, out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x8") _,
+            out("x9") pid_a, out("x10") code_a, out("x11") pid_b, out("x12") code_b,
+            out("x13") _, out("x14") _, out("x15") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+            out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+            out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _,
+            out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _,
+            out("v30") _, out("v31") _,
             options(nostack)
         );
     }
+    [(pid_a as i64, code_a as i64), (pid_b as i64, code_b as i64)]
 }
 
 fn parent() -> ! {
-    fill_pattern();
     let a = spawn_args("fpcheck", &["worker", "A"], NO_CAP, 0);
     let b = spawn_args("fpcheck", &["worker", "B"], NO_CAP, 0);
     if a < 0 || b < 0 {
         fail(1, "cannot start the workers");
     }
-    for _ in 0..2 {
-        let (pid, code) = wait();
+    let mut r = Regs {
+        v: [0; 512],
+        fpcr: 0,
+        fpsr: 0,
+    };
+    // the workers run on the same CPUs while the parent waits, holding the pattern
+    for (pid, code) in wait_twice_keeping_pattern(&mut r) {
         if pid < 0 {
             fail(2, "wait failed");
         }
@@ -116,8 +132,6 @@ fn parent() -> ! {
             fail(3, "a worker got a wrong result (see its line above)");
         }
     }
-    // the workers ran on the same CPUs between the parent's instructions: its registers are its own
-    let r = read_regs();
     if r.v.iter().any(|&b| b != 0x5a) || r.fpcr != PATTERN_FPCR || r.fpsr != PATTERN_FPSR {
         fail(
             4,
@@ -130,10 +144,22 @@ fn parent() -> ! {
     exit(0)
 }
 
-fn worker(b: bool) -> ! {
+/// Floating point as the compiler generates it, across switches to other programs.
+fn compiled_sum(step: f64) -> bool {
+    const N: u32 = 200_000;
+    let mut sum = 0.0f64;
+    for i in 0..N {
+        sum += core::hint::black_box(step);
+        if i % 4096 == 0 {
+            yield_now();
+        }
+    }
+    sum == f64::from(N) * step
+}
+
+fn worker(b: bool, at_start: u64) -> ! {
     // nothing of any earlier program is visible
-    let r = read_regs();
-    if r.v.iter().any(|&x| x != 0) || r.fpcr != 0 || r.fpsr != 0 {
+    if at_start != 0 {
         fail(10, "a new program sees registers an earlier one left");
     }
     // A: step 0.5, integers {1, 2}, default rounding; B: step 0.25, integers {3, 5}, round toward zero
@@ -143,12 +169,10 @@ fn worker(b: bool) -> ! {
         (0.5, [1, 2], 0)
     };
     let (sum, lo, hi, fpcr_after): (u64, u64, u64, u64);
-    // SAFETY: the loop keeps its state in v0, v1, v30, v31, x9 and x10 (the compiler uses no vector
-    // register: the target has no FP); the system call it makes (yield) may only change x0, x1, x2.
+    // SAFETY: the loop keeps its state in v0, v1, v30, v31, x9 and x10, all declared, and puts FPCR
+    // back to zero; the system call it makes (yield) may only change x0, x1, x2.
     unsafe {
         asm!(
-            ".arch_extension fp",
-            ".arch_extension simd",
             "msr fpcr, {fpcr}",
             "fmov d0, xzr",
             "fmov d1, {step}",
@@ -169,6 +193,7 @@ fn worker(b: bool) -> ! {
             "mov {lo}, v31.d[0]",
             "mov {hi}, v31.d[1]",
             "mrs {fpcr_after}, fpcr",
+            "msr fpcr, xzr",
             fpcr = in(reg) fpcr,
             step = in(reg) step.to_bits(),
             lanes = in(reg) lanes.as_ptr(),
@@ -183,11 +208,19 @@ fn worker(b: bool) -> ! {
             out("x0") _,
             out("x1") _,
             out("x2") _,
+            out("v0") _,
+            out("v1") _,
+            out("v30") _,
+            out("v31") _,
             options(nostack)
         );
     }
     let want = (ITERS as f64 * step).to_bits();
-    let ok = sum == want && lo == ITERS * lanes[0] && hi == ITERS * lanes[1] && fpcr_after == fpcr;
+    let ok = sum == want
+        && lo == ITERS * lanes[0]
+        && hi == ITERS * lanes[1]
+        && fpcr_after == fpcr
+        && compiled_sum(step);
     if !ok {
         print(if b {
             "fpcheck: worker B got a wrong result\n"

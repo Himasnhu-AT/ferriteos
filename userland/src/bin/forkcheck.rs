@@ -12,27 +12,27 @@ struct Page([u8; 4096]);
 static mut FILLED: Page = Page([0xaa; 4096]);
 static mut WORD: u64 = 0xa0a0_a0a0;
 
-/// fork, copy-on-write and exec. One program in four roles:
-///
-/// - no argument: the parent. It starts children (below) and checks what each of them saw and what
-///   it could change.
-/// - `child`: made by fork. Waits until the parent has written first and checks that it still reads the
-///   old values (a parent whose write reached the child, through a page that stayed shared or a stale
-///   cached translation, fails this), then changes everything itself; asks the kernel to fill
-///   a page of its copy (a system call that writes into a copy-on-write page must not reach the parent).
-/// - `execd ...`: what `child` becomes through exec: sees the new arguments, no old memory and no
-///   FP registers, and the capabilities it had.
-/// - `bomb`: forks until the kernel says no.
-/// - `holder N`: like `bomb`, but keeps its children alive until the parent says so, and reports how
-///   many it got. The parent starts five of them at once: together they would hold more than the
-///   kernel allows unprivileged processes in all (sched::MAX_UNPRIVILEGED), though each is within its
-///   own job's limit.
-#[unsafe(no_mangle)]
-#[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+// fork, copy-on-write and exec. One program in four roles:
+//
+// - no argument: the parent. It starts children (below) and checks what each of them saw and what
+//   it could change.
+// - `child`: made by fork. Waits until the parent has written first and checks that it still reads the
+//   old values (a parent whose write reached the child, through a page that stayed shared or a stale
+//   cached translation, fails this), then changes everything itself; asks the kernel to fill
+//   a page of its copy (a system call that writes into a copy-on-write page must not reach the parent).
+// - `execd ...`: what `child` becomes through exec: sees the new arguments, no old memory and no
+//   FP registers, and the capabilities it had.
+// - `bomb`: forks until the kernel says no.
+// - `holder N`: like `bomb`, but keeps its children alive until the parent says so, and reports how
+//   many it got. The parent starts five of them at once: together they would hold more than the
+//   kernel allows unprivileged processes in all (sched::MAX_UNPRIVILEGED), though each is within its
+//   own job's limit.
+entry_with_fp!(run);
+
+extern "C" fn run(ptr: usize, len: usize, fp: u64) -> ! {
     let Ok(a) = args(ptr, len) else { exit(100) };
     match a.get(0) {
-        Some("execd") => execd(&a),
+        Some("execd") => execd(&a, fp),
         Some("bomb") => bomb(),
         Some("holder") => holder(a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0)),
         _ => parent(),
@@ -71,21 +71,25 @@ fn wait_for(a: u64, value: u8, code: u64, what: &str) {
     }
 }
 
-fn set_v8(v: u64) {
-    // SAFETY: only writes vector register v8 (a callee-saved register, so the compiler keeps no
-    // value of its own in it: the target has no FP).
+/// fork() with `v` in a vector register: returns what fork() returned and what the register holds then,
+/// in the parent and in the child. One block of assembly, so that no compiled code comes in between.
+fn fork_with_fp(v: u64) -> (i64, u64) {
+    let (pid, seen): (u64, u64);
+    // SAFETY: a system call that takes no arguments; v16 is declared.
     unsafe {
-        asm!(".arch_extension fp", ".arch_extension simd", "dup v8.2d, {v}", v = in(reg) v, options(nostack))
+        asm!(
+            "dup v16.2d, {v}",
+            "svc #0",
+            "mov {seen}, v16.d[0]",
+            v = in(reg) v,
+            seen = lateout(reg) seen,
+            in("x8") SYS_FORK,
+            lateout("x0") pid,
+            out("v16") _,
+            options(nostack)
+        )
     };
-}
-
-fn get_v8() -> u64 {
-    let v: u64;
-    // SAFETY: only reads vector register v8.
-    unsafe {
-        asm!(".arch_extension fp", ".arch_extension simd", "mov {v}, v8.d[0]", v = out(reg) v, options(nostack))
-    };
-    v
+    (pid as i64, seen)
 }
 
 fn num(mut n: u64, buf: &mut [u8; 20]) -> &str {
@@ -125,11 +129,11 @@ fn parent() -> ! {
         (&raw mut WORD).write_volatile(0xa0a0_a0a0);
         (&raw mut FILLED).cast::<u8>().write_volatile(0xaa);
     }
-    set_v8(0x1234_5678_9abc_def0);
-    let pid = fork();
+    const PATTERN: u64 = 0x1234_5678_9abc_def0;
+    let (pid, fp) = fork_with_fp(PATTERN);
     check(pid >= 0, 4, "fork failed");
     if pid == 0 {
-        child(anon, s);
+        child(anon, s, fp == PATTERN);
     }
     // the parent writes first
     // SAFETY: as above.
@@ -162,11 +166,7 @@ fn parent() -> ! {
         9,
         "a write to shared memory did not stay shared across fork",
     );
-    check(
-        get_v8() == 0x1234_5678_9abc_def0,
-        10,
-        "the parent's FP registers changed",
-    );
+    check(fp == PATTERN, 10, "the parent's FP registers changed");
     let (got, code) = wait();
     check(
         got == pid && code == 0,
@@ -218,7 +218,7 @@ fn parent() -> ! {
     exit(0)
 }
 
-fn child(anon: u64, s: u64) -> ! {
+fn child(anon: u64, s: u64, copied: bool) -> ! {
     // until the parent has written, both see the same; after, the child must still see the old values
     wait_for(s + 1, 1, 20, "the parent did not write");
     // SAFETY: the statics are only used by this thread of this process.
@@ -233,11 +233,7 @@ fn child(anon: u64, s: u64) -> ! {
         22,
         "the child sees the parent's write to private memory",
     );
-    check(
-        get_v8() == 0x1234_5678_9abc_def0,
-        23,
-        "the FP registers were not copied",
-    );
+    check(copied, 23, "the FP registers were not copied");
     // the child's own writes
     // SAFETY: as above.
     unsafe { (&raw mut WORD).write_volatile(0xc0c0_c0c0) };
@@ -263,7 +259,7 @@ fn child(anon: u64, s: u64) -> ! {
     exit(0)
 }
 
-fn execd(a: &spawnargs::Args) -> ! {
+fn execd(a: &spawnargs::Args, fp: u64) -> ! {
     let parse = |i: usize| -> u64 {
         let mut v = 0u64;
         for b in a.get(i).unwrap_or("").bytes() {
@@ -278,7 +274,7 @@ fn execd(a: &spawnargs::Args) -> ! {
     );
     let (anon, shm) = (parse(2), parse(3));
     check(
-        get_v8() == 0,
+        fp == 0,
         31,
         "the exec'd program sees FP registers of the old image",
     );

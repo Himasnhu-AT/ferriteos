@@ -46,17 +46,17 @@ extern "C" fn on_signal(sig: u64, frame: u64) {
     HANDLER_SP.store(sp, SeqCst);
     HANDLER_FRAME.store(frame, SeqCst);
     // use the registers the interrupted code may be using: the kernel must put them back
-    // SAFETY: only clobbers caller-saved GP registers and v8, which are declared.
+    // SAFETY: only clobbers caller-saved registers (v16 is one, so the handler itself does not put it back).
     unsafe {
         asm!(
             ".arch_extension fp",
             ".arch_extension simd",
-            "movi v8.16b, #0xff",
+            "movi v16.16b, #0xff",
             "mov x9, #0x5555",
             "mov x10, #0x6666",
             out("x9") _,
             out("x10") _,
-            out("v8") _,
+            out("v16") _,
             options(nostack)
         )
     };
@@ -335,8 +335,8 @@ fn child(kind: &str) -> ! {
             );
             ready();
             let (a, b, v): (u64, u64, u64);
-            // SAFETY: a loop of plain register arithmetic; x9 and x10 count the same, v8 holds a
-            // pattern, until the handler has run. The handler overwrites x9, x10 and v8: if
+            // SAFETY: a loop of plain register arithmetic; x9 and x10 count the same, v16 holds a
+            // pattern, until the handler has run. The handler overwrites x9, x10 and v16: if
             // the kernel does not put them back, they differ at the end.
             unsafe {
                 asm!(
@@ -344,7 +344,7 @@ fn child(kind: &str) -> ! {
                     ".arch_extension simd",
                     "mov x9, xzr",
                     "mov x10, xzr",
-                    "movi v8.16b, #0x5a",
+                    "movi v16.16b, #0x5a",
                     "1:",
                     "add x9, x9, #1",
                     "add x10, x10, #1",
@@ -352,7 +352,7 @@ fn child(kind: &str) -> ! {
                     "cbz {t}, 1b",
                     "mov {a}, x9",
                     "mov {b}, x10",
-                    "mov {v}, v8.d[0]",
+                    "mov {v}, v16.d[0]",
                     runs = in(reg) RUNS.as_ptr(),
                     t = out(reg) _,
                     a = out(reg) a,
@@ -360,7 +360,7 @@ fn child(kind: &str) -> ! {
                     v = out(reg) v,
                     out("x9") _,
                     out("x10") _,
-                    out("v8") _,
+                    out("v16") _,
                     options(nostack)
                 )
             };

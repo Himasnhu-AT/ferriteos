@@ -52,6 +52,7 @@ build() {
   (
     cd "$src"
     LC_ALL=C TZ=UTC CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_RUSTFLAGS="$flags" \
+    CARGO_TARGET_AARCH64_UNKNOWN_NONE_RUSTFLAGS="$flags" \
       cargo build --release --locked -p kernel --target aarch64-unknown-none-softfloat --target-dir "$tdir"
   )
   image=$tdir/aarch64-unknown-none-softfloat/release/kernel
