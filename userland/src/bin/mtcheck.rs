@@ -9,8 +9,8 @@ use userland::*;
 /// The parent maps a private page and a page of shared memory, forks, and signals the child. The
 /// child (the process under test) has 4 threads at work in memory they share: each maps, fills,
 /// checks and unmaps memory of its own (mmap/munmap from several threads at once) and counts under a
-/// mutex built from futexes. Signals arrive for the child meanwhile; the handler runs in its first
-/// thread, wherever the others are. At the end the child checks that nothing was lost (the counter
+/// mutex built from futexes. Signals arrive for the child meanwhile; a thread that does not block them
+/// runs the handler (the first, unless it is inside the handler already). At the end the child checks that nothing was lost (the counter
 /// under the mutex is exact, every thread's memory was intact), that it saw the parent's page as it
 /// was at the fork and that its own change to it did not reach the parent, and the parent checks the
 /// same from outside.
@@ -43,10 +43,6 @@ struct Link {
     ready: AtomicU32,
     /// Signals the child's handler has run.
     acks: AtomicU32,
-    /// The thread that ran the handler for the last signal.
-    handler_tid: AtomicU64,
-    /// The child's first thread.
-    leader_tid: AtomicU64,
     /// What the child counted under the mutex, and what its threads counted themselves.
     counted: AtomicU64,
     rounds: AtomicU64,
@@ -126,11 +122,6 @@ fn parent() -> ! {
         12,
         "the counter under the mutex lost updates",
     );
-    check(
-        l.handler_tid.load(Acquire) == l.leader_tid.load(Acquire),
-        13,
-        "a signal was handled by a thread that is not the first",
-    );
     print("mtcheck: threads, mmap, fork and signals OK\n");
     exit(0)
 }
@@ -177,7 +168,6 @@ fn unlock() {
 }
 
 extern "C" fn on_signal(_sig: u64, _frame: u64) {
-    link().handler_tid.store(gettid(), Release);
     link().acks.fetch_add(1, AcqRel);
 }
 
@@ -239,7 +229,6 @@ fn child(page: u64) -> ! {
         21,
         "sigaction failed",
     );
-    link().leader_tid.store(gettid(), Release);
     for i in 0..THREADS {
         let stack = mmap_anon(64 * 1024, PROT_READ | PROT_WRITE);
         check(stack > 0, 22, "cannot map a stack");

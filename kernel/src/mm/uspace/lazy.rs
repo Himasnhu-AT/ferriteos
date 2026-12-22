@@ -17,7 +17,8 @@
 //! mapped, so a program can reserve more address space than it has memory for) and credited when
 //! it is unmapped or the space ends. A copy of a copy-on-write page replaces a frame the space was
 //! already charged for, so it costs nothing more. When the meter refuses, the fault is not resolved
-//! and the process is ended like one that touched an address that is not mapped.
+//! and the access raises SIGSEGV, like one to an address that is not mapped: a handler can give memory
+//! back, and without one the process is ended.
 use super::*;
 use alloc::collections::BTreeMap;
 
@@ -136,6 +137,13 @@ fn flush_page(va: usize) {
 
 fn frame_of(e: u64) -> usize {
     (e & FRAME_MASK) as usize
+}
+
+fn table_is_empty(table: usize) -> bool {
+    // SAFETY: the frame is a page table owned by the space: 512 descriptors.
+    unsafe { core::slice::from_raw_parts(phys_to_virt(table) as *const u64, 512) }
+        .iter()
+        .all(|&e| e == 0)
 }
 
 impl AddrSpace {
@@ -274,7 +282,7 @@ impl AddrSpace {
     }
 
     /// Unmaps [start, start + pages): the parts of regions inside it go, and with them their pages.
-    /// What is not mapped there is skipped. Page tables stay until the space ends.
+    /// What is not mapped there is skipped. Page tables that no longer map anything are freed too.
     pub fn munmap(&mut self, start: usize, pages: usize) -> Result<(), VmError> {
         let len = pages.checked_mul(PAGE).ok_or(VmError::Invalid)?;
         let end = start.checked_add(len).ok_or(VmError::Invalid)?;
@@ -300,11 +308,76 @@ impl AddrSpace {
                 }
             });
         }
+        let mut tables = Vec::new();
+        for r in &gone {
+            self.unlink_empty_tables(r.start, r.end, &mut tables);
+        }
         if !gone.is_empty() {
             invalidate_tlbs();
         }
+        released.append(&mut tables);
         self.give_back(released);
         Ok(())
+    }
+
+    /// Takes out of the tree the page tables of [a, b) that map nothing any more, and puts their frames
+    /// in `out`; the caller invalidates before it frees them. The image window keeps its tables:
+    /// shared-memory mappings have their own bookkeeping for theirs.
+    fn unlink_empty_tables(&mut self, a: usize, b: usize, out: &mut Vec<usize>) {
+        let mut va = a & !(L2_SPAN - 1);
+        while va < b {
+            let next = va + L2_SPAN;
+            if va >= USER_BASE && va < USER_END {
+                va = next;
+                continue;
+            }
+            let (i1, i2) = ((va >> 30) & 0x1ff, (va >> 21) & 0x1ff);
+            if let Some(l2) = self.next_table(self.l1, i1, false) {
+                if let Some(l3) = self.next_table(l2, i2, false)
+                    && table_is_empty(l3)
+                {
+                    // SAFETY: the slot lies inside our own level-2 table.
+                    unsafe { (phys_to_virt(l2) as *mut u64).add(i2).write(0) };
+                    out.push(l3);
+                }
+                // the level-2 table goes with the last range of its gigabyte
+                if (next >= b || next.is_multiple_of(1 << 30)) && table_is_empty(l2) {
+                    // SAFETY: the slot lies inside our own level-1 table.
+                    unsafe { (phys_to_virt(self.l1) as *mut u64).add(i1).write(0) };
+                    out.push(l2);
+                }
+            }
+            va = next;
+        }
+    }
+
+    /// Gives up the frames of the private anonymous pages that lie wholly inside [start, start + len):
+    /// the range stays mapped and reads as zeros again, and nothing is charged for it any more.
+    pub fn discard(&mut self, start: usize, len: usize) {
+        let Some(end) = start.checked_add(len) else {
+            return;
+        };
+        let (start, end) = (start.next_multiple_of(PAGE), end & !(PAGE - 1));
+        let ranges: Vec<(usize, usize)> = self
+            .regions
+            .iter()
+            .filter(|r| matches!(r.backing, Backing::Anon) && r.start < end && r.end > start)
+            .map(|r| (r.start.max(start), r.end.min(end)))
+            .collect();
+        let mut released: Vec<usize> = Vec::new();
+        for &(a, b) in &ranges {
+            self.for_present(a, b, |_, slot| {
+                // SAFETY: slot is a present leaf of this space.
+                let e = unsafe { slot.read() };
+                // SAFETY: as above; the next access faults and gets a fresh page.
+                unsafe { slot.write(0) };
+                released.push(frame_of(e));
+            });
+        }
+        if !released.is_empty() {
+            invalidate_tlbs();
+        }
+        self.give_back(released);
     }
 
     /// Gives up the holds this space has on private frames that left its tables.

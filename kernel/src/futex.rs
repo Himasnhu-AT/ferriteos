@@ -95,7 +95,7 @@ pub fn wait(
         }
         // blocked before the lock is let go: a wake that removes the entry finds this thread asleep
         // (and a signal that is already waiting means no wait at all)
-        if !sched::set_blocked_unless_signal(deadline) {
+        if !sched::set_blocked(deadline) {
             return Err(WaitError::Killed);
         }
         w.push(Waiter { key, thread: me });
@@ -109,7 +109,7 @@ pub fn wait(
             let Some(i) = w.iter().position(|x| x.thread == me && x.key == key) else {
                 return Some(Ok(()));
             };
-            if sched::killed_user() || crate::signal::pending() {
+            if sched::interrupted() {
                 w.remove(i);
                 return Some(Err(WaitError::Killed));
             }
@@ -117,7 +117,7 @@ pub fn wait(
                 w.remove(i);
                 return Some(Err(WaitError::TimedOut));
             }
-            if !sched::set_blocked_unless_signal(deadline) {
+            if !sched::set_blocked(deadline) {
                 w.remove(i);
                 return Some(Err(WaitError::Killed));
             }

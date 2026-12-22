@@ -81,6 +81,7 @@ fn main() {
             "threadcheck",
             "sigcheck",
             "mtcheck",
+            "proccheck",
             "ptrcheck",
             "init",
             "ipc-demo",

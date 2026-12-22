@@ -224,6 +224,7 @@ pub const TABLE: &[Rule] = &[
     rule(55, "SIGACTION", Open, &[]),
     rule(56, "SIGRETURN", Open, &[]),
     rule(57, "SIGPROCMASK", Open, &[]),
+    rule(58, "SIGALTSTACK", Open, &[]),
     rule(60, "BLK_OPEN", FileService, &[]),
     rule(61, "BLK_READ", FileService, &[DiskClaim]),
     rule(62, "BLK_WRITE", FileService, &[DiskClaim]),

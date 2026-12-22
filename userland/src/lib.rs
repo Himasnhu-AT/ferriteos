@@ -53,6 +53,12 @@ pub const SYS_MMAP: u64 = 34;
 pub const SYS_SIGACTION: u64 = 55;
 pub const SYS_SIGRETURN: u64 = 56;
 pub const SYS_SIGPROCMASK: u64 = 57;
+pub const SYS_SIGALTSTACK: u64 = 58;
+/// Flags of [sigaction_flags]: run on the alternate stack; make an interrupted system call again.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SIGSEGV: u64 = 11;
+pub const SIGCHLD: u64 = 17;
 pub const SYS_THREAD: u64 = 38;
 pub const SYS_FUTEX: u64 = 39;
 pub const SYS_FORK: u64 = 53;
@@ -80,6 +86,8 @@ pub const R_WRITE: u64 = 16;
 pub const R_CONNECT: u64 = 32;
 /// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
 pub const SPAWN_NO_NET: u64 = 1 << 32;
+/// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.
+pub const SPAWN_DISCARD: u64 = 1 << 33;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
@@ -575,11 +583,28 @@ pub fn sigreturn_restorer() -> usize {
 /// `extern "C" fn(signal: u64, saved_state: u64)`. `block`: signals held back while it runs, besides
 /// its own. Returns the previous handler or a negative error (EINVAL: SIGKILL, a bad number).
 pub fn sigaction(sig: u64, handler: usize, block: u64) -> i64 {
+    sigaction_flags(sig, handler, block, 0)
+}
+
+/// [sigaction] with [SA_ONSTACK] and [SA_RESTART]. A [SIGSEGV] handler is also given the address of the
+/// refused access, as a third argument.
+pub fn sigaction_flags(sig: u64, handler: usize, block: u64, flags: u64) -> i64 {
     syscall5(
         SYS_SIGACTION,
-        [sig, handler as u64, sigreturn_restorer() as u64, block, 0],
+        [
+            sig,
+            handler as u64,
+            sigreturn_restorer() as u64,
+            block,
+            flags,
+        ],
     )
     .0
+}
+
+/// Sets the calling thread's alternate signal stack to [base, base + size); size 0 removes it.
+pub fn sigaltstack(base: u64, size: u64) -> i64 {
+    syscall(SYS_SIGALTSTACK, base, size, 0)
 }
 
 /// Blocks (how 0), unblocks (1) or sets (2) the signals in `set` (bit n = signal n); returns the
@@ -638,7 +663,8 @@ pub fn thread_create(
     .0
 }
 
-/// Ends the calling thread (not the first one of a process: that one uses [exit]).
+/// Ends the calling thread (not the first one of a process: that one uses [exit], which ends the whole
+/// process from any thread).
 pub fn thread_exit() -> ! {
     syscall(SYS_THREAD, 1, 0, 0);
     exit(1)
@@ -880,6 +906,13 @@ pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
         ),
         Err(_) => -22, // EINVAL
     }
+}
+
+/// [spawn_image] for an image the caller has no more use for: the whole pages of it that are `mmap`
+/// memory are given back as the program is started (see SPAWN_DISCARD in the kernel), and read as
+/// zeros afterwards, so the image and the program made from it are not both charged to the job.
+pub fn spawn_image_discard(image: &mut [u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
+    spawn_image(image, argv, cap, mask | SPAWN_DISCARD)
 }
 
 /// [spawn_image] with the image's pointer and length and the argument blob exactly as given (for

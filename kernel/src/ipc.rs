@@ -391,7 +391,7 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         e = ep.lock();
         match e.senders.iter().position(|s| s.id == me) {
             None => return Ok(()), // a receiver took the message
-            Some(i) if sched::killed_user() => {
+            Some(i) if sched::interrupted() => {
                 let undelivered = e.take_sender(i);
                 drop(e);
                 drop(undelivered);
@@ -421,10 +421,7 @@ pub fn recv(ep: &EpRef, me: u32, deadline: Option<u64>, reply: bool) -> Result<M
     let d = sched::irq_save();
     let r = if reply {
         ep.ep.reply_waiters.fetch_add(1, Ordering::SeqCst);
-        // Stable while we wait: only this thread changes its table. `ep` itself is a copy of one of
-        // the capabilities, made for the duration of the call.
-        let own = sched::with_current(|t| t.caps.send_caps_to(&ep.ep)) + usize::from(ep.sends);
-        let r = recv_masked(&ep.ep, me, deadline, Some(own));
+        let r = recv_masked(&ep.ep, me, deadline, Some(ep.sends));
         ep.ep.reply_waiters.fetch_sub(1, Ordering::SeqCst);
         r
     } else {
@@ -438,7 +435,8 @@ fn recv_masked(
     ep: &Arc<Ep>,
     me: u32,
     deadline: Option<u64>,
-    own: Option<usize>,
+    // waiting for an answer: whether the handle waited on can itself send
+    reply_to: Option<bool>,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
     e.last_looker = Some(me);
@@ -457,7 +455,12 @@ fn recv_masked(
             sched::wake(s.id);
             return Ok(s.msg);
         }
-        if own.is_some_and(|own| ep.send_refs.load(Ordering::SeqCst) <= own) {
+        // counted each time round: another thread may change the process's table meanwhile. `ep` is
+        // behind a copy of one of its capabilities, made for the duration of the call.
+        if reply_to.is_some_and(|sends| {
+            let own = sched::with_process(|t| t.caps.send_caps_to(ep)) + usize::from(sends);
+            ep.send_refs.load(Ordering::SeqCst) <= own
+        }) {
             give_up(&mut e, me);
             return Err(IpcError::PeerDead);
         }
@@ -475,7 +478,7 @@ fn recv_masked(
             e.receivers.retain(|&r| r != me);
             return Ok(m);
         }
-        if sched::killed_user() {
+        if sched::interrupted() {
             e.receivers.retain(|&r| r != me);
             return Err(IpcError::Killed);
         }

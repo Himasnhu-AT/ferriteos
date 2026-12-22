@@ -628,6 +628,7 @@ fn mm_selftest() {
     // the three together: a forked child with 4 threads that map memory and count under a mutex
     // while the parent signals it
     run_probe("mtcheck", 2, "threads, mmap, fork and signals");
+    run_probe("proccheck", 1, "threads acting for their process, signals");
     let t0 = desktop::uptime_ms();
     while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
         sched::yield_now();

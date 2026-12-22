@@ -211,9 +211,15 @@ pub struct Thread {
     pub ctx: Option<Box<UserCtx>>,
     /// Address that gets a 0 (and a futex wake) when this thread ends, for the thread that joins it.
     pub clear_tid: u64,
-    /// Signals sent to this thread and not run yet, and the ones it blocks (bit n = signal n).
+    /// Signals this thread is to run and has not yet (bit n = signal n). One is given to a thread when
+    /// it is sent; one that no thread could take stays with the first, for whoever unblocks it.
     pub sig_pending: u64,
+    /// The signals this thread blocks.
     pub sig_blocked: u64,
+    /// The alternate signal stack of this thread: (lowest address, size), (0, 0) = none.
+    pub sig_stack: (u64, u64),
+    /// The exit status the whole process ends with, set when one of its other threads ends it.
+    group_code: Option<u64>,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -293,6 +299,8 @@ impl Thread {
             clear_tid: 0,
             sig_pending: 0,
             sig_blocked: 0,
+            sig_stack: (0, 0),
+            group_code: None,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -626,20 +634,21 @@ fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, Spa
     if s.threads.len() >= MAX_THREADS {
         return Err(SpawnFail::Full);
     }
-    let p = &s.threads[s.current()];
-    if p.killed {
+    if s.threads[s.current()].killed {
         return Err(SpawnFail::Killed);
     }
+    let p = &s.threads[leader_of(s, s.current())];
     if p.ident.class != sandbox::Class::System && unprivileged_live(s) >= MAX_UNPRIVILEGED {
         return Err(SpawnFail::Full);
     }
     let load = sandbox::Load {
         total: s.threads.len(),
         max_total: MAX_THREADS,
+        // the job's limit is on processes; threads have one of their own
         job_live: s
             .threads
             .iter()
-            .filter(|t| t.job == p.job && t.state != State::Dead)
+            .filter(|t| t.job == p.job && !t.is_thread && t.state != State::Dead)
             .count(),
     };
     match origin {
@@ -755,10 +764,10 @@ fn spawn_inner(
                 sandbox::filter::ALL,
             ),
             Origin::Thread => {
-                let p = &s.threads[s.current()];
-                if p.killed {
+                if s.threads[s.current()].killed {
                     return Err((SpawnFail::Killed, caps));
                 }
+                let p = &s.threads[leader_of(&s, s.current())];
                 let system = p.ident.class == sandbox::Class::System;
                 // the same limits as for a process: the table (less the system's reserve) and the job
                 if s.threads.len() >= MAX_THREADS - if system { 0 } else { sandbox::SYSTEM_RESERVE }
@@ -771,7 +780,7 @@ fn spawn_inner(
                     .iter()
                     .filter(|t| t.job == p.job && t.state != State::Dead)
                     .count();
-                if !system && job_live >= sandbox::MAX_JOB_PROCS {
+                if !system && job_live >= sandbox::MAX_JOB_THREADS {
                     return Err((SpawnFail::Denied(sandbox::Deny::JobFull), caps));
                 }
                 (
@@ -790,7 +799,7 @@ fn spawn_inner(
                     Ok(i) => i,
                     Err(why) => return Err((why, caps)),
                 };
-                let p = &s.threads[s.current()];
+                let p = &s.threads[leader_of(&s, s.current())];
                 // a system program has a meter of its own; a system process starts a fresh unprivileged
                 // job (a new meter) for each unprivileged child; the rest of the job shares one meter
                 let meter = if ident.class == sandbox::Class::System
@@ -865,12 +874,13 @@ fn spawn_inner(
         t.net_ok = net_ok;
         t.meter = meter;
         t._image = image;
+        // a new thread or forked process starts with the signal mask of the thread that made it
+        if origin == Origin::Thread || t.ctx.is_some() {
+            t.sig_blocked = s.threads[s.current()].sig_blocked;
+        }
         if origin == Origin::Thread {
-            let p = &s.threads[s.current()];
-            t.tgid = p.tgid;
+            t.tgid = s.threads[s.current()].tgid;
             t.is_thread = true;
-            t.acts_for_parent = p.acts_for_parent;
-            t.child_filter = p.child_filter;
         }
         s.threads.push(Box::new(t));
         Ok(id)
@@ -1107,9 +1117,10 @@ pub fn sleep_ms(ms: u64) {
     {
         let mut s = SCHED.lock();
         let c = s.current();
-        let t = &mut s.threads[c];
         // not when a signal is waiting: it cuts the sleep short, and must not arrive before it starts
-        if t.may_wait() && t.sig_pending & !t.sig_blocked == 0 {
+        let signalled = signal_waiting(&s, c);
+        let t = &mut s.threads[c];
+        if t.may_wait() && !signalled {
             t.state = State::Sleeping(until);
         }
     }
@@ -1152,6 +1163,7 @@ extern "C" fn thread_exit() -> ! {
     // reaps the thread: a finished process holds no frames, endpoints or shared memory from the
     // moment it is Dead, whenever the next schedule() call happens.
     let mut group_cpus = 0u64;
+    let mut ended_child = None;
     let (space, caps) = {
         let mut s = SCHED.lock();
         let c = s.current();
@@ -1161,22 +1173,33 @@ extern "C" fn thread_exit() -> ! {
             s.threads[c].space.take(),
             core::mem::take(&mut s.threads[c].caps),
         );
-        let (me, code, parent) = (s.threads[c].id, s.threads[c].exit_code, s.threads[c].parent);
+        let t = &s.threads[c];
+        let (me, parent) = (t.id, t.parent);
+        let code = t.group_code.unwrap_or(t.exit_code);
         // the end of a process is the end of its threads: they are told to die like a killed process
         if !s.threads[c].is_thread {
             group_cpus = mark_group(&mut s, me);
+        } else {
+            // a signal this thread was picked for and did not run goes to another one
+            let l = leader_of(&s, c);
+            let left = core::mem::take(&mut s.threads[c].sig_pending);
+            if left != 0 && l != c {
+                group_cpus |= give_signals(&mut s, l, left);
+            }
         }
         // children of a dead process can no longer be collected
         s.exits.retain(|e| e.parent != me);
         if let Some(p) = parent
-            && let Some(pt) = s
-                .threads
-                .iter_mut()
-                .find(|t| t.id == p && t.state != State::Dead)
+            && s.threads
+                .iter()
+                .any(|t| t.id == p && t.state != State::Dead)
         {
-            // a parent blocked anywhere is woken; waiters re-check their condition, so this is safe
-            if pt.state == State::Blocked {
-                pt.wake_up(crate::irq::ticks());
+            // whatever the parent's threads are blocked in is woken; waiters re-check their
+            // condition, so this is safe
+            for t in s.threads.iter_mut() {
+                if t.tgid == p && t.state == State::Blocked {
+                    t.wake_up(crate::irq::ticks());
+                }
             }
             // a careless parent cannot grow kernel memory without bound, and loses only its own records
             if let Some(i) = sandbox::exits::evict_for(s.exits.iter().map(|e| e.parent), p) {
@@ -1187,9 +1210,13 @@ extern "C" fn thread_exit() -> ! {
                 child: me,
                 code,
             });
+            ended_child = Some(p);
         }
         released
     };
+    if let Some(p) = ended_child {
+        crate::signal::raise(p, crate::signal::SIGCHLD);
+    }
     // leave the address space before its frames are freed
     mmu::switch_root(mmu::empty_root());
     drop(space);
@@ -1201,16 +1228,232 @@ extern "C" fn thread_exit() -> ! {
     }
 }
 
-/// Live threads of the process `tgid`, itself included.
-pub fn thread_count(tgid: u32) -> usize {
+/// Index of the record of the first thread of the process that the thread in slot `i` belongs to.
+fn leader_of(s: &Sched, i: usize) -> usize {
+    let t = &s.threads[i];
+    if !t.is_thread {
+        return i;
+    }
+    // a first thread that is gone leaves threads that are about to die: their own empty record does
+    s.threads.iter().position(|x| x.id == t.tgid).unwrap_or(i)
+}
+
+/// Runs f on the record that holds what the calling thread's process owns: capabilities, filters,
+/// network right, confinement and pending signals. It is the record of the first thread.
+pub fn with_process<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let l = leader_of(&s, s.current());
+        f(&mut s.threads[l])
+    })
+}
+
+/// The id of the calling thread's process.
+pub fn current_pid() -> u32 {
+    with_current(|t| t.tgid)
+}
+
+/// The signals the thread in slot `i` can run now: its own, and those the first thread of its process
+/// holds but blocks.
+fn ready_signals(s: &Sched, i: usize) -> u64 {
+    let first = &s.threads[leader_of(s, i)];
+    let t = &s.threads[i];
+    (t.sig_pending | first.sig_pending & first.sig_blocked) & !t.sig_blocked
+}
+
+/// Is a signal waiting that the thread in slot `i` can run?
+fn signal_waiting(s: &Sched, i: usize) -> bool {
+    ready_signals(s, i) != 0
+}
+
+/// The same for the calling thread.
+pub fn signal_pending() -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        signal_waiting(&s, s.current())
+    })
+}
+
+/// Should a wait of the calling thread end early: it was killed, or a signal is waiting for it?
+pub fn interrupted() -> bool {
+    killed_user() || signal_pending()
+}
+
+/// Takes the lowest signal that is waiting for the calling thread, with its space.
+pub fn take_signal() -> Option<(u64, Arc<Mutex<AddrSpace>>)> {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        let ready = ready_signals(&s, c);
+        if ready == 0 {
+            return None;
+        }
+        let sig = u64::from(ready.trailing_zeros());
+        let space = s.threads[c].space.clone()?;
+        let l = leader_of(&s, c);
+        if s.threads[c].sig_pending >> sig & 1 != 0 {
+            s.threads[c].sig_pending &= !(1 << sig);
+        } else {
+            s.threads[l].sig_pending &= !(1 << sig);
+        }
+        Some((sig, space))
+    })
+}
+
+/// Gives the signals `sigs` of the process in slot `l` each to a thread that does not block it, the first
+/// thread if it can, and wakes that thread. Returns the CPUs to interrupt.
+fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
+    let tgid = s.threads[l].tgid;
+    let now = crate::irq::ticks();
+    let mut cpus = 0;
+    for sig in (1..64).filter(|n| sigs >> n & 1 != 0) {
+        let can = |t: &Thread| {
+            t.tgid == tgid && t.state != State::Dead && !t.killed && t.sig_blocked >> sig & 1 == 0
+        };
+        let chosen = if can(&s.threads[l]) {
+            Some(l)
+        } else {
+            s.threads.iter().position(|t| can(t))
+        };
+        let Some(i) = chosen else {
+            s.threads[l].sig_pending |= 1 << sig;
+            continue;
+        };
+        let t = &mut s.threads[i];
+        t.sig_pending |= 1 << sig;
+        match t.state {
+            State::Blocked | State::Sleeping(_) => t.wake_up(now),
+            State::Running if t.cpu != cpu::cpu_id() => cpus |= 1 << t.cpu,
+            _ => {}
+        }
+    }
+    cpus
+}
+
+/// Makes `sig` pending for the process `pid` and wakes a thread that can run it. Whether the
+/// signal does anything there is the caller's business (see [crate::signal::raise]).
+pub fn post_signal(pid: u32, sig: u64) {
+    let cpus = without_irq(|| {
+        let mut s = SCHED.lock();
+        let l = s.threads.iter().position(|t| {
+            t.id == pid && !t.is_thread && t.space.is_some() && t.state != State::Dead
+        })?;
+        Some(give_signals(&mut s, l, 1 << sig))
+    });
+    if let Some(cpus) = cpus {
+        notify_cpus(cpus);
+        kick_idle();
+    }
+}
+
+/// The address space of the live process `pid`.
+pub fn space_of(pid: u32) -> Option<Arc<Mutex<AddrSpace>>> {
     without_irq(|| {
         SCHED
             .lock()
             .threads
             .iter()
-            .filter(|t| t.tgid == tgid && t.space.is_some() && t.state != State::Dead)
-            .count()
+            .find(|t| t.id == pid && !t.is_thread && t.state != State::Dead)
+            .and_then(|t| t.space.clone())
     })
+}
+
+/// Ends the calling process with `code`, whichever of its threads asks.
+pub fn exit_process(code: u64) -> ! {
+    let cpus = without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        let l = leader_of(&s, c);
+        let mut cpus = 0;
+        let now = crate::irq::ticks();
+        let t = &mut s.threads[l];
+        if l != c && t.state != State::Dead && !t.killed {
+            t.group_code = Some(code);
+            t.killed = true;
+            match t.state {
+                State::Blocked | State::Sleeping(_) => t.wake_up(now),
+                State::Running if t.cpu != cpu::cpu_id() => cpus = 1 << t.cpu,
+                _ => {}
+            }
+        }
+        cpus
+    });
+    notify_cpus(cpus);
+    exit_current(code)
+}
+
+/// Makes the calling thread the only thread of its process, for exec: it takes over the first
+/// thread's place (the process keeps its id, parent, capabilities and children) and every other
+/// thread is ended and waited for. False if the process is being killed.
+pub fn become_only_thread() -> bool {
+    let cpus = without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        if s.threads[c].killed {
+            return None;
+        }
+        if s.threads[c].is_thread {
+            let l = leader_of(&s, c);
+            if l == c || s.threads[l].killed || s.threads[l].state == State::Dead {
+                return None;
+            }
+            take_over(&mut s, c, l);
+        }
+        let tgid = s.threads[c].tgid;
+        Some(mark_group(&mut s, tgid))
+    });
+    let Some(cpus) = cpus else {
+        return false;
+    };
+    notify_cpus(cpus);
+    let tgid = current_pid();
+    let others = || {
+        without_irq(|| {
+            SCHED
+                .lock()
+                .threads
+                .iter()
+                .any(|t| t.is_thread && t.tgid == tgid && t.state != State::Dead)
+        })
+    };
+    while others() {
+        sleep_tick_uninterruptible();
+    }
+    true
+}
+
+/// Swaps the roles of the threads in slots `c` (not the first) and `l` (the first) of a process:
+/// ids, what the process owns, and the endpoints registered under each id.
+fn take_over(s: &mut Sched, c: usize, l: usize) {
+    let (mine, first) = (s.threads[c].id, s.threads[l].id);
+    s.threads[c].id = first;
+    s.threads[l].id = mine;
+    s.threads[c].is_thread = false;
+    s.threads[l].is_thread = true;
+    let caps = core::mem::take(&mut s.threads[l].caps);
+    let serving = core::mem::take(&mut s.threads[l].serving);
+    let image = s.threads[l]._image.take();
+    let parent = s.threads[l].parent.take();
+    let old = &s.threads[l];
+    let (filter, child_filter, net_ok, confined) =
+        (old.filter, old.child_filter, old.net_ok, old.confined);
+    let (acts, owner, pending) = (old.acts_for_parent, old.job_owner, old.sig_pending);
+    let mine_serving = core::mem::replace(&mut s.threads[c].serving, serving);
+    s.threads[l].serving = mine_serving;
+    let t = &mut s.threads[c];
+    // a thread has no capabilities of its own: nothing is dropped here, under the lock
+    let empty = core::mem::replace(&mut t.caps, caps);
+    core::mem::forget(empty);
+    t._image = image;
+    t.parent = parent;
+    t.filter = filter;
+    t.child_filter = child_filter;
+    t.net_ok = net_ok;
+    t.confined = confined;
+    t.acts_for_parent = acts;
+    t.job_owner = owner;
+    t.sig_pending |= pending;
+    t.clear_tid = 0;
 }
 
 /// Puts a new program image in the place of the calling process's: the thread keeps its id, parent,
@@ -1237,6 +1480,7 @@ pub fn replace_image(
         t.name = name.into();
         t.tpidr_el0 = 0;
         t.fp = FpState::ZERO;
+        t.sig_stack = (0, 0);
         if let Some(m) = utility_filter {
             t.confined = true;
             t.filter &= m;
@@ -1476,18 +1720,16 @@ pub fn kill_child(caller: u32, child: u32) -> bool {
     allowed && kill(child)
 }
 
-/// Sends signal `sig` to `target`, a process `caller` may signal: its own child, a sibling for a
-/// utility (as for [kill_child]), or itself. The signal waits until the target returns to user mode
-/// (a sleeping target is woken). False if the caller may not.
-pub fn signal_process(caller: u32, target: u32, sig: u64) -> bool {
-    let (ok, cpus) = without_irq(|| {
-        let mut s = SCHED.lock();
-        let find = |s: &Sched, id: u32| s.threads.iter().position(|t| t.id == id);
-        let (Some(ci), Some(ti)) = (find(&s, caller), find(&s, target)) else {
-            return (false, 0);
+/// May `caller` send a signal to the process `target`: its own child, a sibling for a utility (as
+/// for [kill_child]), or itself.
+pub fn may_signal(caller: u32, target: u32) -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let find = |id: u32| s.threads.iter().find(|t| t.id == id);
+        let (Some(c), Some(t)) = (find(caller), find(target)) else {
+            return false;
         };
-        let (c, t) = (&s.threads[ci], &s.threads[ti]);
-        let allowed = t.space.is_some()
+        t.space.is_some()
             && t.state != State::Dead
             && !t.is_thread
             && (target == caller
@@ -1497,26 +1739,8 @@ pub fn signal_process(caller: u32, target: u32, sig: u64) -> bool {
                         && sandbox::may_end_sibling(&c.ident, &t.ident)
                 } else {
                     t.parent == Some(caller)
-                });
-        if !allowed {
-            return (false, 0);
-        }
-        let now = crate::irq::ticks();
-        let t = &mut s.threads[ti];
-        t.sig_pending |= 1 << sig;
-        let mut cpus = 0;
-        match t.state {
-            State::Blocked | State::Sleeping(_) if t.sig_blocked >> sig & 1 == 0 => t.wake_up(now),
-            State::Running if t.cpu != cpu::cpu_id() => cpus = 1 << t.cpu,
-            _ => {}
-        }
-        (true, cpus)
-    });
-    if ok {
-        notify_cpus(cpus);
-        kick_idle();
-    }
-    ok
+                })
+    })
 }
 
 /// The syscall filter of the live process `child`, if `caller` started it.
@@ -1545,7 +1769,7 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
     let r = loop {
         let mut s = SCHED.lock();
         let c = s.current();
-        let me = s.threads[c].id;
+        let me = s.threads[c].tgid;
         if let Some(i) = s.exits.iter().position(|e| e.parent == me) {
             let e = s.exits.remove(i);
             break Ok((e.child, e.code));
@@ -1557,7 +1781,7 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
         {
             break Err(WaitError::NoChild);
         }
-        if s.threads[c].killed {
+        if s.threads[c].killed || signal_waiting(&s, c) {
             break Err(WaitError::Killed);
         }
         if deadline_passed(deadline) {
@@ -1578,28 +1802,18 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
 ///
 /// A killed user thread is left running instead: [block] then returns at once and the caller's loop
 /// sees the kill. The check is under the lock [kill] takes, so a kill cannot fall between them.
-pub fn set_blocked(deadline: Option<u64>) {
+///
+/// A thread with a signal waiting is left running too, and false is returned: a wait that a signal is to
+/// cut short must not start after the signal arrived (it would wait through it). Every caller's loop
+/// checks [interrupted].
+pub fn set_blocked(deadline: Option<u64>) -> bool {
     without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current();
-        let t = &mut s.threads[c];
-        if t.may_wait() {
-            t.state = State::Blocked;
-            t.deadline = deadline;
-        }
-    })
-}
-
-/// Like [set_blocked], but only if no signal is waiting for the calling thread: a wait that a signal is
-/// to cut short must not start after the signal arrived (it would wait through it). False: it did not block.
-pub fn set_blocked_unless_signal(deadline: Option<u64>) -> bool {
-    without_irq(|| {
-        let mut s = SCHED.lock();
-        let c = s.current();
-        let t = &mut s.threads[c];
-        if t.sig_pending & !t.sig_blocked != 0 {
+        if signal_waiting(&s, c) {
             return false;
         }
+        let t = &mut s.threads[c];
         if t.may_wait() {
             t.state = State::Blocked;
             t.deadline = deadline;

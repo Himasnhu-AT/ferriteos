@@ -117,6 +117,8 @@ pub const SYS_SIGRETURN: u64 = 56;
 /// a0 = 0 block, 1 unblock, 2 set the blocked signals to the set a1 (bit n = signal n). Returns the
 /// previous set.
 pub const SYS_SIGPROCMASK: u64 = 57;
+/// a0 = lowest address, a1 = size of the calling thread's alternate signal stack (0 = none).
+pub const SYS_SIGALTSTACK: u64 = 58;
 /// SYS_MMAP flag: map at exactly the address (never over something that is mapped).
 pub const MAP_FIXED: u64 = 1 << 8;
 /// SYS_MMAP flag: with a shared-memory capability, writes reach the object (else the mapping is
@@ -216,6 +218,7 @@ const _: () = {
         SYS_SIGACTION,
         SYS_SIGRETURN,
         SYS_SIGPROCMASK,
+        SYS_SIGALTSTACK,
         SYS_SOCKET,
         SYS_CONNECT,
         SYS_BIND,
@@ -238,6 +241,10 @@ const _: () = {
 
 /// SYS_SPAWN: bit 32 of the rights argument withholds network access from the child.
 pub const SPAWN_NO_NET: u64 = 1 << 32;
+/// SYS_SPAWN_IMAGE: the caller is done with the image. Once the kernel has its copy, the whole pages
+/// of the buffer that are private anonymous `mmap` memory are given back (they read as zeros), so a
+/// program does not count twice against the job that starts it.
+pub const SPAWN_DISCARD: u64 = 1 << 33;
 /// Most bytes one socket send or receive call moves.
 const SOCK_IO_MAX: u64 = 64 * 1024;
 
@@ -383,7 +390,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
 fn spawn_image(f: &Frame) -> u64 {
     let (ptr, len, args_ptr, args_len, handle, a5) =
         (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
-    if a5 & !(0xff | SPAWN_NO_NET) != 0 {
+    if a5 & !(0xff | SPAWN_NO_NET | SPAWN_DISCARD) != 0 {
         return EINVAL;
     }
     if len > spawnargs::MAX_IMAGE as u64 || args_len > spawnargs::MAX_BYTES as u64 {
@@ -439,6 +446,11 @@ fn spawn_image(f: &Frame) -> u64 {
             EFAULT
         };
     };
+    if a5 & SPAWN_DISCARD != 0
+        && let Some(space) = current_space()
+    {
+        space.lock().discard(ptr as usize, len as usize);
+    }
     let net = child_net_ok(name, a5 & SPAWN_NO_NET != 0);
     // the program sees the arguments after its path, as an embedded program sees those after its name
     let rest = &args[name.len() + 1..];
@@ -493,7 +505,7 @@ fn blk_open() -> Result<crate::virtio_blk::Claim, u64> {
 
 /// Looks up a capability of the calling process.
 fn cap_of(h: u64) -> Option<Cap> {
-    sched::with_current(|t| t.caps.get(h).cloned())
+    sched::with_process(|t| t.caps.get(h).cloned())
 }
 
 /// The calling process's address space. Only the process itself locks it, so work on it (copies of
@@ -549,7 +561,7 @@ fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
 
 /// May the calling process create sockets, resolve names and query the interface?
 fn net_allowed() -> bool {
-    sched::with_current(|t| t.net_ok)
+    sched::with_process(|t| t.net_ok)
 }
 
 /// Whether a child started by the calling process gets network access. Network access is never
@@ -589,7 +601,7 @@ fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap 
 
 fn add_cap(c: Cap) -> u64 {
     // a full table hands the capability back; it is dropped here, outside the scheduler lock
-    match sched::with_current(|t| t.caps.insert(c)) {
+    match sched::with_process(|t| t.caps.insert(c)) {
         Ok(i) => i as u64,
         Err(c) => {
             drop(c);
@@ -600,7 +612,7 @@ fn add_cap(c: Cap) -> u64 {
 
 /// Like [add_cap], but a full table is EMFILE.
 fn add_cap_emfile(c: Cap) -> u64 {
-    match sched::with_current(|t| t.caps.insert(c)) {
+    match sched::with_process(|t| t.caps.insert(c)) {
         Ok(i) => i as u64,
         Err(c) => {
             drop(c);
@@ -610,7 +622,7 @@ fn add_cap_emfile(c: Cap) -> u64 {
 }
 
 fn confined() -> bool {
-    sched::with_current(|t| t.confined)
+    sched::with_process(|t| t.confined)
 }
 
 /// Timeout argument of the stream calls: 0 only looks (the deadline is already past), u64::MAX waits
@@ -634,7 +646,7 @@ const STREAM_MAX: u64 = 64 * 1024;
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
-    let (unfiltered, admitted) = sched::with_current(|t| {
+    let (unfiltered, admitted) = sched::with_process(|t| {
         let caller = authority::Caller {
             confined: t.confined,
             network: t.net_ok,
@@ -649,14 +661,10 @@ fn dispatch(f: &mut Frame) {
     if !unfiltered {
         return f.x[0] = EPERM;
     }
-    // what concerns the children and the image of a process is the first thread's alone
-    if first_thread_only(call) && sched::with_current(|t| t.is_thread) {
-        return f.x[0] = EPERM;
-    }
     if crate::mm::heap::refuses(call) {
         return f.x[0] = ENOMEM;
     }
-    // after the two above, whose errors come first also for a number that is no call
+    // after the one above, whose error come first also for a number that is no call
     match admitted {
         Ok(()) => {}
         Err(authority::Refusal::Undeclared) => return f.x[0] = ENOSYS,
@@ -664,7 +672,7 @@ fn dispatch(f: &mut Frame) {
     }
     f.x[0] = match f.x[8] {
         SYS_FILTER => {
-            let mask = sched::with_current(|t| match a1 {
+            let mask = sched::with_process(|t| match a1 {
                 0 => {
                     t.filter &= a0;
                     t.child_filter &= t.filter;
@@ -710,7 +718,7 @@ fn dispatch(f: &mut Frame) {
             if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
                 WATCHED_OK.store(true, Ordering::Relaxed);
             }
-            sched::exit_current(a0)
+            sched::exit_process(a0)
         }
         SYS_YIELD => {
             sched::yield_now();
@@ -797,7 +805,7 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = EINVAL;
             }
             // A transferred capability needs a slot; reserve it before blocking so it cannot be lost.
-            if !sched::with_current(|t| t.caps.has_free()) {
+            if !sched::with_process(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
             // check the buffer is writable before blocking
@@ -933,7 +941,7 @@ fn dispatch(f: &mut Frame) {
         SYS_EXEC => exec_current(f),
         SYS_CAP_CLOSE => {
             // the capability is dropped here, after the scheduler lock is released
-            if sched::with_current(|t| t.caps.remove(a0)).is_some() {
+            if sched::with_process(|t| t.caps.remove(a0)).is_some() {
                 0
             } else {
                 EBADF
@@ -959,7 +967,7 @@ fn dispatch(f: &mut Frame) {
             }
             // console input is never ambient: the caller must hold a capability for it (the login
             // and its session's shell do). A utility reads it only as a stream it was given.
-            if confined() || sched::with_current(|t| t.caps.console_input(ipc::R_RECV).is_none()) {
+            if confined() || sched::with_process(|t| t.caps.console_input(ipc::R_RECV).is_none()) {
                 return f.x[0] = EPERM;
             }
             // The whole buffer must be writable before anything is taken from the input: a byte
@@ -1127,7 +1135,7 @@ fn dispatch(f: &mut Frame) {
         SYS_SPAWN_IMAGE => spawn_image(f),
         SYS_PIPE => {
             // returns the read end in x0 and the write end in x1; both need a free slot
-            if sched::with_current(|t| t.caps.free_slots()) < 2 {
+            if sched::with_process(|t| t.caps.free_slots()) < 2 {
                 return f.x[0] = EMFILE;
             }
             let Some((r, w)) = crate::pipe::create() else {
@@ -1155,7 +1163,7 @@ fn dispatch(f: &mut Frame) {
             }
             let cap = match a0 {
                 0 => {
-                    let held = sched::with_current(|t| {
+                    let held = sched::with_process(|t| {
                         t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
                     });
                     match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
@@ -1304,11 +1312,11 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = EINVAL;
             }
             // a signal that arrives meanwhile ends the sleep: the handler runs on the way out
-            if signal::pending() {
+            if sched::signal_pending() {
                 return f.x[0] = EINTR;
             }
             sched::sleep_ms(a0);
-            if signal::pending() { EINTR } else { 0 }
+            if sched::signal_pending() { EINTR } else { 0 }
         }
         SYS_KILL => {
             // a0 = pid of a process this one spawned, a1 = the signal: 0 or 9 ends the process (it
@@ -1318,14 +1326,15 @@ fn dispatch(f: &mut Frame) {
             };
             match a1 {
                 0 | signal::SIGKILL => {
-                    if sched::kill_child(current_id(), id) {
+                    if sched::kill_child(sched::current_pid(), id) {
                         0
                     } else {
                         ESRCH
                     }
                 }
                 s if s < signal::NSIG as u64 && s != signal::SIGSTOP => {
-                    if sched::signal_process(current_id(), id, s) {
+                    if sched::may_signal(sched::current_pid(), id) {
+                        signal::raise(id, s);
                         0
                     } else {
                         ESRCH
@@ -1334,11 +1343,15 @@ fn dispatch(f: &mut Frame) {
                 _ => EINVAL,
             }
         }
-        SYS_SIGACTION => match signal::set_action(a0, a1, a2, a3) {
+        SYS_SIGACTION => match signal::set_action(a0, a1, a2, a3, f.x[4]) {
             Ok(old) => old,
             Err(_) => EINVAL,
         },
         SYS_SIGRETURN => signal::sigreturn(f),
+        SYS_SIGALTSTACK => match signal::set_stack(a0, a1) {
+            Ok(()) => 0,
+            Err(_) => EINVAL,
+        },
         SYS_SIGPROCMASK => match signal::set_mask(a0, a1) {
             Ok(old) => old,
             Err(_) => EINVAL,
@@ -1348,7 +1361,7 @@ fn dispatch(f: &mut Frame) {
             let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
                 return f.x[0] = ESRCH;
             };
-            match sched::kill_job(current_id(), id) {
+            match sched::kill_job(sched::current_pid(), id) {
                 Some(n) => n as u64,
                 None => ESRCH,
             }
@@ -1425,7 +1438,7 @@ fn dispatch(f: &mut Frame) {
                 let mask = a1
                     .checked_sub(500)
                     .and_then(|i| u32::try_from(i).ok())
-                    .and_then(|id| sched::filter_of_child(current_id(), id));
+                    .and_then(|id| sched::filter_of_child(sched::current_pid(), id));
                 match mask {
                     Some(m) => {
                         f.x[1] = m;
@@ -1485,7 +1498,7 @@ fn dispatch(f: &mut Frame) {
             // gives up the right to create sockets, resolve names and query the interface, for this
             // process and everything it spawns from now on; sockets it already holds keep moving
             // data but can no longer connect, bind or listen
-            sched::with_current(|t| {
+            sched::with_process(|t| {
                 t.net_ok = false;
                 t.caps.strip_socket_rights(ipc::R_CONNECT);
             });
@@ -1496,7 +1509,7 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = EPERM;
             }
             // reserve the capability slot first: a socket that cannot be handed out is not created
-            if !sched::with_current(|t| t.caps.has_free()) {
+            if !sched::with_process(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
             match crate::netdev::sock_open() {
@@ -1554,7 +1567,7 @@ fn dispatch(f: &mut Frame) {
             };
             // the connection's socket gets no right the listener capability does not have
             let rights = cap_of(a0).map_or(0, |c| c.rights);
-            if !sched::with_current(|t| t.caps.has_free()) {
+            if !sched::with_process(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
             let deadline = match net_deadline(a1) {
@@ -1665,23 +1678,6 @@ fn dispatch(f: &mut Frame) {
     };
 }
 
-/// The calls only the first thread of a process makes: what concerns its children and its image.
-fn first_thread_only(call: u64) -> bool {
-    matches!(
-        call,
-        SYS_SPAWN
-            | SYS_SPAWN_USER
-            | SYS_SPAWN_CAPS
-            | SYS_SPAWN_CAPS_USER
-            | SYS_SPAWN_IMAGE
-            | SYS_WAIT
-            | SYS_KILL
-            | SYS_KILL_JOB
-            | SYS_FORK
-            | SYS_EXEC
-    )
-}
-
 fn spawn_fail_errno(name: &str, why: sched::SpawnFail) -> u64 {
     spawn_error(
         name,
@@ -1713,7 +1709,7 @@ fn thread_call(f: &Frame) -> u64 {
             if a4 != 0 && (!a4.is_multiple_of(4) || !space.lock().ensure(a4 as usize, 4, true)) {
                 return EFAULT;
             }
-            let (name, net_ok) = sched::with_current(|t| (t.name.clone(), t.net_ok));
+            let (name, net_ok) = sched::with_process(|t| (t.name.clone(), t.net_ok));
             match sched::spawn_thread(
                 &name,
                 sched::UserInit {
@@ -1801,7 +1797,7 @@ fn fork_current(f: &Frame) -> u64 {
         core::arch::asm!("mrs {}, tpidr_el0", out(reg) ctx.tpidr_el0, options(nomem, nostack));
     }
     sched::fp_capture(&mut ctx.fp);
-    let (net_ok, table) = sched::with_current(|t| (t.net_ok, t.caps.duplicate()));
+    let (net_ok, table) = sched::with_process(|t| (t.net_ok, t.caps.duplicate()));
     let pages = child.owned_pages();
     match sched::spawn_user(
         &name,
@@ -1844,13 +1840,9 @@ fn exec_current(f: &mut Frame) -> u64 {
     let Some(name) = name else {
         return EINVAL;
     };
-    let (system, tgid) = sched::with_current(|t| (t.ident.class == sandbox::Class::System, t.tgid));
+    let system = sched::with_current(|t| t.ident.class == sandbox::Class::System);
     if sandbox::is_system_program(name) && !system {
         return EPERM;
-    }
-    // another thread would go on running in the space that is about to go
-    if sched::thread_count(tgid) != 1 {
-        return EBUSY;
     }
     let _permit = match crate::mm::heap::admit_copy(len as usize, system) {
         Some(p) => p,
@@ -1898,6 +1890,10 @@ fn exec_current(f: &mut Frame) -> u64 {
         Err(r) => return spawn_error(name, crate::proc::SpawnError::Quota(r)),
     };
     img.hold = None;
+    // the new program is built: now the other threads, which run in the old space, are ended
+    if !sched::become_only_thread() {
+        return EINTR;
+    }
     let filter = utilspec::is_utility(name).then(|| sandbox::filter::for_utility(name));
     let crate::proc::Image {
         space,
@@ -1955,7 +1951,25 @@ extern "C" fn lower_irq_tail(f: *mut Frame) {
     if sched::killed_user() {
         sched::exit_current(sched::EXIT_KILLED);
     }
-    signal::deliver(f);
+    signal::deliver(f, None);
+}
+
+/// System calls that are made again after a handler with SA_RESTART cut them short: those that wait
+/// for somebody else and have changed nothing when they fail with EINTR.
+fn restartable(call: u64) -> bool {
+    matches!(
+        call,
+        SYS_SEND
+            | SYS_RECV
+            | SYS_RECV_REPLY
+            | SYS_WAIT
+            | SYS_STREAM_READ
+            | SYS_STREAM_WRITE
+            | SYS_CONSOLE_READ
+            | SYS_ACCEPT
+            | SYS_SOCK_SEND
+            | SYS_SOCK_RECV
+    )
 }
 
 /// Called from the lower-EL synchronous vector with a pointer to the saved registers.
@@ -1968,12 +1982,14 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)) };
     let ec = esr >> 26;
     if ec == 0x15 {
+        let (call, a0) = (f.x[8], f.x[0]);
         dispatch(f);
         // a process killed while it waited exits here, with its kernel stack fully unwound
         if sched::killed_user() {
             sched::exit_current(sched::EXIT_KILLED);
         }
-        signal::deliver(f);
+        let restart = (f.x[0] == EINTR && restartable(call)).then_some(a0);
+        signal::deliver(f, restart);
         return;
     }
     let far: u64;
@@ -1983,12 +1999,17 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         if sched::killed_user() {
             sched::exit_current(sched::EXIT_KILLED);
         }
-        signal::deliver(f);
+        signal::deliver(f, None);
+        return;
+    }
+    // an access the program's memory does not allow (or that there is no memory left for) is its
+    // SIGSEGV handler's business, if it has one
+    if matches!(ec, 0x20 | 0x24) && signal::deliver_fault(f, far) {
         return;
     }
     crate::println!(
         "user fault in pid {}: EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} - process killed",
-        500 + current_id(),
+        500 + sched::current_pid(),
         ec,
         esr,
         f.elr,
@@ -1996,5 +2017,5 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     );
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
-    sched::exit_current(sched::EXIT_FAULT)
+    sched::exit_process(sched::EXIT_FAULT)
 }

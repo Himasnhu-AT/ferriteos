@@ -109,7 +109,7 @@ fn read_masked(out: &mut [u8], deadline: Option<u64>) -> Result<usize, ReadError
     loop {
         // before anything is taken: a reader that was killed (its session ended) must not swallow
         // input that is meant for the next one, such as a name typed at the login prompt
-        if crate::sched::killed_user() {
+        if crate::sched::interrupted() {
             return Err(ReadError::Killed);
         }
         poll_rx();

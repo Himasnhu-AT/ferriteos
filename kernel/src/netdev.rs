@@ -377,7 +377,7 @@ fn wait_net<T>(
             Err(e) => return Err(e),
             Ok(None) => {}
         }
-        if sched::killed_user() {
+        if sched::interrupted() {
             return Err(EINTR);
         }
         if sched::deadline_passed(deadline) {

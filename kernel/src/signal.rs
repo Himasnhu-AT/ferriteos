@@ -1,11 +1,15 @@
 //! Signals: a process can ask to be told, with a function of its own, that another process (or it
 //! itself) sent it signal n.
 //!
-//! `kill(pid, sig)` marks the signal pending on the first thread of the target; the target runs its
-//! handler the next time it returns to user mode: from a system call, or, for a program that never
-//! makes one, from the timer interrupt (the vector for interrupts from EL0 saves every register for
-//! this). A system call that waits (sleep, a futex wait) is woken and returns EINTR, so a handler
-//! does not wait for the timeout.
+//! `kill(pid, sig)` marks the signal pending on the target process, and one of its threads that does
+//! not block it (the first, if it can) runs the handler the next time it returns to user mode: from a
+//! system call, or, for a program that never makes one, from the timer interrupt (the vector for
+//! interrupts from EL0 saves every register for this). A system call that waits (sleep, a futex wait,
+//! receive and send, wait, a pipe, console or socket read) is woken and returns EINTR, or, for a
+//! handler installed with [SA_RESTART], is made again once the handler is done (not sleep and futex
+//! waits, which have a timeout of their own). A signal whose action is to be ignored is dropped when
+//! it is sent. A parent that asked gets [SIGCHLD] when a child ends, and a memory access the kernel
+//! refuses raises [SIGSEGV] if there is a handler for it.
 //!
 //! Delivery builds a [SigFrame] on the user stack: every register of the interrupted code, its stack
 //! pointer, its signal mask and its FP/SIMD registers. The handler is entered with the signal number
@@ -17,7 +21,8 @@
 //! pages). The handler's own signal and the ones it names are blocked until it returns.
 //!
 //! The handlers are kept in the address space (so threads share them, a fork copies them and exec
-//! starts with none). The pending and blocked sets belong to the thread.
+//! starts with none). The pending set belongs to the process, the blocked set and the alternate
+//! stack ([set_stack]) to the thread.
 use crate::mm::uspace::{USER_HI, USER_LO};
 use crate::sched;
 use crate::syscall::Frame;
@@ -26,6 +31,13 @@ use crate::syscall::Frame;
 pub const NSIG: usize = 32;
 pub const SIGKILL: u64 = 9;
 pub const SIGSTOP: u64 = 19;
+pub const SIGSEGV: u64 = 11;
+pub const SIGCHLD: u64 = 17;
+/// Flags of an action, with the values they have on Linux.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+/// The smallest alternate stack: room for a frame and a little for the handler.
+pub const MIN_SIG_STACK: u64 = 2048;
 /// The default action of these is to do nothing; of every other signal, to end the process.
 const IGNORED_BY_DEFAULT: u64 = 1 << 17 | 1 << 18 | 1 << 23 | 1 << 28; // CHLD, CONT, URG, WINCH
 
@@ -38,6 +50,8 @@ pub struct SigAction {
     pub restorer: u64,
     /// Signals blocked while the handler runs, besides its own.
     pub mask: u64,
+    /// [SA_ONSTACK] and [SA_RESTART].
+    pub flags: u64,
 }
 
 const EINVAL: u64 = (-22i64) as u64;
@@ -71,7 +85,16 @@ pub enum SigError {
 }
 
 /// SYS_SIGACTION: sets what happens on `sig`. Returns the old handler.
-pub fn set_action(sig: u64, handler: u64, restorer: u64, mask: u64) -> Result<u64, SigError> {
+pub fn set_action(
+    sig: u64,
+    handler: u64,
+    restorer: u64,
+    mask: u64,
+    flags: u64,
+) -> Result<u64, SigError> {
+    if flags & !(SA_ONSTACK | SA_RESTART) != 0 {
+        return Err(SigError::Invalid);
+    }
     if !(1..NSIG as u64).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
         return Err(SigError::Invalid);
     }
@@ -87,6 +110,7 @@ pub fn set_action(sig: u64, handler: u64, restorer: u64, mask: u64) -> Result<u6
         handler,
         restorer,
         mask: mask & !(1 << SIGKILL | 1 << SIGSTOP),
+        flags,
     };
     Ok(old)
 }
@@ -107,23 +131,55 @@ pub fn set_mask(how: u64, set: u64) -> Result<u64, SigError> {
     })
 }
 
-/// Is a signal waiting that the calling thread does not block?
-pub fn pending() -> bool {
-    sched::with_current(|t| t.sig_pending & !t.sig_blocked != 0)
+/// SYS_SIGALTSTACK: sets the calling thread's alternate signal stack to [base, base + size), or removes
+/// it (size 0). Refused while a handler is running on the present one.
+pub fn set_stack(base: u64, size: u64) -> Result<(), SigError> {
+    if size != 0 {
+        let end = base.checked_add(size).ok_or(SigError::Invalid)?;
+        if size < MIN_SIG_STACK || base < USER_LO as u64 || end > USER_HI as u64 {
+            return Err(SigError::Invalid);
+        }
+    }
+    let sp = user_sp();
+    sched::with_current(|t| {
+        if on_stack(t.sig_stack, sp) {
+            return Err(SigError::Invalid);
+        }
+        t.sig_stack = if size == 0 { (0, 0) } else { (base, size) };
+        Ok(())
+    })
 }
 
-/// Runs the handler of the lowest pending signal that is not blocked, if there is one, by changing
-/// the registers the thread returns to user mode with. Called on the way back to EL0.
-pub fn deliver(f: &mut Frame) {
-    let Some((sig, space)) = sched::with_current(|t| {
-        let ready = t.sig_pending & !t.sig_blocked;
-        if ready == 0 {
-            return None;
-        }
-        let sig = u64::from(ready.trailing_zeros());
-        t.sig_pending &= !(1 << sig);
-        Some((sig, t.space.clone()?))
-    }) else {
+fn on_stack((base, size): (u64, u64), sp: u64) -> bool {
+    sp > base && sp - base <= size
+}
+
+fn user_sp() -> u64 {
+    let sp: u64;
+    // SAFETY: reads the user stack pointer of the calling thread.
+    unsafe { core::arch::asm!("mrs {}, sp_el0", out(reg) sp, options(nomem, nostack)) };
+    sp
+}
+
+/// Sends `sig` to the process `pid`, which the caller has checked it may. A signal the process
+/// ignores is dropped here, so that it cuts no wait short.
+pub fn raise(pid: u32, sig: u64) {
+    let Some(space) = sched::space_of(pid) else {
+        return;
+    };
+    let handler = space.lock().sig[sig as usize].handler;
+    drop(space);
+    let ignored = handler == SIG_IGN || handler == SIG_DFL && IGNORED_BY_DEFAULT >> sig & 1 == 1;
+    if !ignored {
+        sched::post_signal(pid, sig);
+    }
+}
+
+/// Runs the handler of the lowest pending signal that the thread does not block, if there is one, by
+/// changing the registers it returns to user mode with. Called on the way back to EL0. `restart` is
+/// the first argument of a system call that the signal cut short and that may be made again.
+pub fn deliver(f: &mut Frame, restart: Option<u64>) {
+    let Some((sig, space)) = sched::take_signal() else {
         return;
     };
     let act = space.lock().sig[sig as usize];
@@ -131,59 +187,98 @@ pub fn deliver(f: &mut Frame) {
         SIG_IGN => {}
         SIG_DFL => {
             if IGNORED_BY_DEFAULT >> sig & 1 == 0 {
-                // exit_current does not return, so nothing may be left to drop: the space would leak
+                // exit_process does not return, so nothing may be left to drop: the space would leak
                 drop(space);
-                sched::exit_current(128 + sig)
+                sched::exit_process(128 + sig)
             }
         }
-        handler => {
-            let mut sf = SigFrame {
-                magic: MAGIC,
-                regs: [0; 34],
-                sp: 0,
-                mask: 0,
-                fp: sched::FpState::ZERO,
-            };
-            // SAFETY: Frame is 34 u64 (checked above); regs has room for them.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    core::ptr::from_ref(f).cast::<u64>(),
-                    sf.regs.as_mut_ptr(),
-                    34,
-                )
-            };
-            // SAFETY: reads the user stack pointer of the calling thread.
-            unsafe { core::arch::asm!("mrs {}, sp_el0", out(reg) sf.sp, options(nomem, nostack)) };
-            sf.mask = sched::with_current(|t| t.sig_blocked);
-            sched::fp_capture(&mut sf.fp);
-            let at = (sf.sp as usize).wrapping_sub(FRAME_BYTES) & !15;
-            // SAFETY: SigFrame is plain data with no padding that matters; viewed as bytes to copy out.
-            let bytes = unsafe {
-                core::slice::from_raw_parts(core::ptr::from_ref(&sf).cast::<u8>(), FRAME_BYTES)
-            };
-            let written = at >= USER_LO && space.lock().write(at, bytes);
-            if !written {
+        _ => {
+            if let Some(a0) = restart.filter(|_| act.flags & SA_RESTART != 0) {
+                // the handler returns to the svc instruction, with the registers it was given
+                f.x[0] = a0;
+                f.elr -= 4;
+            }
+            if !enter_handler(f, sig, act, &space) {
                 drop(space);
                 crate::println!(
                     "user fault in pid {}: no room on the stack for a signal frame - process killed",
-                    500 + sched::with_current(|t| t.tgid)
+                    500 + sched::current_pid()
                 );
-                sched::exit_current(sched::EXIT_FAULT)
+                sched::exit_process(sched::EXIT_FAULT)
             }
-            sched::with_current(|t| {
-                t.sig_blocked |= (act.mask | 1 << sig) & !(1 << SIGKILL | 1 << SIGSTOP)
-            });
-            f.x[0] = sig;
-            f.x[1] = at as u64;
-            f.x[30] = act.restorer;
-            f.elr = handler;
-            f.spsr = 0;
-            // SAFETY: the handler runs on the stack below the frame, which is mapped (just written).
-            unsafe {
-                core::arch::asm!("msr sp_el0, {}", in(reg) at as u64, options(nomem, nostack))
-            };
         }
     }
+}
+
+/// A memory access of the calling thread at `addr` was refused: runs its SIGSEGV handler if it has one
+/// and does not block the signal (as it does while the handler runs, so a fault there is final).
+/// False: the fault is for the caller to report.
+pub fn deliver_fault(f: &mut Frame, addr: u64) -> bool {
+    let Some((space, blocked)) = sched::with_current(|t| Some((t.space.clone()?, t.sig_blocked)))
+    else {
+        return false;
+    };
+    let act = space.lock().sig[SIGSEGV as usize];
+    if act.handler <= SIG_IGN || blocked >> SIGSEGV & 1 != 0 {
+        return false;
+    }
+    let done = enter_handler(f, SIGSEGV, act, &space);
+    if done {
+        f.x[2] = addr;
+    }
+    done
+}
+
+/// Builds the frame for `sig` on the user stack and points `f` at the handler. False: the frame could
+/// not be written.
+fn enter_handler(
+    f: &mut Frame,
+    sig: u64,
+    act: SigAction,
+    space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>,
+) -> bool {
+    let mut sf = SigFrame {
+        magic: MAGIC,
+        regs: [0; 34],
+        sp: user_sp(),
+        mask: 0,
+        fp: sched::FpState::ZERO,
+    };
+    // SAFETY: Frame is 34 u64 (checked above); regs has room for them.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::from_ref(f).cast::<u64>(),
+            sf.regs.as_mut_ptr(),
+            34,
+        )
+    };
+    let (mask, alt) = sched::with_current(|t| (t.sig_blocked, t.sig_stack));
+    sf.mask = mask;
+    sched::fp_capture(&mut sf.fp);
+    // the alternate stack, unless the thread is already on it (a handler interrupting a handler)
+    let top = if act.flags & SA_ONSTACK != 0 && alt.1 != 0 && !on_stack(alt, sf.sp) {
+        alt.0 + alt.1
+    } else {
+        sf.sp
+    };
+    let at = (top as usize).wrapping_sub(FRAME_BYTES) & !15;
+    // SAFETY: SigFrame is plain data with no padding that matters; viewed as bytes to copy out.
+    let bytes =
+        unsafe { core::slice::from_raw_parts(core::ptr::from_ref(&sf).cast::<u8>(), FRAME_BYTES) };
+    if at < USER_LO || !space.lock().write(at, bytes) {
+        return false;
+    }
+    sched::with_current(|t| {
+        t.sig_blocked |= (act.mask | 1 << sig) & !(1 << SIGKILL | 1 << SIGSTOP)
+    });
+    f.x[0] = sig;
+    f.x[1] = at as u64;
+    f.x[30] = act.restorer;
+    f.elr = act.handler;
+    f.spsr = 0;
+    // SAFETY: the handler runs on the stack below the frame, which is mapped (just written).
+    unsafe { core::arch::asm!("msr sp_el0, {}", in(reg) at as u64, options(nomem, nostack)) };
+    true
 }
 
 /// SYS_SIGRETURN: puts back what the frame under the stack pointer holds. A caller that has no such

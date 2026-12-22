@@ -127,18 +127,6 @@ extern "C" fn counter(i: usize) -> ! {
         m.unlock();
         S.atomic.fetch_add(1, Relaxed);
     }
-    // what threads may not do: anything about children or the image
-    if i == 0 {
-        check(
-            spawn("hello", NO_CAP, 0) == -1,
-            50,
-            "a thread started a process",
-        );
-        check(fork() == -1, 51, "a thread forked");
-        check(wait_timeout(0).0 == -1, 52, "a thread waited for a child");
-        check(exec_embedded("hello", &[]) == -1, 53, "a thread exec'd");
-        check(kill(1) == -1, 54, "a thread killed");
-    }
     thread_exit()
 }
 

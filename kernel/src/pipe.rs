@@ -134,7 +134,7 @@ fn read_masked(
             }
             ReadOutcome::Eof => return Ok(0),
             ReadOutcome::Empty => {
-                if sched::killed_user() {
+                if sched::interrupted() {
                     s.readers.remove(me);
                     return Err(PipeError::Killed);
                 }
@@ -240,7 +240,7 @@ fn write_masked(
             WriteOutcome::Broken => return Err(PipeError::Broken),
             WriteOutcome::Closed => return Err(PipeError::Closed),
             WriteOutcome::Full => {
-                if sched::killed_user() {
+                if sched::interrupted() {
                     s.writers.remove(me);
                     return Err(PipeError::Killed);
                 }
