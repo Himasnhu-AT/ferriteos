@@ -251,7 +251,7 @@ impl Procs for TestSys {
         self.next_pid += 1;
         Ok(pid)
     }
-    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String]) -> Res<u64> {
         // what the kernel does with bytes that are not an executable
         if !image.starts_with(b"\x7fELF") {
             return Err(EINVAL);

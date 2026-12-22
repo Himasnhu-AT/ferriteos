@@ -308,6 +308,84 @@ fn big_program_test(fs: &Fs) {
 }
 
 #[cfg(feature = "selftest")]
+/// mmap of a file: what is mapped is what the file holds, a shared mapping is shared with a forked
+/// process and written back, a private one never changes the file.
+fn file_map_test(fs: &Fs) {
+    const LEN: usize = 100 * 1024;
+    let byte = |i: usize| (i % 251) as u8;
+    let mut area = Area::new(LEN);
+    for (i, b) in area.bytes()[..LEN].iter_mut().enumerate() {
+        *b = byte(i);
+    }
+    let f = fs
+        .open("/tmp-mapped", O_WRITE | O_CREATE)
+        .unwrap_or_else(|_| fail("cannot create the file to map"));
+    check(
+        f.write(0, &area.bytes()[..LEN]) == Ok(LEN),
+        "cannot write the file to map",
+    );
+    drop(f);
+    let f = fs
+        .open("/tmp-mapped", O_READ | O_WRITE)
+        .unwrap_or_else(|_| fail("cannot open the file to map"));
+    let holds = |at: usize, want: u8| {
+        let mut b = [0u8; 1];
+        f.read(at as u64, &mut b) == Ok(1) && b[0] == want
+    };
+
+    let mut shared = f
+        .map(0, LEN, true, true)
+        .unwrap_or_else(|_| fail("cannot map the file"));
+    check(
+        shared
+            .bytes()
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == byte(i)),
+        "the mapping does not hold the file",
+    );
+    let pid = fork();
+    check(pid >= 0, "cannot fork with a mapped file");
+    if pid == 0 {
+        shared.bytes_mut()[5] = 0xee;
+        shared.bytes_mut()[LEN - 1] = 0xdd;
+        exit(7);
+    }
+    check(
+        wait_for(pid, "the mapping's child") == 7,
+        "the child failed",
+    );
+    check(
+        shared.bytes()[5] == 0xee && shared.bytes()[LEN - 1] == 0xdd,
+        "a shared mapping did not see the child's writes",
+    );
+    check(holds(5, byte(5)), "the file changed before msync");
+    check(shared.unmap().is_ok(), "msync failed");
+    check(
+        holds(5, 0xee) && holds(LEN - 1, 0xdd) && holds(6, byte(6)),
+        "the file does not hold what was written to the mapping",
+    );
+
+    let mut private = f
+        .map(4096, 8192, true, false)
+        .unwrap_or_else(|_| fail("cannot map part of the file"));
+    check(private.bytes()[0] == byte(4096), "the offset was ignored");
+    private.bytes_mut()[0] = !byte(4096);
+    check(private.unmap().is_ok(), "cannot unmap");
+    check(
+        holds(4096, byte(4096)),
+        "a private mapping changed the file",
+    );
+    check(
+        f.map(0, LEN + 1, false, false).is_err(),
+        "a mapping past the end of the file succeeded",
+    );
+    drop(f);
+    check(fs.unlink("/tmp-mapped").is_ok(), "cannot remove the file");
+    uprintln!("login-demo: a file was mapped, shared with a fork and written back");
+}
+
+#[cfg(feature = "selftest")]
 /// Stores what the boot test's console session runs with `run PATH`: an executable, the same bytes
 /// without an execute bit, and an executable file that is not a program. Files that an earlier boot
 /// of the disk left are kept.
@@ -338,6 +416,7 @@ fn stage_programs(fs: &Fs) {
     // a program of over 3 MiB, which the session's shell reads into memory and starts
     if has_disk(fs) {
         stage_padded(fs, "/bin/pad3", 3 * MIB);
+        stage_padded(fs, "/bin/pad20", 20 * MIB);
     }
 }
 
@@ -444,6 +523,7 @@ fn check_scenario(login: i64, fs: &Fs, app_cap: Option<u64>, ep: u64, authd: i64
         escape_test(fs, cap);
     }
     big_program_test(fs);
+    file_map_test(fs);
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
         "cannot stop the services",

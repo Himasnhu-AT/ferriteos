@@ -262,9 +262,9 @@ impl<'a> Procs for UserSys<'a> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         status(spawn_args(name, &refs, NO_CAP, 0))
     }
-    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+    fn spawn_image(&mut self, mut image: Vec<u8>, argv: &[String]) -> Res<u64> {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        status(userland::spawn_image(image, &refs, NO_CAP, 0))
+        status(userland::spawn_image_discard(&mut image, &refs, NO_CAP, 0))
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
         let (pid, code) = wait();

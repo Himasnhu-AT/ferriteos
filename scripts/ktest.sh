@@ -116,7 +116,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m "$ram" -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+timeout 600 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m "$ram" -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -202,6 +202,10 @@ feeder() {
   # a program of over 3 MiB: the shell reads all of it and the kernel starts it
   await '$ ' && feed 'run /bin/pad3\n'
   await '$ ' && feed 'echo pad-status=$?\n'
+  # and one of over 20 MiB: the shell's buffer is given back as the program starts, so the two copies
+  # do not add up in the session's memory quota
+  await '$ ' && feed 'run /bin/pad20\n'
+  await '$ ' && feed 'echo big-status=$?\n'
   # a program the session's shell starts is not given the console the shell reads
   await '$ ' && feed 'run sandbox-probe no-console\n'
   await '$ ' && feed 'echo console-probe=$?\n'
@@ -282,6 +286,7 @@ echo "$out" | grep -q "forkcheck: fork, copy-on-write and exec OK"
 echo "$out" | grep -q "threadcheck: threads, mutexes and condition variables OK"
 echo "$out" | grep -q "sigcheck: signals OK"
 echo "$out" | grep -q "mtcheck: threads, mmap, fork and signals OK"
+echo "$out" | grep -q "proccheck: threads act for their process, signals interrupt and reach them OK"
 echo "$out" | grep -q "selftest: mmap OK "
 # FP/SIMD at EL0: two programs at once, each with its own registers (a wrong result exits non-zero and the boot test panics)
 echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, each got its own result and registers"
@@ -394,6 +399,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   # a program of over 3 MiB read from the disk by the shell, checked byte for byte by the program
   sh_line "padprog: all of the file's data arrived"
   sh_line "pad-status=3"
+  sh_line "big-status=20"
 fi
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
@@ -437,6 +443,7 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+echo "$out" | grep -q "login-demo: a file was mapped, shared with a fork and written back"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"
 else

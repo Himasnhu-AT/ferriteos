@@ -389,7 +389,7 @@ fn spawn_file<P: Procs>(
     let closed = sys.close(f);
     read?;
     closed.map_err(fail)?;
-    match sys.spawn_image(&image, &argv) {
+    match sys.spawn_image(image, &argv) {
         Ok(pid) => Ok(pid),
         Err(EINVAL) => Err("not a program this system can run".into()),
         Err(e) => Err(fail(e)),
