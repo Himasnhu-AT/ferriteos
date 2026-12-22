@@ -327,7 +327,7 @@ impl AddrSpace {
         let mut va = a & !(L2_SPAN - 1);
         while va < b {
             let next = va + L2_SPAN;
-            if va >= USER_BASE && va < USER_END {
+            if (USER_BASE..USER_END).contains(&va) {
                 va = next;
                 continue;
             }
