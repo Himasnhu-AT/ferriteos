@@ -270,50 +270,71 @@ fn child_signal() -> ! {
     exit(OK)
 }
 
-/// Signals its own process after a moment, and then sends on the endpoint given.
-extern "C" fn poke(ep: usize) -> ! {
-    sleep_ms(200);
-    kill_signal(getpid() as i64, SIGUSR);
-    sleep_ms(200);
-    if ep as u64 != NO_CAP {
-        send(ep as u64, b"m", NO_CAP);
+/// Set by the first thread once the call it expects to be interrupted has returned.
+static DONE: AtomicU32 = AtomicU32::new(0);
+
+/// Signals its own process again and again until [DONE]: a signal that lands before the first thread
+/// is inside its call interrupts nothing, so one alone would prove nothing on a busy machine.
+extern "C" fn poke(_: usize) -> ! {
+    while DONE.load(SeqCst) == 0 {
+        sleep_ms(50);
+        kill_signal(getpid() as i64, SIGUSR);
     }
     thread_exit()
 }
 
-fn interrupted() -> ! {
+/// Signals its own process a few times, then sends on the endpoint given.
+extern "C" fn poke_then_send(ep: usize) -> ! {
+    for _ in 0..5 {
+        sleep_ms(50);
+        kill_signal(getpid() as i64, SIGUSR);
+    }
+    sleep_ms(50);
+    send(ep as u64, b"m", NO_CAP);
+    thread_exit()
+}
+
+/// Runs `call` while another thread keeps signalling; true if it ended with EINTR.
+fn cut_short(call: impl FnOnce() -> i64) -> bool {
     let tid = AtomicU32::new(0);
+    DONE.store(0, SeqCst);
+    let id = start(poke, 0, &tid);
+    let r = call();
+    DONE.store(1, SeqCst);
+    thread_join(&tid, id);
+    r == EINTR
+}
+
+fn interrupted() -> ! {
     let ep = ep_create() as u64;
     // room for the largest message: a smaller buffer is refused
     let mut b = [0u8; 256];
 
     catch(SIGUSR, 0);
-    let id = start(poke, NO_CAP as usize, &tid);
     check(
-        recv_timeout(ep, &mut b, 10_000).0 == EINTR,
+        cut_short(|| recv_timeout(ep, &mut b, 10_000).0),
         "receive: no EINTR",
     );
-    thread_join(&tid, id);
 
     let Ok((r, _w)) = pipe() else { exit(1) };
-    let id = start(poke, NO_CAP as usize, &tid);
-    check(stream_read(r, &mut b, 10_000) == EINTR, "pipe: no EINTR");
-    thread_join(&tid, id);
+    check(
+        cut_short(|| stream_read(r, &mut b, 10_000)),
+        "pipe: no EINTR",
+    );
 
     let sleeper = spawn_sleeper();
-    let id = start(poke, NO_CAP as usize, &tid);
-    check(wait().0 == EINTR, "wait: no EINTR");
-    thread_join(&tid, id);
+    check(cut_short(|| wait().0), "wait: no EINTR");
     check(kill(sleeper) == 0 && wait().0 == sleeper, "the sleeper");
 
     catch(SIGUSR, SA_RESTART);
     let before = HITS.load(SeqCst);
-    let id = start(poke, ep as usize, &tid);
+    let tid = AtomicU32::new(0);
+    let id = start(poke_then_send, ep as usize, &tid);
     check(
         recv_timeout(ep, &mut b, 10_000).0 == 1 && b[0] == b'm',
         "receive was not restarted",
     );
-    check(HITS.load(SeqCst) == before + 1, "the handler did not run");
+    check(HITS.load(SeqCst) > before, "the handler did not run");
     thread_join(&tid, id);
     exit(OK)
 }
