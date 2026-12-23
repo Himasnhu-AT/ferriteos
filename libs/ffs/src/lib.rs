@@ -40,12 +40,14 @@
 //! 1. writes the new blocks,
 //! 2. flushes,
 //! 3. writes the superblock of generation `g + 1` to the slot that does not hold generation `g`,
-//! 4. flushes.
+//! 4. flushes,
+//! 5. reads that superblock back and compares it.
 //!
 //! A power cut before 3 is complete leaves generation `g`, after it generation `g + 1`. Blocks that
 //! a transaction stops using become free only after it has committed. The superblocks are the only
-//! blocks nothing else holds a checksum of: a superblock write that is silently dropped makes the
-//! next mount find the previous generation.
+//! blocks nothing else holds a checksum of, which is what step 5 is for: a superblock write that the
+//! device dropped or put elsewhere fails the commit instead of going unnoticed until the next mount
+//! finds the previous generation.
 //!
 //! # Free space
 //!

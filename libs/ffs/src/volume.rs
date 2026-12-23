@@ -577,10 +577,19 @@ impl<D: BlockDevice> Volume<D> {
             itable: self.itable,
             meta: self.meta,
         };
-        self.dev.write_block(generation % 2, &sb.encode())?;
+        let slot = generation % 2;
+        let written = sb.encode();
+        self.dev.write_block(slot, &written)?;
         self.stats.device_writes += 1;
         self.dev.flush()?;
         self.stats.flushes += 1;
+        // nothing points at a superblock with a checksum, so a write of it that the device dropped
+        // would show only as the previous generation at the next mount: it is read back instead
+        self.dev.read_block(slot, &mut block)?;
+        self.stats.device_reads += 1;
+        if block != written {
+            return Err(Error::Checksum { block: slot as u32 });
+        }
         self.generation = generation;
         self.clock = clock;
         self.dirty_inodes.clear();
