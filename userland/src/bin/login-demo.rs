@@ -380,6 +380,23 @@ fn file_map_test(fs: &Fs) {
         f.map(0, LEN + 1, false, false).is_err(),
         "a mapping past the end of the file succeeded",
     );
+    // a shared mapping of more than 16 MiB, of a file that is mostly a hole (which
+    // only a disk has room for)
+    if has_disk(fs) {
+        const BIG: usize = 17 * 1024 * 1024;
+        check(
+            f.write(BIG as u64 - 1, &[0x77]) == Ok(1),
+            "cannot extend the file",
+        );
+        let big = f
+            .map(0, BIG, false, true)
+            .unwrap_or_else(|_| fail("cannot map a big file"));
+        check(
+            big.bytes()[5] == 0xee && big.bytes()[BIG - 1] == 0x77 && big.bytes()[BIG / 2] == 0,
+            "a big mapping does not hold the file",
+        );
+        check(big.unmap().is_ok(), "cannot unmap the big file");
+    }
     drop(f);
     check(fs.unlink("/tmp-mapped").is_ok(), "cannot remove the file");
     uprintln!("login-demo: a file was mapped, shared with a fork and written back");

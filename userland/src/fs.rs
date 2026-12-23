@@ -403,8 +403,8 @@ impl Name {
     }
 }
 
-/// Pages of one shared-memory object (the kernel's limit): a shared mapping is made of several.
-const MAP_CHUNK: u64 = 16 * PAGE_SIZE;
+/// Bytes of one shared-memory object (the kernel's limit): a larger shared mapping is made of several.
+const MAP_CHUNK: u64 = 1024 * PAGE_SIZE;
 
 /// A file's bytes in memory, made with [File::map]. The files live in a service in user space and not
 /// in the kernel, so a mapping is filled when it is made (not page by page as it is touched), and
