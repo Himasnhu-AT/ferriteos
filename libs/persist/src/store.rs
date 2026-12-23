@@ -153,12 +153,16 @@ pub fn open<D: BlockDevice + 'static>(mut dev: D, options: Options) -> Result<Op
     Ok(Opened { vfs, origin })
 }
 
+/// Most bytes of names and inodes a tree may hold, however large its disk: they are kept in memory.
+/// Room for about 60 000 files.
+pub const MAX_METADATA: usize = 16 << 20;
+
 /// Capacities of a volume: everything but the superblocks and the reserve for contents, and a
 /// share of that, within what the file service's memory can hold, for names and inodes.
 fn capacity_of(total: u64, reserve: u64) -> (usize, usize) {
     let bytes = total.saturating_sub(2 + reserve) * BLOCK_SIZE as u64;
     let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-    (bytes, (bytes / 8).clamp(256 << 10, 8 << 20))
+    (bytes, (bytes / 8).clamp(256 << 10, MAX_METADATA))
 }
 
 type Loaded = (Vec<Option<vfs::Node>>, BTreeMap<Ino, Layout>);
