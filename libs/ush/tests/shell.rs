@@ -1492,6 +1492,7 @@ fn cp_over_a_protected_file_changes_its_contents_only() {
     t.out("mkdir /etc");
     t.put("/etc/passwd", b"old");
     t.put("/src", b"new");
+    t.out("echo old > /etc/passwd");
     // the protection is of the name; whoever may write the file may do so with cp as with a redirect
     t.out("cp /src /etc/passwd");
     assert_eq!(t.file("/etc/passwd"), b"new");
