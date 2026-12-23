@@ -164,15 +164,25 @@ fn user_sp() -> u64 {
 /// Sends `sig` to the process `pid`, which the caller has checked it may. A signal the process
 /// ignores is dropped here, so that it cuts no wait short.
 pub fn raise(pid: u32, sig: u64) {
-    let Some(space) = sched::space_of(pid) else {
-        return;
-    };
-    let handler = space.lock().sig[sig as usize].handler;
-    drop(space);
-    let ignored = handler == SIG_IGN || handler == SIG_DFL && IGNORED_BY_DEFAULT >> sig & 1 == 1;
-    if !ignored {
+    if sched::space_of(pid).is_some_and(|space| !ignored(&space, sig)) {
         sched::post_signal(pid, sig);
     }
+}
+
+/// Sends `sig` to one thread of the calling process: that thread runs the handler, or keeps the signal
+/// pending while it blocks it. False if the process has no such live thread.
+pub fn raise_thread(thread: u32, sig: u64) -> bool {
+    let Some(space) = sched::with_current(|t| t.space.clone()) else {
+        return false;
+    };
+    let drop_it = ignored(&space, sig);
+    drop(space);
+    sched::post_thread_signal(thread, if drop_it { 0 } else { sig })
+}
+
+fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, sig: u64) -> bool {
+    let handler = space.lock().sig[sig as usize].handler;
+    handler == SIG_IGN || handler == SIG_DFL && IGNORED_BY_DEFAULT >> sig & 1 == 1
 }
 
 /// Runs the handler of the lowest pending signal that the thread does not block, if there is one, by

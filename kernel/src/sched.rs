@@ -214,6 +214,8 @@ pub struct Thread {
     /// Signals this thread is to run and has not yet (bit n = signal n). One is given to a thread when
     /// it is sent; one that no thread could take stays with the first, for whoever unblocks it.
     pub sig_pending: u64,
+    /// Signals sent to this very thread: unlike the ones above, no other thread runs them.
+    sig_direct: u64,
     /// The signals this thread blocks.
     pub sig_blocked: u64,
     /// The alternate signal stack of this thread: (lowest address, size), (0, 0) = none.
@@ -298,6 +300,7 @@ impl Thread {
             ctx: None,
             clear_tid: 0,
             sig_pending: 0,
+            sig_direct: 0,
             sig_blocked: 0,
             sig_stack: (0, 0),
             group_code: None,
@@ -613,17 +616,24 @@ pub struct UserInit {
     pub table: Option<CapTable>,
 }
 
-/// Most processes and threads that are not system processes at once. The heap's reserve (see
-/// [crate::mm::heap]) is sized for this many: each can hold buffers and queue entries in the heap,
-/// so the bound on what they can take together grows with their number.
+/// Most processes that are not system processes at once. The heap's reserve (see [crate::mm::heap])
+/// is sized for this many: each has a capability table, and what that names lives in the heap. Their
+/// threads are limited by the thread table and [sandbox::MAX_JOB_THREADS].
 pub const MAX_UNPRIVILEGED: usize = 128;
 
-/// How many live user processes and threads are not system processes.
+/// Endpoints an unprivileged thread can be registered with as a receiver (it stays registered until it
+/// ends or the endpoint is gone).
+const MAX_SERVING: usize = 256;
+
+/// How many live user processes are not system processes.
 fn unprivileged_live(s: &Sched) -> usize {
     s.threads
         .iter()
         .filter(|t| {
-            t.space.is_some() && t.ident.class != sandbox::Class::System && t.state != State::Dead
+            t.space.is_some()
+                && !t.is_thread
+                && t.ident.class != sandbox::Class::System
+                && t.state != State::Dead
         })
         .count()
 }
@@ -771,7 +781,6 @@ fn spawn_inner(
                 let system = p.ident.class == sandbox::Class::System;
                 // the same limits as for a process: the table (less the system's reserve) and the job
                 if s.threads.len() >= MAX_THREADS - if system { 0 } else { sandbox::SYSTEM_RESERVE }
-                    || !system && unprivileged_live(&s) >= MAX_UNPRIVILEGED
                 {
                     return Err((SpawnFail::Full, caps));
                 }
@@ -1259,7 +1268,7 @@ pub fn current_pid() -> u32 {
 fn ready_signals(s: &Sched, i: usize) -> u64 {
     let first = &s.threads[leader_of(s, i)];
     let t = &s.threads[i];
-    (t.sig_pending | first.sig_pending & first.sig_blocked) & !t.sig_blocked
+    (t.sig_pending | t.sig_direct | first.sig_pending & first.sig_blocked) & !t.sig_blocked
 }
 
 /// Is a signal waiting that the thread in slot `i` can run?
@@ -1292,7 +1301,9 @@ pub fn take_signal() -> Option<(u64, Arc<Mutex<AddrSpace>>)> {
         let sig = u64::from(ready.trailing_zeros());
         let space = s.threads[c].space.clone()?;
         let l = leader_of(&s, c);
-        if s.threads[c].sig_pending >> sig & 1 != 0 {
+        if s.threads[c].sig_direct >> sig & 1 != 0 {
+            s.threads[c].sig_direct &= !(1 << sig);
+        } else if s.threads[c].sig_pending >> sig & 1 != 0 {
             s.threads[c].sig_pending &= !(1 << sig);
         } else {
             s.threads[l].sig_pending &= !(1 << sig);
@@ -1345,6 +1356,37 @@ pub fn post_signal(pid: u32, sig: u64) {
         notify_cpus(cpus);
         kick_idle();
     }
+}
+
+/// Makes `sig` (0 = nothing) pending for the thread `id` of the calling process and wakes it if it can
+/// run it. False if there is no such live thread.
+pub fn post_thread_signal(id: u32, sig: u64) -> bool {
+    let found = without_irq(|| {
+        let mut s = SCHED.lock();
+        let tgid = s.threads[s.current()].tgid;
+        let t = s.threads.iter_mut().find(|t| {
+            t.id == id && t.tgid == tgid && t.space.is_some() && t.state != State::Dead
+        })?;
+        if sig == 0 {
+            return Some(0);
+        }
+        t.sig_direct |= 1 << sig;
+        if t.sig_blocked >> sig & 1 != 0 {
+            return Some(0);
+        }
+        match t.state {
+            State::Blocked | State::Sleeping(_) => t.wake_up(crate::irq::ticks()),
+            State::Running if t.cpu != cpu::cpu_id() => return Some(1 << t.cpu),
+            _ => {}
+        }
+        Some(0)
+    });
+    let Some(cpus) = found else {
+        return false;
+    };
+    notify_cpus(cpus);
+    kick_idle();
+    true
 }
 
 /// The address space of the live process `pid`.
@@ -1838,13 +1880,18 @@ pub fn sleep_tick_uninterruptible() {
     })
 }
 
-/// Records that the calling thread receives on `ep`, so the endpoint is told when it exits.
-pub fn note_serving(ep: &Arc<crate::ipc::Ep>) {
+/// Records that the calling thread receives on `ep`, so the endpoint is told when it exits. False if an
+/// unprivileged thread is registered with [MAX_SERVING] others.
+pub fn note_serving(ep: &Arc<crate::ipc::Ep>) -> bool {
     with_current(|t| {
         // once per endpoint, however often a receive times out and is tried again
         t.serving
             .retain(|w| w.strong_count() > 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(ep)));
+        if t.serving.len() >= MAX_SERVING && t.ident.class != sandbox::Class::System {
+            return false;
+        }
         t.serving.push(Arc::downgrade(ep));
+        true
     })
 }
 

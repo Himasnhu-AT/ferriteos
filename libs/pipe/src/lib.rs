@@ -176,6 +176,10 @@ impl WaitList {
 
     pub fn remove(&mut self, id: u32) {
         self.ids.retain(|&i| i != id);
+        // pipes are many: a list does not stay as large as its busiest moment
+        if self.ids.capacity() > 4 && self.ids.len() < self.ids.capacity() / 4 {
+            self.ids.shrink_to((self.ids.len() * 2).max(4));
+        }
     }
 
     /// Empties the list and returns who was in it, oldest first.

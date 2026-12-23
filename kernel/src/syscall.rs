@@ -92,7 +92,8 @@ pub const SYS_MPROTECT: u64 = 37;
 /// Threads of the calling process. a0 = the operation: 0 = start a thread at the entry point a1 with
 /// the stack pointer a2 (16-byte aligned) and the argument a3 in x0; a4 = an address that is set to 0
 /// and woken (see futexes) when the thread ends, or 0. Returns its id. 1 = end this thread (not
-/// allowed for the first thread, which ends the process with SYS_EXIT). 2 = this thread's id.
+/// allowed for the first thread, which ends the process with SYS_EXIT). 2 = this thread's id. 3 =
+/// send the signal a2 (not SIGKILL or SIGSTOP) to the thread a1 of this process.
 pub const SYS_THREAD: u64 = 38;
 /// Futexes. a0 = the operation: 0 = wait on the 4-byte word at a1 while it holds a2, at most a3
 /// milliseconds (FOREVER = no limit): returns 0 when woken, EAGAIN if the word did not hold a2,
@@ -637,6 +638,8 @@ fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
 
 /// Most bytes one stream write or read moves per call.
 const STREAM_MAX: u64 = 64 * 1024;
+/// Pages of one shared-memory object (4 MiB): its frame list is one allocation in the kernel heap.
+const SHM_MAX_PAGES: u64 = 1024;
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 ///
@@ -700,6 +703,7 @@ fn dispatch(f: &mut Frame) {
             if confined() {
                 return f.x[0] = EPERM; // a utility writes only to the capabilities it was given
             }
+            let (len, _io) = crate::mm::heap::io_len(len);
             match user_read(ptr, len) {
                 Some(d) => {
                     crate::console::write_bytes(&d);
@@ -784,6 +788,7 @@ fn dispatch(f: &mut Frame) {
                 Err(ipc::IpcError::Killed) => EINTR,
                 Err(ipc::IpcError::Timeout) => ETIMEDOUT,
                 Err(ipc::IpcError::PeerDead) => EPIPE,
+                Err(ipc::IpcError::TooMany) => ENOMEM, // only when receiving
             }
         }
         SYS_RECV | SYS_RECV_REPLY => {
@@ -823,6 +828,7 @@ fn dispatch(f: &mut Frame) {
                 Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
                 Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
                 Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
+                Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
             };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
@@ -835,7 +841,7 @@ fn dispatch(f: &mut Frame) {
             data.len() as u64
         }
         SYS_SHM_CREATE => {
-            if a0 == 0 || a0 > 16 {
+            if a0 == 0 || a0 > SHM_MAX_PAGES {
                 return f.x[0] = EINVAL;
             }
             let (meter, reserve) =
@@ -1198,6 +1204,7 @@ fn dispatch(f: &mut Frame) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
+            let (a2, _io) = crate::mm::heap::io_len(a2);
             let Some(data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;
             };
@@ -1592,6 +1599,7 @@ fn dispatch(f: &mut Frame) {
             if a2 == 0 || a2 > SOCK_IO_MAX {
                 return f.x[0] = EINVAL;
             }
+            let (a2, _io) = crate::mm::heap::io_len(a2);
             let Some(data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;
             };
@@ -1613,6 +1621,7 @@ fn dispatch(f: &mut Frame) {
             if a2 == 0 || a2 > SOCK_IO_MAX {
                 return f.x[0] = EINVAL;
             }
+            let (a2, _io) = crate::mm::heap::io_len(a2);
             // the buffer must be writable before anything is consumed from the stream
             if !user_write(a1, &alloc::vec![0u8; a2 as usize]) {
                 return f.x[0] = EFAULT;
@@ -1735,6 +1744,20 @@ fn thread_call(f: &Frame) -> u64 {
             sched::exit_current(0)
         }
         2 => 500 + current_id() as u64,
+        // a1 = a thread of this process, a2 = the signal (1..31, not SIGKILL or SIGSTOP)
+        3 => {
+            if !(1..signal::NSIG as u64).contains(&a2)
+                || matches!(a2, signal::SIGKILL | signal::SIGSTOP)
+            {
+                return EINVAL;
+            }
+            let id = a1.checked_sub(500).and_then(|i| u32::try_from(i).ok());
+            if id.is_some_and(|id| signal::raise_thread(id, a2)) {
+                0
+            } else {
+                ESRCH
+            }
+        }
         _ => EINVAL,
     }
 }
@@ -1988,7 +2011,9 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         if sched::killed_user() {
             sched::exit_current(sched::EXIT_KILLED);
         }
-        let restart = (f.x[0] == EINTR && restartable(call)).then_some(a0);
+        // a futex wait without a timeout as well (one with a timeout would start it afresh)
+        let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
+        let restart = (f.x[0] == EINTR && again).then_some(a0);
         signal::deliver(f, restart);
         return;
     }

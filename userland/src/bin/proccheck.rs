@@ -24,6 +24,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
 
 const OK: u64 = 50;
 const EINTR: i64 = -4;
+const ESRCH: i64 = -3;
+const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const SIGUSR: u64 = 10;
 const MIB: u64 = 1 << 20;
@@ -69,6 +71,8 @@ fn parent() -> ! {
         interrupted,
     );
     scenario("another thread did not run the signal", OK, other_thread);
+    scenario("a signal did not reach one thread", OK, directed);
+    scenario("a futex wait was not restarted", OK, futex_restarts);
     scenario("SIGSEGV could not be handled", OK, segv);
     scenario(
         "a fault inside the SIGSEGV handler did not end the process",
@@ -357,6 +361,79 @@ fn other_thread() -> ! {
     check(
         HIT_TID.load(SeqCst) == OTHER.load(SeqCst),
         "the wrong thread ran the signal",
+    );
+    exit(OK)
+}
+
+/// A signal to one thread is that thread's, also when it blocks the signal and another does not.
+fn directed() -> ! {
+    catch(SIGUSR, 0);
+    let me = gettid();
+    let tid = AtomicU32::new(0);
+    let id = start(waits_for_signal, 0, &tid);
+    check(sigprocmask(0, 1 << SIGUSR) >= 0, "cannot block the signal");
+    check(thread_kill(me, SIGUSR) == 0, "cannot signal this thread");
+    sleep_ms(200);
+    check(
+        HITS.load(SeqCst) == 0,
+        "another thread ran a signal sent to a thread that blocks it",
+    );
+    check(
+        sigprocmask(1, 1 << SIGUSR) >= 0,
+        "cannot unblock the signal",
+    );
+    check(
+        HITS.load(SeqCst) == 1 && HIT_TID.load(SeqCst) == me,
+        "the thread did not run its own signal",
+    );
+    thread_join(&tid, id);
+    // the first thread could run it as well, but it was sent to the other one
+    HITS.store(0, SeqCst);
+    let id = start(waits_for_signal, 0, &tid);
+    check(thread_kill(u64::from(id), SIGUSR) == 0, "cannot signal");
+    thread_join(&tid, id);
+    check(
+        HIT_TID.load(SeqCst) == u64::from(id),
+        "the wrong thread ran the signal",
+    );
+    check(
+        thread_kill(u64::from(id), SIGUSR) == ESRCH,
+        "a thread that has ended was signalled",
+    );
+    check(thread_kill(1, SIGUSR) == ESRCH, "no thread, no ESRCH");
+    check(thread_kill(me, 9) == EINVAL, "SIGKILL for one thread");
+    exit(OK)
+}
+
+static GATE: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn poke_then_wake(_: usize) -> ! {
+    for _ in 0..5 {
+        sleep_ms(50);
+        kill_signal(getpid() as i64, SIGUSR);
+    }
+    sleep_ms(50);
+    GATE.store(1, SeqCst);
+    futex_wake(&GATE, 1);
+    thread_exit()
+}
+
+/// With SA_RESTART a futex wait without a timeout goes on after the handler; one with a timeout ends.
+fn futex_restarts() -> ! {
+    catch(SIGUSR, SA_RESTART);
+    let tid = AtomicU32::new(0);
+    let id = start(poke_then_wake, 0, &tid);
+    let r = futex_wait(&GATE, 0, FOREVER);
+    check(
+        r != EINTR && GATE.load(SeqCst) == 1,
+        "a futex wait was not restarted",
+    );
+    check(HITS.load(SeqCst) > 0, "the handler did not run");
+    thread_join(&tid, id);
+    let word = AtomicU32::new(0);
+    check(
+        cut_short(|| futex_wait(&word, 0, 10_000)),
+        "a futex wait with a timeout: no EINTR",
     );
     exit(OK)
 }

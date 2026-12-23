@@ -628,7 +628,7 @@ fn mm_selftest() {
     run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
     run_probe(
         "threadcheck",
-        3,
+        4,
         "threads, futexes, mutexes, condition variables",
     );
     // the parent and the children that end by themselves: spin, sleep, futex, ignore, registers, forged-spsr, no-frame

@@ -13,6 +13,7 @@ const STACK: u64 = 64 * 1024;
 ///   (a forked child, over shared memory), checks the futex edge cases and what threads may not do,
 ///   and has the kernel end a process whose threads are running.
 /// - `spinners`: starts three threads that never end and spins; the parent kills it.
+/// - `many`: starts threads until the kernel refuses one, and has all of them end.
 /// - `exiter`: starts two threads that never end and exits: the whole process must end.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
@@ -21,6 +22,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     match a.get(0) {
         Some("spinners") => spinners(),
         Some("exiter") => exiter(),
+        Some("many") => many(),
         _ => parent(),
     }
 }
@@ -356,6 +358,16 @@ fn parent() -> ! {
     let (got, code) = wait();
     check(got == pid && code == 0, 34, "the exiter did not end");
 
+    // 7. hundreds of threads in one process
+    let pid = spawn_args("threadcheck", &["many"], NO_CAP, 0);
+    check(pid > 0, 35, "cannot start the process with many threads");
+    let (got, code) = wait();
+    check(
+        got == pid && code == 0,
+        36,
+        "many threads (see the line above)",
+    );
+
     print("threadcheck: threads, mutexes and condition variables OK\n");
     exit(0)
 }
@@ -368,6 +380,51 @@ struct Cross {
     turn: AtomicU32,
     done: AtomicU32,
     count: AtomicU64,
+}
+
+/// More threads than the job may hold (sandbox::MAX_JOB_THREADS); this process and its parent count too.
+const TOO_MANY: usize = 600;
+const MANY_AT_LEAST: usize = 500;
+/// Each of the many threads needs little stack, and the whole lot is one mapping.
+const SMALL_STACK: u64 = 8 * 1024;
+
+extern "C" fn one_of_many(_: usize) -> ! {
+    S.started.fetch_add(1, AcqRel);
+    while S.gate.load(Acquire) == 0 {
+        futex_wait(&S.gate, 0, FOREVER);
+    }
+    S.woken.fetch_add(1, AcqRel);
+    thread_exit()
+}
+
+fn many() -> ! {
+    let stacks = mmap_anon(TOO_MANY as u64 * SMALL_STACK, PROT_READ | PROT_WRITE);
+    check(stacks > 0, 50, "cannot map the stacks");
+    let mut n = 0;
+    let refused = loop {
+        let top = stacks as u64 + (n as u64 + 1) * SMALL_STACK;
+        let r = thread_create(one_of_many, top, 0, core::ptr::null_mut());
+        if r < 0 {
+            break r;
+        }
+        n += 1;
+        check(n < TOO_MANY, 51, "the number of threads is not limited");
+    };
+    check(refused == -11, 52, "one thread too many was not EAGAIN");
+    check(n >= MANY_AT_LEAST, 53, "too few threads could be started");
+    let t0 = uptime_ms();
+    while S.started.load(Acquire) < n as u32 {
+        check(uptime_ms() < t0 + 60_000, 54, "not every thread ran");
+        sleep_ms(10);
+    }
+    S.gate.store(1, Release);
+    futex_wake(&S.gate, u32::MAX);
+    while S.woken.load(Acquire) < n as u32 {
+        check(uptime_ms() < t0 + 60_000, 55, "not every thread was woken");
+        sleep_ms(10);
+    }
+    uprintln!("threadcheck: {n} threads ran at once in one process");
+    exit(0)
 }
 
 fn spinners() -> ! {
