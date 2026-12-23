@@ -8,9 +8,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-/// Bytes the ring holds. 256 is more than one line the editor accepts, so a line typed (or pasted)
-/// between two timer ticks fits.
-pub const RING_SIZE: usize = 256;
+/// Bytes the ring holds: more than the longest line the shell accepts, so a line pasted at once fits.
+pub const RING_SIZE: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxError {

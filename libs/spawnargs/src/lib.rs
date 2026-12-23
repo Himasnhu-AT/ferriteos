@@ -29,8 +29,8 @@ pub const ENV_MARK: &str = "\u{1}";
 /// `run`s from the filesystem). The image and its stack have to fit below the shared-memory window
 /// (see `proc::STACK_TOP`); the kernel copies the image before it looks at it.
 pub const MAX_IMAGE: usize = 32 * 1024 * 1024;
-/// Longest path a program can be started under.
-pub const MAX_PATH: usize = 128;
+/// Longest path a program can be started under (the file service's limit).
+pub const MAX_PATH: usize = 4096;
 
 /// The name of a process started from a file: its first argument, which must be an absolute path.
 ///

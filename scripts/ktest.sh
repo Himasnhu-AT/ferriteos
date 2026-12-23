@@ -143,6 +143,7 @@ feed() { printf "$1" >&3; }
 
 day_before=$(date -u +%Y-%m-%d)
 
+far=$(printf 'far%0200d' 0)
 feeder() {
   # an unknown user, then four wrong passwords for a real one: the fourth failure locks the account
   # counted from power-on: every boot self-test runs before the prompt
@@ -188,17 +189,22 @@ feeder() {
   await '$ ' && feed 'cat /nonexistent5 2>&1\n'
   await '$ ' && feed 'X=viaconsole\n'
   await '$ ' && feed 'echo $X\n'
-  await '$ ' && feed "$(printf 'echo %0250d' 0)\n"
+  await '$ ' && feed "$(printf 'echo %01050d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
   await '$ ' && feed 'stat persist-token\n'
   await '$ ' && feed 'ln -s persist-token soft-link\n'
   await '$ ' && feed 'ln persist-token hard-link\n'
+  # a redirect makes the file a link to nothing names; cp onto a link changes the file under all its names
+  await '$ ' && feed 'ln -s fresh to-fresh; echo made-through-a-link > to-fresh; cat fresh\n'
+  await '$ ' && feed 'echo old > one; ln one two; ln -s one three; echo copied-onto-a-link > new; cp new three; cat two\n'
   # programs from the filesystem (login-demo stored them): one that runs, one without the execute
   # bit, one that is not a program
   await '$ ' && feed "run /bin/diskprog one 'two words'\n"
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a program under a path of more than 200 characters
+  await '$ ' && feed "mkdir $far; cp /bin/diskprog $far/prog; run $far/prog far\n"
   # a program of over 3 MiB: the shell reads all of it and the kernel starts it
   await '$ ' && feed 'run /bin/pad3\n'
   await '$ ' && feed 'echo pad-status=$?\n'
@@ -393,9 +399,12 @@ sh_line "down-restores-the-draft"
 [ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
 sh_line "cat: /nonexistent5: no such file or directory"
 sh_line "viaconsole"
+sh_line "made-through-a-link"
+sh_line "copied-onto-a-link"
 login_text "uid=1000 gid=100"
 sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
 sh_line "disk-status=7"
+sh_line "diskprog: running as uid 1000 class 2, arguments [far]"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
@@ -406,7 +415,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
 fi
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
-login_text "sh: line too long (at most 200 characters); not run"
+login_text "sh: line too long (at most 1000 characters); not run"
 login_text "sandbox-probe: console input refused, also to what this program starts"
 sh_line "console-probe=42"
 # a file that was just written has today's date, from the real-time clock (either day, over midnight)

@@ -21,14 +21,16 @@ pub mod files;
 pub mod session;
 pub mod supervise;
 
-/// Longest payload of one frame.
-pub const MAX_PAYLOAD: usize = 1000;
+/// Longest payload of one frame: a request that names two paths, and its numbers.
+pub const MAX_PAYLOAD: usize = 2 * MAX_PATH + 64;
 /// Bytes before the payload: type and length.
 pub const HEADER: usize = 3;
 /// Most bytes one file read or write request moves.
 pub const MAX_DATA: usize = 800;
 /// Longest path a request may name (the file service's limit).
-pub const MAX_PATH: usize = 120;
+pub const MAX_PATH: usize = fsproto::wire::MAX_PATH;
+/// Most terminal bytes one message carries.
+const MAX_CHUNK: usize = 996;
 /// Longest user name and password a sign-in request carries (the login service's limits).
 pub const MAX_NAME: usize = 32;
 pub const MAX_PASSWORD: usize = 128;
@@ -896,7 +898,7 @@ impl Framer {
 
 /// Splits shell output or keystrokes into messages that fit a frame (next to a session identity).
 pub fn chunks(data: &[u8]) -> impl Iterator<Item = &[u8]> {
-    data.chunks(MAX_PAYLOAD - 4)
+    data.chunks(MAX_CHUNK)
 }
 
 #[cfg(test)]
