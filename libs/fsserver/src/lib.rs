@@ -1115,10 +1115,23 @@ impl Server {
             Ok(_) if !follow => return Err(Reply::err(EEXIST)),
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
-                self.parent_for_change(&cred, path)?;
                 let mode = if flags & O_PRIVATE != 0 { 0o600 } else { 0o644 };
+                // the name can be there all the same, as a symbolic link to nothing: then the file
+                // it leads to is made, by the rules of the directory that one goes into
+                let (parent, name) = if self.vfs.resolve_as(&cred, "/", path, false).is_ok() {
+                    let at = self
+                        .vfs
+                        .resolve_missing_as(&cred, "/", path)
+                        .map_err(fail)?;
+                    self.vfs
+                        .check_access(&cred, at.0, Access::WX)
+                        .map_err(fail)?;
+                    at
+                } else {
+                    self.parent_for_change(&cred, path)?
+                };
                 self.vfs
-                    .create_file_owned("/", path, mode, cred.uid(), cred.gid())
+                    .create_file_at(parent, &name, mode, cred.uid(), cred.gid())
                     .map_err(fail)?
             }
             Err(e) => return Err(fail(e)),

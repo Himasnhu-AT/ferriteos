@@ -247,6 +247,39 @@ fn exclusive_create_never_follows_a_symlink() {
 }
 
 #[test]
+fn creating_through_a_link_to_nothing_makes_the_file_it_names() {
+    let mut t = T::new();
+    let open = |t: &mut T, who, path: &str| {
+        let flags = O_WRITE | O_CREATE;
+        t.call(who, Request::Open { flags, path }).status
+    };
+    // relative to the directory of the link, and through a second link
+    assert_eq!(t.symlink(ALICE, "made", "/home/alice/one"), OK);
+    assert_eq!(t.symlink(ALICE, "/home/alice/one", "/home/alice/two"), OK);
+    assert_eq!(open(&mut t, ALICE, "/home/alice/two"), OK);
+    assert_eq!(t.lstat(ALICE, "/home/alice/made").unwrap().kind, b'-');
+    assert_eq!(t.readlink(ALICE, "/home/alice/one").unwrap(), "made");
+    // the directory the file would go into decides, not the one the link is in
+    assert_eq!(t.symlink(ALICE, "/etc/planted", "/home/alice/out"), OK);
+    assert_eq!(open(&mut t, ALICE, "/home/alice/out"), EACCES);
+    assert_eq!(t.lstat(ROOT, "/etc/planted"), Err(ENOENT));
+    // nor is a directory made on the way, or a loop followed
+    assert_eq!(t.symlink(ALICE, "no/such", "/home/alice/deep"), OK);
+    assert_eq!(open(&mut t, ALICE, "/home/alice/deep"), ENOENT);
+    assert_eq!(t.symlink(ALICE, "loop", "/home/alice/loop"), OK);
+    assert_eq!(open(&mut t, ALICE, "/home/alice/loop"), ELOOP);
+    // a confined session stays in its root
+    assert_eq!(t.symlink(ROOT, "/etc/planted", "/apps/a1/abs"), OK);
+    assert_eq!(t.symlink(ROOT, "../planted", "/apps/a1/up"), OK);
+    assert_eq!(open(&mut t, APP, "abs"), EACCES);
+    assert_eq!(open(&mut t, APP, "up"), EACCES);
+    assert_eq!(t.lstat(ROOT, "/apps/planted"), Err(ENOENT));
+    assert_eq!(t.symlink(APP, "mine", "in"), OK);
+    assert_eq!(open(&mut t, APP, "in"), OK);
+    assert_eq!(t.lstat(APP, "mine").unwrap().kind, b'-');
+}
+
+#[test]
 fn a_confined_session_cannot_follow_its_links_out() {
     let mut t = T::new();
     // links that point out, put in the root by someone who is not confined
