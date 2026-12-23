@@ -41,12 +41,6 @@ struct Service {
 
 const BACKOFF_BASE_MS: u64 = 10;
 
-fn say(parts: &[&str]) {
-    for p in parts {
-        print(p);
-    }
-}
-
 fn num(n: u64, out: &mut [u8; 20]) -> &str {
     let mut i = out.len();
     let mut v = n;
@@ -65,7 +59,7 @@ fn spawn_service(s: &mut Service, ready_tx: u64) -> bool {
     s.pid = spawn(s.name, ready_tx, R_SEND);
     s.ready = false;
     if s.pid < 0 {
-        say(&["init: cannot start ", s.name, "\n"]);
+        print_parts(&["init: cannot start ", s.name, "\n"]);
         s.state = State::Failed;
         return false;
     }
@@ -119,7 +113,7 @@ pub extern "C" fn _start() -> ! {
         if let Some(d) = svc[i].needs
             && !svc[d].ready
         {
-            say(&[
+            print_parts(&[
                 "init: skipping ",
                 svc[i].name,
                 ": ",
@@ -129,16 +123,16 @@ pub extern "C" fn _start() -> ! {
             svc[i].state = State::Skipped;
             continue;
         }
-        say(&["init: starting ", svc[i].name, "\n"]);
+        print_parts(&["init: starting ", svc[i].name, "\n"]);
         if !spawn_service(&mut svc[i], ready_ep) {
             continue;
         }
         if svc[i].ready_ms > 0 {
             if await_ready(ready_ep, svc[i].pid, svc[i].ready_ms) {
                 svc[i].ready = true;
-                say(&["init: ", svc[i].name, " ready\n"]);
+                print_parts(&["init: ", svc[i].name, " ready\n"]);
             } else {
-                say(&[
+                print_parts(&[
                     "init: ",
                     svc[i].name,
                     " not ready after ",
@@ -159,7 +153,7 @@ pub extern "C" fn _start() -> ! {
         for s in svc.iter_mut() {
             if let State::Backoff(at) = s.state {
                 if at <= now {
-                    say(&[
+                    print_parts(&[
                         "init: restarting ",
                         s.name,
                         " (",
@@ -173,7 +167,7 @@ pub extern "C" fn _start() -> ! {
             }
             if s.state == State::Running && s.kill_after_ms > 0 && now >= started + s.kill_after_ms
             {
-                say(&["init: killing ", s.name, "\n"]);
+                print_parts(&["init: killing ", s.name, "\n"]);
                 kill(s.pid);
                 s.kill_after_ms = 0;
             }
@@ -206,12 +200,12 @@ pub extern "C" fn _start() -> ! {
         };
         let mut cbuf = [0u8; 20];
         if code == 0 {
-            say(&["init: ", s.name, " finished\n"]);
+            print_parts(&["init: ", s.name, " finished\n"]);
             s.state = State::Done;
         } else if s.policy == Restart::OnFailure && s.restarts < s.max_restarts {
             let delay = BACKOFF_BASE_MS << s.restarts;
             s.restarts += 1;
-            say(&[
+            print_parts(&[
                 "init: ",
                 s.name,
                 " failed with status ",
@@ -222,7 +216,7 @@ pub extern "C" fn _start() -> ! {
             ]);
             s.state = State::Backoff(uptime_ms() + delay);
         } else if s.policy == Restart::OnFailure {
-            say(&[
+            print_parts(&[
                 "init: ",
                 s.name,
                 " failed permanently after ",
@@ -231,7 +225,7 @@ pub extern "C" fn _start() -> ! {
             ]);
             s.state = State::Failed;
         } else {
-            say(&[
+            print_parts(&[
                 "init: ",
                 s.name,
                 " exited with status ",

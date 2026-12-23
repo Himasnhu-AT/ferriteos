@@ -119,20 +119,70 @@ impl core::fmt::Write for ConsoleWriter {
     }
 }
 
+/// Console output collected so that a line is one write: programs and the kernel share the console, and
+/// what is written in pieces can have somebody else's line in the middle. Longer output than the
+/// buffer goes out in pieces.
+struct LineBuf {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl LineBuf {
+    const fn new() -> LineBuf {
+        LineBuf {
+            buf: [0; 256],
+            len: 0,
+        }
+    }
+    fn flush(&mut self) {
+        if self.len > 0 {
+            write(1, &self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl core::fmt::Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for part in s.as_bytes().chunks(self.buf.len()) {
+            if self.len + part.len() > self.buf.len() {
+                self.flush();
+            }
+            self.buf[self.len..self.len + part.len()].copy_from_slice(part);
+            self.len += part.len();
+        }
+        Ok(())
+    }
+}
+
+/// What [uprint!] calls.
+pub fn print_fmt(a: core::fmt::Arguments) {
+    let mut line = LineBuf::new();
+    let _ = core::fmt::Write::write_fmt(&mut line, a);
+    line.flush();
+}
+
+/// Prints the parts one after the other, in one write if they fit in 256 bytes.
+pub fn print_parts(parts: &[&str]) {
+    let mut line = LineBuf::new();
+    for p in parts {
+        let _ = core::fmt::Write::write_str(&mut line, p);
+    }
+    line.flush();
+}
+
 #[macro_export]
 macro_rules! uprint {
-    ($($a:tt)*) => {{
-        use core::fmt::Write as _;
-        let _ = write!($crate::ConsoleWriter, $($a)*);
-    }};
+    ($($a:tt)*) => {
+        $crate::print_fmt(format_args!($($a)*))
+    };
 }
 
 #[macro_export]
 macro_rules! uprintln {
-    ($($a:tt)*) => {{
-        $crate::uprint!($($a)*);
-        $crate::print("\n");
-    }};
+    ($($a:tt)*) => {
+        $crate::print_fmt(format_args!("{}\n", format_args!($($a)*)))
+    };
 }
 
 pub fn exit(code: u64) -> ! {
@@ -673,6 +723,12 @@ pub fn thread_exit() -> ! {
 /// The id of the calling thread.
 pub fn gettid() -> u64 {
     syscall(SYS_THREAD, 2, 0, 0) as u64
+}
+
+/// Sends signal `sig` (not SIGKILL or SIGSTOP) to one thread of this process, which runs the handler
+/// itself, once it does not block the signal. ESRCH: no such thread here.
+pub fn thread_kill(tid: u64, sig: u64) -> i64 {
+    syscall(SYS_THREAD, 3, tid, sig)
 }
 
 /// Waits until the thread that was started with `tid_word` has ended.
