@@ -69,7 +69,7 @@ fn a_flipped_bit_in_any_live_block_is_detected() {
 
 /// The lost write: the device says yes and does nothing, so the block keeps what it held before.
 /// For every single write of a commit in turn, what is read afterwards is either the new contents
-/// or an error. (A lost superblock write leaves the previous commit, whole.)
+/// or an error. A lost superblock write fails the commit itself and leaves the previous one, whole.
 #[test]
 fn a_write_the_device_dropped_is_reported_instead_of_returning_old_data() {
     // a volume whose free blocks hold plausible old data
@@ -84,12 +84,13 @@ fn a_write_the_device_dropped_is_reported_instead_of_returning_old_data() {
     let change = |d: RamDisk| {
         let mut v = mount(d);
         v.replace(1, &pat(99, 40 * BLOCK_SIZE)).unwrap();
-        v.commit(50).unwrap();
-        v.into_device()
+        let done = v.commit(50);
+        (done, v.into_device())
     };
     let mut clean = base.clone();
     clean.reset_counters();
-    let clean = change(clean);
+    let (done, clean) = change(clean);
+    done.unwrap();
     let new = everything(clean.clone()).unwrap();
     let mut reported = 0;
     for lost in 0..clean.writes {
@@ -97,7 +98,16 @@ fn a_write_the_device_dropped_is_reported_instead_of_returning_old_data() {
         let mut d = base.clone();
         d.reset_counters();
         d.lose = Some(lost);
-        match everything(change(d)) {
+        let (done, d) = change(d);
+        if target < 2 {
+            assert!(
+                matches!(done, Err(Error::Checksum { block }) if u64::from(block) == target),
+                "a lost superblock write was not reported: {done:?}"
+            );
+        } else {
+            done.unwrap();
+        }
+        match everything(d) {
             Err(Error::Checksum { block }) => {
                 assert_eq!(u64::from(block), target);
                 reported += 1;

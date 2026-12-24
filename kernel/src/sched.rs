@@ -542,6 +542,20 @@ pub enum SpawnFail {
     Killed,
 }
 
+/// Bytes of its name a process keeps.
+const KEPT_NAME: usize = 128;
+
+/// What the table keeps of the name a process is started under. Only the path of a program from a
+/// file can be longer than this (names of embedded programs are short and have no `/`), and it is
+/// kept for messages and process lists only.
+fn kept_name(name: &str) -> String {
+    let mut end = name.len().min(KEPT_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].into()
+}
+
 /// Creates a kernel thread running entry(arg). Returns its id.
 /// Fails when MAX_THREADS threads exist.
 pub fn spawn(name: &str, entry: extern "C" fn(usize), arg: usize) -> Option<u32> {
@@ -848,7 +862,7 @@ fn spawn_inner(
             }
         };
         s.next_id += 1;
-        let mut t = Thread::new(id, name.into(), State::Ready, ident, job);
+        let mut t = Thread::new(id, kept_name(name), State::Ready, ident, job);
         t.ready_since = crate::irq::ticks();
         t.sp = sp;
         t._stack = Some(stack);
@@ -1520,7 +1534,7 @@ pub fn replace_image(
         let old = t.space.replace(new);
         t.ttbr = root;
         t._image = image;
-        t.name = name.into();
+        t.name = kept_name(name);
         t.tpidr_el0 = 0;
         t.fp = FpState::ZERO;
         t.sig_stack = (0, 0);

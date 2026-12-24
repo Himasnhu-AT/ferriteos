@@ -120,6 +120,9 @@ impl<'a> Sys for UserSys<'a> {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.fs()?.rename(from, to).map_err(code)
     }
+    fn replace_from(&mut self, from: &str, to: &str) -> Res<()> {
+        self.fs()?.replace_from(from, to).map_err(code)
+    }
     fn chmod(&mut self, path: &str, mode: u16) -> Res<()> {
         self.fs()?.chmod(path, mode).map_err(code)
     }

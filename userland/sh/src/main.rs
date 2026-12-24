@@ -206,6 +206,9 @@ impl<'a> Sys for UserSys<'a> {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.fs.rename(from, to).map_err(code)
     }
+    fn replace_from(&mut self, from: &str, to: &str) -> Res<()> {
+        self.fs.replace_from(from, to).map_err(code)
+    }
     fn chmod(&mut self, path: &str, mode: u16) -> Res<()> {
         self.fs.chmod(path, mode).map_err(code)
     }
@@ -336,7 +339,7 @@ impl<'a> Procs for UserSys<'a> {
 }
 
 /// Longest command line the console editor accepts.
-const MAX_LINE: usize = 200;
+const MAX_LINE: usize = 1000;
 
 enum Mode {
     Script,
@@ -435,7 +438,7 @@ fn interactive_on<C: lineedit::Console>(
                 exit(shell.status as u64)
             }
             Ok(Done::Rejected(r)) => say(match r {
-                Reject::TooLong => "sh: line too long (at most 200 characters); not run\n",
+                Reject::TooLong => "sh: line too long (at most 1000 characters); not run\n",
                 Reject::NotAscii => "sh: line has a non-ASCII character; not run\n",
                 Reject::Control => "sh: line has a control character; not run\n",
             }),

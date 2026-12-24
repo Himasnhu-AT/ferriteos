@@ -371,7 +371,9 @@ mod tests {
     #[test]
     fn a_name_too_long_to_ask_about_does_not_break_the_listing() {
         let long = "n".repeat(255);
-        let mut f = Files::new("/home/alice");
+        // so deep that a short name fits beside it and a long one does not
+        let dir = format!("/{}", "d".repeat(250)).repeat(16);
+        let mut f = Files::new(&dir);
         f.refresh().unwrap();
         name(&mut f, "a.txt").unwrap();
         name(&mut f, &long).unwrap();
@@ -380,13 +382,13 @@ mod tests {
         assert_eq!(
             f.reply(FsRep::Entry(None)),
             Some(FsReq::Stat {
-                path: "/home/alice/a.txt".into()
+                path: format!("{dir}/a.txt")
             })
         );
         assert_eq!(
             stat(&mut f),
             Some(FsReq::Stat {
-                path: "/home/alice/z.txt".into()
+                path: format!("{dir}/z.txt")
             })
         );
         assert_eq!(stat(&mut f), None);

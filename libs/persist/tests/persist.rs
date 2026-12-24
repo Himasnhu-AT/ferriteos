@@ -408,10 +408,10 @@ fn a_dropped_write_is_reported_instead_of_old_data_being_returned() {
     let change = |dev: &Mem| {
         let mut v = mount(dev);
         v.write_file("/", "/f", &vec![99; 40_000], false).unwrap();
-        v.commit().unwrap();
+        v.commit()
     };
     let clean = d.copy();
-    change(&clean);
+    change(&clean).unwrap();
     let writes = clean.writes();
     let new = describe(&mount(&clean)).unwrap();
     assert_ne!(old, new);
@@ -420,7 +420,8 @@ fn a_dropped_write_is_reported_instead_of_old_data_being_returned() {
         let target = clean.0.borrow().log[lost as usize];
         let dev = d.copy();
         dev.0.borrow_mut().lose = Some(lost);
-        change(&dev);
+        // of these only a lost superblock is noticed at once
+        assert_eq!(change(&dev).is_err(), target < 2, "write {lost}");
         let outcome = open(dev.copy(), Options::default());
         match outcome.map(|o| describe(&o.vfs)) {
             Err(OpenError::Fs(ffs::Error::Checksum { block })) => {
