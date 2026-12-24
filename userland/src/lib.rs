@@ -49,6 +49,22 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_FILTER: u64 = 33;
 pub const SYS_SPAWN_IMAGE: u64 = 35;
+pub const SYS_MMAP: u64 = 34;
+pub const SYS_SIGACTION: u64 = 55;
+pub const SYS_SIGRETURN: u64 = 56;
+pub const SYS_SIGPROCMASK: u64 = 57;
+pub const SYS_SIGALTSTACK: u64 = 58;
+/// Flags of [sigaction_flags]: run on the alternate stack; make an interrupted system call again.
+pub const SA_ONSTACK: u64 = 0x0800_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SIGSEGV: u64 = 11;
+pub const SIGCHLD: u64 = 17;
+pub const SYS_THREAD: u64 = 38;
+pub const SYS_FUTEX: u64 = 39;
+pub const SYS_FORK: u64 = 53;
+pub const SYS_EXEC: u64 = 54;
+pub const SYS_MUNMAP: u64 = 36;
+pub const SYS_MPROTECT: u64 = 37;
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -70,6 +86,8 @@ pub const R_WRITE: u64 = 16;
 pub const R_CONNECT: u64 = 32;
 /// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
 pub const SPAWN_NO_NET: u64 = 1 << 32;
+/// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.
+pub const SPAWN_DISCARD: u64 = 1 << 33;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
@@ -101,20 +119,70 @@ impl core::fmt::Write for ConsoleWriter {
     }
 }
 
+/// Console output collected so that a line is one write: programs and the kernel share the console, and
+/// what is written in pieces can have somebody else's line in the middle. Longer output than the
+/// buffer goes out in pieces.
+struct LineBuf {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl LineBuf {
+    const fn new() -> LineBuf {
+        LineBuf {
+            buf: [0; 256],
+            len: 0,
+        }
+    }
+    fn flush(&mut self) {
+        if self.len > 0 {
+            write(1, &self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl core::fmt::Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for part in s.as_bytes().chunks(self.buf.len()) {
+            if self.len + part.len() > self.buf.len() {
+                self.flush();
+            }
+            self.buf[self.len..self.len + part.len()].copy_from_slice(part);
+            self.len += part.len();
+        }
+        Ok(())
+    }
+}
+
+/// What [uprint!] calls.
+pub fn print_fmt(a: core::fmt::Arguments) {
+    let mut line = LineBuf::new();
+    let _ = core::fmt::Write::write_fmt(&mut line, a);
+    line.flush();
+}
+
+/// Prints the parts one after the other, in one write if they fit in 256 bytes.
+pub fn print_parts(parts: &[&str]) {
+    let mut line = LineBuf::new();
+    for p in parts {
+        let _ = core::fmt::Write::write_str(&mut line, p);
+    }
+    line.flush();
+}
+
 #[macro_export]
 macro_rules! uprint {
-    ($($a:tt)*) => {{
-        use core::fmt::Write as _;
-        let _ = write!($crate::ConsoleWriter, $($a)*);
-    }};
+    ($($a:tt)*) => {
+        $crate::print_fmt(format_args!($($a)*))
+    };
 }
 
 #[macro_export]
 macro_rules! uprintln {
-    ($($a:tt)*) => {{
-        $crate::uprint!($($a)*);
-        $crate::print("\n");
-    }};
+    ($($a:tt)*) => {
+        $crate::print_fmt(format_args!("{}\n", format_args!($($a)*)))
+    };
 }
 
 pub fn exit(code: u64) -> ! {
@@ -531,6 +599,205 @@ pub fn kill_job(pid: i64) -> i64 {
     syscall(SYS_KILL_JOB, pid as u64, 0, 0)
 }
 
+// Where a signal handler returns to: it ends the handler with SYS_SIGRETURN.
+core::arch::global_asm!(
+    ".section .text.__sigreturn_restorer, \"ax\"",
+    ".global __sigreturn_restorer",
+    "__sigreturn_restorer:",
+    "mov x8, #56",
+    "svc #0",
+    "b .",
+);
+
+/// Signal numbers, as on Linux.
+pub const SIGHUP: u64 = 1;
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGUSR1: u64 = 10;
+pub const SIGUSR2: u64 = 12;
+pub const SIGTERM: u64 = 15;
+
+/// SIG_DFL and SIG_IGN for [sigaction].
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
+
+/// Address of the code a handler returns to, which calls SYS_SIGRETURN.
+pub fn sigreturn_restorer() -> usize {
+    unsafe extern "C" {
+        fn __sigreturn_restorer();
+    }
+    __sigreturn_restorer as *const () as usize
+}
+
+/// Sets what happens when `sig` arrives: `handler` is SIG_DFL, SIG_IGN or the address of an
+/// `extern "C" fn(signal: u64, saved_state: u64)`. `block`: signals held back while it runs, besides
+/// its own. Returns the previous handler or a negative error (EINVAL: SIGKILL, a bad number).
+pub fn sigaction(sig: u64, handler: usize, block: u64) -> i64 {
+    sigaction_flags(sig, handler, block, 0)
+}
+
+/// [sigaction] with [SA_ONSTACK] and [SA_RESTART]. A [SIGSEGV] handler is also given the address of the
+/// refused access, as a third argument.
+pub fn sigaction_flags(sig: u64, handler: usize, block: u64, flags: u64) -> i64 {
+    syscall5(
+        SYS_SIGACTION,
+        [
+            sig,
+            handler as u64,
+            sigreturn_restorer() as u64,
+            block,
+            flags,
+        ],
+    )
+    .0
+}
+
+/// Sets the calling thread's alternate signal stack to [base, base + size); size 0 removes it.
+pub fn sigaltstack(base: u64, size: u64) -> i64 {
+    syscall(SYS_SIGALTSTACK, base, size, 0)
+}
+
+/// Blocks (how 0), unblocks (1) or sets (2) the signals in `set` (bit n = signal n); returns the
+/// previous set.
+pub fn sigprocmask(how: u64, set: u64) -> i64 {
+    syscall(SYS_SIGPROCMASK, how, set, 0)
+}
+
+/// Sends signal `sig` to `pid`: a child of this process, or this process itself. Signal 0 or 9 ends
+/// the process; the others run its handler (or the default: ending it, except SIGCHLD, SIGCONT,
+/// SIGURG and SIGWINCH, which do nothing).
+pub fn kill_signal(pid: i64, sig: u64) -> i64 {
+    syscall(SYS_KILL, pid as u64, sig, 0)
+}
+
+/// Starts a copy of this process (memory shared copy-on-write, same registers and capabilities).
+/// Returns the child's pid in the parent, 0 in the child, or a negative error.
+pub fn fork() -> i64 {
+    syscall(SYS_FORK, 0, 0, 0)
+}
+
+/// Replaces this process's program with the embedded program `name` (arguments as for [spawn_args]);
+/// capabilities are kept. Returns only on an error (negative).
+pub fn exec_embedded(name: &str, args: &[&str]) -> i64 {
+    let mut all = [""; spawnargs::MAX_ARGS];
+    all[0] = name;
+    let n = args.len().min(spawnargs::MAX_ARGS - 1);
+    all[1..=n].copy_from_slice(&args[..n]);
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode(&all[..=n], &mut blob) {
+        Ok(len) => syscall6(SYS_EXEC, [0, 0, blob.as_ptr() as u64, len as u64, 0, 0]),
+        Err(_) => -22,
+    }
+}
+
+/// Starts a thread of this process that runs `entry(arg)` on the stack that ends at `stack_top`
+/// (16-byte aligned, memory the caller mapped). `entry` must end the thread with [thread_exit].
+/// If `tid_word` is not null it is set to 0 and woken when the thread ends: [thread_join] waits on it.
+/// Returns the thread's id or a negative error.
+pub fn thread_create(
+    entry: extern "C" fn(usize) -> !,
+    stack_top: u64,
+    arg: usize,
+    tid_word: *mut u32,
+) -> i64 {
+    syscall5(
+        SYS_THREAD,
+        [
+            0,
+            entry as usize as u64,
+            stack_top,
+            arg as u64,
+            tid_word as u64,
+        ],
+    )
+    .0
+}
+
+/// Ends the calling thread (not the first one of a process: that one uses [exit], which ends the whole
+/// process from any thread).
+pub fn thread_exit() -> ! {
+    syscall(SYS_THREAD, 1, 0, 0);
+    exit(1)
+}
+
+/// The id of the calling thread.
+pub fn gettid() -> u64 {
+    syscall(SYS_THREAD, 2, 0, 0) as u64
+}
+
+/// Sends signal `sig` (not SIGKILL or SIGSTOP) to one thread of this process, which runs the handler
+/// itself, once it does not block the signal. ESRCH: no such thread here.
+pub fn thread_kill(tid: u64, sig: u64) -> i64 {
+    syscall(SYS_THREAD, 3, tid, sig)
+}
+
+/// Waits until the thread that was started with `tid_word` has ended.
+pub fn thread_join(tid_word: &core::sync::atomic::AtomicU32, tid: u32) {
+    use core::sync::atomic::Ordering;
+    // the word holds the thread's id until the kernel clears it at the end of the thread
+    while tid_word.load(Ordering::Acquire) == tid {
+        futex_wait(tid_word, tid, FOREVER);
+    }
+}
+
+/// Sleeps while `word` holds `expected`, until woken or for `timeout_ms`. Returns 0 when woken,
+/// EAGAIN (-11) if the word did not hold `expected`, ETIMEDOUT (-110), EINTR (-4).
+pub fn futex_wait(word: &core::sync::atomic::AtomicU32, expected: u32, timeout_ms: u64) -> i64 {
+    syscall5(
+        SYS_FUTEX,
+        [
+            0,
+            word as *const _ as u64,
+            u64::from(expected),
+            timeout_ms,
+            0,
+        ],
+    )
+    .0
+}
+
+/// Wakes at most `count` threads that wait on `word`; returns how many.
+pub fn futex_wake(word: &core::sync::atomic::AtomicU32, count: u32) -> i64 {
+    syscall5(
+        SYS_FUTEX,
+        [1, word as *const _ as u64, u64::from(count), 0, 0],
+    )
+    .0
+}
+
+/// Protection bits of [mmap] and [mprotect].
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+/// [mmap] flag: at exactly the address given, if nothing is mapped there.
+pub const MAP_FIXED: u64 = 1 << 8;
+/// [mmap] flag: for a shared-memory object, writes reach the object (else a private copy-on-write view).
+pub const MAP_SHARED: u64 = 1 << 9;
+/// Page size of the mapping calls.
+pub const PAGE_SIZE: u64 = 4096;
+
+/// Maps `len` bytes lazily: zeroed memory (`shm` = NO_CAP) or pages of a shared-memory object from
+/// byte `offset`. `addr` is used only with [MAP_FIXED]. Returns the address or a negative error:
+/// EINVAL (bad argument), ENOMEM (no room), EEXIST (a fixed range that is taken), EBADF, EPERM.
+pub fn mmap(addr: u64, len: u64, prot_flags: u64, shm: u64, offset: u64) -> i64 {
+    syscall5(SYS_MMAP, [addr, len, prot_flags, shm, offset]).0
+}
+
+/// Maps `len` bytes of zeroed memory wherever there is room.
+pub fn mmap_anon(len: u64, prot: u64) -> i64 {
+    mmap(0, len, prot, NO_CAP, 0)
+}
+
+/// Unmaps what `mmap` mapped in [addr, addr + len) (both multiples of the page size).
+pub fn munmap(addr: u64, len: u64) -> i64 {
+    syscall(SYS_MUNMAP, addr, len, 0)
+}
+
+/// Changes the protection of pages `mmap` mapped.
+pub fn mprotect(addr: u64, len: u64, prot: u64) -> i64 {
+    syscall(SYS_MPROTECT, addr, len, prot)
+}
+
 /// Removes the mapping of a shared-memory object that starts at va.
 pub fn shm_unmap(va: u64) -> i64 {
     syscall(SYS_SHM_UNMAP, va, 0, 0)
@@ -667,6 +934,19 @@ pub fn spawn_args(name: &str, args: &[&str], cap: u64, mask: u64) -> i64 {
     }
 }
 
+/// Like [spawn_args], with an environment: `NAME=value` entries the child reads with
+/// [spawnargs::Args::env_get] from the block its entry point receives. Fails with -EINVAL when an
+/// entry is not `NAME=value` (or a name repeats), -E2BIG when arguments and environment together
+/// do not fit the limits of [spawnargs].
+pub fn spawn_args_env(name: &str, args: &[&str], env: &[&str], cap: u64, mask: u64) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode_env(args, env, &mut blob) {
+        Ok(n) => spawn_blob(name, cap, mask, &blob[..n]),
+        Err(spawnargs::ArgsError::TooLong | spawnargs::ArgsError::TooMany) => -7, // E2BIG
+        Err(_) => -22,                                                            // EINVAL
+    }
+}
+
 /// Starts a program from the bytes of an executable file, as [spawn_args] starts an embedded one.
 /// `argv[0]` must be the file's absolute path and becomes the new process's name; the program
 /// receives the arguments after it.
@@ -682,6 +962,13 @@ pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
         ),
         Err(_) => -22, // EINVAL
     }
+}
+
+/// [spawn_image] for an image the caller has no more use for: the whole pages of it that are `mmap`
+/// memory are given back as the program is started (see SPAWN_DISCARD in the kernel), and read as
+/// zeros afterwards, so the image and the program made from it are not both charged to the job.
+pub fn spawn_image_discard(image: &mut [u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
+    spawn_image(image, argv, cap, mask | SPAWN_DISCARD)
 }
 
 /// [spawn_image] with the image's pointer and length and the argument blob exactly as given (for
@@ -781,4 +1068,31 @@ pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
 fn panic(_: &core::panic::PanicInfo) -> ! {
     print("user panic\n");
     exit(101)
+}
+
+/// Defines the program's entry point for a program that checks what it finds in the FP/SIMD registers
+/// when it starts: `$main(ptr, len, fp)` gets the arguments and, in `fp`, every bit set in any
+/// vector register, FPCR or FPSR (0 if all of them are zero). It has to be assembly: compiled code is
+/// free to use these registers before it could look.
+#[macro_export]
+macro_rules! entry_with_fp {
+    ($main:ident) => {
+        core::arch::global_asm!(
+            ".section .text._start, \"ax\"",
+            ".global _start",
+            "_start:",
+            ".irp r, 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+            r"orr v0.16b, v0.16b, v\r\().16b",
+            ".endr",
+            "umov x2, v0.d[0]",
+            "umov x3, v0.d[1]",
+            "orr x2, x2, x3",
+            "mrs x3, fpcr",
+            "orr x2, x2, x3",
+            "mrs x3, fpsr",
+            "orr x2, x2, x3",
+            "b {main}",
+            main = sym $main,
+        );
+    };
 }

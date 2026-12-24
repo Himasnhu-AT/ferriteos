@@ -13,7 +13,7 @@ case "$profile" in
   release) [ "${KTEST_NO_BUILD:-0}" = 1 ] || cargo kbuild-selftest --release ;;
   *) echo "ktest: KTEST_PROFILE must be debug or release, got '$profile'"; exit 1 ;;
 esac
-# A zeroed 8 MiB raw disk is attached as virtio-blk. The first boot formats it (the file service keeps
+# A zeroed raw disk (64 MiB: the login scenario stores programs of 3 and 20 MiB on it) is attached as virtio-blk. The first boot formats it (the file service keeps
 # the login scenario's files there) and a second boot on the same image checks that they survived (see
 # the end of this script). KTEST_NO_DISK=1 boots without a disk instead and then requires the kernel's
 # explicit "virtio-blk SKIPPED" line; there is no other way to skip the disk test.
@@ -21,8 +21,10 @@ dir=$(mktemp -d)
 log=$dir/log
 disk=$dir/disk.img
 srv=""
-trap 'rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
-dd if=/dev/zero of="$disk" bs=1048576 count=8 2>/dev/null
+# KTEST_KEEP_LOG=FILE keeps the serial log of the last boot (for finding out why a check failed)
+trap '[ -z "${KTEST_KEEP_LOG:-}" ] || cp "$log" "$KTEST_KEEP_LOG" 2>/dev/null; rm -rf "$dir"; [ -z "$srv" ] || kill "$srv" 2>/dev/null || true' EXIT
+disk_mb=64
+dd if=/dev/zero of="$disk" bs=1048576 count=$disk_mb 2>/dev/null
 disk_args="-drive if=none,id=d0,file=$disk,format=raw -device virtio-blk-device,drive=d0"
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then disk_args=""; fi
 # the disk is scratch, so the virtio-blk self-test may write to it (no other boot passes this)
@@ -92,6 +94,13 @@ PYEOF
     fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
   fi
 fi
+# KTEST_RAM=4G boots with that much RAM (QEMU -m); the kernel must take its size from the device tree and use all of it.
+ram=${KTEST_RAM:-512M}
+case $ram in
+  *G) ram_mib=$((${ram%G} * 1024)) ;;
+  *M) ram_mib=${ram%M} ;;
+  *) echo "ktest: KTEST_RAM must be a size like 512M or 4G, got '$ram'"; exit 1 ;;
+esac
 # KTEST_SMP=N boots with N CPUs (QEMU -smp N); the kernel must bring them all up with PSCI and the
 # SMP self-test must see threads run on every one. Default: one CPU.
 smp=${KTEST_SMP:-1}
@@ -107,7 +116,7 @@ fifo=$dir/in
 mkfifo "$fifo"
 exec 3<>"$fifo" # keeps the write end open for the whole run, so QEMU never sees end of input
 # shellcheck disable=SC2086
-timeout 420 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
+timeout 600 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m "$ram" -nographic -semihosting $disk_args $net_args $rng_args $fw_args \
   -append "ferrite.login-test=1$blk_append" -kernel target/aarch64-unknown-none-softfloat/$profile/kernel <"$fifo" >"$log" 2>&1 &
 qpid=$!
 
@@ -190,6 +199,13 @@ feeder() {
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a program of over 3 MiB: the shell reads all of it and the kernel starts it
+  await '$ ' && feed 'run /bin/pad3\n'
+  await '$ ' && feed 'echo pad-status=$?\n'
+  # and one of over 20 MiB: the shell's buffer is given back as the program starts, so the two copies
+  # do not add up in the session's memory quota
+  await '$ ' && feed 'run /bin/pad20\n'
+  await '$ ' && feed 'echo big-status=$?\n'
   # a program the session's shell starts is not given the console the shell reads
   await '$ ' && feed 'run sandbox-probe no-console\n'
   await '$ ' && feed 'echo console-probe=$?\n'
@@ -222,6 +238,9 @@ if echo "$out" | grep -q '^\*\*\* \(EXCEPTION\|KERNEL PANIC\)'; then
   exit 1
 fi
 echo "$out" | grep -q "selftest: frame allocator + heap OK"
+# all the RAM the device tree reports is the kernel's: the boot line, the allocator, and data in the last frame
+echo "$out" | grep -q "^mm: higher-half kernel at .*, $ram_mib MiB RAM, "
+echo "$out" | grep -q "selftest: RAM OK ($ram_mib MiB from the device tree, all of it in the allocator, the last frame 0x[0-9a-f]* holds data)"
 echo "$out" | grep -q "selftest: timer IRQ OK"
 echo "$out" | grep -q "selftest: scheduler OK"
 if [ "$smp" = 1 ]; then
@@ -230,7 +249,9 @@ else
   echo "$out" | grep -q "^smp: $smp CPUs online "
 fi
 echo "$out" | grep -q "selftest: smp OK ($smp CPU(s) online, threads ran on every CPU, timer ticks on every CPU, busy ticks per CPU "
-echo "$out" | grep -q "selftest: kernel stack guard pages OK"
+echo "$out" | grep -q "selftest: kernel stack guard pages OK (1024 slots, boot stack guarded)"
+# 1024 threads exist at once and run, the next spawn is refused, and stacks and frames come back
+echo "$out" | grep -q "selftest: thread limit OK (1024 threads ran at once, the next spawn was refused, everything came back)"
 echo "$out" | grep -q "selftest: shared-memory mapping OK (all or nothing on table allocation failure, page tables charged and released)"
 echo "$out" | grep -q "hello from EL0!"
 echo "$out" | grep -q "hello from a real ELF in EL0!"
@@ -259,6 +280,19 @@ echo "$out" | grep -q "echo-client: capabilities, IPC and shared memory OK"
 echo "$out" | grep -q "stress: 200 messages from 4 senders OK"
 echo "$out" | grep -q "capfill: table limits enforced"
 echo "$out" | grep -q "timeouts: recv/send/wait timeouts and kill rules OK"
+# mmap, demand paging, munmap, mprotect
+echo "$out" | grep -q "mmapcheck: mmap, demand paging, munmap and mprotect OK"
+echo "$out" | grep -q "forkcheck: fork, copy-on-write and exec OK"
+echo "$out" | grep -q "threadcheck: threads, mutexes and condition variables OK"
+echo "$out" | grep -q "threadcheck: 5[0-9][0-9] threads ran at once in one process"
+echo "$out" | grep -q "sigcheck: signals OK"
+echo "$out" | grep -q "mtcheck: threads, mmap, fork and signals OK"
+echo "$out" | grep -q "proccheck: threads act for their process, signals interrupt and reach them OK"
+echo "$out" | grep -q "selftest: mmap OK "
+# FP/SIMD at EL0: two programs at once, each with its own registers (a wrong result exits non-zero and the boot test panics)
+echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, each got its own result and registers"
+# a process cannot kill what it did not start (a sibling, its parent, a grandchild, itself): refused, and the victim lives on
+echo "$out" | grep -q "killrules: a process can only kill its own children OK"
 echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
 echo "$out" | grep -q "vfs-client: file API OK"
@@ -272,10 +306,14 @@ echo "$out" | grep -q "contest: console read argument and timeout checks OK"
 # spawn arguments reach the program exactly as sent; hostile ones are refused (the exit status of
 # argcheck is the real check, the lines show the console side)
 echo "$out" | grep -q "args-demo: spawn arguments OK"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: [empty-arg] [] [x] []"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: [utf8] [héllo] [日本]"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck: [one]"
-echo "$out" | tr -d '\r' | grep -qxF "argcheck:"
+echo "$out" | tr -d '\r' | grep -q 'argcheck: \[empty-arg\] \[\] \[x\] \[\]$'
+echo "$out" | tr -d '\r' | grep -q 'argcheck: \[utf8\] \[héllo\] \[日本\]$'
+echo "$out" | tr -d '\r' | grep -q 'argcheck: \[one\]$'
+# the programs run at once, and one of them prints a line long enough to be written in pieces, so another
+# line can land in the middle of it: these are matched at the end of a line, not as whole lines
+# a child reads the variables its parent set (argcheck exits 1 otherwise, which args-demo reports)
+echo "$out" | tr -d '\r' | grep -q 'argcheck: env \[GREETING=hello\] \[EMPTY=\] \[A=b=c\]$'
+echo "$out" | tr -d '\r' | grep -q 'argcheck:$'
 # headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
 echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"
 # the desktop (deskui: anti-aliased fonts, windows, dock, pointer) rendered on aarch64; same checksum as the host test
@@ -360,6 +398,12 @@ sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
 sh_line "disk-status=7"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  # a program of over 3 MiB read from the disk by the shell, checked byte for byte by the program
+  sh_line "padprog: all of the file's data arrived"
+  sh_line "pad-status=3"
+  sh_line "big-status=20"
+fi
 login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 200 characters); not run"
@@ -367,6 +411,8 @@ login_text "sandbox-probe: console input refused, also to what this program star
 sh_line "console-probe=42"
 # a file that was just written has today's date, from the real-time clock (either day, over midnight)
 sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
+# the `date` program prints the real-time clock's date and time (either day, over midnight)
+sh_re "^($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
 ! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
@@ -400,6 +446,12 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+echo "$out" | grep -q "login-demo: a file was mapped, shared with a fork and written back"
+if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
+  echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"
+else
+  echo "$out" | grep -q "login-demo: no disk: the big program test is skipped"
+fi
 ! echo "$out" | grep -q "escape: FAILED" || { echo "boot test FAILED: the sandboxed application reported a failed check"; exit 1; }
 # per-job memory quota: the user's memory bomb ends at the limit, in an error
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
@@ -422,10 +474,10 @@ else
   echo "$out" | grep -q "selftest: virtio-blk OK (.* sectors, first/last/middle patterned and restored"
   echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
-  echo "$out" | grep -q "^vfsd: formatted a blank disk (2048 blocks of 4096 bytes)"
+  echo "$out" | grep -q "^vfsd: formatted a blank disk ($((disk_mb * 256)) blocks of 4096 bytes)"
   ! echo "$out" | grep -q "^vfsd: mounted the disk"
   echo "$out" | grep -q "^virtio-blk: flushed at shutdown"
-  [ "$(cksum <"$disk")" != "$(head -c 8388608 /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
+  [ "$(cksum <"$disk")" != "$(head -c $((disk_mb * 1048576)) /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
 fi
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"
@@ -483,7 +535,7 @@ echo "$out" | grep -q "selftest: user mode OK"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   echo "$out" | grep -q "selftest: service supervision OK"
 fi
-echo "$out" | grep -q "dtb: .*memory (1073741824, 536870912)"
+echo "$out" | grep -q "dtb: .*memory (1073741824, $((ram_mib * 1048576)))"
 echo "$out" | grep -q "Hello Ferrite"
 # Second boot on the same disk image: the accounts the installer made and the files alice wrote are
 # still there, nothing is formatted, the installer sees it already ran, and alice can log in with the

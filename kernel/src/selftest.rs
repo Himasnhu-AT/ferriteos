@@ -7,7 +7,53 @@ use crate::{sched, semihosting, sys, syscall, virtio_blk};
 pub fn memory() {
     selftest();
     mm::mmu::selftest();
+    ram_selftest();
     mm::uspace::selftest();
+}
+
+/// All the RAM the device tree reported is the kernel's: the allocator counts it, and the last frame
+/// of it can be taken, written through the linear map, read back and given back.
+fn ram_selftest() {
+    let size = mm::ram_size();
+    assert_eq!(
+        mm::frame::total() * mm::PAGE,
+        size,
+        "the frame allocator does not cover all of RAM"
+    );
+    let top = mm::frame::highest_free().expect("no free frame at all");
+    // the last frame of RAM, or with nothing past the boot RAM, the one below the stack arena that
+    // ends it
+    let last = if size > mm::BOOT_RAM_SIZE {
+        mm::RAM_BASE + size - mm::PAGE
+    } else {
+        mm::kstack::ARENA_BASE - mm::PAGE
+    };
+    assert_eq!(top, last, "the last usable frame of RAM is not free");
+    let free = mm::frame::free_count();
+    assert!(
+        mm::frame::take(top),
+        "the highest free frame cannot be taken"
+    );
+    let page = mm::phys_to_virt(top) as *mut u64;
+    for i in 0..mm::PAGE / 8 {
+        // SAFETY: the frame was just taken, so it is ours; RAM is mapped read-write in the linear map.
+        unsafe { page.add(i).write_volatile(0x5eed_0000_0000_0000 | i as u64) };
+    }
+    for i in 0..mm::PAGE / 8 {
+        // SAFETY: as above.
+        let v = unsafe { page.add(i).read_volatile() };
+        assert_eq!(
+            v,
+            0x5eed_0000_0000_0000 | i as u64,
+            "RAM at {top:#x} does not hold what was written"
+        );
+    }
+    mm::frame::free(top);
+    assert_eq!(mm::frame::free_count(), free);
+    println!(
+        "selftest: RAM OK ({} MiB from the device tree, all of it in the allocator, the last frame {top:#x} holds data)",
+        size >> 20
+    );
 }
 
 /// Checks of the timer, the scheduler and the CPUs, once all of them are running.
@@ -16,6 +62,81 @@ pub fn scheduling() {
     sched_selftest();
     smp_selftest();
     mm::kstack::selftest();
+    thread_limit_selftest();
+}
+
+static LIMIT_RAN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Set by the test when it has seen all the threads alive at once and ran its checks.
+static LIMIT_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn limit_thread(_: usize) {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    LIMIT_RAN.fetch_add(1, Relaxed);
+    // stays alive until the test lets it go, however long that takes, so that all of them exist at
+    // once (and a slow machine cannot make the test fail by being slow)
+    while !LIMIT_RELEASE.load(Acquire) {
+        sched::sleep_ms(20);
+    }
+}
+
+/// The scheduler holds [sched::MAX_THREADS] threads at once, all of them run, and the next spawn is
+/// refused (for a kernel thread and for a user program alike); finished threads give everything back.
+fn thread_limit_selftest() {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let base = sched::snapshot().len();
+    let (frames, slots) = (mm::frame::free_count(), mm::kstack::free_slots());
+    LIMIT_RAN.store(0, Relaxed);
+    LIMIT_RELEASE.store(false, Relaxed);
+    let mut spawned = 0;
+    while sched::spawn("limit", limit_thread, spawned).is_some() {
+        spawned += 1;
+    }
+    assert_eq!(
+        base + spawned,
+        sched::MAX_THREADS,
+        "the scheduler stopped at {} threads, not {}",
+        base + spawned,
+        sched::MAX_THREADS
+    );
+    assert_eq!(sched::snapshot().len(), sched::MAX_THREADS);
+    // the next spawn fails, however it is asked for
+    assert!(sched::spawn("limit", limit_thread, 0).is_none());
+    assert!(
+        matches!(
+            proc::spawn_program_args("hello", &[]),
+            Err(proc::SpawnError::TooManyProcesses)
+        ),
+        "a user program started with {} threads alive",
+        sched::MAX_THREADS
+    );
+    // every one of them gets to run while the others are alive (they wait for the release below)
+    let t0 = desktop::uptime_ms();
+    while LIMIT_RAN.load(Relaxed) < spawned && desktop::uptime_ms() < t0 + 60_000 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        LIMIT_RAN.load(Relaxed),
+        spawned,
+        "not all of the threads ran"
+    );
+    assert_eq!(sched::snapshot().len(), sched::MAX_THREADS);
+    LIMIT_RELEASE.store(true, core::sync::atomic::Ordering::Release);
+    // they end by themselves and are reaped; stacks and frames come back
+    let t1 = desktop::uptime_ms();
+    while sched::snapshot().len() > base && desktop::uptime_ms() < t1 + 8000 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(sched::snapshot().len(), base, "threads were not reaped");
+    assert_eq!(mm::kstack::free_slots(), slots, "kernel stack slots leaked");
+    assert_eq!(mm::frame::free_count(), frames, "frames leaked");
+    println!(
+        "selftest: thread limit OK ({} threads ran at once, the next spawn was refused, everything came back)",
+        base + spawned
+    );
 }
 
 /// The disk's self-test, which is also what brings the disk up in this build.
@@ -228,6 +349,8 @@ fn user_selftest() {
     primitives_selftest();
     confinement_selftest();
     exec_selftest();
+    settle();
+    mm_selftest();
     settle();
     mm::heap::selftest();
     settle();
@@ -456,6 +579,76 @@ fn confinement_selftest() {
 
 /// Programs started from bytes in memory, checked from EL0 by exec-probe: once as a system process
 /// (which starts its own unprivileged half) and once confined, under a utility's name.
+/// Runs the test program `name` (a system process) to its end and checks that it and its helpers
+/// left nothing behind: no frame, no shared hold on a frame.
+fn run_probe(name: &str, exits_ok: u32, what: &str) {
+    use core::sync::atomic::Ordering::Relaxed;
+    settle();
+    let frames = mm::frame::free_count();
+    let ok0 = syscall::EXITS_OK.load(Relaxed);
+    let id = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot()
+        .iter()
+        .any(|t| t.0 == id && t.2 != sched::State::Dead)
+    {
+        assert!(
+            desktop::uptime_ms() < t0 + 60_000,
+            "{name} did not finish (see its output above)"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    settle();
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok0 + exits_ok,
+        "{name} failed (see its output above): {what}"
+    );
+    // a parent can collect a child that is still giving back its memory on another CPU: wait for it
+    let t0 = desktop::uptime_ms();
+    while (mm::frame::free_count() != frames || mm::frame::shared_holds() != 0)
+        && desktop::uptime_ms() < t0 + 5000
+    {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        mm::frame::free_count(),
+        frames,
+        "{name} leaked frames: {what}"
+    );
+    assert_eq!(mm::frame::shared_holds(), 0, "{name} leaked shared holds");
+}
+
+/// Memory management seen from user programs: mmap, demand paging, copy-on-write.
+fn mm_selftest() {
+    let slots = mm::kstack::free_slots();
+    run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
+    run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
+    run_probe(
+        "threadcheck",
+        4,
+        "threads, futexes, mutexes, condition variables",
+    );
+    // the parent and the children that end by themselves: spin, sleep, futex, ignore, registers, forged-spsr, no-frame
+    run_probe("sigcheck", 8, "signals");
+    // the three together: a forked child with 4 threads that map memory and count under a mutex
+    // while the parent signals it
+    run_probe("mtcheck", 2, "threads, mmap, fork and signals");
+    run_probe("proccheck", 1, "threads acting for their process, signals");
+    let t0 = desktop::uptime_ms();
+    while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(mm::kstack::free_slots(), slots, "kernel stacks leaked");
+    assert_eq!(crate::futex::waiting(), 0, "futex waiters leaked");
+    println!(
+        "selftest: mmap OK (lazy mapping above 1 GiB at low addresses, munmap, mprotect, private and shared views, faults end the process, quota, no leaks)"
+    );
+}
+
 fn exec_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     settle();
@@ -676,14 +869,40 @@ fn ipc_selftest() {
     }
     let t0 = desktop::uptime_ms();
     // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
-    // + contest (1) + args-demo (1) + its 7 argcheck children
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 19 {
+    // + contest (1) + args-demo (1) + its 8 argcheck children
+    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 20 {
         irq::wait();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
-        ok0 + 19,
+        ok0 + 20,
         "capfill/stress did not all succeed"
+    );
+    // a process can only kill what it started: the parent, a stranger and a helper exit with 0
+    // (the victim, the helper's child and nothing else is killed, and collected)
+    let ok_kr = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("killrules").unwrap_or_else(|e| panic!("spawn killrules: {e}"));
+    let t_kr = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_kr + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_kr + 3 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_kr + 3,
+        "the kill rules test did not finish (see its output above)"
+    );
+    // hardware floating point and SIMD in two programs at once, each with registers of its own: the
+    // parent and its two workers exit with 0
+    let ok_fp = syscall::EXITS_OK.load(Relaxed);
+    proc::spawn_demo("fpcheck").unwrap_or_else(|e| panic!("spawn fpcheck: {e}"));
+    let t_fp = desktop::uptime_ms();
+    while desktop::uptime_ms() < t_fp + 60_000 && syscall::EXITS_OK.load(Relaxed) < ok_fp + 3 {
+        irq::wait();
+    }
+    assert_eq!(
+        syscall::EXITS_OK.load(Relaxed),
+        ok_fp + 3,
+        "the floating-point test did not finish (see its output above)"
     );
     // the shell runs a script from the file service: sh-demo + sh + the `hello` program the script
     // runs exit with status 0 (vfsd is killed)

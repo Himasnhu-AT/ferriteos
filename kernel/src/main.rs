@@ -16,6 +16,7 @@ mod deskd_selftest;
 mod desktop;
 mod display;
 mod entropy;
+mod futex;
 mod fwcfg;
 mod gfx;
 mod gpu;
@@ -33,6 +34,7 @@ mod sched;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod semihosting;
+mod signal;
 mod sys;
 mod syscall;
 mod trap;

@@ -19,6 +19,8 @@ struct TestSys {
     alive: Vec<(u64, String)>,
     exited: VecDeque<(u64, i64)>,
     slept: Vec<u64>,
+    /// what the real-time clock reads (0 = the machine has none)
+    clock: u64,
     /// read errors injected after this many successful reads (None = never)
     fail_write_after: Option<usize>,
     fail_read_after: Option<usize>,
@@ -36,7 +38,10 @@ struct TestSys {
 
 impl TestSys {
     fn new() -> TestSys {
-        let mut server = Server::new(1 << 20);
+        TestSys::with_capacity(1 << 20)
+    }
+    fn with_capacity(capacity: usize) -> TestSys {
+        let mut server = Server::new(capacity);
         let slot = server.open_session(1, perm::Cred::ROOT).unwrap();
         TestSys {
             server,
@@ -47,6 +52,7 @@ impl TestSys {
             alive: Vec::new(),
             exited: Default::default(),
             slept: Vec::new(),
+            clock: 1_700_000_000,
             fail_write_after: None,
             fail_read_after: None,
             ident: Some((1000, 100)),
@@ -215,6 +221,9 @@ impl Sys for TestSys {
     fn uptime_ms(&mut self) -> u64 {
         1234
     }
+    fn unix_time(&mut self) -> u64 {
+        self.clock
+    }
     fn sleep_ms(&mut self, ms: u64) -> Res<()> {
         self.slept.push(ms);
         Ok(())
@@ -242,7 +251,7 @@ impl Procs for TestSys {
         self.next_pid += 1;
         Ok(pid)
     }
-    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String]) -> Res<u64> {
         // what the kernel does with bytes that are not an executable
         if !image.starts_with(b"\x7fELF") {
             return Err(EINVAL);
@@ -1044,12 +1053,21 @@ fn run_starts_an_executable_file() {
     );
     t.fails("run /bin/none", 2, "no such file or directory");
     t.fails("run /bin", 2, "is a directory");
-    t.put("/bin/huge", &vec![0x7f; (1 << 20) + 1]);
-    t.sys.chmod("/bin/huge", 0o755).unwrap();
-    t.fails(
+    // a file over the limit is refused (it needs a file service with room for it)
+    let mut big = T {
+        sys: TestSys::with_capacity(spawnargs::MAX_IMAGE + (1 << 20)),
+        sh: Shell::new(),
+    };
+    big.sys.mkdir("/bin").unwrap();
+    big.put("/bin/huge", &vec![0x7f; spawnargs::MAX_IMAGE + 1]);
+    big.sys.chmod("/bin/huge", 0o755).unwrap();
+    big.fails(
         "run /bin/huge",
         2,
-        "larger than the 1048576-byte limit for programs",
+        &format!(
+            "larger than the {}-byte limit for programs",
+            spawnargs::MAX_IMAGE
+        ),
     );
     let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
     // the kernel names the process after the path, and takes less than the file service does
@@ -1162,6 +1180,15 @@ fn processes() {
     assert_eq!(t.sh.live_children(), 0);
     assert_eq!(t.run("wait").0, 0);
     t.fails("ps x", 2, "no arguments");
+}
+
+#[test]
+fn date_prints_the_clock_and_refuses_what_it_cannot_tell() {
+    let mut t = T::new();
+    assert_eq!(t.out("date"), "2023-11-14 22:13:20 UTC\n");
+    t.fails("date now", 2, "takes no arguments");
+    t.sys.clock = 0;
+    t.fails("date", 1, "no real-time clock");
 }
 
 #[test]

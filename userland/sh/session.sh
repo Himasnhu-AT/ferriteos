@@ -121,6 +121,6 @@ ln -s /ln-file /ln-dir/inside
 rm -r /ln-dir
 cat /ln-hard
 rm /ln-soft /ln-hard /ln-file
-mkdir /ft && stat /ft && rmdir /ft && tail -n 1 /test.sh && sleep 1 && uptime && echo 'sh: every utility ran'
+mkdir /ft && stat /ft && rmdir /ft && tail -n 1 /test.sh && sleep 1 && uptime && date && echo 'sh: every utility ran'
 echo sh: session end
 exit 0

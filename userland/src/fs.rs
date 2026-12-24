@@ -403,6 +403,130 @@ impl Name {
     }
 }
 
+/// Bytes of one shared-memory object (the kernel's limit): a larger shared mapping is made of several.
+const MAP_CHUNK: u64 = 1024 * PAGE_SIZE;
+
+/// A file's bytes in memory, made with [File::map]. The files live in a service in user space and not
+/// in the kernel, so a mapping is filled when it is made (not page by page as it is touched), and
+/// writes to a shared one reach the file when [FileMap::sync] or [FileMap::unmap] is called.
+pub struct FileMap<'a, 'f> {
+    file: &'a File<'f>,
+    addr: u64,
+    /// Bytes of the file behind the mapping, from `offset`.
+    len: usize,
+    mapped: u64,
+    offset: u64,
+    write_back: bool,
+}
+
+impl FileMap<'_, '_> {
+    pub fn addr(&self) -> u64 {
+        self.addr
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: [addr, addr + len) is mapped readable for as long as this value lives.
+        unsafe { core::slice::from_raw_parts(self.addr as *const u8, self.len) }
+    }
+
+    /// The bytes, writable. Only for a mapping made with `writable` (else the write is refused by the
+    /// kernel).
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in [FileMap::bytes]; &mut self keeps it the only view through this value.
+        unsafe { core::slice::from_raw_parts_mut(self.addr as *mut u8, self.len) }
+    }
+
+    /// Writes a shared, writable mapping back to the file (msync). Nothing to do for any other.
+    pub fn sync(&self) -> Res<()> {
+        if !self.write_back {
+            return Ok(());
+        }
+        match self.file.write(self.offset, self.bytes()) {
+            Ok(n) if n == self.len => Ok(()),
+            Ok(_) => Err(FsError(ENOSPC)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [FileMap::sync], then unmaps.
+    pub fn unmap(self) -> Res<()> {
+        let r = self.sync();
+        munmap(self.addr, self.mapped);
+        r
+    }
+}
+
+impl<'f> File<'f> {
+    /// Maps `len` bytes of the file from `offset` (mmap of a file). The range must be inside the
+    /// file. `shared`: processes forked from this one see each other's writes, and a writable mapping
+    /// is written back to the file by [FileMap::sync]; a private one never changes the file.
+    pub fn map<'a>(
+        &'a self,
+        offset: u64,
+        len: usize,
+        writable: bool,
+        shared: bool,
+    ) -> Res<FileMap<'a, 'f>> {
+        if len == 0 {
+            return Err(FsError(EINVAL));
+        }
+        let mapped = (len as u64).next_multiple_of(PAGE_SIZE);
+        let rw = PROT_READ | PROT_WRITE;
+        // the room is found (and, for a private mapping, made) as anonymous memory
+        let addr = mmap_anon(mapped, rw);
+        if addr < 0 {
+            return Err(FsError(addr as i32));
+        }
+        let addr = addr as u64;
+        let fail = |e: FsError| {
+            munmap(addr, mapped);
+            e
+        };
+        if shared {
+            munmap(addr, mapped);
+            let mut at = 0;
+            while at < mapped {
+                let part = MAP_CHUNK.min(mapped - at);
+                let shm = shm_create(part / PAGE_SIZE);
+                if shm < 0 {
+                    return Err(fail(FsError(shm as i32)));
+                }
+                let m = mmap(addr + at, part, rw | MAP_SHARED | MAP_FIXED, shm as u64, 0);
+                // the mapping keeps the object alive
+                cap_close(shm as u64);
+                if m < 0 {
+                    return Err(fail(FsError(m as i32)));
+                }
+                at += part;
+            }
+        }
+        // SAFETY: [addr, addr + len) was just mapped writable and nothing else refers to it.
+        let buf = unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) };
+        let mut done = 0;
+        while done < len {
+            match self.read(offset + done as u64, &mut buf[done..]) {
+                Ok(0) => return Err(fail(FsError(EINVAL))),
+                Ok(n) => done += n,
+                Err(e) => return Err(fail(e)),
+            }
+        }
+        if !writable {
+            let p = mprotect(addr, mapped, PROT_READ);
+            if p < 0 {
+                return Err(fail(FsError(p as i32)));
+            }
+        }
+        Ok(FileMap {
+            file: self,
+            addr,
+            len,
+            mapped,
+            offset,
+            write_back: writable && shared,
+        })
+    }
+}
+
 /// An open file. Closed on drop (errors on that implicit close are ignored, as with std::fs::File);
 /// call `close` to see them.
 pub struct File<'a> {

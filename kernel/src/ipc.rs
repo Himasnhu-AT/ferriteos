@@ -128,18 +128,35 @@ pub struct Endpoint {
     served: bool,
 }
 
+/// Gives back the memory of a queue that has emptied to less than a quarter: endpoints are many, and
+/// each would otherwise stay as large as its busiest moment.
+fn trim<T>(q: &mut VecDeque<T>) {
+    if q.capacity() > 4 && q.len() < q.capacity() / 4 {
+        q.shrink_to((q.len() * 2).max(4));
+    }
+}
+
+/// The same for a list.
+fn trim_list(v: &mut Vec<u32>) {
+    if v.capacity() > 4 && v.len() < v.capacity() / 4 {
+        v.shrink_to((v.len() * 2).max(4));
+    }
+}
+
 impl Endpoint {
     fn peer_dead(&self) -> bool {
         self.served && self.servers.is_empty()
     }
-    /// Takes the i-th waiting sender out of the queue. An empty queue gives its memory back:
-    /// endpoints are many, and each would otherwise stay as large as its busiest moment.
+    /// Takes the i-th waiting sender out of the queue.
     fn take_sender(&mut self, i: usize) -> Option<Sender> {
         let s = self.senders.remove(i);
-        if self.senders.is_empty() && self.senders.capacity() > 4 {
-            self.senders.shrink_to(4);
-        }
+        trim(&mut self.senders);
         s
+    }
+    /// Takes a waiting receiver out of the queue, if it is there.
+    fn forget_receiver(&mut self, id: u32) {
+        self.receivers.retain(|&r| r != id);
+        trim(&mut self.receivers);
     }
 }
 
@@ -158,7 +175,9 @@ pub fn receiver_gone(ep: &Arc<Ep>, id: u32) {
             e.served = true;
         }
         e.servers.retain(|&s| s != id);
-        e.receivers.retain(|&r| r != id);
+        trim_list(&mut e.servers);
+        trim_list(&mut e.lookers);
+        e.forget_receiver(id);
         if e.peer_dead() {
             e.senders.iter().map(|s| s.id).collect()
         } else {
@@ -275,6 +294,13 @@ pub struct CapTable {
 }
 
 impl CapTable {
+    /// A copy with every capability at the same handle and with the same rights: what a forked process
+    /// or a new thread holds.
+    pub fn duplicate(&self) -> CapTable {
+        CapTable {
+            slots: self.slots.clone(),
+        }
+    }
     pub fn has_free(&self) -> bool {
         self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
     }
@@ -349,6 +375,8 @@ pub enum IpcError {
     /// Sending: every process that served the endpoint has exited; nothing was delivered. Waiting
     /// for an answer: nobody else holds a capability to send it; nothing was received.
     PeerDead,
+    /// Receiving: the thread is registered as a receiver with too many endpoints already.
+    TooMany,
 }
 
 /// Blocks until a receiver has taken the message (rendezvous).
@@ -363,6 +391,7 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
     let mut e = ep.lock();
     // hand over directly if a receiver is already waiting (skipping receivers that are gone)
     while let Some(r) = e.receivers.pop_front() {
+        trim(&mut e.receivers);
         match sched::deliver(r, msg) {
             Ok(()) => {
                 e.served = true;
@@ -384,7 +413,7 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         e = ep.lock();
         match e.senders.iter().position(|s| s.id == me) {
             None => return Ok(()), // a receiver took the message
-            Some(i) if sched::killed_user() => {
+            Some(i) if sched::interrupted() => {
                 let undelivered = e.take_sender(i);
                 drop(e);
                 drop(undelivered);
@@ -414,10 +443,7 @@ pub fn recv(ep: &EpRef, me: u32, deadline: Option<u64>, reply: bool) -> Result<M
     let d = sched::irq_save();
     let r = if reply {
         ep.ep.reply_waiters.fetch_add(1, Ordering::SeqCst);
-        // Stable while we wait: only this thread changes its table. `ep` itself is a copy of one of
-        // the capabilities, made for the duration of the call.
-        let own = sched::with_current(|t| t.caps.send_caps_to(&ep.ep)) + usize::from(ep.sends);
-        let r = recv_masked(&ep.ep, me, deadline, Some(own));
+        let r = recv_masked(&ep.ep, me, deadline, Some(ep.sends));
         ep.ep.reply_waiters.fetch_sub(1, Ordering::SeqCst);
         r
     } else {
@@ -431,26 +457,34 @@ fn recv_masked(
     ep: &Arc<Ep>,
     me: u32,
     deadline: Option<u64>,
-    own: Option<usize>,
+    // waiting for an answer: whether the handle waited on can itself send
+    reply_to: Option<bool>,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
+    if !e.servers.contains(&me) {
+        if !sched::note_serving(ep) {
+            return Err(IpcError::TooMany);
+        }
+        e.servers.push(me);
+    }
     e.last_looker = Some(me);
     if !e.lookers.contains(&me) {
         e.lookers.push(me);
     }
-    if !e.servers.contains(&me) {
-        e.servers.push(me);
-        sched::note_serving(ep);
-    }
     loop {
         if let Some(s) = e.take_sender(0) {
-            e.receivers.retain(|&r| r != me);
+            e.forget_receiver(me);
             e.served = true;
             drop(e);
             sched::wake(s.id);
             return Ok(s.msg);
         }
-        if own.is_some_and(|own| ep.send_refs.load(Ordering::SeqCst) <= own) {
+        // counted each time round: another thread may change the process's table meanwhile. `ep` is
+        // behind a copy of one of its capabilities, made for the duration of the call.
+        if reply_to.is_some_and(|sends| {
+            let own = sched::with_process(|t| t.caps.send_caps_to(ep)) + usize::from(sends);
+            ep.send_refs.load(Ordering::SeqCst) <= own
+        }) {
             give_up(&mut e, me);
             return Err(IpcError::PeerDead);
         }
@@ -465,11 +499,11 @@ fn recv_masked(
         e = ep.lock();
         if let Some(m) = sched::take_mailbox() {
             // a sender may have delivered just before we were killed: keep the message
-            e.receivers.retain(|&r| r != me);
+            e.forget_receiver(me);
             return Ok(m);
         }
-        if sched::killed_user() {
-            e.receivers.retain(|&r| r != me);
+        if sched::interrupted() {
+            e.forget_receiver(me);
             return Err(IpcError::Killed);
         }
         if sched::deadline_passed(deadline) {
@@ -483,7 +517,7 @@ fn recv_masked(
 /// A receiver stops waiting without a message. Before anybody was served that leaves no trace: a
 /// process that only looked is not the server, and its exit must not make the endpoint look dead.
 fn give_up(e: &mut Endpoint, me: u32) {
-    e.receivers.retain(|&r| r != me);
+    e.forget_receiver(me);
     if !e.served {
         e.servers.retain(|&s| s != me);
     }

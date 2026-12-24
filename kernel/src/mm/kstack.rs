@@ -14,7 +14,7 @@
 //!
 //! Limitation: a single frame larger than one page can step over the guard page without touching it
 //! (no stack probes); such a frame would land in the slot below.
-use super::{PAGE, RAM_BASE, RAM_SIZE, phys_to_virt};
+use super::{BOOT_RAM_SIZE, PAGE, RAM_BASE, phys_to_virt};
 use spin::Mutex;
 
 /// Usable stack pages per thread (64 KiB).
@@ -23,12 +23,12 @@ pub const STACK_PAGES: usize = 16;
 const SLOT_PAGES: usize = STACK_PAGES + 1;
 const SLOT_BYTES: usize = SLOT_PAGES * PAGE;
 /// Number of slots; bounds the number of live threads (the scheduler allows at most as many).
-pub const SLOTS: usize = 128;
+pub const SLOTS: usize = 1024;
 const L2_SPAN: usize = 2 * 1024 * 1024;
 /// The arena as the host-tested layout crate sees it (physical addresses).
 pub const ARENA: kvm::Arena = kvm::Arena {
     ram_base: RAM_BASE as u64,
-    ram_size: RAM_SIZE as u64,
+    ram_size: BOOT_RAM_SIZE as u64,
     slots: SLOTS as u64,
     slot_pages: SLOT_PAGES as u64,
 };
@@ -54,13 +54,39 @@ pub fn guard_slot(addr: usize) -> Option<usize> {
         .then(|| (pa - ARENA_BASE) / SLOT_BYTES)
 }
 
-/// Bit i set = slot i in use.
-static USED: Mutex<u128> = Mutex::new(0);
+/// Which slots are in use: bit i set = slot i in use.
+pub struct Used([u64; SLOTS / 64]);
+
+impl Used {
+    fn first_free(&self) -> Option<usize> {
+        self.0
+            .iter()
+            .enumerate()
+            .find(|(_, w)| **w != !0)
+            .map(|(i, w)| i * 64 + (!*w).trailing_zeros() as usize)
+            .filter(|&s| s < SLOTS)
+    }
+    fn is_used(&self, slot: usize) -> bool {
+        self.0[slot / 64] >> (slot % 64) & 1 == 1
+    }
+    fn set(&mut self, slot: usize) {
+        self.0[slot / 64] |= 1 << (slot % 64);
+    }
+    fn clear(&mut self, slot: usize) {
+        self.0[slot / 64] &= !(1 << (slot % 64));
+    }
+    #[cfg(feature = "selftest")]
+    fn count(&self) -> usize {
+        self.0.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
+static USED: Mutex<Used> = Mutex::new(Used([0; SLOTS / 64]));
 
 /// The scheduler reaps (drops) stacks inside the timer IRQ path, so the bitmap is only touched with
 /// IRQs masked: a thread preempted while holding the lock would deadlock the reaper (on the same CPU;
 /// other CPUs just spin until it is released).
-fn with_used<R>(f: impl FnOnce(&mut u128) -> R) -> R {
+fn with_used<R>(f: impl FnOnce(&mut Used) -> R) -> R {
     crate::sched::without_irq(|| f(&mut USED.lock()))
 }
 
@@ -73,11 +99,8 @@ impl KStack {
     /// Takes a free slot and zeroes its stack. None when all SLOTS slots are in use.
     pub fn alloc() -> Option<KStack> {
         let slot = with_used(|u| {
-            let slot = (!*u).trailing_zeros() as usize;
-            if slot >= SLOTS {
-                return None;
-            }
-            *u |= 1u128 << slot;
+            let slot = u.first_free()?;
+            u.set(slot);
             Some(slot)
         })?;
         let s = KStack { slot };
@@ -104,18 +127,18 @@ impl Drop for KStack {
     fn drop(&mut self) {
         with_used(|u| {
             assert!(
-                *u >> self.slot & 1 == 1,
+                u.is_used(self.slot),
                 "double free of kernel stack slot {}",
                 self.slot
             );
-            *u &= !(1u128 << self.slot);
+            u.clear(self.slot);
         });
     }
 }
 
 #[cfg(feature = "selftest")]
 pub fn free_slots() -> usize {
-    with_used(|u| SLOTS - u.count_ones() as usize)
+    with_used(|u| SLOTS - u.count())
 }
 
 /// Boot-time checks: slots exhaust and recycle, guard pages are really unmapped, stacks are mapped.
@@ -128,10 +151,10 @@ pub fn selftest() {
     // is sized up front so no allocation happens inside the section).
     let mut held: Vec<KStack> = Vec::with_capacity(SLOTS);
     let free = with_used(|u| {
-        let free = SLOTS - u.count_ones() as usize;
+        let free = SLOTS - u.count();
         for slot in 0..SLOTS {
-            if *u >> slot & 1 == 0 {
-                *u |= 1u128 << slot;
+            if !u.is_used(slot) {
+                u.set(slot);
                 held.push(KStack { slot });
             }
         }

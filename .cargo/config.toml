@@ -12,3 +12,7 @@ hosttest = "test --workspace --exclude kernel"
 [target.aarch64-unknown-none-softfloat]
 rustflags = ["-C", "relocation-model=static", "-C", "target-cpu=generic", "-C", "force-frame-pointers=yes"]
 runner = "scripts/qemu-run.sh"
+
+# the userland programs (kernel/build.rs): hardware floating point, the same code generation otherwise
+[target.aarch64-unknown-none]
+rustflags = ["-C", "relocation-model=static", "-C", "target-cpu=generic", "-C", "force-frame-pointers=yes"]

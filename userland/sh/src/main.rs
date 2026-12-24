@@ -34,8 +34,55 @@ const CONSOLE_CHUNK: usize = 1024;
 /// Most processes `ps` can show.
 const PS_MAX: usize = 64;
 
+/// Allocations this big come from mapped memory (mmap, returned by munmap) and not from the 2 MiB
+/// heap, which is what lets `run` read a program of several MiB into memory.
+const BIG_ALLOC: usize = 256 * 1024;
+
+struct ShellAlloc {
+    small: LockedHeap,
+}
+
+fn mapped(layout: &core::alloc::Layout) -> bool {
+    layout.size() >= BIG_ALLOC && layout.align() <= PAGE_SIZE as usize
+}
+
+// SAFETY: small allocations are the heap's; big ones are whole fresh mappings, page-aligned (so
+// aligned for any layout that passes `mapped`) and unmapped only here, with the length they were
+// mapped with, which is computed the same way from the layout.
+unsafe impl core::alloc::GlobalAlloc for ShellAlloc {
+    // SAFETY: the contract of GlobalAlloc::alloc, kept as described on the impl.
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if mapped(&layout) {
+            let len = (layout.size() as u64).next_multiple_of(PAGE_SIZE);
+            let at = mmap_anon(len, PROT_READ | PROT_WRITE);
+            if at > 0 {
+                at as *mut u8
+            } else {
+                core::ptr::null_mut()
+            }
+        } else {
+            // SAFETY: same contract as ours.
+            unsafe { self.small.alloc(layout) }
+        }
+    }
+    // SAFETY: the contract of GlobalAlloc::dealloc, kept as described on the impl.
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: core::alloc::Layout) {
+        if mapped(&layout) {
+            munmap(
+                ptr as u64,
+                (layout.size() as u64).next_multiple_of(PAGE_SIZE),
+            );
+        } else {
+            // SAFETY: same contract as ours; ptr came from the heap.
+            unsafe { self.small.dealloc(ptr, layout) }
+        }
+    }
+}
+
 #[global_allocator]
-static ALLOC: LockedHeap = LockedHeap::empty();
+static ALLOC: ShellAlloc = ShellAlloc {
+    small: LockedHeap::empty(),
+};
 
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
@@ -184,6 +231,9 @@ impl<'a> Sys for UserSys<'a> {
     fn uptime_ms(&mut self) -> u64 {
         uptime_ms()
     }
+    fn unix_time(&mut self) -> u64 {
+        clock_secs()
+    }
     fn sleep_ms(&mut self, ms: u64) -> Res<()> {
         status(syscall(SYS_SLEEP, ms, 0, 0)).map(|_| ())
     }
@@ -212,9 +262,9 @@ impl<'a> Procs for UserSys<'a> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         status(spawn_args(name, &refs, NO_CAP, 0))
     }
-    fn spawn_image(&mut self, image: &[u8], argv: &[String]) -> Res<u64> {
+    fn spawn_image(&mut self, mut image: Vec<u8>, argv: &[String]) -> Res<u64> {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        status(userland::spawn_image(image, &refs, NO_CAP, 0))
+        status(userland::spawn_image_discard(&mut image, &refs, NO_CAP, 0))
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
         let (pid, code) = wait();
@@ -405,7 +455,12 @@ fn interactive_on<C: lineedit::Console>(
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
-    unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
+    unsafe {
+        ALLOC
+            .small
+            .lock()
+            .init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE)
+    };
     let Some(mode) = parse_args(ptr, len) else {
         print("usage: sh [-i [HOME] | -t HOME]\n");
         exit(2)

@@ -2,21 +2,22 @@ fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     println!("cargo:rustc-link-arg-bins=-T{dir}/user.ld");
     println!("cargo:rerun-if-changed=user.ld");
-    diskprog(&dir);
+    standalone(&dir, "diskprog");
+    standalone(&dir, "padprog");
 }
 
-/// Builds diskprog/, the program the boot tests run from the filesystem, into OUT_DIR/diskprog.elf.
-/// It is not a binary of this package because other binaries include its bytes.
-fn diskprog(dir: &str) {
-    println!("cargo:rerun-if-changed=diskprog");
+/// Builds NAME/main.rs, a program for the boot tests to run from the filesystem, into
+/// OUT_DIR/NAME.elf. It is not a binary of this package because other binaries include its bytes.
+fn standalone(dir: &str, name: &str) {
+    println!("cargo:rerun-if-changed={name}");
     let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
-    let out = format!("{}/diskprog.elf", var("OUT_DIR"));
+    let out = format!("{}/{name}.elf", var("OUT_DIR"));
     let status = std::process::Command::new(var("RUSTC"))
         .args([
             "--edition",
             "2024",
             "--crate-name",
-            "diskprog",
+            name,
             "--crate-type",
             "bin",
         ])
@@ -34,8 +35,8 @@ fn diskprog(dir: &str) {
         .arg("-Clink-arg=-zmax-page-size=4096")
         .arg("-o")
         .arg(&out)
-        .arg(format!("{dir}/diskprog/main.rs"))
+        .arg(format!("{dir}/{name}/main.rs"))
         .status()
-        .expect("failed to run rustc for diskprog");
-    assert!(status.success(), "building diskprog failed");
+        .unwrap_or_else(|_| panic!("failed to run rustc for {name}"));
+    assert!(status.success(), "building {name} failed");
 }

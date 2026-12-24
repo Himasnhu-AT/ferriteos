@@ -12,8 +12,12 @@
 //!    the stack pointer into the linear map.
 //! 3. [drop_identity] (first thing in kmain) installs the empty TTBR0 root. From then on the kernel
 //!    has no identity mapping and kernel threads have no user-half mapping at all.
-use super::{RAM_BASE, RAM_SIZE, kstack};
-use core::{arch::asm, cell::UnsafeCell};
+use super::{BOOT_RAM_SIZE, MAX_RAM_SIZE, RAM_BASE, kstack};
+use core::{
+    arch::asm,
+    cell::UnsafeCell,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use kvm::{Layout, Table, TableMem};
 
 #[repr(C, align(4096))]
@@ -36,6 +40,12 @@ static L2: Tbl = Tbl::new();
 static IMAGE: [Tbl; kvm::IMAGE_TABLES] = [const { Tbl::new() }; kvm::IMAGE_TABLES];
 /// 4 KiB-page tables for the kernel stack arena (guard pages stay unmapped, see mm::kstack).
 static ARENA_L3: [Tbl; kstack::L2_ENTRIES] = [const { Tbl::new() }; kstack::L2_ENTRIES];
+/// Gigabytes of address space the kernel map can have a level-2 table for (RAM goes up to [MAX_RAM_SIZE]
+/// from the RAM base).
+const GIGABYTES: usize = RAM_BASE / (1 << 30) + MAX_RAM_SIZE / (1 << 30);
+/// Physical address of the level-2 table of gigabyte g (2 and up) that [map_extra_ram] allocated, or
+/// 0 when there is none. Written once, before any other CPU is started.
+static EXTRA_L2: [AtomicUsize; GIGABYTES] = [const { AtomicUsize::new(0) }; GIGABYTES];
 /// Temporary TTBR0 identity table, live only between enabling the MMU and [drop_identity].
 static BOOT_L1: Tbl = Tbl::new();
 /// All-zero TTBR0 root used by kernel threads: every low address faults.
@@ -51,6 +61,8 @@ fn table_ptr(t: Table) -> *mut u64 {
         Table::Image(i) => IMAGE[i].ptr(),
         Table::Arena(k) => ARENA_L3[k].ptr(),
         Table::BootL1 => BOOT_L1.ptr(),
+        // only after the MMU is on: these are frames, reached through the linear map
+        Table::Ram(g) => super::phys_to_virt(EXTRA_L2[g].load(Ordering::Relaxed)) as *mut u64,
     }
 }
 
@@ -59,6 +71,11 @@ fn all_tables() -> impl Iterator<Item = Table> {
         .into_iter()
         .chain((0..kvm::IMAGE_TABLES).map(Table::Image))
         .chain((0..kstack::L2_ENTRIES).map(Table::Arena))
+        .chain(
+            (2..GIGABYTES)
+                .filter(|&g| EXTRA_L2[g].load(Ordering::Relaxed) != 0)
+                .map(Table::Ram),
+        )
 }
 
 /// The static tables as the builder sees them before the MMU is on: each table's address is its
@@ -195,7 +212,14 @@ fn image_layout(delta: u64) -> Layout {
     let pa = |p: *const u8| p as u64 - delta;
     Layout {
         ram_base: RAM_BASE as u64,
-        ram_size: RAM_SIZE as u64,
+        ram_size: BOOT_RAM_SIZE as u64,
+        // what the early boot code builds is the boot RAM; the RAM past it is mapped (and audited)
+        // once the device tree has said how much there is
+        extra_ram: if delta == 0 {
+            0
+        } else {
+            (super::ram_size() - BOOT_RAM_SIZE) as u64
+        },
         text: (pa(&raw const __text_start), pa(&raw const __text_end)),
         rodata: (pa(&raw const __rodata_start), pa(&raw const __rodata_end)),
         kernel_end: pa(&raw const __kernel_end),
@@ -258,6 +282,48 @@ extern "C" fn boot_map() {
             options(nostack)
         )
     };
+}
+
+/// The kernel's tables as [kvm::build_extra_ram] writes them once the MMU is on: through the linear map.
+struct ExtraMap;
+impl TableMem for ExtraMap {
+    fn pa(&self, t: Table) -> u64 {
+        match t {
+            Table::Ram(g) => EXTRA_L2[g].load(Ordering::Relaxed) as u64,
+            t => super::virt_to_phys(table_ptr(t) as usize) as u64,
+        }
+    }
+    fn write(&mut self, t: Table, idx: usize, v: u64) {
+        assert!(idx < 512);
+        // SAFETY: the table is one of the statics or a frame this module allocated and zeroed for
+        // the purpose, idx < 512; only the boot CPU runs (see EXTRA_L2) and nothing walks the new
+        // entries before the barrier in map_extra_ram.
+        unsafe { table_ptr(t).add(idx).write_volatile(v) };
+    }
+    fn read(&self, _table_pa: u64, _idx: usize) -> Option<u64> {
+        None
+    }
+}
+
+/// Maps the RAM the device tree reports beyond the boot RAM (2 MiB blocks in the linear map, new
+/// level-2 tables from the frame allocator) and returns how many bytes that is. Called by
+/// [super::init] on the boot CPU before any other CPU starts, after the heap exists.
+pub fn map_extra_ram() -> usize {
+    let extra = super::ram_size() - BOOT_RAM_SIZE;
+    if extra == 0 {
+        return 0;
+    }
+    let layout = image_layout(kvm::KBASE);
+    for g in kvm::extra_ram_gigabytes(&layout) {
+        let f = super::frame::alloc().expect("a frame for a page table of the RAM map");
+        EXTRA_L2[g].store(f, Ordering::Relaxed);
+    }
+    if let Err(e) = kvm::build_extra_ram(&layout, &mut ExtraMap) {
+        panic!("cannot map the RAM past the boot RAM: {e:?}");
+    }
+    // SAFETY: barriers only: the descriptor writes complete before anything uses the new RAM.
+    unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+    extra
 }
 
 /// Drops the temporary identity mapping: TTBR0 becomes the empty root. Must be the first thing the

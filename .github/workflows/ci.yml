@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "clippy,rustfmt,llvm-tools,rust-src" }
+        with: { toolchain: "1.97.0", targets: "aarch64-unknown-none-softfloat,aarch64-unknown-none", components: "clippy,rustfmt,llvm-tools,rust-src" }
       - uses: taiki-e/install-action@v2
         with: { tool: "cargo-nextest@0.9,cargo-vet@0.10" }
       - name: Format (both workspaces)
@@ -42,8 +42,8 @@ jobs:
       - name: Clippy for the userland workspace (separate workspace, not covered by the root one), without and with the test code
         run: |
           cd userland
-          cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat -- -D warnings
-          cargo clippy --workspace --lib --bins --target aarch64-unknown-none-softfloat --features userland/selftest,userland/dev-accounts -- -D warnings
+          cargo clippy --workspace --lib --bins --target aarch64-unknown-none -- -D warnings
+          cargo clippy --workspace --lib --bins --target aarch64-unknown-none --features userland/selftest,userland/dev-accounts -- -D warnings
       # nextest runs the test binaries in parallel; it does not run doctests, and the workspace has none
       - name: Host tests
         run: cargo nextest run --workspace --exclude kernel
@@ -60,7 +60,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+        with: { toolchain: "1.97.0", targets: "aarch64-unknown-none-softfloat,aarch64-unknown-none", components: "rust-src,llvm-tools" }
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
       - name: Boot tests (QEMU TCG, ${{ matrix.profile }}, all configurations)
         env: { KTEST_JOBS: "3" }
@@ -78,7 +78,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+        with: { toolchain: "1.97.0", targets: "aarch64-unknown-none-softfloat,aarch64-unknown-none", components: "rust-src,llvm-tools" }
       - run: sudo apt-get update && sudo apt-get install -y qemu-system-arm
       - name: Product boot and desktop test (headless)
         run: sh scripts/desktop-test.sh

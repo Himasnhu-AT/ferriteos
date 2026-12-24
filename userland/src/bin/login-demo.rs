@@ -149,6 +149,260 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
 static DISKPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diskprog.elf"));
 
 #[cfg(feature = "selftest")]
+/// A small program (userland/padprog) whose last segment the boot test makes big.
+static PADPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/padprog.elf"));
+
+#[cfg(feature = "selftest")]
+const MIB: usize = 1024 * 1024;
+
+#[cfg(feature = "selftest")]
+/// What padprog expects at address `v` of its file-backed zero-fill area (see userland/padprog).
+fn pad_pattern(v: usize) -> u8 {
+    ((v.wrapping_mul(251) ^ (v >> 12)) as u8) | 1
+}
+
+#[cfg(feature = "selftest")]
+/// A memory area that is unmapped when dropped; lazily mapped, so a big one costs only what is used.
+struct Area {
+    at: u64,
+    len: u64,
+}
+
+#[cfg(feature = "selftest")]
+impl Area {
+    fn new(len: usize) -> Area {
+        let len = (len as u64).next_multiple_of(PAGE_SIZE);
+        let at = mmap_anon(len, PROT_READ | PROT_WRITE);
+        check(at > 0, "cannot map memory for a big program");
+        Area { at: at as u64, len }
+    }
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the area was mapped writable for this process and stays so until it is dropped.
+        unsafe { core::slice::from_raw_parts_mut(self.at as *mut u8, self.len as usize) }
+    }
+}
+
+#[cfg(feature = "selftest")]
+impl Drop for Area {
+    fn drop(&mut self) {
+        munmap(self.at, self.len);
+    }
+}
+
+#[cfg(feature = "selftest")]
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap_or([0; 8]))
+}
+
+#[cfg(feature = "selftest")]
+/// Whether the file service has a disk behind it (without one its files live in 1 MiB of memory,
+/// too little for the big programs).
+fn has_disk(fs: &Fs) -> bool {
+    matches!(fs.statfs(), Ok(Some(_)))
+}
+
+#[cfg(feature = "selftest")]
+/// Stores padprog as `path` with `pad` bytes (a multiple of the page size) of file-backed data added
+/// to the end of its last segment: the file becomes that much bigger, and the program loads and
+/// checks the data. Returns the file's size. A file that is already there is kept.
+fn stage_padded(fs: &Fs, path: &str, pad: usize) -> usize {
+    check(pad.is_multiple_of(4096), "the padding is not whole pages");
+    let elf = PADPROG;
+    // the last loadable segment (the one with the zero-filled RESERVE)
+    let (phoff, phnum) = (
+        u64_at(elf, 32) as usize,
+        elf[56] as usize | (elf[57] as usize) << 8,
+    );
+    let mut last = None;
+    for i in 0..phnum {
+        let ph = phoff + i * 56;
+        if elf[ph] == 1 && last.is_none_or(|l| u64_at(elf, ph + 16) > u64_at(elf, l + 16)) {
+            last = Some(ph);
+        }
+    }
+    let ph = last.unwrap_or_else(|| fail("padprog has no segment"));
+    let (offset, vaddr, filesz, memsz) = (
+        u64_at(elf, ph + 8) as usize,
+        u64_at(elf, ph + 16) as usize,
+        u64_at(elf, ph + 32) as usize,
+        u64_at(elf, ph + 40) as usize,
+    );
+    // the zero-filled part starts on a page after the file-backed one
+    let data_end = filesz.next_multiple_of(4096);
+    check(
+        memsz >= data_end + pad && offset + filesz <= elf.len(),
+        "padprog's last segment is too small for the padding",
+    );
+    let size = offset + data_end + pad;
+    if let Ok(st) = fs.stat(path) {
+        check(
+            st.size == size as u64,
+            "the staged big program changed size",
+        );
+        return size;
+    }
+    let mut area = Area::new(size);
+    let out = &mut area.bytes()[..size];
+    out[..offset + filesz].copy_from_slice(&elf[..offset + filesz]);
+    for (i, b) in out[offset + filesz..offset + data_end]
+        .iter_mut()
+        .enumerate()
+    {
+        let _ = i;
+        *b = 0;
+    }
+    for (i, b) in out[offset + data_end..].iter_mut().enumerate() {
+        *b = pad_pattern(vaddr + data_end + i);
+    }
+    // the segment now has the padding in the file; the section headers are not part of the file
+    out[ph + 32..ph + 40].copy_from_slice(&((data_end + pad) as u64).to_le_bytes());
+    out[40..48].copy_from_slice(&0u64.to_le_bytes()); // e_shoff
+    out[60..64].copy_from_slice(&[0; 4]); // e_shnum, e_shstrndx
+    let f = fs
+        .open(path, O_WRITE | O_CREATE)
+        .unwrap_or_else(|_| fail("cannot create a big program file"));
+    check(
+        f.write(0, out) == Ok(size),
+        "cannot write a big program file",
+    );
+    drop(f);
+    check(
+        fs.chmod(path, 0o755).is_ok(),
+        "cannot set a big program's mode",
+    );
+    size
+}
+
+#[cfg(feature = "selftest")]
+/// A 20 MiB program, from the disk: the file is written, read back through the file service into
+/// memory and started from there by a system process (which is what `run` does for a session). It
+/// checks all of its data and says how many MiB it found.
+fn big_program_test(fs: &Fs) {
+    const PAD: usize = 20 * MIB;
+    if !has_disk(fs) {
+        uprintln!("login-demo: no disk: the big program test is skipped");
+        return;
+    }
+    let size = stage_padded(fs, "/bin/pad20", PAD);
+    check(size > 20 * MIB, "the big program is not over 20 MiB");
+    check(
+        fs.stat("/bin/pad20").map(|s| s.size) == Ok(size as u64),
+        "the big program's size on the disk is wrong",
+    );
+    let mut area = Area::new(size);
+    let f = fs
+        .open("/bin/pad20", O_READ)
+        .unwrap_or_else(|_| fail("cannot open the big program"));
+    check(
+        f.read(0, &mut area.bytes()[..size]) == Ok(size),
+        "cannot read the big program back",
+    );
+    drop(f);
+    let pid = spawn_image(&area.bytes()[..size], &["/bin/pad20"], NO_CAP, 0);
+    check(pid > 0, "the kernel did not start the big program");
+    check(
+        wait_for(pid, "the big program") == 20,
+        "the big program did not find its 20 MiB of data",
+    );
+    uprintln!("login-demo: a {} MiB program ran from the disk", size / MIB);
+}
+
+#[cfg(feature = "selftest")]
+/// mmap of a file: what is mapped is what the file holds, a shared mapping is shared with a forked
+/// process and written back, a private one never changes the file.
+fn file_map_test(fs: &Fs) {
+    const LEN: usize = 100 * 1024;
+    let byte = |i: usize| (i % 251) as u8;
+    let mut area = Area::new(LEN);
+    for (i, b) in area.bytes()[..LEN].iter_mut().enumerate() {
+        *b = byte(i);
+    }
+    let f = fs
+        .open("/tmp-mapped", O_WRITE | O_CREATE)
+        .unwrap_or_else(|_| fail("cannot create the file to map"));
+    check(
+        f.write(0, &area.bytes()[..LEN]) == Ok(LEN),
+        "cannot write the file to map",
+    );
+    drop(f);
+    let f = fs
+        .open("/tmp-mapped", O_READ | O_WRITE)
+        .unwrap_or_else(|_| fail("cannot open the file to map"));
+    let holds = |at: usize, want: u8| {
+        let mut b = [0u8; 1];
+        f.read(at as u64, &mut b) == Ok(1) && b[0] == want
+    };
+
+    let mut shared = f
+        .map(0, LEN, true, true)
+        .unwrap_or_else(|_| fail("cannot map the file"));
+    check(
+        shared
+            .bytes()
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == byte(i)),
+        "the mapping does not hold the file",
+    );
+    let pid = fork();
+    check(pid >= 0, "cannot fork with a mapped file");
+    if pid == 0 {
+        shared.bytes_mut()[5] = 0xee;
+        shared.bytes_mut()[LEN - 1] = 0xdd;
+        exit(7);
+    }
+    check(
+        wait_for(pid, "the mapping's child") == 7,
+        "the child failed",
+    );
+    check(
+        shared.bytes()[5] == 0xee && shared.bytes()[LEN - 1] == 0xdd,
+        "a shared mapping did not see the child's writes",
+    );
+    check(holds(5, byte(5)), "the file changed before msync");
+    check(shared.unmap().is_ok(), "msync failed");
+    check(
+        holds(5, 0xee) && holds(LEN - 1, 0xdd) && holds(6, byte(6)),
+        "the file does not hold what was written to the mapping",
+    );
+
+    let mut private = f
+        .map(4096, 8192, true, false)
+        .unwrap_or_else(|_| fail("cannot map part of the file"));
+    check(private.bytes()[0] == byte(4096), "the offset was ignored");
+    private.bytes_mut()[0] = !byte(4096);
+    check(private.unmap().is_ok(), "cannot unmap");
+    check(
+        holds(4096, byte(4096)),
+        "a private mapping changed the file",
+    );
+    check(
+        f.map(0, LEN + 1, false, false).is_err(),
+        "a mapping past the end of the file succeeded",
+    );
+    // a shared mapping of more than 16 MiB, of a file that is mostly a hole (which
+    // only a disk has room for)
+    if has_disk(fs) {
+        const BIG: usize = 17 * 1024 * 1024;
+        check(
+            f.write(BIG as u64 - 1, &[0x77]) == Ok(1),
+            "cannot extend the file",
+        );
+        let big = f
+            .map(0, BIG, false, true)
+            .unwrap_or_else(|_| fail("cannot map a big file"));
+        check(
+            big.bytes()[5] == 0xee && big.bytes()[BIG - 1] == 0x77 && big.bytes()[BIG / 2] == 0,
+            "a big mapping does not hold the file",
+        );
+        check(big.unmap().is_ok(), "cannot unmap the big file");
+    }
+    drop(f);
+    check(fs.unlink("/tmp-mapped").is_ok(), "cannot remove the file");
+    uprintln!("login-demo: a file was mapped, shared with a fork and written back");
+}
+
+#[cfg(feature = "selftest")]
 /// Stores what the boot test's console session runs with `run PATH`: an executable, the same bytes
 /// without an execute bit, and an executable file that is not a program. Files that an earlier boot
 /// of the disk left are kept.
@@ -175,6 +429,11 @@ fn stage_programs(fs: &Fs) {
             fs.chmod(path, mode).is_ok(),
             "cannot set a program file's mode",
         );
+    }
+    // a program of over 3 MiB, which the session's shell reads into memory and starts
+    if has_disk(fs) {
+        stage_padded(fs, "/bin/pad3", 3 * MIB);
+        stage_padded(fs, "/bin/pad20", 20 * MIB);
     }
 }
 
@@ -280,6 +539,8 @@ fn check_scenario(login: i64, fs: &Fs, app_cap: Option<u64>, ep: u64, authd: i64
     if let Some(cap) = app_cap {
         escape_test(fs, cap);
     }
+    big_program_test(fs);
+    file_map_test(fs);
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
         "cannot stop the services",

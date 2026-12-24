@@ -257,7 +257,11 @@ impl Arena {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub ram_base: u64,
+    /// RAM the early boot map covers (the kernel image, the boot stack, the stack arena at its top).
     pub ram_size: u64,
+    /// RAM past `ram_size`, mapped later (see [build_extra_ram]) as 2 MiB data blocks: no image, no
+    /// guard pages. Not part of what [build_kernel_map] builds. Zero when the machine has no more.
+    pub extra_ram: u64,
     pub text: (u64, u64),
     pub rodata: (u64, u64),
     pub kernel_end: u64,
@@ -271,6 +275,8 @@ pub struct Layout {
 pub enum LayoutError {
     /// RAM base or size is not 2 MiB aligned, or RAM is empty or does not fit the address space.
     BadRam,
+    /// The extra RAM is not a whole number of 2 MiB blocks, or does not fit the address space.
+    BadExtraRam,
     /// A section boundary is not page aligned or the sections are out of order or empty.
     BadSections,
     /// The image (including bss and boot stack) does not fit the image window at the RAM base.
@@ -292,6 +298,9 @@ impl Layout {
             || ram_end > SPACE
         {
             return Err(LayoutError::BadRam);
+        }
+        if !self.extra_ram.is_multiple_of(L2_SPAN) || ram_end + self.extra_ram > SPACE {
+            return Err(LayoutError::BadExtraRam);
         }
         let (ts, te) = self.text;
         let (rs, re) = self.rodata;
@@ -331,6 +340,11 @@ impl Layout {
         Ok(())
     }
 
+    /// End of all RAM, boot RAM and extra RAM.
+    pub const fn ram_end(&self) -> u64 {
+        self.ram_base + self.ram_size + self.extra_ram
+    }
+
     /// What the kernel map must allow at a physical page, or None when the page must be unmapped.
     /// RAM only; device pages are always [Perm::Device].
     pub const fn ram_page_perm(&self, pa: u64) -> Option<Perm> {
@@ -358,6 +372,9 @@ pub enum Table {
     L1,
     /// Level-2 table of the RAM gigabyte.
     L2,
+    /// Level-2 table of the g-th gigabyte of the address space (g >= 2), for RAM that is mapped
+    /// after boot ([build_extra_ram]).
+    Ram(usize),
     /// 4 KiB-page table i of the image window.
     Image(usize),
     /// 4 KiB-page table k of the stack arena.
@@ -452,6 +469,48 @@ pub fn build_kernel_map(layout: &Layout, mem: &mut impl TableMem) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// The gigabytes of the address space (level-1 indexes) the extra RAM of `layout` needs a level-2
+/// table in, other than the RAM gigabyte that [build_kernel_map] already has one for (index 1).
+/// Empty when there is no extra RAM.
+pub fn extra_ram_gigabytes(layout: &Layout) -> core::ops::Range<usize> {
+    if layout.extra_ram == 0 {
+        return 0..0;
+    }
+    let first = (layout.ram_base + layout.ram_size).div_ceil(L1_SPAN) as usize;
+    let last = ((layout.ram_end() - 1) / L1_SPAN) as usize;
+    first.max(2)..last + 1
+}
+
+/// Maps the extra RAM of `layout` with 2 MiB data blocks, after [build_kernel_map] and with the
+/// MMU on. The level-2 tables named by [extra_ram_gigabytes] must exist and be zeroed
+/// (`mem.pa(Table::Ram(g))` is their address); the ones that already existed (the RAM gigabyte) only
+/// get the entries they did not have. Writes the level-1 entry of each new table last, so a table is
+/// complete before it can be walked. Returns how many blocks it mapped.
+pub fn build_extra_ram(layout: &Layout, mem: &mut impl TableMem) -> Result<u64, BuildError> {
+    layout.validate()?;
+    if layout.ram_base != L1_SPAN || layout.ram_size > L1_SPAN {
+        return Err(LayoutError::BadRam.into());
+    }
+    let first_block = layout.ram_base + layout.ram_size;
+    let mut blocks = 0;
+    let mut pa = first_block;
+    while pa < layout.ram_end() {
+        let g = (pa / L1_SPAN) as usize;
+        let t = if g == 1 { Table::L2 } else { Table::Ram(g) };
+        mem.write(
+            t,
+            ((pa % L1_SPAN) / L2_SPAN) as usize,
+            leaf(2, pa, Perm::Data)?,
+        );
+        blocks += 1;
+        pa += L2_SPAN;
+    }
+    for g in extra_ram_gigabytes(layout) {
+        mem.write(Table::L1, g, table(mem.pa(Table::Ram(g)))?);
+    }
+    Ok(blocks)
 }
 
 /// Fills the temporary TTBR0 table: the device gigabyte read/write, the RAM gigabyte read + execute
@@ -684,7 +743,28 @@ pub fn audit_kernel_map(
         }
         pa += L2_SPAN;
     }
+    // The extra RAM, mapped later with 2 MiB blocks: linear, data permissions, no gaps. The first
+    // and the last byte of every block go through a full walk.
+    let mut pa = ram_end;
+    while pa < layout.ram_end() {
+        for at in [pa, pa + L2_SPAN - 1] {
+            let va = KBASE + at;
+            let t = translate(mem, root_pa, Half::High, va).map_err(|f| fault(va, f))?;
+            if t.pa != at {
+                return Err(AuditError::NotLinear { va, pa: t.pa });
+            }
+            if !perm_matches(&t.leaf, Perm::Data) {
+                return Err(AuditError::WrongPerm {
+                    pa: at,
+                    want: Perm::Data,
+                });
+            }
+        }
+        rep.pages_checked += L2_SPAN / PAGE;
+        pa += L2_SPAN;
+    }
     // Nothing beyond RAM.
+    let ram_end = layout.ram_end();
     for probe in [ram_end, ram_end + L2_SPAN, SPACE - PAGE] {
         if probe < SPACE && translate(mem, root_pa, Half::High, KBASE + probe).is_ok() {
             return Err(AuditError::Stray { va: KBASE + probe });

@@ -66,7 +66,7 @@ pub extern "C" fn _start() -> ! {
     // a buffer that starts in mapped memory but runs off the end of the stack is refused as a whole
     check(
         "buffer running past the mapping",
-        syscall(SYS_CONSOLE_READ, 0x1_0080_0000 - 8, 16, 0),
+        syscall(SYS_CONSOLE_READ, 0x1_0800_0000 - 8, 16, 0),
         EFAULT,
     );
     // nothing to read: 0 returns at once, a short timeout expires after about that long

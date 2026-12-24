@@ -5,20 +5,30 @@
 //! system calls that create something that lives on in the heap fail with ENOMEM for every process
 //! that is not a system process. System processes and kernel threads keep the reserve.
 //!
-//! What unprivileged processes can still take once that has happened, at most (with
-//! MAX_THREADS = 128 processes of 64 capability slots each, so fewer than 8500 live objects):
-//! - a call that was admitted just before, on each of the 8 CPUs: the largest is a spawn from a
-//!   file, the 1 MiB image plus bookkeeping: about 9 MiB (and the image copy is fallible);
-//! - one I/O buffer of at most 64 KiB per process that is inside a read, write, send or receive:
-//!   8 MiB;
-//! - per process, the list of endpoints it has received on: 8500 entries of 8 bytes, 7 MiB for all;
-//! - per pipe or endpoint, its queue of waiting processes: 128 entries of 4 bytes, 4 MiB for all
-//!   (the queue of waiting senders is given back when it empties, see [crate::ipc]);
-//! - capability tables, exit records (64 per process) and messages in flight: under 1 MiB.
+//! What unprivileged processes can still take once that has happened, at most. There are at most
+//! [crate::sched::MAX_UNPRIVILEGED] = 128 of them (the scheduler refuses the 129th, whatever the jobs
+//! hold: a job has at most sandbox::MAX_JOB_PROCS = 32 processes but the number of jobs is not limited
+//! by itself), each with 64 capability slots, so fewer than 8500 live objects between them. They have
+//! fewer than [crate::sched::MAX_THREADS] = 1024 threads between them, which share the capability table
+//! of their process:
+//! - a call that was admitted just before, on each of the 8 CPUs: about 1 MiB of bookkeeping (a
+//!   program image copied from the caller is counted below);
+//! - one I/O buffer per thread that is inside a read, write, send or receive: 4 KiB each, 4 MiB, and
+//!   8 MiB for all the larger ones together ([io_len]);
+//! - per thread, the endpoints it has received on: 256 entries of 8 bytes, 2 MiB for all, and as many
+//!   entries of 4 bytes in two lists of the endpoints (at most four times what is in use): 8 MiB;
+//! - the queues of waiting threads of pipes and endpoints: a thread waits in one at a time, and a queue
+//!   gives memory back as it empties, so 1024 entries of under 100 bytes, four times over: under 1 MiB;
+//! - thread records, capability tables, exit records (64 per process) and messages in flight: 3 MiB;
+//! - a program image copied from the caller (up to 32 MiB), which is [admit_copy]ed: it is only
+//!   made while its size and all the copies in progress still leave the reserve free.
 //!
-//! That is under 30 MiB. The one structure that grew with neither a capability slot nor a quota
-//! page was an address space's list of shared-memory mappings, which is why those are limited
-//! ([super::uspace::MAX_SHM_MAPPINGS]: 128 processes x 1024 mappings x 16 bytes = 2 MiB).
+//! That is under 28 MiB besides the image copies. The one structure that grew with neither a
+//! capability slot nor a quota page was an address space's list of shared-memory mappings, which is
+//! why those are limited ([super::uspace::MAX_SHM_MAPPINGS]: 128 unprivileged processes x 1024
+//! mappings x 16 bytes = 2 MiB). The same holds for the address space's list of memory regions
+//! ([super::uspace::MAX_REGIONS], 256 entries of a few tens of bytes per process) and a thread's
+//! saved state (one box of under 1 KiB).
 //!
 //! Free bytes are not contiguous bytes. Buffers whose size a caller chooses above 64 KiB (user
 //! memory copied in, program images) are therefore allocated fallibly as well.
@@ -26,6 +36,67 @@ use crate::syscall;
 
 /// Free heap that only system processes and the kernel may eat into.
 pub const RESERVE: usize = 32 * 1024 * 1024;
+
+/// Bytes of program images being copied for unprivileged callers right now.
+static COPYING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Permission to copy `len` bytes into the heap, held while they are there. Dropping it gives the
+/// bytes back to the count.
+pub struct CopyPermit(usize);
+
+impl Drop for CopyPermit {
+    fn drop(&mut self) {
+        COPYING.fetch_sub(self.0, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Lets a copy of `len` bytes (a program image from a caller) go ahead if the heap can take it and
+/// all the copies already under way and still keep the [RESERVE] free; a system process may use the
+/// reserve. The count is raised before the check, so that copies started together on several CPUs
+/// cannot each find room for themselves and together eat the reserve.
+pub fn admit_copy(len: usize, system: bool) -> Option<CopyPermit> {
+    use core::sync::atomic::Ordering::AcqRel;
+    let total = COPYING.fetch_add(len, AcqRel).saturating_add(len);
+    let permit = CopyPermit(len);
+    if system || crate::ALLOC.free() >= RESERVE.saturating_add(total) {
+        Some(permit)
+    } else {
+        None // dropped: the count goes back
+    }
+}
+
+/// I/O buffers up to this size need no permission: one per thread is under 4 MiB in all.
+const IO_SMALL: usize = 4096;
+/// Bytes of larger I/O buffers that unprivileged threads can hold together.
+const IO_LARGE_MAX: usize = 8 * 1024 * 1024;
+static IO_LARGE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The share of [IO_LARGE_MAX] a system call holds while its buffer exists.
+pub struct IoPermit(usize);
+
+impl Drop for IoPermit {
+    fn drop(&mut self) {
+        IO_LARGE.fetch_sub(self.0, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How much of a read or write of `len` bytes the current thread may do in one go: all of it, or, when
+/// the large buffers of unprivileged threads take up their share of the heap, [IO_SMALL] bytes (a short
+/// count, which these calls may return at any time). Keep the permit as long as the buffer.
+pub fn io_len(len: u64) -> (u64, IoPermit) {
+    use core::sync::atomic::Ordering::AcqRel;
+    let n = len as usize;
+    if n <= IO_SMALL || crate::sched::with_current(|t| t.ident.class == sandbox::Class::System) {
+        return (len, IoPermit(0));
+    }
+    let permit = IoPermit(n);
+    if IO_LARGE.fetch_add(n, AcqRel) + n <= IO_LARGE_MAX {
+        (len, permit)
+    } else {
+        drop(permit);
+        (IO_SMALL as u64, IoPermit(0))
+    }
+}
 
 /// System calls that leave something new on the heap: endpoints, shared memory and its mappings,
 /// processes, pipes and sockets.
@@ -41,6 +112,8 @@ fn creates(call: u64) -> bool {
             | syscall::SYS_SPAWN_CAPS
             | syscall::SYS_SPAWN_CAPS_USER
             | syscall::SYS_SPAWN_IMAGE
+            | syscall::SYS_THREAD
+            | syscall::SYS_FORK
             | syscall::SYS_PIPE
             | syscall::SYS_SOCKET
             | syscall::SYS_ACCEPT

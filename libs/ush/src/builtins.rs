@@ -16,7 +16,7 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 }
 
 const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
-    programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime true false cksum df\n\
+    programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
     not supported: exported variables, ${NAME}, command substitution, job suspension\n";
@@ -279,9 +279,11 @@ fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) 
                 "arguments too long (at most {} bytes in all, counting one per argument)",
                 spawnargs::MAX_BYTES
             ),
-            spawnargs::ArgsError::BadString | spawnargs::ArgsError::Unterminated => {
-                "invalid argument".into()
-            }
+            // no environment is encoded here; the arms are for the arguments only
+            spawnargs::ArgsError::BadString
+            | spawnargs::ArgsError::Unterminated
+            | spawnargs::ArgsError::TooManyEnv
+            | spawnargs::ArgsError::BadEnv => "invalid argument".into(),
         };
         Shell::err(sys, who, &why);
         return None;
@@ -387,7 +389,7 @@ fn spawn_file<P: Procs>(
     let closed = sys.close(f);
     read?;
     closed.map_err(fail)?;
-    match sys.spawn_image(&image, &argv) {
+    match sys.spawn_image(image, &argv) {
         Ok(pid) => Ok(pid),
         Err(EINVAL) => Err("not a program this system can run".into()),
         Err(e) => Err(fail(e)),

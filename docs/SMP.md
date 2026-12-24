@@ -30,7 +30,7 @@ that parks the other CPUs first. Open work is tracked in
 ## Scheduler
 
 * One run queue (`SCHED`, a spin mutex taken only with IRQs masked) for all CPUs. This is the
-  "locked global queue" option: at the thread limit (128) a scan under the lock is cheap, and a single
+  "locked global queue" option: at the thread limit (1024) a scan under the lock is still cheap, and a single
   queue needs no stealing or balancing logic whose races would have to be audited as well. Per-CPU
   queues with stealing are the upgrade if lock contention ever shows up.
 * Each CPU has a pinned idle thread (CPU 0's is an ordinary thread, the others are the CPUs' boot
@@ -78,9 +78,14 @@ thread holds; other CPUs simply spin until it is released.
 | `netdev::NET` (stack, NIC, sockets) | spin mutex via `with_net` (IRQs masked); `CLOSE_REQ`, `LIVE_SOCKETS` atomics |
 | endpoints (`ipc::Endpoint`), pipes (`pipe::State`) | one spin mutex each inside an `Arc`; taken with IRQs masked, before SCHED |
 | `ipc::LIVE_ENDPOINTS`, `pipe::LIVE_PIPES`, `uspace::LIVE_SHM`, `syscall::EXITS_OK/USER_FAULTS/SPAWN_DENIALS` | atomics (counters) |
-| capability table, mailbox of a thread | inside the `Thread`; reached only through SCHED (`with_current`) or by the thread itself |
-| address space of a thread (`Thread::space`) | a spin mutex of its own inside an `Arc`, locked by the process itself for user copies and mappings, outside SCHED |
-| user address spaces (page tables) | owned by one thread, which runs on one CPU at a time; `switch_root` flushes the CPU's TLB on every root change and `unmap_shm` broadcasts (`tlbi vmalle1is`), so no CPU keeps entries of a space it is not running |
+| capability table, filters, network right of a process; mailbox of a thread | the first three in the `Thread` record of the process's first thread, reached by every thread of it under SCHED (`with_process`); the mailbox in the receiving thread's record |
+| address space of a thread (`Thread::space`) | a spin mutex of its own inside an `Arc`, locked by the process or by one of its threads for user copies, mappings and page faults, outside SCHED. Threads of a process share the one space, so it is held only for short operations that do not block (a fault, a copy, a map), never across a sleep or a wait |
+| `futex::WAITERS` (threads waiting on a word) | spin mutex, IRQs masked. A wait compares the word and registers the waiter under this lock, then marks itself blocked (so a wake cannot fall between the two); a wake removes waiters under it and wakes them after the registration. Lock order: `futex::WAITERS` before `SCHED`; the space lock is taken (to read the word) before it, never under it |
+| `frame::EXTRA_HOLDERS` (holders of a frame beyond its first, for copy-on-write and shared pages) | spin mutex, IRQs masked; a leaf (nothing is taken under it); `SHARED_FRAMES` is its counter |
+| `signal` state: `Thread::sig_pending`, `sig_blocked`, `sig_stack`; handlers in `AddrSpace::sig` | the first three inside the `Thread`, under SCHED (a sender gives a signal to one thread that does not block it; one that none can take stays with the first); the handlers under the space lock. Delivery runs on the way back to EL0 on the thread's own CPU |
+| user FP/SIMD registers (`Thread::fp`) | saved and restored by `switch_to` for threads with an address space (`fp_save`, `fp_restore`), so they are in memory whenever a thread is not on a CPU; the kernel itself is soft-float and does not touch them |
+| `heap::COPYING` | atomic: bytes of program images being copied for unprivileged callers; raised before the free-heap check |
+| user address spaces (page tables) | owned by one thread or shared by the threads of a process, which can run on several CPUs at once: every change to a page that another CPU may have in its TLB (munmap, mprotect, a copy-on-write fault, fork making pages read-only) is followed by `tlbi ...is` and `dsb ish`; before that: owned by one thread, which runs on one CPU at a time; `switch_root` flushes the CPU's TLB on every root change and `unmap_shm` broadcasts (`tlbi vmalle1is`), so no CPU keeps entries of a space it is not running |
 | kernel page tables (`mmu::Tbl`, `unsafe impl Sync`) | written only in single-CPU early boot, before any secondary starts; read-only afterwards |
 | `mmu::BOOT_L1` | never modified after boot; read by hardware walks of a starting CPU |
 | `irq::TICKS`, `RELOAD`, `CPU_TICKS`, `CPU_IPIS` | atomics; TICKS written by CPU 0 only |

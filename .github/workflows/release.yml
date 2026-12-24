@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
-        with: { toolchain: "1.97.0", targets: aarch64-unknown-none-softfloat, components: "rust-src,llvm-tools" }
+        with: { toolchain: "1.97.0", targets: "aarch64-unknown-none-softfloat,aarch64-unknown-none", components: "rust-src,llvm-tools" }
       - name: The tag must match the kernel version
         run: |
           ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' kernel/Cargo.toml | head -n 1)

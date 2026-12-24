@@ -11,8 +11,33 @@ pub mod mmu;
 pub mod uspace;
 
 pub const RAM_BASE: usize = 0x4000_0000;
-/// Matches QEMU "-m 512M". Replaced by device-tree parsing later.
-pub const RAM_SIZE: usize = 512 * 1024 * 1024;
+/// The RAM the early boot code maps before it can read the device tree: the kernel image, its boot
+/// stack and the kernel thread stacks live in it, so a machine needs at least this much. Anything
+/// the device tree reports beyond it is mapped by [mmu::map_extra_ram] and given to the frame
+/// allocator in [init].
+pub const BOOT_RAM_SIZE: usize = 512 * 1024 * 1024;
+/// The most RAM the kernel uses (the frame allocator's bitmap and the table bookkeeping are sized
+/// for it); a machine with more is used up to here, and the kernel says so.
+pub const MAX_RAM_SIZE: usize = 16 * 1024 * 1024 * 1024;
+
+/// RAM in bytes as the device tree reported it (see [set_ram_size]); [BOOT_RAM_SIZE] before that.
+static RAM_BYTES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(BOOT_RAM_SIZE);
+
+/// How much RAM the machine has and the kernel uses, a multiple of 2 MiB from [RAM_BASE].
+pub fn ram_size() -> usize {
+    RAM_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records the RAM size from the device tree. Before [init], once; it must be a multiple of 2 MiB
+/// between [BOOT_RAM_SIZE] and [MAX_RAM_SIZE].
+pub fn set_ram_size(bytes: usize) {
+    assert!(
+        (BOOT_RAM_SIZE..=MAX_RAM_SIZE).contains(&bytes) && bytes.is_multiple_of(2 << 20),
+        "RAM size {bytes:#x} is not usable"
+    );
+    RAM_BYTES.store(bytes, core::sync::atomic::Ordering::Relaxed);
+}
 pub const PAGE: usize = 4096;
 pub const HEAP_FRAMES: usize = 32768; // 128 MiB
 
@@ -55,10 +80,13 @@ pub fn init() {
     let base = frame::alloc_contig(HEAP_FRAMES).expect("heap frames");
     // SAFETY: the range was just reserved exclusively for the heap and is mapped RW in the linear map.
     unsafe { crate::ALLOC.init(phys_to_virt(base) as *mut u8, HEAP_FRAMES * PAGE) };
+    // the rest of the machine's RAM: mapped first, then handed out
+    let mapped = mmu::map_extra_ram();
+    frame::add_ram(RAM_BASE + BOOT_RAM_SIZE, mapped);
     crate::println!(
         "mm: higher-half kernel at {:#x}, identity map removed, W^X, {} MiB RAM, {} frames free, heap {} MiB at {:#x}",
         kvm::KBASE + RAM_BASE as u64,
-        RAM_SIZE >> 20,
+        ram_size() >> 20,
         frame::free_count(),
         (HEAP_FRAMES * PAGE) >> 20,
         phys_to_virt(base)

@@ -10,8 +10,10 @@ global_asm!(
 exception_vectors:
     .macro ventry kind
     .balign 0x80
-    .if \kind == 5 || \kind == 9
+    .if \kind == 5
     b       irq_entry
+    .elseif \kind == 9
+    b       lower_irq_entry
     .elseif \kind == 8
     b       lower_sync_entry
     .else
@@ -37,7 +39,7 @@ exception_entry:
 1:  wfe
     b       1b
 
-lower_sync_entry:
+    .macro save_user
     sub     sp, sp, #272
     stp     x0, x1, [sp, #0]
     stp     x2, x3, [sp, #16]
@@ -58,8 +60,9 @@ lower_sync_entry:
     mrs     x0, elr_el1
     mrs     x1, spsr_el1
     stp     x0, x1, [sp, #248]
-    mov     x0, sp
-    bl      lower_sync_handler
+    .endm
+
+    .macro restore_user
     ldp     x0, x1, [sp, #248]
     msr     elr_el1, x0
     msr     spsr_el1, x1
@@ -81,6 +84,22 @@ lower_sync_entry:
     ldp     x0, x1, [sp, #0]
     add     sp, sp, #272
     eret
+    .endm
+
+lower_sync_entry:
+    save_user
+    mov     x0, sp
+    bl      lower_sync_handler
+    restore_user
+
+// An interrupt taken in user mode: the same full frame as a system call, so that a signal can be
+// delivered on the way out (see signal.rs) and the handler can return to exactly this state.
+lower_irq_entry:
+    save_user
+    bl      irq_handler
+    mov     x0, sp
+    bl      lower_irq_tail
+    restore_user
 
 irq_entry:
     sub     sp, sp, #192
@@ -128,6 +147,9 @@ unsafe extern "C" {
     static exception_vectors: u8;
 }
 
+/// CPACR_EL1 with FP/SIMD enabled at EL0 and EL1 and everything else as at reset (FPEN, bits 21:20).
+const FPEN_ON: u64 = 0b11 << 20;
+
 /// Installs the vector table and the EL0 trap controls of the calling CPU (every CPU calls this).
 pub fn init() {
     // SAFETY: only takes the address of the vector table symbol and writes VBAR_EL1.
@@ -135,15 +157,18 @@ pub fn init() {
         let addr = core::ptr::addr_of!(exception_vectors) as u64;
         asm!("msr vbar_el1, {}", "isb", in(reg) addr, options(nomem, nostack));
     }
-    // What EL0 may do is set here and not inherited from the reset state: no FP/SIMD (no such state
-    // is saved on a context switch; kernel and programs are soft-float), no access to the timers and
-    // counters, no masking of interrupts (SCTLR_EL1.UMA).
+    // What EL0 may do is set here and not inherited from the reset state: FP/SIMD without a trap
+    // (the scheduler saves and restores it for every user thread, see sched::FpState; the kernel
+    // itself is soft-float and never touches the registers, so what an interrupt leaves in them
+    // is the interrupted program's), no access to the timers and counters, no masking of
+    // interrupts (SCTLR_EL1.UMA).
     let (cpacr, cntkctl, sctlr): (u64, u64, u64);
-    // SAFETY: the kernel uses neither FP/SIMD nor EL0 timer access; SCTLR is read, modified in the
-    // one bit and written back. The values are read back for the check below.
+    // SAFETY: CPACR_EL1.FPEN = 0b11 enables FP/SIMD at EL0 and EL1 (the context switch uses it at
+    // EL1); the kernel uses no EL0 timer access; SCTLR is read, modified in the one bit and written
+    // back. The values are read back for the check below.
     unsafe {
         asm!(
-            "msr cpacr_el1, xzr",
+            "msr cpacr_el1, {fpen}",
             "msr cntkctl_el1, xzr",
             "mrs {s}, sctlr_el1",
             "bic {s}, {s}, #(1 << 9)",
@@ -152,6 +177,7 @@ pub fn init() {
             "mrs {p}, cpacr_el1",
             "mrs {k}, cntkctl_el1",
             "mrs {s}, sctlr_el1",
+            fpen = in(reg) FPEN_ON,
             p = out(reg) cpacr,
             k = out(reg) cntkctl,
             s = out(reg) sctlr,
@@ -159,7 +185,7 @@ pub fn init() {
         )
     };
     assert!(
-        cpacr == 0 && cntkctl == 0 && sctlr & (1 << 9) == 0,
+        cpacr == FPEN_ON && cntkctl == 0 && sctlr & (1 << 9) == 0,
         "EL0 trap controls did not take: CPACR {cpacr:#x}, CNTKCTL {cntkctl:#x}, SCTLR {sctlr:#x}"
     );
 }
