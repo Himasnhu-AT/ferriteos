@@ -35,9 +35,9 @@ const FS_CAPACITY: usize = 1024 * 1024;
 /// the names and inodes of the tree. It is mapped here, above the sessions' buffers, in objects of
 /// the largest size the kernel makes; a process may hold 1024 mappings.
 const DISK_HEAP_BASE: u64 = SHM_BASE + 0x0100_0000;
-const SHM_CHUNK_PAGES: u64 = 16;
+const SHM_CHUNK_PAGES: u64 = 64;
 const SHM_CHUNK: usize = SHM_CHUNK_PAGES as usize * 4096;
-const MAX_DISK_HEAP: usize = 56 * 1024 * 1024;
+const MAX_DISK_HEAP: usize = 88 * 1024 * 1024;
 const MAX_CACHE_BLOCKS: usize = 6144;
 /// Address-space spacing of the per-session shared buffers (BUF_SIZE rounded up generously).
 const SLOT_STRIDE: u64 = 0x1_0000;
@@ -282,7 +282,7 @@ fn disk_memory(blocks: u64) -> (usize, usize) {
         .unwrap_or(usize::MAX)
         .saturating_mul(BLOCK_SIZE);
     let cache = (bytes / BLOCK_SIZE).min(MAX_CACHE_BLOCKS);
-    let tree = 3 * (bytes / 8).clamp(1 << 20, 8 << 20);
+    let tree = 3 * (bytes / 8).clamp(1 << 20, persist::MAX_METADATA);
     let heap = (8 << 20) + cache * (BLOCK_SIZE + 64) + bytes / BLOCK_SIZE / 8 + tree;
     (heap.min(MAX_DISK_HEAP).next_multiple_of(SHM_CHUNK), cache)
 }

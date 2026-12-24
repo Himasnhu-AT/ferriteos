@@ -195,6 +195,9 @@ impl Sys for TestSys {
     fn rename(&mut self, from: &str, to: &str) -> Res<()> {
         self.call(Request::Rename { from, to }).map(|_| ())
     }
+    fn replace_from(&mut self, from: &str, to: &str) -> Res<()> {
+        self.call(Request::ReplaceFrom { from, to }).map(|_| ())
+    }
     fn chmod(&mut self, path: &str, mode: u16) -> Res<()> {
         self.call(Request::Chmod { path, mode }).map(|_| ())
     }
@@ -1043,6 +1046,14 @@ fn run_starts_an_executable_file() {
     t.sys.chmod("/bin/prog", 0o754).unwrap();
     assert_eq!(t.run("run /bin/prog").0, 7);
     t.sys.images.clear();
+    // any path the file service takes
+    let dir = t.dir_of_len(MAX_PATH - 5);
+    let deep = format!("{dir}/prog");
+    assert_eq!(deep.len(), MAX_PATH);
+    t.put(&deep, elf);
+    t.sys.chmod(&deep, 0o755).unwrap();
+    assert_eq!(t.run(&format!("run {deep}")).0, 7);
+    assert_eq!(t.sys.images.pop().unwrap().1, [deep]);
 
     t.put("/bin/junk", b"not a program");
     t.sys.chmod("/bin/junk", 0o755).unwrap();
@@ -1069,9 +1080,8 @@ fn run_starts_an_executable_file() {
             spawnargs::MAX_IMAGE
         ),
     );
-    let long = format!("run {}", format!("/{}", "a".repeat(32)).repeat(4));
-    // the kernel names the process after the path, and takes less than the file service does
-    t.fails(&long, 2, "a program's path can have at most 128 bytes");
+    let long = format!("run /{}", "a".repeat(MAX_PATH));
+    t.fails(&long, 2, "file name too long");
     t.fails("run '/bin/a\u{1}b'", 2, "no control characters");
     t.sys.ident = None;
     t.fails("run /bin/prog", 2, "permission denied");
@@ -1449,7 +1459,7 @@ fn cp_needs_write_permission_on_the_destination_itself() {
 }
 
 #[test]
-fn cp_refuses_rather_than_change_who_owns_the_destination() {
+fn cp_onto_somebody_elses_writable_file_leaves_it_theirs() {
     let mut t = T::new();
     t.out("mkdir /d");
     t.chmod("/d", 0o777);
@@ -1457,8 +1467,10 @@ fn cp_refuses_rather_than_change_who_owns_the_destination() {
     t.chmod("/d/dst", 0o666);
     t.become_user(1000, 100);
     t.put("/d/src", b"new");
-    t.fails("cp /d/src /d/dst", 1, "owner");
-    assert_eq!(t.file("/d/dst"), b"old");
+    t.out("cp /d/src /d/dst");
+    assert_eq!(t.file("/d/dst"), b"new");
+    assert_eq!(t.owner("/d/dst"), (0, 0));
+    assert_eq!(t.sys.stat("/d/dst").unwrap().mode, 0o666);
     assert_eq!(t.out("ls /d"), "dst\nsrc\n");
 }
 
@@ -1475,13 +1487,16 @@ fn cp_in_a_directory_that_cannot_be_written_leaves_the_destination_alone() {
 }
 
 #[test]
-fn cp_over_a_protected_file_is_refused_cleanly() {
+fn cp_over_a_protected_file_changes_its_contents_only() {
     let mut t = T::new();
     t.out("mkdir /etc");
     t.put("/etc/passwd", b"old");
     t.put("/src", b"new");
-    t.fails("cp /src /etc/passwd", 1, "operation not permitted");
-    assert_eq!(t.file("/etc/passwd"), b"old");
+    t.out("echo old > /etc/passwd");
+    // the protection is of the name; whoever may write the file may do so with cp as with a redirect
+    t.out("cp /src /etc/passwd");
+    assert_eq!(t.file("/etc/passwd"), b"new");
+    t.fails("rm /etc/passwd", 1, "protected system path");
     assert_eq!(t.out("ls /etc"), "passwd\n");
 }
 
@@ -1652,25 +1667,37 @@ fn dangling_links_are_listed_and_matched() {
 }
 
 #[test]
-fn cp_onto_a_symlink_is_refused_and_changes_nothing() {
+fn cp_onto_a_symlink_replaces_what_it_names() {
     let mut t = T::new();
     t.out("echo old > /real");
     t.out("echo new > /src");
     t.out("ln -s /real /alias");
-    t.fails("cp /src /alias", 1, "is a symbolic link");
-    assert_eq!(t.file("/real"), b"old\n");
+    t.out("cp /src /alias");
+    assert_eq!(t.file("/real"), b"new\n");
     assert_eq!(t.out("readlink /alias"), "/real\n");
+    // copying a file onto itself by another name leaves it as it is
+    t.out("cp /real /alias");
+    assert_eq!(t.file("/real"), b"new\n");
+    // a link to nothing: neither replaced nor followed
+    t.out("ln -s nothing /broken");
+    t.fails("cp /src /broken", 1, "symbolic link to nothing");
+    assert_eq!(t.out("readlink /broken"), "nothing\n");
+    assert!(t.sys.lstat("/nothing").is_err());
+    // a redirect does make the file the link leads to
+    t.out("echo made > /broken");
+    assert_eq!(t.file("/nothing"), b"made\n");
+    assert_eq!(t.out("readlink /broken"), "nothing\n");
 }
 
 #[test]
-fn cp_onto_a_hard_linked_file_is_refused_and_changes_nothing() {
+fn cp_onto_a_hard_linked_file_changes_it_under_every_name() {
     let mut t = T::new();
     t.out("echo old > /one");
     t.out("echo new > /src");
     t.out("ln /one /two");
-    t.fails("cp /src /two", 1, "has other names");
-    assert_eq!(t.file("/one"), b"old\n");
-    assert_eq!(t.file("/two"), b"old\n");
+    t.out("cp /src /two");
+    assert_eq!(t.file("/one"), b"new\n");
+    assert_eq!(t.file("/two"), b"new\n");
     assert!(t.out("stat /two").contains("2 links"));
 }
 

@@ -39,7 +39,7 @@
 #![forbid(unsafe_code)]
 
 /// Largest line limit a [LineEditor] can be configured with.
-pub const CAP: usize = 256;
+pub const CAP: usize = 1024;
 /// Number of lines the history keeps.
 pub const HISTORY_MAX: usize = 16;
 /// Most candidates a [Matches] holds.

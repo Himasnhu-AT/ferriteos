@@ -73,6 +73,13 @@ pub struct RestoreError {
 }
 pub type Ino = usize;
 
+/// Where a path leads (see [Vfs::resolve_missing_as]).
+enum Walk {
+    Found(Ino),
+    /// Everything but the last name exists: its directory, and the name.
+    Missing(Ino, String),
+}
+
 const MAX_NAME: usize = 255;
 const MAX_LINKS: u32 = 8;
 const DEFAULT_CAPACITY: usize = 32 * 1024 * 1024;
@@ -919,6 +926,16 @@ impl Vfs {
         self.resolve_with(Some(cred), self.scope, cwd, path, follow_last)
     }
 
+    /// Where a file made through `path` goes: like [Vfs::resolve_as] with the last link followed,
+    /// but a last name that does not exist is answered with the directory it is missing from and
+    /// the name. That is the way through a symbolic link to nothing: the file it names is made.
+    pub fn resolve_missing_as(&self, cred: &Cred, cwd: &str, path: &str) -> Res<(Ino, String)> {
+        match self.walk(Some(cred), self.scope, cwd, path, true)? {
+            Walk::Found(_) => Err(Errno::Exist),
+            Walk::Missing(parent, name) => Ok((parent, name)),
+        }
+    }
+
     /// The one resolver. `beneath` = Some(root) is the confined mode of [Vfs::enter_confinement]:
     /// resolution starts at root, an absolute path is Inval, and nothing that would leave root is
     /// followed (Access). None starts at inode 0 and clamps ".." at it.
@@ -930,6 +947,20 @@ impl Vfs {
         path: &str,
         follow_last: bool,
     ) -> Res<Ino> {
+        match self.walk(cred, beneath, cwd, path, follow_last)? {
+            Walk::Found(ino) => Ok(ino),
+            Walk::Missing(..) => Err(Errno::NoEnt),
+        }
+    }
+
+    fn walk(
+        &self,
+        cred: Option<&Cred>,
+        beneath: Option<Ino>,
+        cwd: &str,
+        path: &str,
+        follow_last: bool,
+    ) -> Res<Walk> {
         let base = match beneath {
             Some(root) => {
                 if path.starts_with('/') {
@@ -980,7 +1011,14 @@ impl Vfs {
                 return Err(Errno::NameTooLong);
             }
             let cur = *stack.last().ok_or(Errno::Inval)?;
-            let ino = *self.entries(cur)?.get(&c).ok_or(Errno::NoEnt)?;
+            let Some(&ino) = self.entries(cur)?.get(&c) else {
+                // a missing directory on the way is an error; a missing last name is an answer
+                return if queue.iter().all(|x| x.is_empty()) {
+                    Ok(Walk::Missing(cur, c))
+                } else {
+                    Err(Errno::NoEnt)
+                };
+            };
             let is_last = queue.iter().all(|x| x.is_empty() || x == ".");
             if let Kind::Symlink(t) = &self.node(ino)?.kind
                 && (!is_last || follow_last)
@@ -1002,7 +1040,7 @@ impl Vfs {
             }
             stack.push(ino);
         }
-        stack.last().copied().ok_or(Errno::Inval)
+        stack.last().copied().map(Walk::Found).ok_or(Errno::Inval)
     }
 
     /// Splits a path into (parent directory inode, final name) for creation/removal.
@@ -1388,6 +1426,18 @@ impl Vfs {
     ) -> Res<Ino> {
         let (p, name) = self.split_parent(cwd, path)?;
         self.insert(p, &name, Kind::File(Vec::new()), mode, Some((uid, gid)))
+    }
+
+    /// [Vfs::create_file_owned] in a directory that has been looked up already.
+    pub fn create_file_at(
+        &mut self,
+        parent: Ino,
+        name: &str,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+    ) -> Res<Ino> {
+        self.insert(parent, name, Kind::File(Vec::new()), mode, Some((uid, gid)))
     }
 
     /// Writes (or appends) a file, creating it when missing. A write that fails leaves nothing

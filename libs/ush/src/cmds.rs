@@ -518,12 +518,8 @@ enum CopyErr {
     Target(E),
     /// The copy that would replace the target could not be set up beside it.
     Temp(E),
-    /// Replacing the target would give it another owner or group.
-    Owner(E),
-    /// The target is a symbolic link.
-    Link,
-    /// The target is a file with more than one name.
-    Shared,
+    /// The target is a symbolic link to nothing.
+    Dangling,
 }
 
 /// Writes all of `src` into `dst` and closes `dst`, also on failure. The file passes through
@@ -569,38 +565,17 @@ fn create_temp<S: Sys>(cx: &mut Cx<'_, S>, to: &str) -> Res<(String, S::File)> {
     Err(EEXIST)
 }
 
-/// Replaces the existing file `to` by a finished copy of `src`, renamed over it, so a full disk, a
-/// read error or a power cut on the way leaves the old contents in place. The copy gets the mode,
-/// owner and group of the file it replaces; when it cannot, nothing is replaced.
-fn replace_file<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    src: &S::File,
-    to: &str,
-    mode: u16,
-) -> Result<(), CopyErr> {
-    // a rename asks only about the directory: whether the file itself may be written is asked here
+/// Gives the existing file `to` the contents of `src`: a copy is finished beside it and then handed
+/// over in one step, so a full disk, a read error or a power cut on the way leaves the old contents
+/// in place. The file stays the same file: its mode, owner, group and other names are kept, and a
+/// symbolic link still leads to it.
+fn replace_file<S: Sys>(cx: &mut Cx<'_, S>, src: &S::File, to: &str) -> Result<(), CopyErr> {
+    // asked first, so that a copy nobody may put in place is not made
     let probe = cx.sys.open(to, O_WRITE).map_err(CopyErr::Target)?;
     cx.sys.close(probe).map_err(CopyErr::Target)?;
-    let owner = cx.sys.owner(to).map_err(CopyErr::Target)?;
     let (tmp, dst) = create_temp(cx, to).map_err(CopyErr::Temp)?;
-    // private until it is complete, whatever the mode of the file it will replace
-    let mut ready = cx.sys.chmod(&tmp, 0o600).map_err(CopyErr::Temp);
-    if ready.is_ok() {
-        ready = match cx.sys.owner(&tmp) {
-            Ok(o) if o == owner => Ok(()),
-            Ok(_) => cx.sys.chown(&tmp, owner.0, owner.1).map_err(CopyErr::Owner),
-            Err(e) => Err(CopyErr::Temp(e)),
-        };
-    }
-    let res = match ready {
-        Ok(()) => copy_into(cx, src, dst)
-            .and_then(|()| cx.sys.chmod(&tmp, mode & 0o777).map_err(CopyErr::Temp))
-            .and_then(|()| cx.sys.rename(&tmp, to).map_err(CopyErr::Target)),
-        Err(e) => {
-            let _ = cx.sys.close(dst);
-            Err(e)
-        }
-    };
+    let res = copy_into(cx, src, dst)
+        .and_then(|()| cx.sys.replace_from(&tmp, to).map_err(CopyErr::Target));
     if res.is_err() {
         // the failure being reported is the one that matters, not one of cleaning up
         let _ = cx.sys.unlink(&tmp);
@@ -616,16 +591,12 @@ fn copy_file<S: Sys>(
     to: &str,
     src_mode: u16,
 ) -> Result<(), CopyErr> {
-    // replacing works by renaming over the name, which would replace a link and not its file
-    if cx.sys.lstat(to).is_ok_and(|st| st.kind == b'l') {
-        return Err(CopyErr::Link);
-    }
     let src = cx.sys.open(from, O_READ).map_err(CopyErr::Source)?;
     let res = match cx.sys.stat(to) {
         Ok(st) if st.kind == b'd' => Err(CopyErr::Target(EISDIR)),
-        // the replacement would take over this name only, and leave the others the old contents
-        Ok(st) if st.nlink > 1 => Err(CopyErr::Shared),
-        Ok(st) => replace_file(cx, &src, to, st.mode),
+        Ok(_) => replace_file(cx, &src, to),
+        // a new file is made under a name nothing has, and this one is taken
+        Err(ENOENT) if cx.sys.lstat(to).is_ok() => Err(CopyErr::Dangling),
         // private until it is complete, then readable by whoever could read the source
         Err(ENOENT) => match cx.sys.open(to, O_WRITE | O_CREATE | O_EXCL | O_PRIVATE) {
             Ok(dst) => copy_into(cx, &src, dst)
@@ -722,20 +693,9 @@ fn cp<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                         errmsg(e)
                     ),
                 ),
-                CopyErr::Link => cx.err(
+                CopyErr::Dangling => cx.err(
                     "cp",
-                    &format!("{to}: is a symbolic link (copy onto what it names, or remove it)"),
-                ),
-                CopyErr::Shared => cx.err(
-                    "cp",
-                    &format!("{to}: has other names (hard links); remove it first"),
-                ),
-                CopyErr::Owner(e) => cx.err(
-                    "cp",
-                    &format!(
-                        "{to}: replacing it would change its owner or group: {} (left as it was)",
-                        errmsg(e)
-                    ),
+                    &format!("{to}: is a symbolic link to nothing (remove it first)"),
                 ),
             }
             ok = false;

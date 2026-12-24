@@ -19,4 +19,4 @@ extern crate alloc;
 mod dir;
 mod store;
 
-pub use store::{OpenError, Opened, Options, Origin, open};
+pub use store::{MAX_METADATA, OpenError, Opened, Options, Origin, open};

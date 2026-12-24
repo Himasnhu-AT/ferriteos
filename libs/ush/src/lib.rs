@@ -112,6 +112,8 @@ pub trait Sys {
     fn unlink(&mut self, path: &str) -> Res<()>;
     fn rmdir(&mut self, path: &str) -> Res<()>;
     fn rename(&mut self, from: &str, to: &str) -> Res<()>;
+    /// Gives the existing file `to` the contents of the file `from` and removes `from`, in one step.
+    fn replace_from(&mut self, from: &str, to: &str) -> Res<()>;
     /// Sets the permission bits (0..=0o777).
     fn chmod(&mut self, path: &str, mode: u16) -> Res<()>;
     /// The (uid, gid) owning a file.
