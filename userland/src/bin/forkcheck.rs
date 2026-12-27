@@ -68,7 +68,7 @@ fn flag(a: u64) -> &'static AtomicU8 {
 fn wait_for(a: u64, value: u8, code: u64, what: &str) {
     let t0 = uptime_ms();
     while flag(a).load(Ordering::Acquire) != value {
-        check(uptime_ms() < t0 + 20_000, code, what);
+        check(uptime_ms() < t0 + PATIENCE_MS, code, what);
         yield_now();
     }
 }
@@ -303,8 +303,9 @@ fn bomb() -> ! {
     let err = loop {
         let pid = fork();
         if pid == 0 {
-            sleep_ms(30_000);
-            exit(0);
+            loop {
+                sleep_ms(30_000);
+            }
         }
         if pid < 0 {
             break pid;
@@ -330,13 +331,30 @@ fn bomb() -> ! {
         let (pid, _) = wait();
         check(pid > 0, 43, "wait failed");
     }
+    fork_again(44);
     exit(0)
 }
 
+/// Can start a child, for a process whose job or user was at a limit until it waited for its children.
+fn fork_again(code: u64) {
+    let pid = fork();
+    if pid == 0 {
+        exit(1) // the boot test counts the processes that end with 0
+    }
+    check(
+        pid > 0,
+        code,
+        "a child that was waited for still counts against a limit",
+    );
+    check(wait() == (pid, 1), code, "the last child failed");
+}
+
 /// What the holders and the parent share: a count and an error for each holder, how many have
-/// reported and whether they may let go.
+/// reported, whether they may begin and whether they may let go.
 const HOLDERS: usize = 5;
 const LIMIT_UNPRIVILEGED: u32 = 128;
+/// How long something that has to happen is waited for. Only a failing check waits this long.
+const PATIENCE_MS: u64 = 60_000;
 /// Whom the second fleet runs as: a user is stopped before the kernel has no room for others.
 const USER: u32 = 1000;
 
@@ -349,14 +367,26 @@ fn holder(i: usize) -> ! {
     let base = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE | MAP_SHARED, 0, 0);
     check(base > 0, 50, "a holder cannot map the shared page");
     let base = base as u64;
+    // not before all holders are there: the first ones could take every process there is for this user, and
+    // the parent would be refused the next holder
+    let t0 = uptime_ms();
+    while shared_word(base, 2).load(Ordering::Acquire) == 0 {
+        check(
+            uptime_ms() < t0 + PATIENCE_MS,
+            55,
+            "the holder was never told to begin",
+        );
+        sleep_ms(10);
+    }
     let mut children = [0i64; 64];
     let mut n = 0;
     let err = loop {
         let pid = fork();
         if pid == 0 {
-            // killed by the holder; the sleep is only as long as the call allows
-            sleep_ms(30_000);
-            exit(0);
+            // killed by the holder
+            loop {
+                sleep_ms(30_000);
+            }
         }
         if pid < 0 {
             break pid;
@@ -374,7 +404,7 @@ fn holder(i: usize) -> ! {
     let t0 = uptime_ms();
     while shared_word(base, 1).load(Ordering::Acquire) == 0 {
         check(
-            uptime_ms() < t0 + 120_000,
+            uptime_ms() < t0 + PATIENCE_MS,
             52,
             "the holder was never released",
         );
@@ -386,6 +416,8 @@ fn holder(i: usize) -> ! {
     for _ in 0..n {
         check(wait().0 > 0, 54, "a holder's wait failed");
     }
+    // the limits do not count them any more, from the moment the parent knows that they have ended
+    fork_again(56);
     exit(0)
 }
 
@@ -415,10 +447,11 @@ fn fleet(uid: u32, limit: u32) {
         };
         check(*pid > 0, 62, "cannot start a holder");
     }
+    shared_word(base, 2).store(1, Ordering::Release);
     let t0 = uptime_ms();
     while shared_word(base, 0).load(Ordering::Acquire) < HOLDERS as u32 {
         check(
-            uptime_ms() < t0 + 120_000,
+            uptime_ms() < t0 + PATIENCE_MS,
             63,
             "the holders did not all report",
         );
