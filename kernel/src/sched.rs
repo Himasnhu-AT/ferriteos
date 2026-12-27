@@ -725,6 +725,11 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
 ///   and did not choose a uid for the child ([sandbox::inherits_console]). A confined process never
 ///   has it in this sense: it can only be given it as a stream.
 ///
+/// A forked child is a copy, not something its parent hands anything to: it starts with the whole table
+/// of its parent ([UserInit::table]), the capabilities without the grant right and console output
+/// included. It runs the same program under the same uid, limits and filter for children. A thread uses
+/// the table of its process, and exec keeps it ([replace_image]).
+///
 /// What a process may do with what it got is checked per system call: [sandbox::authority].
 fn spawn_inner(
     name: &str,
@@ -1570,7 +1575,7 @@ fn take_over(s: &mut Sched, c: usize, l: usize) {
 /// Puts a new program image in the place of the calling process's: the thread keeps its id, parent,
 /// job, capabilities and limits, and gets the new space, the name and a charge for it. Everything of
 /// the old image goes (the registers of the FP unit included). A utility (see [utilspec]) comes out
-/// confined with the filter of its kind. Returns the old space, to be dropped outside the lock.
+/// confined, without console output of its own and with the filter of its kind. Returns the old space, to be dropped outside the lock.
 pub fn replace_image(
     space: Box<AddrSpace>,
     name: &str,
@@ -1594,6 +1599,9 @@ pub fn replace_image(
         t.sig_stack = (0, 0);
         if let Some(m) = utility_filter {
             t.confined = true;
+            // as at a spawn: what is confined writes to the streams it was given and nowhere else.
+            // (what is dropped here is console output, which takes no lock)
+            t.caps.set_console_output(None);
             t.filter &= m;
             t.child_filter &= m;
         }

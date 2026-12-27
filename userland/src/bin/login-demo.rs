@@ -159,28 +159,122 @@ fn prepare_app(fs: &Fs, ep: u64) -> Option<AppControl> {
 }
 
 #[cfg(feature = "selftest")]
-/// What the file service answers a client that attaches to the session of `cap`: OK, or EACCES if there is
-/// no such session. Unlike [Fs::connect] it maps no buffer, so it can be asked beside an open [Fs], which
-/// has its own at the only address there is for one.
+/// A client of the session behind `cap` that is written out by hand. Unlike [Fs] it maps no buffer here, so
+/// there can be several beside the open [Fs], which has its own at the only address there is for one.
+struct RawClient {
+    cap: u64,
+    reply: u64,
+}
+
+#[cfg(feature = "selftest")]
+impl RawClient {
+    fn new(cap: u64) -> RawClient {
+        let reply = ep_create();
+        check(reply >= 0, "no endpoint for a client");
+        RawClient {
+            cap,
+            reply: reply as u64,
+        }
+    }
+
+    /// The status of the answer, and the capability that came with it (or a negative number).
+    fn ask(&self, r: Request, xfer: u64) -> (i32, i64) {
+        let mut m = [0u8; MAX_MSG];
+        let n = r
+            .encode(&mut m)
+            .unwrap_or_else(|_| fail("cannot encode a request"));
+        check(
+            send_timeout(self.cap, &m[..n], xfer, CALL_TIMEOUT_MS) == 0,
+            "the file service takes no request of a client",
+        );
+        let (n, got) = recv_reply(self.reply, &mut m, CALL_TIMEOUT_MS);
+        check(n > 0, "the file service does not answer a client");
+        let r = Reply::decode(&m[..n as usize])
+            .unwrap_or_else(|_| fail("the file service's answer is malformed"));
+        (r.status, got)
+    }
+
+    /// OK, or EACCES if there is no such session.
+    fn attach(&self) -> i32 {
+        let tx = cap_derive(self.reply, R_SEND | R_GRANT) as u64;
+        let status = self.ask(Request::AttachReply, tx).0;
+        cap_close(tx);
+        status
+    }
+
+    fn attach_buffer(&self) -> i32 {
+        let shm = shm_create(BUF_PAGES as u64);
+        check(shm >= 0, "no buffer for a client");
+        let pages = BUF_PAGES as u32;
+        let status = self.ask(Request::AttachShm { pages }, shm as u64).0;
+        cap_close(shm as u64);
+        status
+    }
+}
+
+#[cfg(feature = "selftest")]
+impl Drop for RawClient {
+    fn drop(&mut self) {
+        cap_close(self.reply);
+    }
+}
+
+#[cfg(feature = "selftest")]
 fn attach_status(cap: u64) -> i32 {
-    let reply = ep_create() as u64;
-    let tx = cap_derive(reply, R_SEND | R_GRANT) as u64;
-    let mut m = [0u8; MAX_MSG];
-    let n = Request::AttachReply
-        .encode(&mut m)
-        .unwrap_or_else(|_| fail("cannot encode a request"));
+    RawClient::new(cap).attach()
+}
+
+#[cfg(feature = "selftest")]
+/// When the holder of the applications' channel changes, the sessions it started end, and those they
+/// started: the next sessions find their places empty.
+fn places_are_empty_again(cap: u64) {
+    let connect = || {
+        AppControl::connect(cap)
+            .unwrap_or_else(|_| fail("cannot reach the applications' control channel"))
+    };
+    let open = |apps: &AppControl| {
+        apps.open(APP_UID, APP_UID, &[], APP_ROOT)
+            .unwrap_or_else(|_| fail("cannot start a session for an application"))
+    };
+    let first = connect();
+    let (parent_cap, _) = open(&first);
+    let parent = RawClient::new(parent_cap);
     check(
-        send_timeout(cap, &m[..n], tx, CALL_TIMEOUT_MS) == 0,
-        "the file service takes no request to attach",
+        parent.attach() == OK && parent.attach_buffer() == OK,
+        "an application's session cannot be attached to",
     );
-    let (n, _) = recv_reply(reply, &mut m, CALL_TIMEOUT_MS);
-    check(n > 0, "the file service does not answer who attaches");
-    let status = Reply::decode(&m[..n as usize])
-        .unwrap_or_else(|_| fail("the file service's answer is malformed"))
-        .status;
-    cap_close(tx);
-    cap_close(reply);
-    status
+    let (status, child_cap) = parent.ask(Request::Delegate, NO_CAP);
+    check(
+        status == OK && child_cap >= 0,
+        "an application cannot start a session",
+    );
+    let child = RawClient::new(child_cap as u64);
+    check(
+        child.attach() == OK && child.attach_buffer() == OK,
+        "a session that an application started cannot be attached to",
+    );
+    let second = connect();
+    for c in [&parent, &child] {
+        check(
+            c.attach() == EACCES,
+            "a session outlived the holder that started it",
+        );
+    }
+    let next = [open(&second), open(&second)];
+    for (cap, _) in next {
+        let c = RawClient::new(cap);
+        check(
+            c.attach() == OK && c.attach_buffer() == OK,
+            "a new session found something of an old one in its place",
+        );
+    }
+    for (cap, badge) in next {
+        check(second.end(badge).is_ok(), "cannot end a session");
+        cap_close(cap);
+    }
+    cap_close(parent_cap);
+    cap_close(child_cap as u64);
+    uprintln!("login-demo: the sessions after a new holder of the channel start in empty places");
 }
 
 #[cfg(feature = "selftest")]
@@ -243,6 +337,7 @@ fn silent_holder(cap: u64, fs: &Fs) {
 /// the channel.
 fn channel_test(cap: u64, fs: &Fs) -> AppControl {
     silent_holder(cap, fs);
+    places_are_empty_again(cap);
     let mut refused = 0;
     let mut eperm = |r: Result<(), FsError>, what: &str| {
         check(r == Err(FsError(EPERM)), what);
@@ -681,8 +776,9 @@ impl Bomb {
 }
 
 #[cfg(feature = "selftest")]
-/// The file service answers this process while the application floods it with messages.
-fn answered_during_flood(fs: &Fs) {
+/// The file service answers this process while the application floods it with messages, and the login
+/// service, which needs it, answers too.
+fn answered_during_flood(fs: &Fs, auth_ep: u64) {
     let mut slowest = 0;
     for _ in 0..50 {
         let t0 = uptime_ms();
@@ -695,6 +791,14 @@ fn answered_during_flood(fs: &Fs) {
     check(
         slowest < 2_000,
         "the file service was held up by a flood of messages",
+    );
+    let sign_in = authproto::Request::Login {
+        user: "nobody-of-that-name",
+        password: b"guess",
+    };
+    check(
+        ask_login_service(auth_ep, &sign_in).0 == authproto::Status::Denied,
+        "a sign-in during a flood was not judged",
     );
     uprintln!(
         "login-demo: the file service answered 50 requests during the flood, the slowest in {slowest} ms"
@@ -786,6 +890,28 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     ] {
         expect(way, &req, Status::BadRequest, "a session's capability");
     }
+
+    // a session that asks and does not come for the answers holds up nobody's sign-in
+    let nobody = ep_create() as u64;
+    let tx = cap_derive(nobody, R_SEND | R_GRANT) as u64;
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = Request::Account { index: 0 }
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let t0 = uptime_ms();
+    for _ in 0..10 {
+        check(
+            send_timeout(users_way, &m[..n], tx, 60_000) == 0,
+            "the login service takes no request of a session",
+        );
+    }
+    expect(auth_ep, &sign_in_dana, Status::Denied, "no such account");
+    check(
+        uptime_ms() - t0 < 10_000,
+        "the login service waits for a session that does not take its answers",
+    );
+    cap_close(tx);
+    cap_close(nobody);
 
     let too_short = Request::AddUser {
         user: NAME,
@@ -1012,9 +1138,8 @@ fn escape_test(fs: &Fs, apps: &AppControl, auth_ep: u64) {
         cap_close(cap);
         cap_close(say);
         check(app >= 0, "cannot start the sandboxed application");
-        if relay(said, Some("flooding the file service")) {
-            answered_during_flood(fs);
-            relay(said, None);
+        while relay(said, Some("flooding the file service")) {
+            answered_during_flood(fs, auth_ep);
         }
         cap_close(said);
         check(
