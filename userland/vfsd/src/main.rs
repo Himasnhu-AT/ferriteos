@@ -41,6 +41,8 @@ const MAX_DISK_HEAP: usize = 88 * 1024 * 1024;
 const MAX_CACHE_BLOCKS: usize = 6144;
 /// Address-space spacing of the per-session shared buffers (BUF_SIZE rounded up generously).
 const SLOT_STRIDE: u64 = 0x1_0000;
+const _: () = assert!(SHM_BASE + MAX_SESSIONS as u64 * SLOT_STRIDE <= DISK_HEAP_BASE);
+const _: () = assert!(BUF_SIZE as u64 <= SLOT_STRIDE);
 /// What blk_open answers when another process holds the disk.
 const EBUSY_BLK: i64 = -16;
 /// How long a client has to take a reply before it is treated as dead: as long as the client itself

@@ -308,7 +308,7 @@ impl Thread {
             user_sp: 0,
             user_args: (0, 0),
             kstack_top: 0,
-            caps: CapTable::default(),
+            caps: CapTable::new(ident.class),
             confined: false,
             acts_for_parent: false,
             filter: sandbox::filter::ALL,
@@ -879,14 +879,17 @@ fn spawn_inner(
         t.ctx = ctx;
         t.clear_tid = clear_tid;
         t.kstack_top = top;
-        t.caps = table.unwrap_or_else(|| {
-            let mut c = CapTable::default();
-            for cap in caps {
-                // the callers check that they fit (at most 8, the table holds 64)
-                assert!(c.insert(cap).is_ok(), "spawn: capability table too small");
+        t.caps = match table {
+            Some(copy) => copy.for_class(t.ident.class),
+            None => {
+                let mut c = CapTable::new(t.ident.class);
+                for cap in caps {
+                    // the callers check that they fit (at most 8, the table holds 64)
+                    assert!(c.insert(cap).is_ok(), "spawn: capability table too small");
+                }
+                c
             }
-            c
-        });
+        };
         // confinement is inherited: what a confined process starts is confined too
         t.confined = confined || parent_confined;
         t.acts_for_parent = confined && !parent_confined && parent.is_some();

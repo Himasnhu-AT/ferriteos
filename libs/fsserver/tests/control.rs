@@ -132,9 +132,9 @@ fn the_binding_table_is_bounded() {
     for b in 1..=MAX_BINDINGS as u64 {
         assert_eq!(t.ctl(bind(b, 1000 + b as u32, 100, &[])), OK);
     }
-    assert_eq!(t.ctl(bind(99, 1, 1, &[])), EMFILE);
+    assert_eq!(t.ctl(bind(999, 1, 1, &[])), EMFILE);
     assert_eq!(t.ctl(Request::Unbind { badge: 3 }), OK);
-    assert_eq!(t.ctl(bind(99, 1, 1, &[])), OK, "an unbind frees an entry");
+    assert_eq!(t.ctl(bind(999, 1, 1, &[])), OK, "an unbind frees an entry");
 }
 
 #[test]
@@ -722,12 +722,18 @@ fn unbinding_the_parent_ends_its_delegates() {
 
 #[test]
 fn delegation_runs_out_of_slots_with_emfile_and_recovers_after_revoke() {
+    // root can take every slot, a user the share of one user
+    delegate_all(0, MAX_SESSIONS);
+    delegate_all(1000, MAX_USER_SESSIONS);
+}
+
+fn delegate_all(uid: u32, most: usize) {
     let mut t = T::new();
-    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    assert_eq!(t.ctl(bind(ALICE, uid, 100, &[])), OK);
     t.call(ALICE, Request::Whoami); // alice's own session takes one slot
     let mut kids = Vec::new();
     // slots promised to delegates that have not attached yet count as taken
-    for _ in 0..MAX_SESSIONS - 1 {
+    for _ in 0..most - 1 {
         kids.push(t.s.delegate(ALICE).unwrap());
     }
     assert_eq!(t.s.delegate(ALICE), Err(EMFILE));
@@ -754,4 +760,33 @@ fn delegates_and_revokes_are_not_session_requests() {
     assert_eq!(t.call(ALICE, Request::Revoke { badge: 5 }).status, EPROTO);
     // the control channel refuses them
     assert_eq!(t.ctl(Request::Delegate), EPERM);
+}
+
+#[test]
+fn one_user_cannot_take_the_session_slots_of_the_others() {
+    let mut t = T::new();
+    // however alice comes by them: signing in again and again, and delegating
+    for b in 0..MAX_USER_SESSIONS as u64 - 1 {
+        assert_eq!(t.ctl(bind(100 + b, 1000, 100, &[])), OK);
+        assert_eq!(t.call(100 + b, Request::Whoami).status, OK);
+    }
+    let child = t.s.delegate(100).unwrap();
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    assert_eq!(t.s.session_for(ALICE), Err(EMFILE), "one is promised");
+    assert_eq!(t.s.delegate(101), Err(EMFILE));
+    assert_eq!(t.call(child, Request::Whoami).status, OK);
+    assert_eq!(t.s.session_for(ALICE), Err(EMFILE));
+    assert!(t.s.session_for(100).is_ok(), "those she has go on");
+    // bob gets as many as she did, and that leaves some
+    assert_eq!(t.ctl(bind(BOB, 1001, 100, &[])), OK);
+    assert_eq!(t.call(BOB, Request::Whoami).status, OK);
+    for _ in 0..MAX_USER_SESSIONS - 1 {
+        t.s.delegate(BOB).unwrap();
+    }
+    assert_eq!(t.s.delegate(BOB), Err(EMFILE));
+    assert_eq!(t.ctl(bind(ROOT, 0, 0, &[])), OK);
+    assert_eq!(t.call(ROOT, Request::Whoami).status, OK);
+    // the end of one of hers makes room for another
+    assert_eq!(t.ctl(Request::Unbind { badge: 101 }), OK);
+    assert_eq!(t.call(ALICE, Request::Whoami).status, OK);
 }

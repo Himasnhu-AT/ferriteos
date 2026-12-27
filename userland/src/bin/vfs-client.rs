@@ -173,15 +173,12 @@ pub extern "C" fn _start() -> ! {
     check(f.close().is_ok(), 39);
 
     // handle table limit
-    let mut open = [
-        None, None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-        None,
-    ];
+    let mut open = [const { None }; 256];
     for slot in open.iter_mut() {
         *slot = fs.open("/data/big.bin", O_READ).ok();
     }
-    // two handles are already in use (big and the closed-and-freed one is gone): 15 of 16 fit
-    check(open.iter().filter(|o| o.is_some()).count() == 15, 40);
+    // one handle is already in use (big; the other file is closed): 255 of 256 fit
+    check(open.iter().filter(|o| o.is_some()).count() == 255, 40);
     check(err(fs.open("/data/big.bin", O_READ)) == EMFILE, 41);
     drop(open);
 

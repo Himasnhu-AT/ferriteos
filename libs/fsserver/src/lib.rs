@@ -21,10 +21,24 @@ mod policy;
 pub use outbox::{Outbox, Sent};
 pub use policy::{APP_ID_MIN, BindPolicy, Confine};
 
-pub const MAX_SESSIONS: usize = 16;
-pub const MAX_HANDLES: usize = 16;
+/// Sessions at once.
+pub const MAX_SESSIONS: usize = 64;
+/// Files one session can have open. Its table grows as they are used.
+pub const MAX_HANDLES: usize = 256;
 /// Badges that can be bound to a user at once.
-pub const MAX_BINDINGS: usize = 32;
+pub const MAX_BINDINGS: usize = 128;
+/// Sessions one user other than root can have, with those promised to delegates that have not
+/// attached yet: neither one user nor two can take every slot and lock the others out.
+pub const MAX_USER_SESSIONS: usize = MAX_SESSIONS * 3 / 8;
+/// Open files of all sessions together. This, and not the product of the two limits above, is what
+/// the service's memory has to hold and what looking for a lock has to go through.
+pub const MAX_OPEN: usize = 4096;
+/// Files one user other than root can have open, over all sessions.
+pub const MAX_USER_OPEN: usize = MAX_OPEN / 4;
+/// Of [MAX_OPEN], what is never given to confined sessions, however many applications run.
+pub const OPEN_KEPT_FROM_APPS: usize = MAX_OPEN / 4;
+/// Of [MAX_OPEN], what only root can use.
+pub const OPEN_KEPT_FOR_ROOT: usize = MAX_OPEN / 16;
 /// Delegated badges start here, far above any badge a login or service hands out by hand.
 pub const DELEGATE_BASE: u64 = 1 << 48;
 
@@ -116,9 +130,39 @@ struct Session {
     /// Fixed too: a confined session resolves every path beneath this directory (see
     /// [Vfs::enter_confinement]) and never sees an absolute path.
     root: Option<Ino>,
-    handles: [Option<Handle>; MAX_HANDLES],
+    /// The files it has open, by handle number; the last entry is always in use.
+    handles: vec::Vec<Option<Handle>>,
+    /// How many entries of `handles` are in use.
+    open: usize,
     /// Where this session's last ReadDir ended.
     listing: Option<Listing>,
+}
+
+impl Session {
+    /// The number the next file gets: the lowest that is free.
+    fn free_handle(&self) -> Option<usize> {
+        let free = self.handles.iter().position(|h| h.is_none());
+        free.or((self.handles.len() < MAX_HANDLES).then_some(self.handles.len()))
+    }
+
+    /// Puts a file at a number that [Session::free_handle] answered with.
+    fn put(&mut self, at: usize, h: Handle) {
+        if at == self.handles.len() {
+            self.handles.push(Some(h));
+        } else {
+            self.handles[at] = Some(h);
+        }
+        self.open += 1;
+    }
+
+    fn remove(&mut self, at: usize) {
+        if self.handles.get_mut(at).and_then(Option::take).is_some() {
+            self.open -= 1;
+        }
+        while let Some(None) = self.handles.last() {
+            self.handles.pop();
+        }
+    }
 }
 
 /// The entry a ReadDir answered with. While no directory entry has changed since, the next index
@@ -132,11 +176,13 @@ struct Listing {
 
 pub struct Server {
     vfs: Vfs,
-    sessions: [Option<Session>; MAX_SESSIONS],
+    /// [MAX_SESSIONS] slots. The tables are on the heap: a server is moved about while it is set up,
+    /// and the stack of the program is small.
+    sessions: vec::Vec<Option<Session>>,
     /// Slots that can never hold a session again (see [Server::retire_slot]).
-    retired: [bool; MAX_SESSIONS],
+    retired: vec::Vec<bool>,
     /// Who each badge acts as, set over the control channel by the login authority.
-    bindings: [Option<Binding>; MAX_BINDINGS],
+    bindings: vec::Vec<Option<Binding>>,
     /// (delegated badge, the badge that delegated it)
     delegated: alloc::vec::Vec<(u64, u64)>,
     next_delegate: u64,
@@ -198,9 +244,9 @@ impl Server {
         vfs.metadata_capacity = capacity;
         Server {
             vfs,
-            sessions: [const { None }; MAX_SESSIONS],
-            retired: [false; MAX_SESSIONS],
-            bindings: [const { None }; MAX_BINDINGS],
+            sessions: (0..MAX_SESSIONS).map(|_| None).collect(),
+            retired: vec![false; MAX_SESSIONS],
+            bindings: vec![None; MAX_BINDINGS],
             delegated: alloc::vec::Vec::new(),
             next_delegate: DELEGATE_BASE,
             listing_walks: 0,
@@ -232,10 +278,14 @@ impl Server {
     /// credentials come from whoever authenticated the badge's holder (never from the request).
     /// An existing session keeps the credentials it was created with: a different cred for a known
     /// badge is refused rather than silently ignored or applied. Badge 0 (an unbadged capability)
-    /// is refused: it cannot be told apart from other clients.
+    /// is refused: it cannot be told apart from other clients. EMFILE when every slot is taken, or
+    /// the user has [MAX_USER_SESSIONS] others.
     pub fn open_session(&mut self, badge: u64, cred: Cred) -> Result<usize, i32> {
         if badge == 0 {
             return Err(EPERM);
+        }
+        if self.slot(badge).is_none() && !self.room_for_user(&cred, badge) {
+            return Err(EMFILE);
         }
         // a badge bound confined can only ever have a confined session
         let root = self.binding(badge).and_then(|b| b.root);
@@ -256,7 +306,8 @@ impl Server {
             badge,
             cred,
             root,
-            handles: [None; MAX_HANDLES],
+            handles: vec::Vec::new(),
+            open: 0,
             listing: None,
         });
         Ok(i)
@@ -274,6 +325,20 @@ impl Server {
             Some(Some(_)) => Err(EBUSY),
             None => Err(EINVAL),
         }
+    }
+
+    /// Whether the user can have a session for `badge` besides those they have and those promised to
+    /// their delegates.
+    fn room_for_user(&self, cred: &Cred, badge: u64) -> bool {
+        let live = self.sessions.iter().flatten().filter(|s| s.badge != badge);
+        let live = live.filter(|s| s.cred.uid() == cred.uid()).count();
+        let pending = self
+            .delegated
+            .iter()
+            .filter(|(c, _)| *c != badge && self.slot(*c).is_none())
+            .filter(|(c, _)| self.bound(*c).is_some_and(|b| b.uid() == cred.uid()))
+            .count();
+        cred.uid() == 0 || live + pending < MAX_USER_SESSIONS
     }
 
     /// Sessions that can still be created.
@@ -372,6 +437,13 @@ impl Server {
     /// or binding would be left for it: slots promised to delegates that have not attached yet
     /// count as taken, so the failure is reported to the delegator and not to the child.
     pub fn delegate(&mut self, parent: u64) -> Result<u64, i32> {
+        // no session has badge 0: the parent's own counts
+        if self
+            .bound(parent)
+            .is_some_and(|c| !self.room_for_user(c, 0))
+        {
+            return Err(EMFILE);
+        }
         if self.delegated.iter().any(|(c, _)| *c == parent) {
             return Err(EPERM);
         }
@@ -730,7 +802,7 @@ impl Server {
             Request::Close { handle } => {
                 let h = self.handle_of(slot, handle, 0)?;
                 if let Some(s) = self.sessions[slot].as_mut() {
-                    s.handles[handle as usize] = None;
+                    s.remove(handle as usize);
                 }
                 self.vfs.unpin(h.ino);
                 Ok(Reply::new(OK, 0, 0))
@@ -1096,6 +1168,31 @@ impl Server {
         Ok(())
     }
 
+    /// The handle number for one more open file of the session, or EMFILE if the session, its user or
+    /// the service as a whole has as many as it can.
+    fn next_handle(&self, slot: usize) -> Result<usize, Reply> {
+        let full = Reply::err(EMFILE);
+        let s = self.sessions[slot].as_ref().ok_or(Reply::err(EPROTO))?;
+        let free = s.free_handle().ok_or(full)?;
+        let uid = s.cred.uid();
+        let kept = match s.root {
+            Some(_) => OPEN_KEPT_FROM_APPS,
+            None if uid != 0 => OPEN_KEPT_FOR_ROOT,
+            None => 0,
+        };
+        let (mut all, mut own) = (0, 0);
+        for other in self.sessions.iter().flatten() {
+            all += other.open;
+            if other.cred.uid() == uid {
+                own += other.open;
+            }
+        }
+        if all + kept >= MAX_OPEN || (uid != 0 && own >= MAX_USER_OPEN) {
+            return Err(full);
+        }
+        Ok(free)
+    }
+
     fn open(&mut self, slot: usize, flags: u32, path: &str) -> Result<Reply, Reply> {
         if flags & (O_READ | O_WRITE) == 0 || (flags & O_EXCL != 0 && flags & O_CREATE == 0) {
             return Err(Reply::err(EINVAL));
@@ -1103,10 +1200,7 @@ impl Server {
         if flags & O_TRUNC != 0 && flags & O_WRITE == 0 {
             return Err(Reply::err(EINVAL));
         }
-        let free = self.sessions[slot]
-            .as_ref()
-            .and_then(|s| s.handles.iter().position(|h| h.is_none()))
-            .ok_or(Reply::err(EMFILE))?;
+        let free = self.next_handle(slot)?;
         let cred = self.cred_of(slot)?;
         // O_EXCL asks about the name itself: a symbolic link is something that exists, wherever it
         // leads and whether or not it leads anywhere
@@ -1157,11 +1251,8 @@ impl Server {
         }
         self.vfs.pin(ino).map_err(fail)?;
         if let Some(s) = self.sessions[slot].as_mut() {
-            s.handles[free] = Some(Handle {
-                lock: None,
-                ino,
-                flags,
-            });
+            let lock = None;
+            s.put(free, Handle { lock, ino, flags });
         }
         Ok(Reply::new(OK, free as u64, 0))
     }

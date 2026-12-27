@@ -8,7 +8,8 @@
 //! What unprivileged processes can still take once that has happened, at most. There are at most
 //! [crate::sched::MAX_UNPRIVILEGED] = 128 of them (the scheduler refuses the 129th, whatever the jobs
 //! hold: a job has at most sandbox::MAX_JOB_PROCS = 32 processes but the number of jobs is not limited
-//! by itself), each with 64 capability slots, so fewer than 8500 live objects between them. They have
+//! by itself), each with 64 capability slots, so fewer than 8500 live objects between them (a system
+//! process can hold 256, and none that holds more than 64 forks an unprivileged one). They have
 //! fewer than [crate::sched::MAX_THREADS] = 1024 threads between them, which share the capability table
 //! of their process:
 //! - a call that was admitted just before, on each of the 8 CPUs: about 1 MiB of bookkeeping (a
