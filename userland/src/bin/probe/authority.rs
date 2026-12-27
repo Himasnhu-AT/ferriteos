@@ -3,6 +3,7 @@
 //! probe with its number, as the other checks do.
 
 use super::{EPERM, fail, reap};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use userland::*;
 
 /// A uid the probes below run as.
@@ -13,6 +14,7 @@ pub const HELD: u64 = 42;
 
 pub fn run() {
     console_input();
+    console_output();
     process_list();
     syscall_filters();
     utility_scope();
@@ -54,7 +56,8 @@ const FUZZ_MS: u64 = 20_000;
 /// Runs [fuzz] as an unprivileged process. That the kernel is still here afterwards is half of the
 /// test; the other half is the boot test's frame count around this whole probe.
 fn syscall_fuzz() {
-    let pid = spawn_user("sandbox-probe", &["fuzz"], NO_CAP, 0, UID);
+    // with console output, or SYS_WRITE would be refused before it looks at the buffer
+    let pid = spawn_user_printing("sandbox-probe", &["fuzz"], UID);
     if pid < 0 {
         fail(260, "cannot start the syscall fuzzer");
     }
@@ -202,6 +205,9 @@ pub fn fuzz() -> ! {
     let h = shm_create(SCRATCH_PAGES);
     if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
         exit(1);
+    }
+    if write(1, b"") != 0 || syscall(SYS_WRITE, 1, 0xffff_ff80_4008_0000, 16) != EFAULT {
+        exit(2); // the console write calls below would not get as far as their buffer
     }
     let mut rng = Rng(0x00fe_4417_e5ee_d001);
     let calls: &[u64] = &[
@@ -381,7 +387,7 @@ fn process_list() {
     if !all.contains(&getpid()) || !all.contains(&(other as u64)) {
         fail(243, "a system process was not shown every process");
     }
-    if spawn_user("sandbox-probe", &["ps-own"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+    if spawn_user_printing("sandbox-probe", &["ps-own"], UID) < 0 || reap() != 0 {
         fail(
             244,
             "a user's process was not shown exactly the processes of its own uid",
@@ -435,7 +441,8 @@ fn console_input() {
             "a child of a process without the console capability can read the console",
         );
     }
-    if spawn_user("sandbox-probe", &["no-console", "quiet"], NO_CAP, 0, UID) < 0
+    // (it may print, or what it has to say when it fails would be lost)
+    if spawn_user_printing("sandbox-probe", &["no-console", "quiet"], UID) < 0
         || reap() != HELD as i64
     {
         fail(
@@ -447,6 +454,7 @@ fn console_input() {
 
 const ESRCH: i64 = -3;
 const EINVAL: i64 = -22;
+const EFAULT: i64 = -14;
 const ENOSYS: i64 = -38;
 
 const fn bit(n: u64) -> u128 {
@@ -497,7 +505,7 @@ fn syscall_filters() {
     if spawn_args("sandbox-probe", &["filter-children"], NO_CAP, 0) < 0 || reap() != 0 {
         fail(251, "a syscall filter for children does not hold");
     }
-    if spawn_user("sandbox-probe", &["filter-image"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+    if spawn_user_printing("sandbox-probe", &["filter-image"], UID) < 0 || reap() != 0 {
         fail(249, "a syscall filter does not cover programs from memory");
     }
     // a utility is filtered from its first instruction, a program that is no utility is not
@@ -681,6 +689,187 @@ fn without_console() -> bool {
     console_read(&mut b, 0) == EPERM
         && console_cap(false) == EPERM
         && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// Printed by a process that must not be able to; the boot test looks for it.
+const FAKE_PROMPT: &str = "sandbox-probe: a fake login prompt\n";
+
+/// Is this process refused every way to write to the console? Whatever handles it has are tried too,
+/// so it must not hold a stream for another purpose.
+fn without_output() -> bool {
+    let text = FAKE_PROMPT.as_bytes();
+    write(1, text) == EPERM
+        && write(2, text) == EPERM
+        && console_cap(true) == EPERM
+        && (0..64).all(|h| matches!(stream_write(h, text, 0), -9 | -1))
+}
+
+/// What a forked child of this process finds: the child ends with [HELD] if `holds` does. With an exec
+/// in `holds` it is the new program that has to.
+fn in_a_fork(holds: impl FnOnce() -> bool) -> bool {
+    match fork() {
+        0 => exit(if holds() { HELD } else { 1 }),
+        pid => pid > 0 && reap() == HELD as i64,
+    }
+}
+
+/// Becomes this program in another mode. Returns only if that failed.
+fn exec_mode(mode: &str) -> bool {
+    exec_embedded("sandbox-probe", &[mode]);
+    false
+}
+
+/// Can a second thread of this process write to the console (`output`), or is it refused every way to?
+fn in_a_thread(output: bool) -> bool {
+    const STACK: u64 = 64 * 1024;
+    const RUNNING: u32 = u32::MAX;
+    static THREAD: AtomicU32 = AtomicU32::new(0);
+    static HOLDS: AtomicBool = AtomicBool::new(false);
+    extern "C" fn run(output: usize) -> ! {
+        let holds = if output != 0 {
+            write(1, b"") == 0
+        } else {
+            without_output()
+        };
+        HOLDS.store(holds, Ordering::Release);
+        thread_exit()
+    }
+    let stack = mmap_anon(STACK, PROT_READ | PROT_WRITE);
+    if stack <= 0 {
+        return false;
+    }
+    THREAD.store(RUNNING, Ordering::Release);
+    let top = stack as u64 + STACK;
+    let started = thread_create(run, top, usize::from(output), THREAD.as_ptr()) > 0;
+    if started {
+        // the kernel clears the word when the thread has ended
+        thread_join(&THREAD, RUNNING);
+    }
+    munmap(stack as u64, STACK);
+    started && HOLDS.load(Ordering::Acquire)
+}
+
+/// Console output is a capability. This process was started by the kernel, which gave it one.
+fn console_output() {
+    if write(1, b"") != 0 {
+        fail(280, "a process the kernel started cannot print");
+    }
+    if spawn_user("sandbox-probe", &["no-output"], NO_CAP, 0, UID) < 0 || reap() != HELD as i64 {
+        fail(
+            281,
+            "a user's program that was not given the console can write to it",
+        );
+    }
+    // a child of the same identity has it from its parent
+    if spawn_args("sandbox-probe", &["output-child"], NO_CAP, 0) < 0 || reap() != HELD as i64 {
+        fail(282, "a child cannot print where its parent does");
+    }
+    // handed on with the right to pass it on, and without
+    if spawn_user_printing("sandbox-probe", &["output-child"], UID) < 0 || reap() != HELD as i64 {
+        fail(
+            283,
+            "a user's program that was given the console cannot write to it",
+        );
+    }
+    let out = console_cap(true);
+    if out < 0
+        || spawn_user("sandbox-probe", &["output-holder"], out as u64, R_SEND, UID) < 0
+        || reap() != HELD as i64
+    {
+        fail(
+            284,
+            "console output without the grant right could be passed on",
+        );
+    }
+    cap_close(out as u64);
+    // a utility has no console output of its own, also when it takes the place of a program that had.
+    // This one ends with status 2 when it is started without its header; the test kernel checks at
+    // every system call that nothing confined holds console output
+    match fork() {
+        0 => {
+            exec_embedded("true", &[]);
+            exit(1)
+        }
+        pid if pid > 0 && reap() == 2 => {}
+        _ => fail(285, "cannot become a utility"),
+    }
+    console_messages();
+}
+
+/// What a program without the console has to say when it fails goes to the stream it was given.
+fn console_messages() {
+    let told = |name: &str, args: &[&str], status: i64, text: &[u8]| {
+        let (Ok((none, unused)), Ok((r, w))) = (pipe(), pipe()) else {
+            fail(286, "no pipe")
+        };
+        // handle 0 is no file service, 1 is an empty input and 2 what the program prints to
+        let caps = [(unused, R_SEND), (none, R_RECV), (w, R_SEND | R_GRANT)];
+        let pid = spawn_caps_user(name, args, &caps, UID);
+        for c in [none, unused, w] {
+            cap_close(c);
+        }
+        let mut said = [0u8; 128];
+        let mut n = 0;
+        while n < said.len() {
+            match stream_read(r, &mut said[n..], 10_000) {
+                more if more > 0 => n += more as usize,
+                _ => break,
+            }
+        }
+        cap_close(r);
+        pid > 0 && reap() == status && said[..n].starts_with(text)
+    };
+    if !told("sandbox-probe", &["panic"], 101, b"user panic\n") {
+        fail(287, "a panic without the console was not reported");
+    }
+    let text = b"sh: cannot connect to the file service: ";
+    if !told("sh", &["-t", "/"], 10, text) {
+        fail(288, "a terminal's shell did not say why it ended");
+    }
+}
+
+/// Mode `panic`: with a stream for its messages in handle 2 and no console.
+pub fn panics() -> ! {
+    set_error_stream(2);
+    panic!()
+}
+
+/// Mode `no-output`, also run from the desktop's shell: this process, a program it starts, a copy of it,
+/// what the copy becomes and a second thread must all be refused console output, and not because they
+/// are confined.
+pub fn no_output() -> ! {
+    let ok = without_output()
+        && !is_confined()
+        && spawn_args("sandbox-probe", &["no-output-child"], NO_CAP, 0) >= 0
+        && reap() == HELD as i64
+        && in_a_fork(without_output)
+        && in_a_fork(|| exec_mode("no-output-child"))
+        && in_a_thread(false);
+    exit(if ok { HELD } else { 1 })
+}
+
+pub fn no_output_child() -> ! {
+    exit(if without_output() { HELD } else { 1 })
+}
+
+/// Mode `output-holder`: started with console output as handle 0, without the right to grant it. It
+/// cannot hand it to a program it starts; a copy of it, what it becomes and its threads keep it.
+pub fn output_holder() -> ! {
+    let ok = write(1, b"") == 0
+        && stream_write(0, b"", 0) == 0
+        && console_cap(true) == EPERM
+        && spawn_args("sandbox-probe", &["no-output-child"], 0, R_SEND) == EPERM
+        && spawn_caps("sandbox-probe", &["no-output-child"], &[(0, R_SEND)]) == EPERM
+        && spawn_args("sandbox-probe", &["no-output-child"], NO_CAP, 0) >= 0
+        && reap() == HELD as i64
+        && in_a_fork(|| write(1, b"") == 0 && console_cap(true) == EPERM)
+        && in_a_fork(|| exec_mode("output-child"))
+        && in_a_thread(true);
+    exit(if ok { HELD } else { 1 })
+}
+
+pub fn output_child() -> ! {
+    exit(if write(1, b"") == 0 { HELD } else { 1 })
 }
 
 /// Mode `no-console`, also run from a session's shell (`run sandbox-probe no-console`): this process

@@ -257,7 +257,15 @@ impl Cap {
             badge: 0,
         }
     }
-    /// A copy with at most the given rights (never more than this capability has).
+    /// Console output with every right it can have. Only the kernel makes one from nothing, for the
+    /// programs it starts itself.
+    pub fn console_output() -> Cap {
+        Cap {
+            obj: Obj::Console(Console::Out),
+            rights: R_SEND | R_GRANT,
+            badge: 0,
+        }
+    }
     /// A copy with at most the given rights (never more than this capability has) and, if requested,
     /// a badge. A badge can be set only once: an already badged capability cannot be re-badged.
     pub fn derive(&self, mask: u8, badge: Option<u64>) -> Result<Cap, BadgeError> {
@@ -293,6 +301,10 @@ pub struct Msg {
 #[derive(Default)]
 pub struct CapTable {
     slots: Vec<Option<Cap>>,
+    /// The console output that SYS_WRITE goes to, if the process holds any. It has a place of its own
+    /// and no handle, because it is what a child gets without being handed it
+    /// ([sandbox::inherits_console]) and the handles of a child are those its parent named.
+    stdout: Option<Cap>,
 }
 
 impl CapTable {
@@ -301,7 +313,16 @@ impl CapTable {
     pub fn duplicate(&self) -> CapTable {
         CapTable {
             slots: self.slots.clone(),
+            stdout: self.stdout.clone(),
         }
+    }
+    /// The process's console output, if it carries all of the rights `need`.
+    pub fn console_output(&self, need: u8) -> Option<&Cap> {
+        self.stdout.as_ref().filter(|c| c.rights & need == need)
+    }
+    /// Sets where SYS_WRITE goes. Anything but console output leaves the process without.
+    pub fn set_console_output(&mut self, cap: Option<Cap>) {
+        self.stdout = cap.filter(|c| matches!(c.obj, Obj::Console(Console::Out)));
     }
     pub fn has_free(&self) -> bool {
         self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())

@@ -27,7 +27,7 @@ fn run_child(pid: i64, what: &str) {
 }
 
 fn as_system() -> ! {
-    let pid = spawn_user("heap-probe", &["user"], NO_CAP, 0, UID);
+    let pid = spawn_user_printing("heap-probe", &["user"], UID);
     check(pid >= 0, "cannot start the user half");
     let (p, code) = wait();
     check(p == pid && code == 0, "the user half failed");

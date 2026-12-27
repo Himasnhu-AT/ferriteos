@@ -216,9 +216,22 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
     uprintln!("login: starting a session for {user} (uid {uid})");
     // the shell runs as the account's uid through the kernel's checked path: only a system process
     // (this one) can choose a uid, and the shell and everything it starts cannot change it
-    let caps = [(cap, R_SEND), (CONSOLE_IN, R_RECV | R_GRANT)];
-    let pid = spawn_caps_user("sh", &["-i", home], &caps, uid);
+    // and it gets the console from here: a program started as a user has none of its own
+    let console_out = console_cap(true);
+    let caps = [
+        (cap, R_SEND),
+        (CONSOLE_IN, R_RECV | R_GRANT),
+        (console_out as u64, R_SEND | R_GRANT),
+    ];
+    let pid = if console_out < 0 {
+        console_out
+    } else {
+        spawn_caps_user("sh", &["-i", home], &caps, uid)
+    };
     cap_close(cap);
+    if console_out >= 0 {
+        cap_close(console_out as u64);
+    }
     if pid < 0 {
         uprintln!("login: cannot start the shell (error {pid})");
     } else {

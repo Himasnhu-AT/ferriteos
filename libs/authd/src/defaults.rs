@@ -25,22 +25,44 @@ use crate::lockout::Policy;
 pub use accounts::*;
 use alloc::string::String;
 
-/// Argon2id cost used for the default accounts, and the stand-in cost authd computes for names that
-/// do not exist. 4 MiB, 2 passes, 1 lane: below OWASP's 19 MiB minimum because a user program's
-/// image (code, heap, stack) has an 8 MiB window; documented as a known gap, not hidden.
+/// Argon2id cost of a development build: 4 MiB, 2 passes, 1 lane, below OWASP's 19 MiB minimum. The
+/// passwords it protects are public, and the boot tests sign in many times.
 pub const DEV_PARAMS: Params = Params {
     m_kib: 4 * 1024,
     t: 2,
     p: 1,
 };
 
-/// Failed-login policy of the development system: three free attempts, then locks of 3 s, 6 s,
-/// 12 s ... up to 15 minutes. The first lock is longer than [Policy::DEFAULT]'s second so a
-/// scripted test can reliably act inside it.
+/// The parameters new passwords are hashed with: the cheap ones in a build with the development
+/// accounts, the production ones in every other.
+pub const PARAMS: Params = params(cfg!(feature = "dev-accounts"));
+
+const fn params(development: bool) -> Params {
+    if development {
+        DEV_PARAMS
+    } else {
+        Params::DEFAULT
+    }
+}
+
+/// Failed-login policy of a development build: as [Policy::DEFAULT], but the locks start at 3 s
+/// (then 6 s, 12 s ... up to 15 minutes): long enough for a scripted test to act inside the first
+/// one, and short enough for it to wait for the end.
 pub const DEV_POLICY: Policy = Policy {
     base_delay_ms: 3_000,
     ..Policy::DEFAULT
 };
+
+/// The failed-login policy: the production one in every build without the development accounts.
+pub const POLICY: Policy = policy(cfg!(feature = "dev-accounts"));
+
+const fn policy(development: bool) -> Policy {
+    if development {
+        DEV_POLICY
+    } else {
+        Policy::DEFAULT
+    }
+}
 
 /// The service account owning /etc/shadow.
 pub const AUTHD_UID: u32 = authproto::AUTHD_UID;
@@ -351,6 +373,25 @@ mod tests {
                     && DEV_POLICY.max_delay_ms >= DEV_POLICY.base_delay_ms
             );
         }
+    }
+
+    // (the host tests build this crate with and without the feature, so both are asked for by name)
+    #[test]
+    fn only_a_build_with_the_development_accounts_hashes_cheaply() {
+        assert_eq!(params(true), DEV_PARAMS);
+        let production = params(false);
+        assert_eq!(production.validate(), Ok(()));
+        // OWASP's minimum for Argon2id
+        assert!(production.m_kib >= 19 * 1024 && production.t >= 2);
+        assert!(DEV_PARAMS.weaker_than(&production));
+        assert_eq!(PARAMS, params(cfg!(feature = "dev-accounts")));
+    }
+
+    #[test]
+    fn only_a_build_with_the_development_accounts_has_short_locks() {
+        assert_eq!(policy(true), DEV_POLICY);
+        assert_eq!(policy(false), Policy::DEFAULT);
+        assert_eq!(POLICY, policy(cfg!(feature = "dev-accounts")));
     }
 
     #[test]

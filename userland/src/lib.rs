@@ -115,6 +115,8 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     syscall(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64)
 }
 
+/// Prints on the console, if this process holds console output: it was started by the kernel, was
+/// handed it, or has it from a parent that did not choose its uid. Otherwise nothing is printed.
 pub fn print(s: &str) {
     write(1, s.as_bytes());
 }
@@ -129,26 +131,33 @@ impl core::fmt::Write for ConsoleWriter {
     }
 }
 
-/// Console output collected so that a line is one write: programs and the kernel share the console, and
-/// what is written in pieces can have somebody else's line in the middle. Longer output than the
-/// buffer goes out in pieces.
+/// Output collected so that a line is one write: programs and the kernel share the console, and what is
+/// written in pieces can have somebody else's line in the middle. Longer output than the buffer goes
+/// out in pieces.
 struct LineBuf {
     buf: [u8; 256],
     len: usize,
+    /// The stream it goes to, or [NO_CAP] for the console.
+    to: u64,
 }
 
 impl LineBuf {
-    const fn new() -> LineBuf {
+    const fn new(to: u64) -> LineBuf {
         LineBuf {
             buf: [0; 256],
             len: 0,
+            to,
         }
     }
     fn flush(&mut self) {
-        if self.len > 0 {
-            write(1, &self.buf[..self.len]);
-            self.len = 0;
+        let line = &self.buf[..self.len];
+        if self.to != NO_CAP {
+            // that nobody reads the stream any more is not the printing program's business
+            let _ = stream_write_all(self.to, line);
+        } else if !line.is_empty() {
+            write(1, line);
         }
+        self.len = 0;
     }
 }
 
@@ -167,14 +176,19 @@ impl core::fmt::Write for LineBuf {
 
 /// What [uprint!] calls.
 pub fn print_fmt(a: core::fmt::Arguments) {
-    let mut line = LineBuf::new();
+    stream_print_fmt(NO_CAP, a);
+}
+
+/// What [stream_println!] calls.
+pub fn stream_print_fmt(to: u64, a: core::fmt::Arguments) {
+    let mut line = LineBuf::new(to);
     let _ = core::fmt::Write::write_fmt(&mut line, a);
     line.flush();
 }
 
 /// Prints the parts one after the other, in one write if they fit in 256 bytes.
 pub fn print_parts(parts: &[&str]) {
-    let mut line = LineBuf::new();
+    let mut line = LineBuf::new(NO_CAP);
     for p in parts {
         let _ = core::fmt::Write::write_str(&mut line, p);
     }
@@ -192,6 +206,14 @@ macro_rules! uprint {
 macro_rules! uprintln {
     ($($a:tt)*) => {
         $crate::print_fmt(format_args!("{}\n", format_args!($($a)*)))
+    };
+}
+
+/// [uprintln!] to the stream capability given first, for a program that was not given the console.
+#[macro_export]
+macro_rules! stream_println {
+    ($to:expr, $($a:tt)*) => {
+        $crate::stream_print_fmt($to, format_args!("{}\n", format_args!($($a)*)))
     };
 }
 
@@ -944,11 +966,17 @@ pub fn pipe() -> Result<(u64, u64), i64> {
     }
 }
 
-/// A capability for the console's input or output. Not available to utilities. Output can be had by
-/// any other process; input is a copy of a capability for it that the caller holds with R_GRANT,
-/// and EPERM without one.
+/// A copy of the caller's capability for the console's input or output, with a handle, to give to a
+/// child. EPERM for a utility and for a caller that does not hold it with R_GRANT.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
+}
+
+/// Is this process confined, as a utility and what it starts are? Asks for a console there is none of:
+/// a confined caller is refused (EPERM) before the kernel looks at that, any other is told EINVAL,
+/// whether it holds the console or not. For tests; a syscall filter without the call says EPERM too.
+pub fn is_confined() -> bool {
+    syscall(SYS_CONSOLE_CAP, 2, 0, 0) == errno::EPERM
 }
 
 /// Reads from a stream capability (pipe read end, terminal or console input): the number of bytes, 0 at end
@@ -1142,6 +1170,17 @@ pub fn spawn_user(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i
     )
 }
 
+/// [spawn_user] for a child that may print: it gets the caller's console output, as handle 0.
+pub fn spawn_user_printing(name: &str, args: &[&str], uid: u32) -> i64 {
+    let out = console_cap(true);
+    if out < 0 {
+        return out;
+    }
+    let pid = spawn_user(name, args, out as u64, R_SEND | R_GRANT, uid);
+    cap_close(out as u64);
+    pid
+}
+
 /// [spawn_user] for a child that must have no network access (a sandboxed application).
 pub fn spawn_user_nonet(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i64 {
     let mut blob = [0u8; spawnargs::MAX_BYTES];
@@ -1194,9 +1233,26 @@ pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
     )
 }
 
+/// Where a panic is reported: [NO_CAP] for the console.
+static ERROR_STREAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
+
+/// Has a panic of this program reported on the stream `h`. For a program that was not given the console
+/// (nothing it prints there arrives) and holds a stream for its messages.
+pub fn set_error_stream(h: u64) {
+    ERROR_STREAM.store(h, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long a panic waits for room in a full stream: a reader that has stopped reading does not keep
+/// the program from ending.
+const PANIC_WRITE_MS: u64 = 1000;
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    print("user panic\n");
+    let text = b"user panic\n";
+    match ERROR_STREAM.load(core::sync::atomic::Ordering::Relaxed) {
+        NO_CAP => write(1, text),
+        h => stream_write(h, text, PANIC_WRITE_MS),
+    };
     exit(101)
 }
 
