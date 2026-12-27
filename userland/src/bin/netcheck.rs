@@ -5,8 +5,12 @@ use userland::errno::*;
 use userland::*;
 
 /// netcheck: exercises the socket API from EL0 over loopback. Modes (first argument):
-///   all           data transfer, errors, rights, resource limits, then the net_ok ratchet (spawns two children)
+///   all           data transfer, errors, rights, resource limits, then the net_ok ratchet (spawns four children)
 ///   child-denied  every network entry point must refuse with EPERM (run by "all")
+///   child-peer    has a connected UDP socket with every right but may not choose a destination, as it has
+///                 no network access (run by "all")
+///   child-filter  the same with network access, but without SYS_CONNECT in its syscall filter (run by
+///                 "all")
 ///   block-accept  listens and blocks in accept until it is killed (the kernel test checks cleanup)
 ///   crowd         256 sockets at once: programs that fill the socket table up to the system reserve
 ///   crowd-member PORT COUNT quota|table
@@ -91,6 +95,29 @@ fn denied() -> ! {
         net_ping([10, 0, 2, 2], 100),
         EPERM,
     );
+    exit(0)
+}
+
+/// Handle 0 is a UDP socket with a peer: datagrams go there, and to no other address, not even to the
+/// peer's if it is named.
+fn peer_only() -> ! {
+    const S: u64 = 0;
+    expect(
+        "send elsewhere without network access",
+        sock_send_to(S, LO, 7203, b"no", 1000),
+        EPERM,
+    );
+    expect(
+        "name the peer without network access",
+        sock_send_to(S, LO, 7201, b"no", 1000),
+        EPERM,
+    );
+    expect(
+        "connect without network access",
+        sock_connect(S, LO, 7203, 1000),
+        EPERM,
+    );
+    expect("send to the peer", sock_send(S, b"child", 1000), 5);
     exit(0)
 }
 
@@ -790,8 +817,23 @@ impl Saved {
 }
 
 fn ratchet() {
-    let u = udp_socket();
+    let (u, peer) = (udp_socket(), udp_socket());
+    expect("bind", sock_bind(peer, LO, 7201), 0);
     expect("connect", sock_connect(u, LO, 7201, 1000), 0);
+    // a child that may not reach out, by access or by filter, sends to the peer and nowhere else
+    for (mode, flags) in [("child-peer", SPAWN_NO_NET), ("child-filter", 0)] {
+        let p = spawn_args("netcheck", &[mode], u, R_SEND | R_RECV | R_CONNECT | flags);
+        check(p >= 0, "spawn child");
+        let (pid, code) = wait();
+        check(pid == p, "wait returned another child");
+        expect(mode, code, 0);
+        expect_datagram("the child's datagram", peer, b"child");
+        expect(
+            "a datagram that was refused arrived",
+            sock_recv(peer, &mut [0; 8], 0),
+            ETIMEDOUT,
+        );
+    }
     // a child spawned with the no-network flag cannot use the network
     let p = spawn_args("netcheck", &["child-denied"], NO_CAP, SPAWN_NO_NET);
     check(p >= 0, "spawn child");
@@ -809,7 +851,12 @@ fn ratchet() {
     expect("send after drop", sock_send(c, b"x", 1000), 1);
     // a UDP socket keeps its peer, and can turn to nobody else
     expect("UDP socket after drop", net_udp(), EPERM);
-    expect("send to the peer after drop", sock_send(u, b"x", 1000), 1);
+    expect(
+        "send to the peer after drop",
+        sock_send(u, b"kept", 1000),
+        4,
+    );
+    expect_datagram("the peer after the drop", peer, b"kept");
     expect(
         "send elsewhere after drop",
         sock_send_to(u, LO, 7202, b"x", 1000),
@@ -883,6 +930,17 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(0)
         }
         "child-denied" => denied(),
+        "child-peer" => peer_only(),
+        "child-filter" => {
+            expect(
+                "narrow the filter",
+                filter(!(1 << SYS_CONNECT), FILTER_SELF).0,
+                0,
+            );
+            // sockets can be made, so what is refused is refused by the filter
+            cap_close(udp_socket());
+            peer_only()
+        }
         "udp-echo" => {
             match a.get(1).and_then(parse_port) {
                 Some(p) => udp_echo(p),

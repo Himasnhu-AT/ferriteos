@@ -126,8 +126,8 @@ pub const MAP_FIXED: u64 = 1 << 8;
 /// private and copy-on-write).
 pub const MAP_SHARED: u64 = 1 << 9;
 /// a0 = 0 for a TCP socket, 1 for a UDP socket; returns its handle. A UDP socket is used with the
-/// same calls: SYS_BIND, SYS_CONNECT (notes the peer), SYS_SOCK_SEND, SYS_SOCK_RECV; the others
-/// (listen, accept, shutdown) are -ENOTSUP.
+/// same calls: SYS_BIND, SYS_CONNECT (notes the peer, and drops what others sent before),
+/// SYS_SOCK_SEND, SYS_SOCK_RECV; the others (listen, accept, shutdown) are -ENOTSUP.
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
@@ -135,7 +135,8 @@ pub const SYS_LISTEN: u64 = 43;
 pub const SYS_ACCEPT: u64 = 44;
 /// a0 = socket, a1/a2 = data, a3 = timeout. TCP: returns how many bytes were taken, at least 1. UDP:
 /// one datagram, which may be empty and is sent whole (-EMSGSIZE if it is too long); a4 = where to
-/// (IPv4 address << 16 | port), which takes the connect right and network access, or 0 for the peer.
+/// (IPv4 address << 16 | port), or 0 for the peer. Naming a destination takes what SYS_CONNECT takes:
+/// the connect right, network access and a syscall filter that allows SYS_CONNECT.
 pub const SYS_SOCK_SEND: u64 = 45;
 /// a0 = socket, a1/a2 = buffer, a3 = timeout; returns the bytes received. TCP: 0 is the end of the
 /// stream. UDP: one datagram; a4 = where to put 12 bytes about it, or 0: the sender's IPv4 address
@@ -172,6 +173,7 @@ const _: () = {
     assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK);
+    assert!(f::CONNECT == SYS_CONNECT);
     // the highest call number there is; a number past the mask would not be filtered
     assert!(SYS_BLK_FLUSH < f::LIMIT);
 };
@@ -1623,8 +1625,13 @@ fn dispatch(f: &mut Frame) {
                 v if v >> 48 == 0 => Some((((v >> 16) as u32).to_be_bytes(), v as u16)),
                 _ => return f.x[0] = EINVAL,
             };
-            // to choose where a datagram goes is to reach out, as SYS_CONNECT is
-            if to.is_some() && (sock_cap(a0, ipc::R_CONNECT).is_err() || !net_allowed()) {
+            // to choose where a datagram goes is to reach out, as SYS_CONNECT is: who may not make
+            // that call may not do it this way either
+            let may_connect =
+                || sched::with_process(|t| sandbox::filter::allows(t.filter, SYS_CONNECT));
+            if to.is_some()
+                && (sock_cap(a0, ipc::R_CONNECT).is_err() || !net_allowed() || !may_connect())
+            {
                 return f.x[0] = EPERM;
             }
             let (a2, _io) = crate::mm::heap::io_len(a2);

@@ -580,7 +580,7 @@ pub fn sock_listen(h: &SockHandle, backlog: usize) -> Result<(), i64> {
 
 /// Starts the handshake and waits for it to finish. On a timeout or a kill the connection attempt
 /// goes on in the background until the socket is closed (its capability dropped). A UDP socket only
-/// notes its peer.
+/// notes its peer, and drops what others sent before.
 pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) -> Result<(), i64> {
     let id = match h.id {
         Id::Tcp(id) => id,
@@ -731,7 +731,7 @@ pub fn sock_resolve(name: &str, deadline: Option<u64>) -> Result<Ipv4, i64> {
         // timed out or killed: free the place for the next caller
         with_net(|g| {
             if let Some(n) = g {
-                n.stack.cancel_resolve(t);
+                n.stack.cancel_resolve(uptime_ms(), t);
             }
         });
     }

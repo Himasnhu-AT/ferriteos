@@ -117,7 +117,7 @@ fn an_answer_counts_only_for_the_query_it_belongs_to() {
     assert_eq!(w.stack.take_dns(a), Completion::Pending);
     assert_eq!(w.stack.take_dns(b), Completion::Pending);
     // cancelling one leaves the other
-    w.stack.cancel_resolve(a);
+    w.stack.cancel_resolve(w.now, a);
     assert_eq!(w.stack.take_dns(a), Completion::Gone);
     answer(&mut w, q[0].id, q[0].port, "a.test", [6, 6, 6, 6]);
     answer(&mut w, q[1].id, q[1].port, "b.test", [10, 0, 0, 2]);
@@ -154,7 +154,7 @@ fn a_job_has_a_limit_and_the_last_places_are_for_system_processes() {
         Err(Error::BadName)
     );
     // one place comes free: it goes to whoever may have it
-    w.stack.cancel_resolve(first);
+    w.stack.cancel_resolve(w.now, first);
     assert_eq!(ask(&mut w, owner(300, 9)), Err(Error::Busy));
     ask(&mut w, SYSTEM).unwrap();
     // and when the queries have timed out and were collected, all are free
@@ -172,7 +172,7 @@ fn no_two_running_queries_have_the_same_port() {
     // each draws one of 16384 ports while 15 are in use: two would often be the same by chance
     for _ in 0..20_000 {
         if running.len() == JOB_QUERIES {
-            q.cancel(running.pop_front().unwrap());
+            q.cancel(0, running.pop_front().unwrap());
         }
         running.push_back(q.start(0, b"x.test", owner(1, 7)).unwrap());
         // only the new one has something to send; it has the place of the one that was cancelled
