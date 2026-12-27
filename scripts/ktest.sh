@@ -433,6 +433,7 @@ echo "$out" | grep -q "selftest: desktop session OK"
 # programs with windows: sketch, started by deskd as alice, draws in shared memory what the user does; hostile
 # clients of the window server are ended while it goes on (with the leak checks at the end of the boot)
 echo "$out" | grep -q "winhostile: requests for too much are refused OK"
+echo "$out" | grep -q "selftest: windows: a pipe and memory shared with another process hold nothing up"
 echo "$out" | grep -q "selftest: windows OK (8 hostile programs dealt with"
 if echo "$out" | grep "winhostile: FAILED"; then echo "boot test FAILED: the window server did not refuse what it should"; exit 1; fi
 # unknown user and wrong password answer identically (5 refusals: ghost + four wrong passwords)

@@ -10,7 +10,7 @@ extern crate alloc;
 use linked_list_allocator::LockedHeap;
 use userland::*;
 use window::{App, Error, Rect, SERVER};
-use wm::proto::{MAX_MSG, Request, VERSION, WmError};
+use wm::proto::{Frames, MAX_MSG, Reply, Request, Role, ServerMsg, VERSION, WmError};
 
 const HEAP_SIZE: usize = 256 * 1024;
 
@@ -35,6 +35,101 @@ fn raw(r: &Request, with: u64) {
         send_timeout(SERVER, &m[..n], with, 10_000) == 0,
         "the server takes no message",
     );
+}
+
+/// The next answer on the pipe `read`; events are skipped.
+fn answer(read: u64, frames: &mut Frames) -> Reply {
+    loop {
+        match frames.next_msg() {
+            Some(Ok(ServerMsg::Reply { reply, .. })) => return reply,
+            Some(Ok(ServerMsg::Event(_))) => {}
+            Some(Err(_)) => {
+                check(false, "the server sends what is no message");
+            }
+            None => {
+                let n = stream_read(read, frames.room(), 10_000);
+                check(n > 0, "the server does not answer");
+                frames.filled(n as usize);
+            }
+        }
+    }
+}
+
+/// What "share" has its helper paint; the self-test looks for it.
+const SHARED: u32 = 0x0012_8a56;
+
+/// Opens a window, hands the pipe and the memory of its contents to a helper process and closes
+/// its own handles of both, then shows what the helper painted.
+fn share() -> Result<(), Error> {
+    let (read, write) = pipe().map_err(Error::Sys)?;
+    let mut frames = Frames::new();
+    raw(&Request::Hello { version: VERSION }, write);
+    cap_close(write);
+    answer(read, &mut frames);
+    let create = Request::Create {
+        role: Role::Toplevel,
+        parent: 0,
+        x: 0,
+        y: 0,
+        w: 300,
+        h: 200,
+        title: "hostile",
+    };
+    raw(&create, NO_CAP);
+    let Reply::Created { id, w, h, .. } = answer(read, &mut frames) else {
+        return Err(Error::Protocol);
+    };
+    let pages = (u64::from(w) * u64::from(h) * 4).div_ceil(PAGE_SIZE);
+    let memory = sys(shm_create(pages));
+    let attach = Request::Attach {
+        id,
+        slot: 0,
+        w,
+        h,
+        stride: w,
+    };
+    raw(&attach, memory);
+    check(answer(read, &mut frames) == Reply::Ok, "attach");
+    let (painted, paint) = pipe().map_err(Error::Sys)?;
+    let caps = [(read, R_RECV), (memory, R_MAP | R_WRITE), (paint, R_SEND)];
+    sys(spawn_caps("winhostile", &["helper"], &caps));
+    for h in [read, memory, paint] {
+        cap_close(h);
+    }
+    check(
+        stream_read(painted, &mut [0], 10_000) == 1,
+        "the helper does not paint",
+    );
+    let commit = Request::Commit {
+        id,
+        slot: 0,
+        x: 0,
+        y: 0,
+        w,
+        h,
+    };
+    raw(&commit, NO_CAP);
+    Ok(())
+}
+
+/// The other half of "share": holds the pipe (handle 0) without reading it and goes on writing
+/// into the memory (handle 1), whatever becomes of the program that gave it both.
+fn helper() -> ! {
+    let at = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE | MAP_SHARED, 1, 0);
+    let at = sys(at) as *mut u32;
+    let mut told = false;
+    loop {
+        for i in 0..PAGE_SIZE as usize / 4 {
+            // SAFETY: `at` is the start of the page that was just mapped writable and is never
+            // unmapped, and i stays below its number of words. Volatile, since others read it.
+            unsafe { at.add(i).write_volatile(SHARED) };
+        }
+        if !told {
+            told = true;
+            check(stream_write(2, &[1], 10_000) == 1, "nobody waits");
+        }
+        sleep_ms(1);
+    }
 }
 
 fn all(f: &mut window::Frame) -> Rect {
@@ -84,6 +179,9 @@ fn run(mode: &str) -> Result<(), Error> {
             cap_close(write);
             cap_close(read);
         }
+        // shares with another process what it gave the server; the self-test kills it, not the helper
+        "share" => share()?,
+        "helper" => helper(),
         // does not answer when the user wants the window closed, but goes on repainting all of it
         "stubborn" => {
             let (mut app, id) = window()?;
