@@ -27,15 +27,17 @@
 //!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
 //!   Quote a word to use it literally.
 //! - `cmd &` runs a pipeline in the background (its input is empty, its output goes to the console);
-//!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
+//!   `jobs`, `wait [PID]` and `$!` manage it. On a terminal ^Z stops the job in the foreground, and `fg`
+//!   and `bg` continue it; the rest of the line does not run. What runs in a `$(...)` goes on at once:
+//!   the shell is in the middle of a line then and could not be told to continue it.
 //! - A built-in with a redirect or in a pipeline runs before the processes of the pipeline start, and
 //!   an `echo` takes its place that prints what it printed (about [SUBST_MAX] bytes at most, less the
 //!   header of the stage). In a pipeline it changes nothing in the shell, as in other shells:
 //!   `cd / | cat` stays where it is. It cannot run in the background, and in a script that is run this
-//!   way `run`, `bg` and `&` are refused as in a `$(...)`.
-//! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
+//!   way `fg`, `bg` and `&` are refused as in a `$(...)`.
+//! - The built-ins that change the shell itself are `cd exit wait jobs fg bg help id sh run`; everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
-//!   program of the kernel's built-in set (it talks to the console directly), and
+//!   program of the kernel's built-in set, and
 //!   `run PATH [ARG...]` (a name with a `/`) starts an executable file.
 //! - Reading command lines from the console is the job of the `sh` program (line editing is in the
 //!   `lineedit` crate); this crate runs one line at a time, so scripts (`sh FILE`) and the
@@ -210,17 +212,22 @@ pub trait Procs: Sys {
     /// terminal, ^C included, is for them if it is in the `foreground`.
     fn new_job(&mut self, foreground: bool);
     fn job_started(&mut self);
-    /// The shell has waited for its job in the foreground: the terminal is the shell's again.
-    fn job_done(&mut self);
+    /// The job in the foreground has ended, or it was stopped (^Z): the terminal is the shell's again.
+    fn job_done(&mut self, group: u64, stopped: bool);
+    /// Continues the job `group` after a stop, or gives one that runs in the background the terminal. A job
+    /// is known by the process of it that was started first.
+    fn resume(&mut self, group: u64, foreground: bool) -> Res<()>;
     /// Was ^C typed while no job was in the foreground, since the last time this was asked?
     fn interrupted(&mut self) -> bool;
-    /// Waits for any child: (pid, exit status). ECHILD when there is none; EINTR if ^C was typed.
-    fn wait_any(&mut self) -> Res<(u64, i64)>;
-    /// Like [Procs::wait_any] but never blocks: None if no child has exited yet (or there is none).
-    fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>>;
+    /// Waits until something has happened to a child, and says to which. ECHILD when there is none;
+    /// EINTR if ^C was typed. A shell without a terminal is told of ends only.
+    fn wait_any(&mut self) -> Res<(u64, Change)>;
+    /// Like [Procs::wait_any] but never blocks: None if there is nothing to tell (or no child).
+    fn try_wait_any(&mut self) -> Res<Option<(u64, Change)>>;
     fn pipe(&mut self) -> Res<(Self::Rd, Self::Wr)>;
     /// Reads from a pipe, waiting until there is something in it; 0 bytes means that it is empty and
-    /// that nobody holds its write end any more.
+    /// that nobody holds its write end any more. ETIMEDOUT now and then while there is nothing, so that the
+    /// shell can look whether the job has been stopped.
     fn read_pipe(&mut self, r: &Self::Rd, buf: &mut [u8]) -> Res<usize>;
     fn close_rd(&mut self, r: Self::Rd);
     fn close_wr(&mut self, w: Self::Wr);
@@ -248,6 +255,26 @@ pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 pub const SUBST_MAX: usize = spawnargs::MAX_BYTES;
 /// The status of a command that ^C ended. The commands after it do not run.
 pub const INTERRUPTED: i32 = 130;
+/// The status of a command that ^Z stopped. The commands after it do not run either.
+pub const SUSPENDED: i32 = 148;
+
+/// What happened to a child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// It ended, with this status.
+    Ended(i64),
+    Stopped,
+    Continued,
+}
+
+/// The processes of a pipeline.
+pub(crate) struct Job {
+    /// The process of the last command: its status is that of the job, and its pid what the user calls it.
+    pub(crate) pid: u64,
+    pub(crate) label: String,
+    /// All of them, in the order in which they were started.
+    pids: Vec<u64>,
+}
 /// Most commands in one pipeline.
 pub const STAGES_MAX: usize = 32;
 /// Most bytes of expanded words the shell holds at a time: those of one pipeline and, while a
@@ -343,8 +370,13 @@ pub struct Shell {
     pub(crate) vars: Vec<(String, Rc<str>)>,
     pub(crate) children: Vec<u64>,
     reaped: Vec<(u64, i64)>,
-    /// Background jobs not yet announced as done: (pid of the last stage, command name).
-    pub(crate) jobs: Vec<(u64, String)>,
+    /// The jobs that run, and those in the background that were not yet announced as done. The one that was
+    /// started or stopped last is the last.
+    pub(crate) jobs: Vec<Job>,
+    /// Children that are stopped.
+    halted: Vec<u64>,
+    /// The user was told lately that there are stopped jobs: 2 until the next line, 1 while that runs.
+    warned: u8,
     pub(crate) depth: u32,
     /// What the commands of the `$(...)` being expanded have printed so far, or why that cannot be
     /// used. None: output goes to the console.
@@ -380,6 +412,8 @@ impl Shell {
             children: Vec::new(),
             reaped: Vec::new(),
             jobs: Vec::new(),
+            halted: Vec::new(),
+            warned: 0,
             depth: 0,
             capture: None,
             substitutions: 0,
@@ -420,6 +454,14 @@ impl Shell {
             match sys.read_pipe(r, &mut buf) {
                 Ok(0) => return,
                 Ok(n) => self.captured(&buf[..n]),
+                // nobody could continue it: the shell is in the middle of a line
+                Err(ETIMEDOUT) => {
+                    self.reap_finished(sys);
+                    let stopped = self.jobs.last().filter(|j| self.is_stopped(j));
+                    if let Some(pid) = stopped.map(|j| j.pid) {
+                        self.go_on(sys, pid, true);
+                    }
+                }
                 Err(e) => {
                     self.capture_failed(format!("cannot be read: {}", errmsg(e)));
                 }
@@ -517,10 +559,46 @@ impl Shell {
     /// Collects the children that have exited without waiting for the others (so their sessions
     /// are released and their status stays available to `wait`).
     pub fn reap_finished<P: Procs>(&mut self, sys: &mut P) {
-        while let Ok(Some((p, code))) = sys.try_wait_any() {
-            self.children.retain(|c| *c != p);
-            self.reaped.push((p, code));
+        while let Ok(Some((p, change))) = sys.try_wait_any() {
+            self.changed(p, change);
         }
+    }
+
+    fn changed(&mut self, pid: u64, change: Change) {
+        self.halted.retain(|h| *h != pid);
+        match change {
+            Change::Ended(code) => {
+                self.children.retain(|c| *c != pid);
+                self.reaped.push((pid, code));
+            }
+            Change::Stopped => self.halted.push(pid),
+            Change::Continued => {}
+        }
+    }
+
+    /// Of the processes of the job that are left, does none run?
+    pub(crate) fn is_stopped(&self, job: &Job) -> bool {
+        let mut left = job.pids.iter().filter(|p| self.children.contains(p));
+        left.clone().next().is_some() && left.all(|p| self.halted.contains(p))
+    }
+
+    pub(crate) fn is_running(&self, job: &Job) -> bool {
+        job.pids.iter().any(|p| self.children.contains(p)) && !self.is_stopped(job)
+    }
+
+    /// May the shell end now? Asks once when there are stopped jobs, which would end with it.
+    pub fn may_leave<P: Procs>(&mut self, sys: &mut P) -> bool {
+        self.reap_finished(sys);
+        if self.warned > 0 || !self.jobs.iter().any(|j| self.is_stopped(j)) {
+            return true;
+        }
+        self.warned = 2;
+        Self::err(
+            sys,
+            "sh",
+            "there are stopped jobs (fg continues one, a second exit ends them)",
+        );
+        false
     }
 
     /// Runs a script: one command line per line; stops at `exit`. Returns the status of the last
@@ -539,6 +617,7 @@ impl Shell {
     /// Runs one command line and returns its status (also stored in `self.status`).
     pub fn run_line<P: Procs>(&mut self, sys: &mut P, line: &str) -> i32 {
         self.stop = false;
+        self.warned = self.warned.saturating_sub(1);
         sys.interrupted(); // what was typed before is not for this line
         self.run_line_at(sys, None, line)
     }
@@ -566,8 +645,8 @@ impl Shell {
             };
             if run {
                 self.status = self.run_pipeline(sys, &item.pipe, item.conn == Conn::Bg);
-                self.stop |= sys.interrupted();
-                if self.stop {
+                if sys.interrupted() {
+                    self.stop = true;
                     self.status = INTERRUPTED;
                 }
                 if self.exit.is_some() || self.stop {
@@ -768,10 +847,10 @@ impl Shell {
             }
         }
         if self.stop {
-            return INTERRUPTED; // in a `$(...)`
+            return INTERRUPTED; // in a `$(...)`, where nothing can be suspended
         }
         let name = stages[0].args[0].as_str();
-        if self.capture.is_some() && (bg || name == "bg") {
+        if self.capture.is_some() && (bg || matches!(name, "bg" | "fg")) {
             let what = if bg { "&" } else { name };
             Self::err(
                 sys,
@@ -799,7 +878,7 @@ impl Shell {
                 return 127;
             }
         }
-        let bg = if stages[0].args[0] == "bg" {
+        let bg = if stages[0].args[0] == "bg" && builtins::starts_program(&stages[0].args[1..]) {
             stages[0].args[0] = "run".into();
             true
         } else {
@@ -936,20 +1015,30 @@ impl Shell {
     fn run_stages<P: Procs>(&mut self, sys: &mut P, plans: Vec<Plan>, bg: bool) -> i32 {
         sys.new_job(!bg);
         // the programs of the pipeline, and what copies between files and those that `run` starts
-        let (mut pids, mut helpers) = (Vec::new(), Vec::new());
-        let started = self.start_stages(sys, &plans, &mut pids, &mut helpers);
+        let mut pids = Vec::new();
+        let mut last = None;
+        let started = self.start_stages(sys, &plans, &mut pids, &mut last);
         sys.job_started();
-        self.children.extend(pids.iter().chain(&helpers));
-        let status = match started {
+        self.children.extend(&pids);
+        let (Some(pid), Some(plan)) = (last.or(pids.first().copied()), plans.last()) else {
+            return started.err().unwrap_or(0);
+        };
+        let label = String::from(plan.label());
+        self.jobs.push(Job { pid, label, pids });
+        match started {
             Err(status) => {
-                let all = || pids.iter().chain(&helpers);
-                for pid in all() {
-                    let _ = sys.kill(*pid);
+                let pids = self.jobs.last().map(|j| j.pids.clone());
+                for pid in pids.unwrap_or_default() {
+                    let _ = sys.kill(pid);
                 }
-                for pid in all() {
-                    let _ = self.wait_through(sys, *pid);
-                }
+                self.finish(sys, pid, bg);
                 status
+            }
+            Ok(_) if bg => {
+                self.last_bg = Some(pid);
+                let text = format!("[{pid}] {}\n", plan.label());
+                self.say(sys, &text);
+                0
             }
             Ok(output) => {
                 if let Some(r) = output {
@@ -957,47 +1046,94 @@ impl Shell {
                     self.capture_pipe(sys, &r);
                     sys.close_rd(r);
                 }
-                let (Some(&last), Some(plan)) = (pids.last(), plans.last()) else {
-                    return 0;
-                };
-                if bg {
-                    self.last_bg = Some(last);
-                    let label = String::from(plan.label());
-                    self.say(sys, &format!("[{last}] {label}\n"));
-                    self.jobs.push((last, label));
-                    return 0;
-                }
-                let mut status = 0;
-                for pid in helpers.into_iter().chain(pids) {
-                    match self.wait_through(sys, pid) {
-                        Ok(code) => {
-                            status = status_of(code);
-                            self.stop |= status == INTERRUPTED;
-                        }
-                        Err(e) => {
-                            Self::err(sys, "sh", &format!("waiting for {pid}: {}", errmsg(e)));
-                            status = 1;
-                        }
-                    }
-                }
-                status
+                self.finish(sys, pid, false)
             }
-        };
-        if !bg {
-            sys.job_done();
         }
-        status
+    }
+
+    /// Waits until the job that is called `pid` has ended, and forgets it, or until it is stopped. Returns
+    /// its status. Unless it is a job in the background (`bg`), the terminal is the shell's again then.
+    pub(crate) fn finish<P: Procs>(&mut self, sys: &mut P, pid: u64, bg: bool) -> i32 {
+        while let Some(i) = self.jobs.iter().position(|j| j.pid == pid) {
+            let job = &self.jobs[i];
+            let group = job.pids[0];
+            if !job.pids.iter().any(|p| self.children.contains(p)) {
+                let codes = self.reaped.iter().filter(|r| job.pids.contains(&r.0));
+                let interrupted = codes.clone().any(|r| status_of(r.1) == INTERRUPTED);
+                let mut own = codes.clone().filter(|r| r.0 == pid);
+                let status = own.next().map_or(1, |r| status_of(r.1));
+                let status = if interrupted { INTERRUPTED } else { status };
+                self.stop |= interrupted;
+                self.forget(i);
+                if !bg {
+                    sys.job_done(group, false);
+                }
+                return status;
+            }
+            if self.is_stopped(job) {
+                if self.capture.is_some() {
+                    if self.go_on(sys, pid, true) {
+                        continue;
+                    }
+                    let _ = sys.kill(group); // not to wait for ever
+                }
+                let job = self.jobs.remove(i);
+                sys.job_done(group, true);
+                sys.console(format!("\n[{pid}] stopped {}\n", job.label).as_bytes());
+                self.jobs.push(job);
+                self.stop = true;
+                return SUSPENDED;
+            }
+            match sys.wait_any() {
+                Ok((p, change)) => self.changed(p, change),
+                Err(EINTR) => {} // the job is told of a ^C, and not the shell
+                Err(e) => {
+                    Self::err(sys, "sh", &format!("waiting for {pid}: {}", errmsg(e)));
+                    self.forget(i);
+                    if !bg {
+                        sys.job_done(group, false);
+                    }
+                    return 1;
+                }
+            }
+        }
+        1
+    }
+
+    /// Drops the job in place `i` and the statuses of its processes.
+    fn forget(&mut self, i: usize) {
+        let job = self.jobs.remove(i);
+        self.reaped.retain(|r| !job.pids.contains(&r.0));
+    }
+
+    /// Continues the job that is called `pid`. False, with a message, if that is not possible.
+    pub(crate) fn go_on<P: Procs>(&mut self, sys: &mut P, pid: u64, foreground: bool) -> bool {
+        let Some(job) = self.jobs.iter().find(|j| j.pid == pid) else {
+            return false;
+        };
+        match sys.resume(job.pids[0], foreground) {
+            // ESRCH: all of it has ended since. What happens to it from now on is told again
+            Ok(()) | Err(ESRCH) => {
+                self.halted.retain(|h| !job.pids.contains(h));
+                true
+            }
+            Err(e) => {
+                let why = format!("cannot continue {pid}: {}", errmsg(e));
+                Self::err(sys, "sh", &why);
+                false
+            }
+        }
     }
 
     /// Starts the commands of a pipeline. Ok: the pipe that the last one prints to, if its output is
-    /// captured; Err: the status, after a message. What was started is in `pids` and `helpers` in both
-    /// cases.
+    /// captured; Err: the status, after a message. What was started is in `pids` in both cases, and the
+    /// program of the last command that was started in `last_pid`.
     fn start_stages<P: Procs>(
         &mut self,
         sys: &mut P,
         plans: &[Plan],
         pids: &mut Vec<u64>,
-        helpers: &mut Vec<u64>,
+        last_pid: &mut Option<u64>,
     ) -> Result<Option<P::Rd>, i32> {
         let mut prev: Option<P::Rd> = None;
         for (i, plan) in plans.iter().enumerate() {
@@ -1026,11 +1162,12 @@ impl Shell {
             let stdin = prev.as_ref().filter(|_| plan.stage.stdin == In::Cap);
             let stdout = nwr.as_ref().filter(|_| plan.stage.stdout == Out::Cap);
             let started = if plan.is_run() {
-                self.start_run(sys, plan, stdin, stdout, helpers)
+                self.start_run(sys, plan, stdin, stdout, pids)
                     .map_err(|why| (2, "run", why))
             } else {
                 let program = if plan.is_builtin() { "echo" } else { name };
                 sys.start_util(program, &plan.stage, &plan.args, stdin, stdout)
+                    .inspect(|pid| pids.push(*pid))
                     .map_err(|e| (1, "sh", format!("{name}: cannot start: {}", errmsg(e))))
             };
             // the shell's copies of the pipe ends go now, started or not: that is what lets a reader
@@ -1042,7 +1179,7 @@ impl Shell {
                 sys.close_wr(w);
             }
             match started {
-                Ok(pid) => pids.push(pid),
+                Ok(pid) => *last_pid = Some(pid),
                 Err((status, who, why)) => {
                     Self::err(sys, who, &why);
                     if let Some(r) = nrd {
@@ -1057,14 +1194,15 @@ impl Shell {
     }
 
     /// Starts the program of a `run`. It gets streams and no files: for each of them that is a file a
-    /// `cat` reads or writes it. Returns the pid of the program, or what is wrong with it.
+    /// `cat` reads or writes it. Returns the pid of the program, or what is wrong with it. All that was
+    /// started is added to `pids`.
     fn start_run<P: Procs>(
         &self,
         sys: &mut P,
         plan: &Plan,
         stdin: Option<&P::Rd>,
         stdout: Option<&P::Wr>,
-        helpers: &mut Vec<u64>,
+        pids: &mut Vec<u64>,
     ) -> Result<u64, String> {
         let (program, args) = builtins::load(self, sys, &plan.args)?;
         let stage = &plan.stage;
@@ -1082,9 +1220,13 @@ impl Shell {
             }
         }
         let started = made.and_then(|()| {
-            let mut cat = |sys: &mut P, stage: Stage, from: Option<&P::Rd>, to: Option<&P::Wr>| {
+            let cat = |sys: &mut P,
+                       pids: &mut Vec<u64>,
+                       stage: Stage,
+                       from: Option<&P::Rd>,
+                       to: Option<&P::Wr>| {
                 sys.start_util("cat", &stage, &[], from, to)
-                    .map(|pid| helpers.push(pid))
+                    .map(|pid| pids.push(pid))
                     .map_err(|e| format!("cat: cannot start: {}", errmsg(e)))
             };
             let copy = |stdin, stdout| Stage {
@@ -1104,7 +1246,13 @@ impl Shell {
                 stderr: Stream::Terminal,
             };
             if let Some((r, w)) = &pipes[0] {
-                cat(sys, copy(stage.stdin.clone(), Out::Cap), None, Some(w))?;
+                cat(
+                    sys,
+                    pids,
+                    copy(stage.stdin.clone(), Out::Cap),
+                    None,
+                    Some(w),
+                )?;
                 io.stdin = Stream::Pipe(r);
             }
             if let Some((_, w)) = &pipes[1] {
@@ -1123,6 +1271,7 @@ impl Shell {
                 };
                 format!("{}: {why}", plan.args[0])
             })?;
+            pids.push(pid);
             let outputs = [
                 (&pipes[1], Some(stage.stdout.clone())),
                 (
@@ -1134,11 +1283,8 @@ impl Shell {
                 ),
             ];
             for (pipe, file) in outputs {
-                if let (Some((r, _)), Some(file)) = (pipe, file)
-                    && let Err(why) = cat(sys, copy(In::Cap, file), Some(r), None)
-                {
-                    helpers.push(pid);
-                    return Err(why);
+                if let (Some((r, _)), Some(file)) = (pipe, file) {
+                    cat(sys, pids, copy(In::Cap, file), Some(r), None)?;
                 }
             }
             Ok(pid)
@@ -1150,40 +1296,46 @@ impl Shell {
         started
     }
 
-    /// [Shell::wait_for] for the job in the foreground: only the job is told of a ^C.
-    fn wait_through<P: Procs>(&mut self, sys: &mut P, pid: u64) -> Res<i64> {
-        loop {
-            match self.wait_for(sys, pid) {
-                Err(EINTR) => {}
-                r => return r,
-            }
-        }
-    }
-
     /// The status of a child that has exited and was collected but not yet waited for.
     pub(crate) fn reaped_status(&self, pid: u64) -> Option<i64> {
         self.reaped.iter().find(|r| r.0 == pid).map(|r| r.1)
     }
 
-    /// Waits until the child `pid` has exited; other children that exit meanwhile are remembered.
-    /// ESRCH if it is not a child of this shell.
-    pub(crate) fn wait_for<P: Procs>(&mut self, sys: &mut P, pid: u64) -> Res<i64> {
-        if let Some(i) = self.reaped.iter().position(|r| r.0 == pid) {
-            self.jobs.retain(|j| j.0 != pid);
-            return Ok(self.reaped.remove(i).1);
-        }
-        if !self.children.contains(&pid) {
-            return Err(ESRCH);
-        }
+    /// Waits until the child `pid` has exited, and returns its status; None if it is stopped, since the
+    /// shell alone can continue it. ESRCH if it is not a child of this shell.
+    pub(crate) fn wait_for<P: Procs>(&mut self, sys: &mut P, pid: u64) -> Res<Option<i64>> {
+        self.reap_finished(sys);
         loop {
-            let (p, code) = sys.wait_any()?;
-            self.children.retain(|c| *c != p);
-            if p == pid {
-                self.jobs.retain(|j| j.0 != pid);
-                return Ok(code);
+            if let Some(i) = self.reaped.iter().position(|r| r.0 == pid) {
+                let code = self.reaped[i].1;
+                match self.jobs.iter().position(|j| j.pid == pid) {
+                    // the others of its pipeline can still run: they are the shell's children until they end
+                    Some(j) => self.forget(j),
+                    None => {
+                        self.reaped.remove(i);
+                    }
+                }
+                return Ok(Some(code));
             }
-            self.reaped.push((p, code));
+            if !self.children.contains(&pid) {
+                return Err(ESRCH);
+            }
+            if self.halted.contains(&pid) {
+                return Ok(None);
+            }
+            let (p, change) = sys.wait_any()?;
+            self.changed(p, change);
         }
+    }
+
+    /// Waits until every child has ended or is stopped.
+    pub(crate) fn wait_for_all<P: Procs>(&mut self, sys: &mut P) -> Res<()> {
+        self.reap_finished(sys);
+        while self.children.iter().any(|c| !self.halted.contains(c)) {
+            let (p, change) = sys.wait_any()?;
+            self.changed(p, change);
+        }
+        Ok(())
     }
 }
 
@@ -1216,6 +1368,7 @@ fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str
             Some("cannot have its error messages redirected")
         }
         "bg" if apart => Some("cannot be redirected or part of a pipeline (write 'run NAME &')"),
+        "fg" if apart => Some("cannot be redirected or part of a pipeline"),
         "sh" if i > 0 || has(&[Redir::In]) => Some("cannot read a script's input from elsewhere"),
         _ => None,
     }

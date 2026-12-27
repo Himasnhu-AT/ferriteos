@@ -14,7 +14,8 @@
 //! The shell edits the line itself, so while it waits for one the terminal passes every key on. While a
 //! command runs, the terminal has the settings it had at the start, whatever an earlier program set. Each
 //! pipeline is a process group of its own: ^C ends the one in the foreground and not the shell, nor what
-//! runs in the background. ^Z does nothing yet.
+//! runs in the background. ^Z stops it, and `fg` and `bg` continue it. A job that was stopped finds the
+//! terminal in the foreground again as it left it.
 #![no_std]
 #![no_main]
 
@@ -29,7 +30,7 @@ use userland::fs::{File, Fs};
 use userland::tty::Termios;
 use userland::*;
 use ush::history::History;
-use ush::{E, EFAULT, Procs, Program, Res, Shell, Stdio, Stream, Sys};
+use ush::{Change, E, EFAULT, Procs, Program, Res, Shell, Stdio, Stream, Sys};
 use utilspec::{In, Out, Stage};
 
 /// Path of the script the shell runs.
@@ -37,6 +38,8 @@ const SCRIPT: &str = "/test.sh";
 const HEAP_SIZE: usize = 2 * 1024 * 1024;
 /// Console writes are cut into pieces of this size so one huge write cannot hold the console.
 const CONSOLE_CHUNK: usize = 1024;
+/// How long to read what a `$(...)` prints before a look at whether its job has been stopped.
+const LOOK_MS: u64 = 200;
 /// Most processes `ps` can show.
 const PS_MAX: usize = 64;
 
@@ -128,6 +131,8 @@ struct Terminal {
     starting: Option<(bool, Option<i64>)>,
     /// The group in the foreground, if it is not the shell's.
     lent_to: Option<i64>,
+    /// The settings that the stopped jobs had made, by their groups.
+    left: Vec<(i64, Termios)>,
 }
 
 impl Terminal {
@@ -150,15 +155,14 @@ impl Terminal {
         if r < 0 {
             return Err(r);
         }
-        let mut for_commands = tty::settings(TERM)?;
-        // the shell cannot continue a stopped job yet, so no key stops one
-        for_commands.keys[tty::cc::VSUSP] = 0;
+        let for_commands = tty::settings(TERM)?;
         Ok(Terminal {
             for_commands,
             for_editing: for_commands.for_line_editor(),
             group: getpgid(0),
             starting: None,
             lent_to: None,
+            left: Vec::new(),
         })
     }
 
@@ -169,8 +173,9 @@ impl Terminal {
 
     /// Gives the terminal to `group`. One of its processes may have been stopped because it used the
     /// terminal before it had it.
-    fn lend(&mut self, group: i64) {
-        if tty::set_foreground(TERM, group) == 0 {
+    fn lend(&mut self, group: i64) -> i64 {
+        let r = tty::set_foreground(TERM, group);
+        if r == 0 {
             self.lent_to = Some(group);
             kill_group(group, SIGCONT);
             // typed after the job had started and before it had the terminal
@@ -178,11 +183,24 @@ impl Terminal {
                 kill_group(group, SIGINT);
             }
         }
+        r
     }
 
-    fn take_back(&mut self) {
-        if self.lent_to.take().is_some() {
+    /// Takes it from the job in the foreground, which has ended or is stopped.
+    fn take_back(&mut self, stopped: bool) {
+        if let Some(group) = self.lent_to.take() {
+            if stopped && let Ok(settings) = tty::settings(TERM) {
+                self.left.push((group, settings));
+            }
             let _ = tty::set_foreground(TERM, self.group);
+        }
+    }
+
+    /// The settings for `group`, which goes on in the foreground.
+    fn settings_of(&mut self, group: i64) -> Termios {
+        match self.left.iter().position(|l| l.0 == group) {
+            Some(i) => self.left.swap_remove(i).1,
+            None => self.for_commands,
         }
     }
 }
@@ -246,6 +264,36 @@ impl<'a> UserSys<'a> {
             }
         }
         status(pid)
+    }
+
+    /// The events of children that the shell asks for.
+    fn events(&self) -> u64 {
+        match self.term {
+            Some(_) => WUNTRACED | WCONTINUED,
+            None => 0,
+        }
+    }
+
+    /// What the shell is to know of an event.
+    fn change(&mut self, pid: i64, event: ChildEvent) -> Option<Change> {
+        match event {
+            ChildEvent::Ended(code) => {
+                self.release(pid as u64);
+                Some(Change::Ended(code))
+            }
+            // it used the terminal just before that was given to its job (see [Terminal::lend])
+            ChildEvent::Stopped(SIGTTIN | SIGTTOU)
+                if self
+                    .term
+                    .as_ref()
+                    .is_some_and(|t| t.lent_to.is_some_and(|g| getpgid(pid) == g)) =>
+            {
+                kill_group(getpgid(pid), SIGCONT);
+                None
+            }
+            ChildEvent::Stopped(_) => Some(Change::Stopped),
+            ChildEvent::Continued => Some(Change::Continued),
+        }
     }
 
     /// Ends the file-service session delegated to the utility with this pid, if it had one.
@@ -401,6 +449,10 @@ impl<'a> Procs for UserSys<'a> {
     }
     fn new_job(&mut self, foreground: bool) {
         if let Some(t) = &mut self.term {
+            if foreground {
+                // the job before it may have left others
+                t.set(&t.for_commands);
+            }
             t.starting = Some((foreground, None));
         }
     }
@@ -409,41 +461,50 @@ impl<'a> Procs for UserSys<'a> {
             t.starting = None;
         }
     }
-    fn job_done(&mut self) {
+    fn job_done(&mut self, _group: u64, stopped: bool) {
         if let Some(t) = &mut self.term {
-            t.take_back();
+            t.take_back(stopped);
         }
+    }
+    fn resume(&mut self, group: u64, foreground: bool) -> Res<()> {
+        // a shell without a terminal is never told that a job was stopped
+        let Some(t) = &mut self.term else {
+            return Err(fsproto::wire::EINVAL);
+        };
+        let group = i64::try_from(group).map_err(|_| EFAULT)?;
+        if foreground {
+            if t.lent_to != Some(group) {
+                let settings = t.settings_of(group);
+                t.set(&settings);
+            }
+            // a group that is gone cannot get it
+            return match t.lend(group) {
+                0 => Ok(()),
+                e => Err(e as E),
+            };
+        }
+        status(kill_group(group, SIGCONT)).map(|_| ())
     }
     fn interrupted(&mut self) -> bool {
         INTERRUPTED.swap(false, core::sync::atomic::Ordering::Relaxed)
     }
-    fn wait_any(&mut self) -> Res<(u64, i64)> {
+    fn wait_any(&mut self) -> Res<(u64, Change)> {
         loop {
-            let (pid, event) = wait_for(0, WUNTRACED, FOREVER).map_err(|e| e as E)?;
-            match event {
-                ChildEvent::Ended(code) => {
-                    self.release(pid as u64);
-                    return Ok((pid as u64, code));
-                }
-                // stopped for using the terminal just before it was given to its job (see
-                // Terminal::lend); a job in the background stays stopped
-                _ => {
-                    let group = getpgid(pid);
-                    if self.term.as_ref().is_some_and(|t| t.lent_to == Some(group)) {
-                        kill_group(group, SIGCONT);
-                    }
-                }
+            let (pid, event) = wait_for(0, self.events(), FOREVER).map_err(|e| e as E)?;
+            if let Some(change) = self.change(pid, event) {
+                return Ok((pid as u64, change));
             }
         }
     }
-    fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>> {
-        let (pid, code) = wait_timeout(0);
-        match pid {
-            ETIMEDOUT | ECHILD => Ok(None),
-            p if p < 0 => Err(p as E),
-            p => {
-                self.release(p as u64);
-                Ok(Some((p as u64, code)))
+    fn try_wait_any(&mut self) -> Res<Option<(u64, Change)>> {
+        loop {
+            let (pid, event) = match wait_for(0, self.events(), 0) {
+                Ok(e) => e,
+                Err(ETIMEDOUT | ECHILD) => return Ok(None),
+                Err(e) => return Err(e as E),
+            };
+            if let Some(change) = self.change(pid, event) {
+                return Ok(Some((pid as u64, change)));
             }
         }
     }
@@ -451,7 +512,7 @@ impl<'a> Procs for UserSys<'a> {
         userland::pipe().map_err(|e| e as E)
     }
     fn read_pipe(&mut self, r: &u64, buf: &mut [u8]) -> Res<usize> {
-        status(stream_read(*r, buf, FOREVER)).map(|n| n as usize)
+        status(stream_read(*r, buf, LOOK_MS)).map(|n| n as usize)
     }
     fn close_rd(&mut self, r: u64) {
         cap_close(r);
@@ -631,7 +692,9 @@ fn interactive(fs: &Fs, home: &str) -> ! {
             Ok(Done::Interrupted) => {}
             Ok(Done::Eof) => {
                 say("exit\n");
-                exit(shell.status as u64)
+                if shell.may_leave(&mut sys) {
+                    exit(shell.status as u64)
+                }
             }
             Ok(Done::Rejected(r)) => say(match r {
                 Reject::TooLong => "sh: line too long (at most 1000 characters); not run\n",

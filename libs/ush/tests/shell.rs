@@ -9,7 +9,8 @@ use std::{
     rc::{Rc, Weak},
 };
 use ush::{
-    ECHILD, EINTR, ESRCH, INTERRUPTED, Procs, Program, Res, Shell, Stdio, Stream, Streams, Sys,
+    Change, ECHILD, EINTR, ESRCH, ETIMEDOUT, INTERRUPTED, Procs, Program, Res, SUSPENDED, Shell,
+    Stdio, Stream, Streams, Sys,
 };
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
@@ -26,7 +27,11 @@ struct TestSys {
     console: Buf,
     next_pid: u64,
     alive: Vec<(u64, String)>,
-    exited: VecDeque<(u64, i64)>,
+    changes: VecDeque<(u64, Change)>,
+    /// programs that are stopped: the pid, how often they stop before they end, and their output
+    stopped: Vec<(u64, u32, Buf)>,
+    /// every job that was continued: its group, and is it in the foreground now
+    resumed: Vec<(u64, bool)>,
     slept: Vec<u64>,
     /// what the real-time clock reads (0 = the machine has none)
     clock: u64,
@@ -73,7 +78,9 @@ impl TestSys {
             console: Rc::new(RefCell::new(Vec::new())),
             next_pid: 501,
             alive: Vec::new(),
-            exited: Default::default(),
+            changes: Default::default(),
+            stopped: Vec::new(),
+            resumed: Vec::new(),
             slept: Vec::new(),
             clock: 1_700_000_000,
             fail_write_after: None,
@@ -99,6 +106,10 @@ impl TestSys {
         self.next_pid += 1;
         self.starting.as_mut().expect("a job").1.push(pid);
         pid
+    }
+
+    fn ends(&mut self, pid: u64, code: i64) {
+        self.changes.push_back((pid, Change::Ended(code)));
     }
 
     fn call(&mut self, req: Request<'_>) -> Res<Reply> {
@@ -254,7 +265,8 @@ impl Sys for TestSys {
     fn kill(&mut self, pid: u64) -> Res<()> {
         let i = self.alive.iter().position(|a| a.0 == pid).ok_or(ESRCH)?;
         self.alive.remove(i);
-        self.exited.push_back((pid, 137));
+        self.stopped.retain(|s| s.0 != pid);
+        self.ends(pid, 137);
         Ok(())
     }
     fn ps(&mut self) -> Res<Vec<PsEntry>> {
@@ -297,7 +309,7 @@ impl Procs for TestSys {
             Program::File(image) => {
                 self.images.push((image, args.to_vec()));
                 let pid = self.new_process();
-                self.exited.push_back((pid, 7));
+                self.ends(pid, 7);
                 return Ok(pid);
             }
             Program::Named(name) => name,
@@ -317,6 +329,14 @@ impl Procs for TestSys {
                 self.alive.push((pid, name));
                 return Ok(pid);
             }
+            "stops" => {
+                let pid = self.new_process();
+                let times = args.last().and_then(|a| a.parse().ok()).unwrap_or(1);
+                self.alive.push((pid, name));
+                self.stopped.push((pid, times, out));
+                self.changes.push_back((pid, Change::Stopped));
+                return Ok(pid);
+            }
             "interrupted" => 130,
             // says what its input is, in capitals, and how it is called on the other stream
             "shout" => {
@@ -333,30 +353,53 @@ impl Procs for TestSys {
             _ => return Err(ENOENT),
         };
         let pid = self.new_process();
-        self.exited.push_back((pid, code));
+        self.ends(pid, code);
         Ok(pid)
     }
     fn new_job(&mut self, foreground: bool) {
         assert!(self.starting.is_none() && !self.terminal_lent);
         self.starting = Some((foreground, Vec::new()));
-        self.terminal_lent = foreground;
     }
     fn job_started(&mut self) {
-        self.jobs.push(self.starting.take().expect("a job"));
+        let job = self.starting.take().expect("a job");
+        self.terminal_lent = job.0 && !job.1.is_empty();
+        self.jobs.push(job);
     }
-    fn job_done(&mut self) {
+    fn job_done(&mut self, group: u64, _stopped: bool) {
         assert!(self.starting.is_none() && self.terminal_lent);
+        assert!(self.jobs.iter().any(|j| j.1[0] == group));
         self.terminal_lent = false;
+    }
+    fn resume(&mut self, group: u64, foreground: bool) -> Res<()> {
+        self.resumed.push((group, foreground));
+        self.terminal_lent |= foreground;
+        let job = self.jobs.iter().find(|j| j.1[0] == group);
+        for pid in job.expect("a job").1.clone() {
+            let Some(i) = self.stopped.iter().position(|s| s.0 == pid) else {
+                continue;
+            };
+            self.changes.push_back((pid, Change::Continued));
+            self.stopped[i].1 -= 1;
+            if self.stopped[i].1 > 0 {
+                self.changes.push_back((pid, Change::Stopped));
+                continue;
+            }
+            let (_, _, out) = self.stopped.remove(i);
+            out.borrow_mut().extend(b"went on\n");
+            self.alive.retain(|a| a.0 != pid);
+            self.ends(pid, 9);
+        }
+        Ok(())
     }
     fn interrupted(&mut self) -> bool {
         std::mem::take(&mut self.typed_interrupt)
     }
-    fn wait_any(&mut self) -> Res<(u64, i64)> {
+    fn wait_any(&mut self) -> Res<(u64, Change)> {
         if std::mem::take(&mut self.interrupt_when_waiting) {
             self.typed_interrupt = true;
             return Err(EINTR);
         }
-        let (pid, code) = self.exited.pop_front().ok_or(ECHILD)?;
+        let (pid, change) = self.changes.pop_front().ok_or(ECHILD)?;
         let full = |(p, pipe): &(u64, Weak<RefCell<Vec<u8>>>)| {
             *p == pid && pipe.upgrade().is_some_and(|b| b.borrow().len() > PIPE)
         };
@@ -364,10 +407,10 @@ impl Procs for TestSys {
             !self.blocked.iter().any(full),
             "deadlock: {pid} waits for the shell to read its output, the shell for {pid}"
         );
-        Ok((pid, code))
+        Ok((pid, change))
     }
-    fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>> {
-        Ok(self.exited.pop_front())
+    fn try_wait_any(&mut self) -> Res<Option<(u64, Change)>> {
+        Ok(self.changes.pop_front())
     }
     fn pipe(&mut self) -> Res<(Buf, Buf)> {
         let p: Buf = Rc::new(RefCell::new(Vec::new()));
@@ -378,6 +421,9 @@ impl Procs for TestSys {
             return Err(e);
         }
         let mut data = r.borrow_mut();
+        if data.is_empty() && self.stopped.iter().any(|s| Rc::ptr_eq(&s.2, r)) {
+            return Err(ETIMEDOUT);
+        }
         // the process that writes is done (see start_util), so only the shell can still hold the end
         assert!(
             !data.is_empty() || Rc::strong_count(r) == 1,
@@ -421,7 +467,7 @@ impl Procs for TestSys {
         if let Some(p) = stdout {
             self.blocked.push((pid, Rc::downgrade(p)));
         }
-        self.exited.push_back((pid, i64::from(st)));
+        self.ends(pid, i64::from(st));
         Ok(pid)
     }
 }
@@ -2543,4 +2589,102 @@ fn an_interrupt_ends_the_line_and_the_script() {
         );
     }
     assert!(t.out("jobs").contains(&format!("[{pid}] running spin")));
+}
+
+#[test]
+fn a_stopped_job_is_continued() {
+    let mut t = T::new();
+    // the rest of the line does not run
+    let (status, out) = t.run("run stops 3; echo more");
+    let pid = t.sys.next_pid - 1;
+    assert_eq!(
+        (status, out),
+        (SUSPENDED, format!("\n[{pid}] stopped stops\n"))
+    );
+    assert_eq!(t.out("echo $?"), "148\n");
+    assert_eq!(t.out("jobs"), format!("[{pid}] stopped stops\n"));
+    // it stops again, in the foreground
+    let again = format!("stops\n\n[{pid}] stopped stops\n");
+    assert_eq!(t.run("fg && echo more"), (SUSPENDED, again));
+    // and in the background, where the shell learns of it when it looks
+    assert_eq!(t.out(&format!("bg {pid}")), format!("[{pid}] stops\n"));
+    assert_eq!(t.sys.resumed, [(pid, true), (pid, false)]);
+    assert_eq!(t.out("jobs"), format!("[{pid}] stopped stops\n"));
+    assert_eq!(t.run("fg; echo $?"), (0, "stops\nwent on\n9\n".into()));
+    assert_eq!(t.out("jobs"), "");
+    t.fails("fg", 1, "no job to continue");
+    t.fails("bg", 1, "no job to continue");
+    t.fails(&format!("fg {pid}"), 1, "no such job");
+}
+
+#[test]
+fn which_job_goes_on() {
+    let mut t = T::new();
+    t.run("run stops | cat");
+    let first = t.sys.next_pid - 1; // the cat has ended, and what it reads from is stopped
+    t.run("run stops");
+    let second = t.sys.next_pid - 1;
+    t.out("bg spin");
+    let spin = t.sh.last_bg.unwrap();
+    let list = |state: &str| {
+        format!("[{first}] stopped cat\n[{second}] stopped stops\n[{spin}] {state} spin\n")
+    };
+    assert_eq!(t.out("jobs"), list("running"));
+    // `bg` is for the one that was stopped last
+    t.fails(&format!("bg {spin}"), 1, "runs already");
+    assert_eq!(t.out("bg"), format!("[{second}] stops\nwent on\n"));
+    assert_eq!(t.sys.resumed, [(second, false)]);
+    assert!(
+        t.out("jobs")
+            .contains(&format!("[{second}] done 9 stops\n"))
+    );
+    // `fg` too, but one that runs can be brought back as well
+    t.sys.kill(spin).unwrap();
+    assert_eq!(t.run("fg"), (0, "cat\n".into()));
+    let (shell_waits, _) = t.run("wait");
+    assert_eq!(shell_waits, 0);
+    t.out("bg spin");
+    let spin = t.sh.last_bg.unwrap();
+    t.sys.kill(spin).unwrap();
+    t.fails(&format!("fg {spin}"), 1, "has ended");
+    // the job table is not for a pipeline, nor for a substitution
+    t.fails("fg | cat", 2, "part of a pipeline");
+    t.fails("X=$(fg)", 2, "'fg' is not supported inside $(...)");
+}
+
+#[test]
+fn a_stop_in_a_script_and_in_a_substitution() {
+    let mut t = T::new();
+    t.put("/s.sh", b"echo one\nrun stops\necho two\n");
+    let (status, out) = t.run("sh /s.sh; echo three");
+    assert_eq!(status, SUSPENDED);
+    assert!(out.starts_with("one\n") && !out.contains("two") && !out.contains("three"));
+    assert_eq!(t.run("fg"), (9, "stops\nwent on\n".into()));
+    // the shell could not be told to continue it here: it goes on at once, however often it stops
+    assert_eq!(t.out("echo $(run stops 3) and more"), "went on and more\n");
+    assert_eq!(t.out("jobs"), "");
+}
+
+#[test]
+fn a_stopped_job_is_not_waited_for_nor_forgotten() {
+    let mut t = T::new();
+    t.run("run stops");
+    let pid = t.sys.next_pid - 1;
+    t.fails("wait", SUSPENDED, "there are stopped jobs");
+    t.fails(&format!("wait {pid}"), SUSPENDED, "is stopped");
+    // the shell asks once before it leaves
+    t.fails("exit 5", 1, "there are stopped jobs");
+    assert_eq!(t.sh.exit, None);
+    t.out("echo another line");
+    t.fails("exit 5", 1, "there are stopped jobs");
+    assert_eq!(t.run("exit 5").0, 5);
+    assert_eq!(t.sh.exit, Some(5));
+    // ^D likewise
+    t.sh.exit = None;
+    t.out("echo another line");
+    assert!(!t.sh.may_leave(&mut t.sys) && t.sh.may_leave(&mut t.sys));
+    // one that was killed is over
+    t.out(&format!("kill {pid}; echo; echo"));
+    assert_eq!(t.out("jobs"), format!("[{pid}] done 137 stops\n"));
+    assert!(t.sh.may_leave(&mut t.sys));
 }

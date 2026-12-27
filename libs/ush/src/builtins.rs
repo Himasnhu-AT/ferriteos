@@ -2,25 +2,26 @@
 //! the console, or into the `$(...)`, pipeline or file their output goes to.
 use crate::path::resolve;
 use crate::{
-    E, EINTR, ENOMEM, ESRCH, INTERRUPTED, Procs, Program, ReadErr, SCRIPT_MAX, Shell, errmsg,
-    read_all, status_of,
+    E, EINTR, ENOMEM, ESRCH, INTERRUPTED, Procs, Program, ReadErr, SCRIPT_MAX, SUSPENDED, Shell,
+    errmsg, read_all, status_of,
 };
 use alloc::{format, string::String, vec::Vec};
 use fsproto::wire::{EACCES, EISDIR, ENOTDIR, O_READ};
 
 pub(crate) const BUILTINS: &[&str] = &[
-    "cd", "exit", "wait", "jobs", "help", "id", "sh", "run", "bg", "set", "unset",
+    "cd", "exit", "wait", "jobs", "fg", "bg", "help", "id", "sh", "run", "set", "unset",
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
-const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
+const HELP: &str = "built-ins: cd exit wait jobs fg bg help id sh run set unset\n\
     programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME ${NAME} $? $! $(COMMANDS) and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
-    not supported: exported variables, job suspension, 2> and & after a built-in; bg NAME is run NAME &\n";
+    jobs: & starts one in the background, ^C ends and ^Z stops the one in the foreground; fg [PID] and bg [PID] continue one, bg NAME is run NAME &\n\
+    not supported: exported variables, 2> and & after a built-in\n";
 
 pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[String]) -> i32 {
     match name {
@@ -28,6 +29,7 @@ pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[Str
         "exit" => exit(sh, sys, args),
         "wait" => wait(sh, sys, args),
         "jobs" => jobs(sh, sys, args),
+        "fg" | "bg" => go_on(sh, sys, name, args),
         "help" => no_args(sys, "help", args, |sys| sh.say(sys, HELP)),
         "id" => id(sh, sys, args),
         "sh" => script(sh, sys, args),
@@ -108,6 +110,9 @@ fn cd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
 }
 
 fn exit<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
+    if sh.capture.is_none() && !sh.may_leave(sys) {
+        return 1;
+    }
     let code = match args {
         [] => sh.status,
         [a] => match num(a).and_then(|v| u8::try_from(v).ok()) {
@@ -161,26 +166,36 @@ fn pid_arg<P: Procs>(sys: &mut P, who: &str, args: &[String]) -> Option<u64> {
 
 fn wait<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     if args.is_empty() {
-        while !sh.children.is_empty() {
-            let pids = sh.children.clone();
-            for p in pids {
-                if let Err(e) = sh.wait_for(sys, p) {
-                    if e == EINTR {
-                        return INTERRUPTED;
-                    }
-                    Shell::err(sys, "wait", &format!("{p}: {}", errmsg(e)));
-                    return 1;
-                }
+        match sh.wait_for_all(sys) {
+            Ok(()) => {}
+            Err(EINTR) => return INTERRUPTED,
+            Err(e) => {
+                Shell::err(sys, "wait", errmsg(e));
+                return 1;
             }
         }
-        sh.jobs.clear();
+        let jobs = core::mem::take(&mut sh.jobs);
+        sh.jobs = jobs.into_iter().filter(|j| sh.is_stopped(j)).collect();
+        if !sh.jobs.is_empty() {
+            Shell::err(
+                sys,
+                "wait",
+                "there are stopped jobs (fg or bg continues one)",
+            );
+            return SUSPENDED;
+        }
         return 0;
     }
     let Some(pid) = pid_arg(sys, "wait", args) else {
         return 2;
     };
     match sh.wait_for(sys, pid) {
-        Ok(code) => status_of(code),
+        Ok(Some(code)) => status_of(code),
+        Ok(None) => {
+            let why = format!("{pid}: is stopped (fg or bg continues it)");
+            Shell::err(sys, "wait", &why);
+            SUSPENDED
+        }
         Err(ESRCH) => {
             Shell::err(
                 sys,
@@ -197,7 +212,61 @@ fn wait<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     }
 }
 
-/// Lists the background jobs: running ones, and finished ones once (with their status).
+/// Does `bg ARG...` start a program? A number is a job, and no program has such a name.
+pub(crate) fn starts_program(args: &[String]) -> bool {
+    args.first().is_some_and(|a| num(a).is_none())
+}
+
+/// `fg [PID]` and `bg [PID]`: continue a job, by default the one that was stopped or started last; for `bg`
+/// one that is stopped.
+fn go_on<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) -> i32 {
+    let foreground = who == "fg";
+    let pid = match args {
+        [] => None,
+        _ => match pid_arg(sys, who, args) {
+            Some(pid) => Some(pid),
+            None => return 2,
+        },
+    };
+    sh.reap_finished(sys);
+    let fits = |j: &&crate::Job| match pid {
+        Some(pid) => j.pid == pid,
+        None => sh.is_stopped(j) || foreground && sh.is_running(j),
+    };
+    let Some(job) = sh.jobs.iter().rev().find(fits) else {
+        let why = match pid {
+            Some(pid) => format!("{pid}: no such job"),
+            None => String::from("no job to continue"),
+        };
+        Shell::err(sys, who, &why);
+        return 1;
+    };
+    let (pid, label) = (job.pid, job.label.clone());
+    if !sh.is_stopped(job) && !(foreground && sh.is_running(job)) {
+        let why = if sh.is_running(job) {
+            "runs already"
+        } else {
+            "has ended"
+        };
+        Shell::err(sys, who, &format!("{pid}: {why}"));
+        return 1;
+    }
+    if foreground {
+        sys.console(format!("{label}\n").as_bytes());
+    } else {
+        sh.say(sys, &format!("[{pid}] {label}\n"));
+    }
+    if !sh.go_on(sys, pid, foreground) {
+        return 1;
+    }
+    if foreground {
+        sh.finish(sys, pid, false)
+    } else {
+        0
+    }
+}
+
+/// Lists the jobs in the background: running and stopped ones, and finished ones once (with their status).
 fn jobs<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     if !args.is_empty() {
         Shell::err(sys, "jobs", "takes no arguments");
@@ -205,13 +274,22 @@ fn jobs<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     }
     sh.reap_finished(sys);
     let mut out = String::new();
-    let mut still: Vec<(u64, String)> = Vec::new();
-    for (pid, label) in core::mem::take(&mut sh.jobs) {
+    let mut still = Vec::new();
+    for job in core::mem::take(&mut sh.jobs) {
+        let (pid, label) = (job.pid, &job.label);
         match sh.reaped_status(pid) {
-            Some(code) => out.push_str(&format!("[{pid}] done {} {label}\n", status_of(code))),
-            None => {
-                out.push_str(&format!("[{pid}] running {label}\n"));
-                still.push((pid, label));
+            // a job whose last command has ended is done, though others can be left that are stopped
+            Some(code) if !sh.is_stopped(&job) => {
+                out.push_str(&format!("[{pid}] done {} {label}\n", status_of(code)));
+            }
+            _ => {
+                let state = if sh.is_stopped(&job) {
+                    "stopped"
+                } else {
+                    "running"
+                };
+                out.push_str(&format!("[{pid}] {state} {label}\n"));
+                still.push(job);
             }
         }
     }
