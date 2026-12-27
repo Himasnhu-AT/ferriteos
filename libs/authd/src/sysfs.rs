@@ -7,6 +7,33 @@ use fsproto::wire;
 
 pub const SHADOW: &str = "/etc/shadow";
 
+/// The login service's own directory (0700, owned by it), made by the installer.
+pub const STATE_DIR: &str = "/var/lib/authd";
+/// The failed-login state (see [crate::lockout::Table::save]).
+pub const LOCKOUT: &str = "/var/lib/authd/lockout";
+
+/// Replaces the saved failed-login state, or makes the file. At any moment it holds the whole old
+/// text or the whole new one, or does not exist yet.
+pub fn store_lockout<F: SystemFs>(fs: &mut F, text: &str) -> Result<(), Errno> {
+    match fs.replace(LOCKOUT, text.as_bytes()) {
+        Err(wire::ENOENT) => put(fs, LOCKOUT, text, 0o600, None),
+        r => r,
+    }
+}
+
+/// Makes [STATE_DIR], or gives the one that is there its mode and owner (again, if a power cut came
+/// between the two).
+fn state_dir<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
+    for dir in ["/var", "/var/lib", STATE_DIR] {
+        let found = fs.size(dir).map_err(|e| InstallError::Fs(dir, e))?;
+        if found.is_none() {
+            fs.mkdir(dir).map_err(|e| InstallError::Fs(dir, e))?;
+        }
+    }
+    own(fs, STATE_DIR, 0o700, Some((AUTHD_UID, AUTHD_GID)))
+        .map_err(|e| InstallError::Fs(STATE_DIR, e))
+}
+
 /// Replaces the text of /etc/shadow. The strict parser reads this file at every boot, so there is
 /// no moment at which it may hold anything but the whole old text or the whole new one. (A
 /// temporary file and a rename is not open to the login service: /etc is root's.)
@@ -148,7 +175,11 @@ pub fn install<F: SystemFs>(
         for p in [PASSWD, GROUP, SHADOW] {
             size(fs, p)?.ok_or(InstallError::Missing(p))?;
         }
-        return Ok(false);
+        // a disk from before there was such a directory; one that cannot take it still signs people in
+        return match state_dir(fs) {
+            Ok(()) | Err(InstallError::Fs(_, wire::EROFS | wire::ENOSPC)) => Ok(false),
+            Err(e) => Err(e),
+        };
     }
     let have_accounts = size(fs, SHADOW)?.is_some_and(|n| n > 0);
     for dir in ["/etc", "/home", "/root"] {
@@ -183,6 +214,7 @@ pub fn install<F: SystemFs>(
         put(fs, GROUP, &files.group, 0o644, None).map_err(|e| InstallError::Fs(GROUP, e))?;
         put(fs, SHADOW, &files.shadow, 0o600, authd).map_err(|e| InstallError::Fs(SHADOW, e))?;
     }
+    state_dir(fs)?;
     put(fs, MARKER, "installed\n", 0o644, None).map_err(|e| InstallError::Fs(MARKER, e))?;
     Ok(true)
 }

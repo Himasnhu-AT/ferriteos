@@ -12,9 +12,10 @@
 //! a sign-in, when the password is at hand.
 
 use crate::argon2::{self, Block, MAX_PASSES, Params};
-use crate::lockout::{Locked, Policy, Table};
+use crate::lockout::{BadSave, Locked, Policy, Table};
 use crate::phc::{NEW_SALT_LEN, PasswordHash};
 use crate::userdb::{self, UserDb};
+use alloc::string::String;
 use perm::{Cred, CredError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +69,35 @@ impl Authenticator {
             policy,
             params,
         })
+    }
+
+    /// Goes on with the lockout state that was saved as `text` (see [Table::save]). If that is not
+    /// one, says so, and no name has a free attempt until some time has passed.
+    pub fn restore_lockout(&mut self, text: &str, now_ms: u64) -> Result<(), BadSave> {
+        let restored = Table::restore(text, now_ms, &self.policy);
+        let result = restored.as_ref().map(|_| ()).map_err(|e| *e);
+        self.table = restored.unwrap_or_else(|_| Table::distrusting(now_ms, &self.policy));
+        result
+    }
+
+    /// As [Authenticator::restore_lockout] with a text that is not a saved state, for one that is
+    /// there but cannot be read.
+    pub fn distrust_everybody(&mut self, now_ms: u64) {
+        self.table = Table::distrusting(now_ms, &self.policy);
+    }
+
+    /// The lockout state as text, if an attempt has changed it since it was last stored. It is to be
+    /// stored before the attempt is answered, or a restart right after buys another one.
+    pub fn lockout_to_save(&self, now_ms: u64) -> Option<String> {
+        self.table
+            .unsaved()
+            .then(|| self.table.save(now_ms, &self.policy))
+    }
+
+    /// What [Authenticator::lockout_to_save] gave has been stored. Until this is said, every attempt
+    /// asks for it to be stored again.
+    pub fn lockout_saved(&mut self) {
+        self.table.saved();
     }
 
     pub fn db(&self) -> &UserDb {
@@ -345,6 +375,124 @@ mod tests {
             let _ = a.authenticate("alice", b"bad", 0, &mut s);
         }
         assert!(a.authenticate("root", b"toor", 0, &mut s).is_ok());
+    }
+
+    #[test]
+    fn a_service_that_restarts_goes_on_with_the_lockout_it_stored() {
+        const T: u64 = 1_800_000_000_000;
+        let mut s = scratch(&auth());
+        let mut stored: Option<String> = None;
+        for _ in 0..4 {
+            // a new service for every attempt
+            let mut a = auth();
+            if let Some(text) = &stored {
+                a.restore_lockout(text, T).unwrap();
+            }
+            assert_eq!(a.lockout_to_save(T), None, "nothing new yet");
+            assert_eq!(
+                a.authenticate("alice", b"bad", T, &mut s),
+                Err(AuthError::Denied)
+            );
+            stored = a.lockout_to_save(T);
+            assert!(stored.is_some(), "a failure is to be stored");
+        }
+        let mut a = auth();
+        a.restore_lockout(&stored.unwrap(), T + 400).unwrap();
+        assert_eq!(
+            a.authenticate("alice", b"correct horse", T + 400, &mut s),
+            Err(AuthError::Locked {
+                retry_after_ms: 600
+            })
+        );
+        assert_eq!(
+            a.lockout_to_save(T + 400),
+            None,
+            "a refusal changes nothing"
+        );
+        a.authenticate("alice", b"correct horse", T + 1_000, &mut s)
+            .unwrap();
+        let cleared = a.lockout_to_save(T + 1_000).unwrap();
+        let mut a = auth();
+        a.restore_lockout(&cleared, T + 1_000).unwrap();
+        assert_eq!(a.table.state("alice").failures(), 0);
+    }
+
+    #[test]
+    fn a_lockout_that_could_not_be_stored_is_offered_again_at_the_next_attempt() {
+        let mut a = auth();
+        let mut s = scratch(&a);
+        for _ in 0..4 {
+            let _ = a.authenticate("alice", b"bad", 0, &mut s);
+        }
+        assert!(a.lockout_to_save(0).is_some());
+        // the store failed, and the next attempt is refused: that changes nothing in the table
+        assert!(matches!(
+            a.authenticate("alice", b"bad", 1, &mut s),
+            Err(AuthError::Locked { .. })
+        ));
+        assert!(a.lockout_to_save(1).is_some());
+        a.lockout_saved();
+        assert_eq!(a.lockout_to_save(1), None);
+    }
+
+    #[test]
+    fn a_restart_answers_the_same_for_a_real_and_a_made_up_name() {
+        const T: u64 = 1_800_000_000_000;
+        // the bucket of a name is no secret, so somebody can find one that shares alice's
+        let mate = (0..)
+            .map(|i| format!("x{i}"))
+            .find(|n| crate::lockout::bucket(n) == crate::lockout::bucket("alice"))
+            .unwrap();
+        let mut s = scratch(&auth());
+        let mut run = |tried: [(&str, usize); 2]| {
+            let mut a = auth();
+            for (name, times) in tried {
+                for _ in 0..times {
+                    let _ = a.authenticate(name, b"bad", T, &mut s);
+                }
+            }
+            let mut replies = Vec::new();
+            for restart in 0..2 {
+                let now = T + restart * 700;
+                if let Some(text) = a.lockout_to_save(now) {
+                    a = auth();
+                    a.restore_lockout(&text, now).unwrap();
+                }
+                for at in [0, 600, 5_000] {
+                    for (name, _) in tried {
+                        replies.push(a.authenticate(name, b"bad", now + at, &mut s));
+                    }
+                }
+            }
+            replies
+        };
+        for i in 0..5 {
+            for j in 0..5 {
+                assert_eq!(
+                    run([("alice", i), (&mate, j)]),
+                    run([(&mate, i), ("alice", j)]),
+                    "{i} {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_lockout_that_is_damaged_gives_nobody_free_attempts() {
+        let mut s = scratch(&auth());
+        for damaged in ["", "ferrite-lockout-v1 0\n", "no such thing"] {
+            let mut a = auth();
+            assert!(a.restore_lockout(damaged, 0).is_err());
+            assert!(a.authenticate("root", b"toor", 0, &mut s).is_ok());
+            assert_eq!(
+                a.authenticate("alice", b"bad", 0, &mut s),
+                Err(AuthError::Denied)
+            );
+            assert!(matches!(
+                a.authenticate("alice", b"correct horse", 0, &mut s),
+                Err(AuthError::Locked { .. })
+            ));
+        }
     }
 
     #[test]

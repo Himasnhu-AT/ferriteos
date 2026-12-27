@@ -17,6 +17,12 @@
 //! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
 //!
+//! The failed-login state is stored (`authd::sysfs::LOCKOUT`) before a failed attempt is answered, and
+//! read back at the start, so that restarting this service or the machine buys no guesses. When it
+//! cannot be stored (a full or read-only disk, a file service that does not answer) this is said on
+//! the console, the state in memory still counts, and every attempt tries to store it again; what is
+//! not stored by the time of a restart is forgotten.
+//!
 //! Anything unexpected on startup (bad bootstrap, unreadable or malformed database, scratch memory
 //! that does not fit) stops the service with a message instead of running with a guess.
 #![no_std]
@@ -30,7 +36,7 @@ use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
 use authd::phc::NEW_SALT_LEN;
-use authd::sysfs::{SHADOW, Stored, settled, swap_shadow};
+use authd::sysfs::{LOCKOUT, SHADOW, Stored, settled, swap_shadow};
 use authd::userdb::UserDb;
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
@@ -135,6 +141,33 @@ fn try_read(fs: &Fs, path: &str) -> Result<String, i32> {
     }
 }
 
+/// The failed-login state an earlier run of this service left, if there is one.
+fn read_lockout(fs: &Fs) -> Result<Option<String>, i32> {
+    match try_read(fs, LOCKOUT) {
+        Err(fsproto::wire::ENOENT) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// Milliseconds since the Unix epoch, for the failed-login state: a clock that goes on while the
+/// machine is off. It is read once, and runs with the uptime from then on.
+struct Clock {
+    at_boot_ms: u64,
+}
+
+impl Clock {
+    fn new() -> Clock {
+        Clock {
+            at_boot_ms: clock_secs()
+                .saturating_mul(1000)
+                .saturating_sub(uptime_ms()),
+        }
+    }
+    fn now(&self) -> u64 {
+        self.at_boot_ms.saturating_add(uptime_ms())
+    }
+}
+
 fn reply(ep: u64, status: Status, value: u64, home: &str, xfer: u64) -> bool {
     let Ok(r) = Reply::new(status, value, home) else {
         return false;
@@ -170,6 +203,9 @@ struct Live {
 
 struct Service {
     auth: Authenticator,
+    clock: Clock,
+    /// It has been said that the failed-login state cannot be stored.
+    unstored: bool,
     scratch: Vec<Block>,
     root: u64,
     /// The service's own file-service session (it owns /etc/shadow).
@@ -187,13 +223,17 @@ struct Service {
 
 impl Service {
     fn login(&mut self, ep: u64, user: &str, password: &[u8]) {
-        let now = uptime_ms();
-        match self
+        let now = self.clock.now();
+        let result = self
             .auth
-            .authenticate(user, password, now, &mut self.scratch)
-        {
+            .authenticate(user, password, now, &mut self.scratch);
+        if result.is_err() {
+            self.store_lockout(now);
+        }
+        match result {
             Ok(cred) => {
                 self.accept(ep, user, &cred);
+                self.store_lockout(now);
                 self.strengthen(user, password);
             }
             Err(AuthError::Denied) | Err(AuthError::PasswordTooLong) => {
@@ -212,6 +252,32 @@ impl Service {
                 ));
                 reply(ep, Status::Failed, 0, "", NO_CAP);
             }
+        }
+    }
+
+    /// Stores the failed-login state if it is not what is stored. When that is not possible (a
+    /// read-only or full disk, a file service that does not answer) the service goes on with what it
+    /// has in memory, says so once, and tries again at the next attempt.
+    fn store_lockout(&mut self, now: u64) {
+        let Some(text) = self.auth.lockout_to_save(now) else {
+            return;
+        };
+        let stored = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            authd::sysfs::store_lockout(fs, &text)
+        });
+        match stored {
+            Ok(()) => {
+                self.auth.lockout_saved();
+                self.unstored = false;
+            }
+            Err(e) if !self.unstored => {
+                self.unstored = true;
+                print(&alloc::format!(
+                    "authd: failed sign-ins will be forgotten at a restart: cannot write {LOCKOUT}: {}\n",
+                    fsproto::wire::status_msg(e)
+                ));
+            }
+            Err(_) => {}
         }
     }
 
@@ -410,6 +476,10 @@ impl Service {
             Status::Failed
         };
         let text = db.to_shadow();
+        if self.in_doubt {
+            reattach(&mut self.fs).map_err(not_stored)?;
+            self.in_doubt = false;
+        }
         match authd::sysfs::store_shadow_settled(&mut self.fs, &text, read_shadow_back) {
             Stored::Yes => {}
             Stored::No(e) => return Err(not_stored(e)),
@@ -446,7 +516,7 @@ pub extern "C" fn _start() -> ! {
     if own < 0 {
         die(2, "cannot derive the service session capability");
     }
-    let fs = Fs::connect(own as u64).unwrap_or_else(|e| {
+    let mut fs = Fs::connect(own as u64).unwrap_or_else(|e| {
         die(
             2,
             &alloc::format!(
@@ -470,8 +540,27 @@ pub extern "C" fn _start() -> ! {
     #[cfg(not(feature = "dev-accounts"))]
     firstboot::lock_development_hashes(&mut db);
     drop((passwd, group));
-    let auth = Authenticator::new(db, POLICY, PARAMS)
+    let mut auth = Authenticator::new(db, POLICY, PARAMS)
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
+    let clock = Clock::new();
+    let now = clock.now();
+    let mut in_doubt = false;
+    let trouble = match settled(&mut fs, &mut in_doubt, reattach, |fs| read_lockout(fs)) {
+        Ok(None) => None,
+        Ok(Some(text)) => auth
+            .restore_lockout(&text, now)
+            .err()
+            .map(|e| alloc::format!("line {} is wrong", e.line)),
+        Err(e) => {
+            auth.distrust_everybody(now);
+            Some(fsproto::wire::status_msg(e).into())
+        }
+    };
+    if let Some(why) = trouble {
+        print(&alloc::format!(
+            "authd: {LOCKOUT} cannot be used ({why}): for now the first wrong password locks a name\n"
+        ));
+    }
     let blocks = auth.scratch_blocks();
     if blocks > SCRATCH_LIMIT_BLOCKS {
         die(
@@ -492,10 +581,12 @@ pub extern "C" fn _start() -> ! {
     });
     let mut svc = Service {
         auth,
+        clock,
+        unstored: false,
         scratch: vec![ZERO_BLOCK; blocks],
         root,
         fs,
-        in_doubt: false,
+        in_doubt,
         control,
         shadow,
         next_badge: SESSION_BADGE_BASE,

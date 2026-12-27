@@ -792,10 +792,28 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await " seconds"
   }
   console_boot feeder9 "$dir/log9"
-  # more than the 3 s of an image with the development accounts, whatever the time the test took
-  tr -d '\r' <"$dir/log9" | grep -a -qE "try again in ([1-2][0-9]|30) seconds$" || { echo "ninth boot FAILED: the lock is not the one of the production policy"; exit 1; }
+  # more than the 3 s of an image with the development accounts; the last attempt has to come within
+  # 26 s of the fourth failure
+  tr -d '\r' <"$dir/log9" | grep -a -qE "try again in ([4-9]|[1-2][0-9]|30) seconds$" || { echo "ninth boot FAILED: the lock is not the one of the production policy"; exit 1; }
   ! grep -a -q "authd: the password of root" "$dir/log9" || { echo "ninth boot FAILED: the stronger hash was not kept"; exit 1; }
   stored_with "$production" "$dir/log9" || { echo "ninth boot FAILED: /etc/shadow does not hold the stronger hash"; exit 1; }
   echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in, and the production lockout holds"
+
+  # Tenth boot: the power went off right after the fourth failure was answered, and the lock is still
+  # there. Its 30 s may have passed meanwhile; then the next failure locks again, which it would not do
+  # if the four had been forgotten. So of two wrong passwords one is refused because of a lock.
+  feeder10() {
+    await "no display device: headless mode" 180
+    for pw in wrongfive wrongsix; do
+      await "login: " 120 && feed 'root\n'
+      await "Password: " && feed "$pw\n"
+      await "Login " 90
+    done
+    await "login: " 30
+  }
+  console_boot feeder10 "$dir/log10"
+  grep -a -q "Login locked: too many failed attempts" "$dir/log10" || { echo "tenth boot FAILED: a restart forgot the failed sign-ins"; exit 1; }
+  ! grep -a -q "authd: /var/lib/authd/lockout" "$dir/log10" || { echo "tenth boot FAILED: the stored failed sign-ins could not be used"; exit 1; }
+  echo "tenth boot passed: an account that was locked is still locked after a restart"
 fi
 echo "boot test passed"
