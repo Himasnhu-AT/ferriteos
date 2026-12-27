@@ -338,6 +338,8 @@ pub fn recv(ep: u64, buf: &mut [u8]) -> (i64, i64) {
     recv_timeout(ep, buf, FOREVER)
 }
 
+/// Like recv, but gives up with ETIMEDOUT after timeout_ms. With 0 that is at the next clock tick, or when
+/// somebody whom a send of the caller with a timeout of 0 has missed comes to receive.
 pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
     let (n, h, _) = recv_full(ep, buf, timeout_ms);
     (n, h)

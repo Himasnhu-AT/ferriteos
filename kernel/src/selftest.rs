@@ -3,6 +3,12 @@
 use crate::{cpu, deskd_selftest, desktop, ipc, irq, mm, negtest, netdev, pipe, println, proc};
 use crate::{sched, semihosting, sys, syscall, virtio_blk};
 
+/// Waits for the next clock tick with the CPU left to the programs a test waits for. In `wfi` this System
+/// thread would stay runnable: on one CPU every hand-over between two programs could cost a whole tick.
+pub fn next_tick() {
+    sched::sleep_tick_uninterruptible();
+}
+
 /// Checks that need only the memory manager: before interrupts and the scheduler.
 pub fn memory() {
     selftest();
@@ -514,7 +520,7 @@ fn primitives_selftest() {
             "the primitives probe did not finish"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     settle();
     assert!(
@@ -567,7 +573,7 @@ fn confinement_selftest() {
             "the confined probe did not finish"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         verdict[0], b'y',
@@ -597,7 +603,7 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
             "{name} did not finish (see its output above)"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     settle();
     assert_eq!(
@@ -611,7 +617,7 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
         && desktop::uptime_ms() < t0 + 5000
     {
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         mm::frame::free_count(),
@@ -640,7 +646,7 @@ fn mm_selftest() {
     let t0 = desktop::uptime_ms();
     while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     assert_eq!(mm::kstack::free_slots(), slots, "kernel stacks leaked");
     assert_eq!(crate::futex::waiting(), 0, "futex waiters leaked");
@@ -665,7 +671,7 @@ fn exec_selftest() {
             "the exec probe did not finish"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     settle();
     // the probe and its unprivileged half; what they start from memory never exits with 0
@@ -705,7 +711,7 @@ fn exec_selftest() {
             "the confined exec probe did not finish"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         verdict[0], b'y',
@@ -746,7 +752,7 @@ fn sandbox_selftest() {
     // child, and the no-network probe and its child exit with status 0; the bomb's children are killed
     const FINISHERS: u32 = 7;
     while desktop::uptime_ms() < t0 + 20_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -817,7 +823,7 @@ pub fn wait_gone(id: u32) {
             return;
         }
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     panic!("thread {id} was not torn down after kill");
 }
@@ -839,7 +845,7 @@ fn login_selftest() {
     // persistence test the escape test is skipped: an earlier boot of the disk ran it.
     let finishers: u32 = if sys::persist_check() { 4 } else { 8 };
     while desktop::uptime_ms() < t0 + 240_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -872,7 +878,7 @@ fn ipc_selftest() {
     // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
     // + contest (1) + args-demo (1) + its 8 argcheck children
     while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 20 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -885,7 +891,7 @@ fn ipc_selftest() {
     proc::spawn_demo("killrules").unwrap_or_else(|e| panic!("spawn killrules: {e}"));
     let t_kr = desktop::uptime_ms();
     while desktop::uptime_ms() < t_kr + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_kr + 3 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -898,7 +904,7 @@ fn ipc_selftest() {
     proc::spawn_demo("fpcheck").unwrap_or_else(|e| panic!("spawn fpcheck: {e}"));
     let t_fp = desktop::uptime_ms();
     while desktop::uptime_ms() < t_fp + 60_000 && syscall::EXITS_OK.load(Relaxed) < ok_fp + 3 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -911,7 +917,7 @@ fn ipc_selftest() {
     proc::spawn_demo("sh-demo").unwrap_or_else(|e| panic!("spawn sh-demo: {e}"));
     let t_sh = desktop::uptime_ms();
     while desktop::uptime_ms() < t_sh + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -924,7 +930,7 @@ fn ipc_selftest() {
     proc::spawn_demo("lockcheck").unwrap_or_else(|e| panic!("spawn lockcheck: {e}"));
     let t_lock = desktop::uptime_ms();
     while desktop::uptime_ms() < t_lock + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_lock + 2 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -945,7 +951,7 @@ fn ipc_selftest() {
     proc::spawn_demo("wmdemo").unwrap_or_else(|e| panic!("spawn wmdemo: {e}"));
     let t_wm = desktop::uptime_ms();
     while desktop::uptime_ms() < t_wm + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_wm + 1 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
@@ -970,7 +976,7 @@ fn ipc_selftest() {
     let t1 = desktop::uptime_ms();
     // init + capfill + hello exit with status 0
     while desktop::uptime_ms() < t1 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok1 + 3 {
-        irq::wait();
+        next_tick();
     }
     assert_eq!(
         syscall::EXITS_OK.load(Relaxed),
