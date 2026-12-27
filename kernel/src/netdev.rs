@@ -208,8 +208,8 @@ impl Net {
                 net::Event::DhcpFailed => {
                     crate::println!("net: DHCP failed: no usable answer from any server")
                 }
-                // the stack keeps these for the request they belong to; its caller collects them
-                net::Event::Ping { .. } | net::Event::Dns(_) => {}
+                // the stack keeps it for the request it belongs to; its caller collects it
+                net::Event::Ping { .. } => {}
             }
         }
     }
@@ -439,7 +439,7 @@ fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result
     })
 }
 
-/// Who the sockets of the calling process are charged to.
+/// Who the sockets and the name lookups of the calling process are charged to.
 fn owner() -> Owner {
     sched::with_process(|t| Owner {
         process: t.id,

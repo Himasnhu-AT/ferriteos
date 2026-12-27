@@ -29,6 +29,8 @@ pub const MAX_QUERIES: usize = 32;
 pub const JOB_QUERIES: usize = 16;
 /// How many are left for system processes.
 pub const RESERVED_QUERIES: usize = 4;
+/// How many more are left for jobs that have none, so that jobs with many cannot keep the others out.
+pub const FIRST_QUERIES: usize = 4;
 /// How long an answer nobody collects keeps its place.
 pub const UNCLAIMED_MS: u64 = 10_000;
 
@@ -360,7 +362,9 @@ impl Queries {
     }
 
     /// Starts a query for `name` and returns its ticket. `Busy` when the job of `owner` has
-    /// [`JOB_QUERIES`] already, or only the places reserved for system processes are left.
+    /// [`JOB_QUERIES`] already, or only places are left that are kept for others: the last
+    /// [`RESERVED_QUERIES`] for system processes, and [`FIRST_QUERIES`] before them for jobs that
+    /// have no query.
     pub fn start(&mut self, now: u64, name: &[u8], owner: Owner) -> Result<u64, Error> {
         validate_name(name)?;
         for q in &mut self.table {
@@ -371,11 +375,16 @@ impl Queries {
             }
         }
         let used = self.table.iter().filter(|q| q.in_use());
-        if used.clone().filter(|q| q.owner.job == owner.job).count() >= JOB_QUERIES {
+        let of_job = used.clone().filter(|q| q.owner.job == owner.job).count();
+        if of_job >= JOB_QUERIES {
             return Err(Error::Busy);
         }
-        let reserve = if owner.system { 0 } else { RESERVED_QUERIES };
-        if used.count() + reserve >= MAX_QUERIES {
+        let kept = match (owner.system, of_job) {
+            (true, _) => 0,
+            (false, 0) => RESERVED_QUERIES,
+            (false, _) => RESERVED_QUERIES + FIRST_QUERIES,
+        };
+        if used.count() + kept >= MAX_QUERIES {
             return Err(Error::Busy);
         }
         let i = self
@@ -446,50 +455,39 @@ impl Queries {
             .position(|q| q.resolver.is_active() && q.resolver.src_port() == port)
     }
 
-    /// Hands the datagram `m` to query `i` (see [`Queries::on_port`]): its outcome if that ended it.
-    /// An answer that names `ours`, the address of this host, is not an address: it would reach local
-    /// listeners just like loopback does.
-    pub fn handle(
-        &mut self,
-        i: usize,
-        now: u64,
-        m: &[u8],
-        ours: Ipv4,
-    ) -> Option<Result<Answer, Error>> {
-        let r = match self.table[i].resolver.handle(m)? {
-            Ok(a) if a.addr == ours => Err(Error::NoAddress),
-            r => r,
-        };
-        self.table[i].outcome = Some((now, r));
-        Some(r)
+    /// Hands the datagram `m` to query `i` (see [`Queries::on_port`]), which may end it. An answer that
+    /// names `ours`, the address of this host, is not an address: it would reach local listeners just
+    /// like loopback does.
+    pub fn handle(&mut self, i: usize, now: u64, m: &[u8], ours: Ipv4) {
+        let q = &mut self.table[i];
+        if let Some(r) = q.resolver.handle(m) {
+            let r = match r {
+                Ok(a) if a.addr == ours => Err(Error::NoAddress),
+                r => r,
+            };
+            q.outcome = Some((now, r));
+        }
     }
 
     /// Ends query `i` with an error, if it is running.
-    pub fn fail(&mut self, i: usize, now: u64, e: Error) -> bool {
+    pub fn fail(&mut self, i: usize, now: u64, e: Error) {
         let q = &mut self.table[i];
-        let running = q.resolver.is_active();
-        if running {
+        if q.resolver.is_active() {
             q.resolver.cancel();
             q.outcome = Some((now, Err(e)));
         }
-        running
     }
 
     /// What query `i` has to send now, written to `out`: the length and the source port. An error is
     /// its outcome.
-    pub fn poll(
-        &mut self,
-        i: usize,
-        now: u64,
-        out: &mut [u8],
-    ) -> Result<Option<(usize, u16)>, Error> {
+    pub fn poll(&mut self, i: usize, now: u64, out: &mut [u8]) -> Option<(usize, u16)> {
         let q = &mut self.table[i];
         match q.resolver.poll(now, out) {
-            Ok(n) => Ok(n.map(|n| (n, q.resolver.src_port()))),
+            Ok(n) => n.map(|n| (n, q.resolver.src_port())),
             Err(e) => {
                 q.resolver.cancel();
                 q.outcome = Some((now, Err(e)));
-                Err(e)
+                None
             }
         }
     }
