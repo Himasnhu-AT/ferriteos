@@ -3,7 +3,7 @@ mod common;
 use common::world::World;
 use common::*;
 use net::stack::Completion;
-use net::udp_sock::{Config, MAX_DATA, MAX_UNFRAGMENTED, Received, Sock, Udp, UdpId};
+use net::udp_sock::{Config, MAX_UNFRAGMENTED, Received, Sock, Udp, UdpId};
 use net::{Error, Ipv4, Owner, Stack};
 
 const LO: Ipv4 = [127, 0, 0, 1];
