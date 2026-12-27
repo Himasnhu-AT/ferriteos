@@ -1,5 +1,5 @@
-//! Checks of what can be taken back (SYS_LEND) and of the limits on kernel objects, run as part of
-//! sandbox-probe's `kernel` mode.
+//! Checks of what can be taken back (SYS_LEND), of the limits on kernel objects and of those a job gives
+//! itself (SYS_JOB_LOWER), run as part of sandbox-probe's `kernel` mode.
 
 use super::authority::HELD;
 use super::{EPERM, fail, reap};
@@ -24,6 +24,7 @@ pub fn run() {
     idle_copies_are_dropped();
     passed_on();
     objects_are_limited();
+    jobs_are_held_to_what_they_kept();
 }
 
 fn endpoint() -> u64 {
@@ -299,6 +300,46 @@ fn objects_are_limited() {
             fail(349, "the limits on kernel objects do not hold");
         }
     }
+}
+
+fn jobs_are_held_to_what_they_kept() {
+    if spawn_user_printing("sandbox-probe", &["gives-up"], UID) < 0 || reap() != HELD as i64 {
+        fail(380, "a job is not held to the limits it gave itself");
+    }
+}
+
+/// Mode `gives-up`: the head of a job lowers its limits, once and for all.
+pub fn gives_up() -> ! {
+    if job_lower(0, SAME) != EINVAL || job_lower(SAME, 0) != EINVAL {
+        fail(381, "a job was left with nothing");
+    }
+    let (_, most) = job_pages();
+    if job_lower(most - 1, 3) != 0 || job_lower(SAME, 9) != 0 || job_lower(most, SAME) != 0 {
+        fail(382, "a job cannot lower its limits");
+    }
+    if job_pages().1 != most - 1 {
+        fail(383, "a job has raised its limit again");
+    }
+    let start = |mode| spawn_args("sandbox-probe", &[mode], NO_CAP, 0);
+    if start("gives-up-child") < 0 || reap() != HELD as i64 {
+        fail(384, "a program changed the limits of the job it is in");
+    }
+    // three processes, this one included
+    let (first, second, third) = (start("nap"), start("nap"), start("nap"));
+    if first < 0 || second < 0 || third >= 0 {
+        fail(385, "a job has more processes than it kept, or fewer");
+    }
+    kill(first);
+    kill(second);
+    if job_lower(job_pages().0 + 10, SAME) != 0 || shm_create(4) < 0 || shm_create(20) != ENOMEM {
+        fail(386, "a job has more memory than it kept, or less");
+    }
+    exit(HELD)
+}
+
+/// Mode `gives-up-child`: a process that does not head its job.
+pub fn gives_up_child() -> ! {
+    exit(if job_lower(1, 1) == EPERM { HELD } else { 1 })
 }
 
 /// In place of a process id.

@@ -182,7 +182,9 @@ impl<M: Deref<Target = Meter>> Drop for Charge<M> {
 #[derive(Debug)]
 pub struct Meter {
     used: AtomicUsize,
-    limit: usize,
+    limit: AtomicUsize,
+    /// Live processes the job may have (see [Meter::lower]).
+    processes: AtomicUsize,
     objects: Count,
     reports: Reports,
     sends: Bucket,
@@ -212,7 +214,8 @@ impl Meter {
     pub const fn new(limit: usize) -> Meter {
         Meter {
             used: AtomicUsize::new(0),
-            limit,
+            limit: AtomicUsize::new(limit),
+            processes: AtomicUsize::new(crate::MAX_JOB_PROCS),
             objects: Count::new(JOB_OBJECTS),
             reports: Reports::new(),
             sends: Bucket::new(JOB_SENDS_PER_SEC, JOB_SEND_BURST),
@@ -247,7 +250,24 @@ impl Meter {
     }
 
     pub fn limit(&self) -> usize {
-        self.limit
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Live processes the job may have, if it is not a system process.
+    pub fn processes(&self) -> usize {
+        self.processes.load(Ordering::Relaxed)
+    }
+
+    /// Lowers what the job may hold and how many processes it may have; None leaves a limit as it is, and
+    /// so does one that is not lower. There is no way back up. What the job has already stays: it gets
+    /// nothing more until it is below the limit.
+    pub fn lower(&self, pages: Option<usize>, processes: Option<usize>) {
+        if let Some(n) = pages {
+            self.limit.fetch_min(n, Ordering::AcqRel);
+        }
+        if let Some(n) = processes {
+            self.processes.fetch_min(n, Ordering::AcqRel);
+        }
     }
 
     /// Reserves `pages`. `free_frames` is what the frame allocator has now; an unprivileged job
@@ -260,7 +280,7 @@ impl Meter {
         let mut cur = self.used.load(Ordering::Relaxed);
         loop {
             let next = match cur.checked_add(pages) {
-                Some(n) if n <= self.limit => n,
+                Some(n) if n <= self.limit() => n,
                 _ => return Err(Refused::JobLimit),
             };
             match self

@@ -16,6 +16,25 @@ fn charge_stops_exactly_at_the_limit() {
 }
 
 #[test]
+fn a_job_can_only_give_up_what_it_may_have() {
+    let m = Meter::new(10);
+    assert_eq!(m.processes(), sandbox::MAX_JOB_PROCS);
+    m.charge(6, 10_000, true).unwrap();
+    m.lower(Some(4), Some(2));
+    assert_eq!((m.limit(), m.processes()), (4, 2));
+    // what it has stays, and it gets nothing more until it is below
+    assert_eq!(m.used(), 6);
+    assert_eq!(m.charge(1, 10_000, true), Err(Refused::JobLimit));
+    m.credit(3);
+    assert_eq!(m.charge(1, 10_000, true), Ok(()));
+    assert_eq!(m.charge(1, 10_000, true), Err(Refused::JobLimit));
+    // there is no way back up
+    m.lower(Some(usize::MAX), Some(usize::MAX));
+    m.lower(None, None);
+    assert_eq!((m.limit(), m.processes()), (4, 2));
+}
+
+#[test]
 fn unprivileged_jobs_leave_the_frame_reserve() {
     let m = Meter::new(1000);
     assert_eq!(m.charge(1, FRAME_RESERVE + 1, true), Ok(()));

@@ -5,6 +5,7 @@ const LOAD: Load = Load {
     total: 10,
     max_total: 128,
     job_live: 1,
+    job_max: MAX_JOB_PROCS,
     user_live: 1,
 };
 
@@ -76,6 +77,7 @@ fn system_programs_are_denied_before_limits() {
         total: 128,
         max_total: 128,
         job_live: 99,
+        job_max: MAX_JOB_PROCS,
         user_live: 99,
     };
     let deep = Identity {
@@ -151,6 +153,25 @@ fn job_limit_boundaries() {
 }
 
 #[test]
+fn a_job_that_gave_up_processes_is_held_to_what_it_kept() {
+    let at = |n, max| Load {
+        job_live: n,
+        job_max: max,
+        ..LOAD
+    };
+    assert!(spawn_check(&session(1), "hello", &at(2, 3)).is_ok());
+    assert_eq!(
+        spawn_check(&session(1), "hello", &at(3, 3)),
+        Err(Deny::JobFull)
+    );
+    // a number over the limit for all jobs is no way past that one
+    assert_eq!(
+        spawn_check(&session(1), "hello", &at(MAX_JOB_PROCS, usize::MAX)),
+        Err(Deny::JobFull)
+    );
+}
+
+#[test]
 fn user_limit_boundaries() {
     let at = |n| Load {
         user_live: n,
@@ -187,6 +208,7 @@ fn reserve_boundaries() {
         total: n,
         max_total: 128,
         job_live: 1,
+        job_max: MAX_JOB_PROCS,
         user_live: 1,
     };
     assert!(spawn_check(&session(1), "hello", &at(128 - SYSTEM_RESERVE - 1)).is_ok());
@@ -202,6 +224,7 @@ fn reserve_boundaries() {
         total: 0,
         max_total: 3,
         job_live: 0,
+        job_max: MAX_JOB_PROCS,
         user_live: 1,
     };
     assert_eq!(spawn_check(&SYS, "hello", &tiny), Err(Deny::Reserve));

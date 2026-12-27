@@ -258,6 +258,12 @@ pub const TABLE: &[Rule] = &[
             Held("loan, to take it back"),
         ],
     ),
+    rule(
+        107,
+        "JOB_LOWER",
+        Open,
+        &[Relation("the process that heads the job")],
+    ),
 ];
 
 /// Position in [TABLE] plus one for every number a syscall filter covers; 0 = no entry.

@@ -45,6 +45,7 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SERVICE: u64 = 104;
 pub const SYS_AUDIT: u64 = 105;
 pub const SYS_LEND: u64 = 106;
+pub const SYS_JOB_LOWER: u64 = 107;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
@@ -1206,6 +1207,15 @@ pub fn spawn_user_raw(name: &str, cap: u64, mask_and_uid: u64, ptr: u64, len: u6
 pub fn job_pages() -> (u64, u64) {
     let (used, limit) = syscall2(SYS_SANDBOX_INFO, 1, 0, 0);
     (used as u64, limit as u64)
+}
+
+/// For [job_lower]: this limit stays as it is.
+pub const SAME: u64 = u64::MAX;
+
+/// Lowers, for good, how many pages the caller's job may hold and how many live processes it may have.
+/// EPERM unless the caller heads its job.
+pub fn job_lower(pages: u64, processes: u64) -> i64 {
+    syscall(SYS_JOB_LOWER, pages, processes, 0)
 }
 
 /// How many live processes run as `uid` (SYS_SANDBOX_INFO, selector 4). EPERM unless the caller is a

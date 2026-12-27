@@ -68,6 +68,10 @@ pub const SYS_SERVICE: u64 = 104;
 /// kernel objects, EINVAL for another operation, for shared memory (it stays mapped where it was
 /// mapped, so it could not be taken back) and for more than loans::MAX_DEPTH loans under each other.
 pub const SYS_LEND: u64 = 106;
+/// Lowers the limits of the caller's job for good. a0 = the pages it may hold, a1 = the live processes it
+/// may have, NONE to leave one as it is; a number that is not lower changes nothing. What the job has
+/// already stays. EPERM unless the caller heads its job, EINVAL for 0.
+pub const SYS_JOB_LOWER: u64 = 107;
 /// Takes records of what was refused (see libs/audit), oldest first. a0 = buffer, a1 = its size in
 /// bytes (room for 1 to [AUDIT_MAX] records), a2 = the longest time to wait for one in milliseconds
 /// (FOREVER = no limit). Returns how many records it wrote, and in x1 how many were lost since the last
@@ -276,6 +280,7 @@ const _: () = {
         SYS_SERVICE,
         SYS_AUDIT,
         SYS_LEND,
+        SYS_JOB_LOWER,
     );
 };
 
@@ -975,6 +980,21 @@ fn dispatch(f: &mut Frame) {
             Err(e) => e,
         },
         SYS_LEND => lend(f),
+        SYS_JOB_LOWER => {
+            let limit = |n: u64| (n != NONE).then(|| usize::try_from(n).unwrap_or(usize::MAX));
+            if a0 == 0 || a1 == 0 {
+                return f.x[0] = EINVAL;
+            }
+            // its programs cannot do this to the job of the process that started them
+            let me = sched::current_pid();
+            sched::with_process(|t| {
+                if t.job != me {
+                    return EPERM;
+                }
+                t.meter.lower(limit(a0), limit(a1));
+                0
+            })
+        }
         SYS_SEND => {
             // a0 = endpoint, a1/a2 = message, a3 = capability to transfer (or -1)
             let Some(Cap {

@@ -78,6 +78,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("passer"), _) => lending::passer(),
         (Some("hoarder"), _) => lending::hoarder(),
         (Some("hoarders"), _) => lending::hoarders(),
+        (Some("gives-up"), _) => lending::gives_up(),
+        (Some("gives-up-child"), _) => lending::gives_up_child(),
         (Some("panic"), _) => authority::panics(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),

@@ -210,7 +210,7 @@ impl Unit {
         match key {
             "run" => self.run = run(v, origin)?,
             // whether there is such an account is found out when the unit starts
-            "user" if valid_name(v) && v != "root" => self.user = Some(v.into()),
+            "user" if crate::accounts::valid_account(v) => self.user = Some(v.into()),
             "needs" => self.needs = needs(v)?,
             // a file on the disk could take a part of the system down with it
             "with" if valid_name(v) && origin == Origin::BuiltIn => self.with = Some(v.into()),

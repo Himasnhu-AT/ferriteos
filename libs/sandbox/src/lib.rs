@@ -95,6 +95,8 @@ pub struct Load {
     pub max_total: usize,
     /// Live processes in the parent's job (ignored when the parent is a system process).
     pub job_live: usize,
+    /// How many that job may have: [MAX_JOB_PROCS], or fewer if it has given some up.
+    pub job_max: usize,
     /// Live unprivileged processes of the user the child will run as.
     pub user_live: usize,
 }
@@ -106,7 +108,7 @@ pub enum Deny {
     SystemProgram = 0,
     /// The child would be deeper than [MAX_SPAWN_DEPTH].
     Depth = 1,
-    /// The parent's job already holds [MAX_JOB_PROCS] processes.
+    /// The parent's job already holds as many processes as it may ([Load::job_max]).
     JobFull = 2,
     /// Only the system reserve of process slots is left.
     Reserve = 3,
@@ -196,7 +198,7 @@ fn spawn_check_inner(
     if depth > MAX_SPAWN_DEPTH {
         return Err(Deny::Depth);
     }
-    if parent.class != Class::System && load.job_live >= MAX_JOB_PROCS {
+    if parent.class != Class::System && load.job_live >= load.job_max.min(MAX_JOB_PROCS) {
         return Err(Deny::JobFull);
     }
     let uid = uid.unwrap_or(parent.uid);

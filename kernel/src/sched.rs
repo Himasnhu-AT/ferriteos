@@ -700,6 +700,7 @@ fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, Spa
             .iter()
             .filter(|t| t.job == p.job && !t.is_thread && t.state != State::Dead)
             .count(),
+        job_max: p.meter.processes(),
         user_live: match origin {
             Origin::ProcessAs(uid) => live_of_user(s, uid, false),
             _ => live_of_user(s, p.ident.uid, false),

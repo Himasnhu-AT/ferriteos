@@ -20,7 +20,9 @@
 #![forbid(unsafe_code)]
 extern crate alloc;
 
+pub mod accounts;
 mod manager;
 mod unit;
+pub mod wire;
 pub use manager::{Action, Failure, Lookup, Manager, Problem, State};
 pub use unit::*;
