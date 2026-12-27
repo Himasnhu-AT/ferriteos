@@ -1,7 +1,7 @@
 # Application sandboxing: research and design
 
 Status: **a design, partly implemented.** What exists: `libs/manifest` (host-tested, not used by the kernel or userland yet) and kernel and file-service
-enforcement of the pieces listed below. There is no `appd`, no install records, no per-class syscall tables and no audit log, and no application is started
+enforcement of the pieces listed below. There is no `appd`, no install records and no per-class syscall tables, and no application is started
 sandboxed outside the boot tests. Every claim about Ferrite below names the file it was read from; line numbers are as of the commit this document was
 first written against and have drifted, and section 3 describes that commit except where a row says what has changed since.
 
@@ -34,6 +34,8 @@ Enforced today:
   10000 up that are confined to a root directory, and only those bound over the same channel. The root directory must be owned by that uid (it is found without permission checks), at most half of the service's
   bindings are applications', nobody waits for a holder that does not take its answers, and when the channel is attached to anew what it had started ends. An application's session can start 3 more, and applications together
   leave `SLOTS_KEPT_FROM_APPS` of the session slots free (`libs/fsserver/src/lib.rs`).
+- **Audit log** (`libs/audit`, `kernel/src/audit.rs`, program `auditd`; 6.11): what the kernel refuses is a line in `/var/log/audit/log`, and a program that is refused things in a
+  loop can neither slow the system down nor push the lines of other jobs out.
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
@@ -126,7 +128,7 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G13 | *Partly closed since: the registry exists and is a capability (see Status); there is no `appd` that wires applications to it.* **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
 | G14 | *Partly closed since: TCP sockets are capabilities and creating them or resolving names needs a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
 | G15 | **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
-| G16 | **No audit log**; denials print to the console at best. | `syscall.rs:463` (`user fault` println) |
+| G16 | **No audit log**; denials print to the console at best. *Closed for what the kernel refuses (6.11).* | `syscall.rs:463` (`user fault` println) |
 | G17 | *Partly closed since: there is an entropy source (virtio-rng) and programs can be started from files; there are still no signed packages.* **No installer/packaging**: programs are linked into the kernel image; no signature scheme (Ed25519 is M18), no entropy source for uids/nonces. | `proc.rs:232`, README |
 | G18 | *Partly closed since: the scheduler runs on all CPUs with three priority classes; there is still no CPU share.* **Single-CPU round-robin scheduler**: CPU share cannot be enforced (only `ticks` are counted), a CPU hog affects everyone. No ASLR/PAC/BTI/KASLR (M21). | `sched.rs`, README "Not done" |
 | G19 | **Shared memory is writable by both sides while the service reads**; `vfsd` copies with volatile reads (good) but the rule is not enforced by the kernel and every future service must follow it. Map rights are one bit (`R_WRITE`) and the caller chooses the address in the shm window. | `vfsd/src/main.rs` (`ShmBuf`, `SLOT_STRIDE` at line 25, `retire_slot` at line 179), `syscall.rs:237-256` |
@@ -273,7 +275,7 @@ A static table per class: `const FILTER: [[Action; NUM_SYSCALLS]; 4]`, `Action` 
 ### 6.7 Resource limits (per job, charged in the kernel)
 Seven limits, the ones in the manifest (`Limits`). Each process is capped by the manifest values; the job total is carved out of the parent's: **memory pages** (private frames incl. page tables, stack, heap, ELF; charged in `AddrSpace::map_new`), **processes/threads** (every process is one thread today), **handles** (mirrors
 `ipc::MAX_CAPS`, 64, which becomes per-job configurable up to that ceiling), **shm pages** (charged to the *creating* job until the object is freed, even if others hold it),
-**CPU permille** (needs the M15 scheduler; recorded as not enforced until then), **spawn depth**, **IPC messages per second** (token bucket in `SYS_SEND`; over the limit is `EAGAIN`, counted and audited, never an unbounded block; done with one fixed rate for every job, not yet counted or audited).
+**CPU permille** (needs the M15 scheduler; recorded as not enforced until then), **spawn depth**, **IPC messages per second** (token bucket in `SYS_SEND`; over the limit is `EAGAIN`, counted and audited, never an unbounded block; done with one fixed rate for every job).
 Rules: limits are hierarchical (a child's are within its parent's and are carved out of the parent's job); exceeding one is an error for the caller, plus an audit event, plus a kill only for memory (a process that cannot allocate is not made to
 panic the kernel: the allocation fails with `ENOMEM`); **the kernel heap must stop panicking on exhaustion** for charged allocations (ROADMAP M20 already asks for this), and a *system reserve* of frames, thread slots and exit records is kept so `init`, `login` and `appd` can always make progress during an attack.
 Kill the job (all processes) when its parent's job handle is closed or its `appd` entry is removed.
@@ -303,7 +305,23 @@ The table has 32 places. As many as there are reserved names are kept for those,
 - `auditd` (system) drains the ring and appends to `/var/log/audit` through an **append-only** capability (no truncate, no rename) with a per-app rate limit; stretch: BLAKE2b hash chain (the code exists in `libs/authd`) so deletion in the middle is detectable.
 - The boot test asserts specific audit lines, so a silent regression of a denial fails CI.
 
+Done:
+- The kernel records every `EPERM` of a system call (kinds `denied` and, if the caller's filter does not have the call, `filtered`), a spawn that the policy refuses, a job at its memory limit or over
+  its send rate, a `kill` of a live process that is not the caller's, and every fault that ends a process. A record has the time, pid, job, uid, class, the program's name, the call and one detail.
+- Recording takes no memory and waits for nobody: the ring holds 512 records and drops the oldest. Each job may leave 32 records of a kind at once and then one every 5 seconds; those left out are
+  counted in the next one (`skipped=`), and what the ring dropped or a full disk refused is a line of its own (`missing lost= unwritten=`). The console lines about refused spawns and memory have the
+  same limit.
+- `SYS_AUDIT` (105) hands the records to the program `auditd` only. It writes them as uid 51 through a file-service session of a new kind (`Request::BindAppend`): all it can do is open a file that
+  exists in `/var/log/audit` and add to its end, so whoever takes `auditd` over cannot read, change or remove what is there. Only root reads the log. A log over 1 MiB becomes `log.1` at the next start.
+- The first record of every start says whether the image has the development accounts (`detail=0x1`), whose passwords are public. That is the only break-glass there is: 6.12 does not exist.
+- T: `libs/audit`, `an_append_session_only_adds_to_the_end` in `libs/fsserver`; boot: `login-demo` finds a line of every kind from the escape suite, then has a program refused 200 000 times in a
+  loop while the services answer and another program's refusals arrive, and checks that lines and counts add up.
+
+Not done: refusals by the file service (`EACCES`), wrong passwords at `authd`, and starts and ends of programs are not recorded; the log is not rotated while the machine runs; no hash chain.
+
 ### 6.12 Break-glass / development mode
+Not built: there is no signature requirement and no grant prompt yet that it could relax. The nearest thing is an image with the development accounts, which the audit log's first line of a start names.
+
 Needed for bring-up, and designed so it cannot be left on by accident or turned on by an app:
 - **Two switches**: a cargo feature `sandbox-dev` (absent from release images; the release CI job asserts the symbol is absent) **and** a boot argument `ferrite.sandbox=dev`. Neither alone does anything.
 - **Loud**: a banner on the console at boot and on every app start, a permanent marker in the compositor, `SANDBOX: DEV MODE` as a boot-test marker (and the normal boot test asserts `SANDBOX: ENFORCING` instead), an audit event, and every process started in it is **tainted** (shown in `ps`, recorded in audit).
@@ -385,7 +403,7 @@ disk skips the suite and says so). The manifest row is tested on the host (`libs
 console's and the desktop's shell.
 
 Where the run differs from the table's first paragraph or leaves something open:
-- No audit line is checked: there is no audit log yet (6.11).
+- The audit lines are checked once, after all groups: at least one line of each kind that the kernel records (6.11), not one for each attempt.
 - There is no `appd`: the program is started by the test, and sets the application filter (`sandbox::filter::APP`) itself, in the group `ambient` only. The other groups run without it, so
   that it is the kernel's own checks that refuse.
 - The ambient calls are the `EPERM` variant of their row. Data that is run and code that is written end the process with status 139 (a fault).
