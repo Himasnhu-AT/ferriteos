@@ -133,6 +133,36 @@ fn transfer() {
     expect("close twice", cap_close(c), EBADF);
 }
 
+/// A connection accepted through a listener that was lent goes back with it: its other end sees the end
+/// of the stream, and the listener itself goes on.
+fn lent_listener() {
+    let ln = net_socket() as u64;
+    expect("bind", sock_bind(ln, [0; 4], 7005), 0);
+    expect("listen", sock_listen(ln, 2), 0);
+    let Ok((lent, end)) = cap_lend(ln, R_SEND | R_RECV) else {
+        check(false, "a listener cannot be lent");
+        exit(1)
+    };
+    let c = net_socket() as u64;
+    expect("connect", sock_connect(c, LO, 7005, 5000), 0);
+    let s = sock_accept(lent, 2000).0 as u64;
+    let mut b = [0u8; 16];
+    expect(
+        "send through a lent listener's connection",
+        sock_send(s, b"x", 1000),
+        1,
+    );
+    expect("receive", sock_recv(c, &mut b, 2000), 1);
+    expect("take a listener back", loan_end(end), 0);
+    expect("accept after that", sock_accept(lent, 10).0, EBADF);
+    expect("send after that", sock_send(s, b"x", 10), EBADF);
+    expect("the other end", sock_recv(c, &mut b, 2000), 0);
+    expect("the listener itself", sock_accept(ln, 10).0, ETIMEDOUT);
+    for h in [ln, end, c] {
+        cap_close(h);
+    }
+}
+
 fn errors() {
     let x = net_socket();
     check(x >= 0, "socket");
@@ -161,6 +191,7 @@ fn errors() {
         ETIMEDOUT,
     );
     expect("recv timeout", sock_recv(c, &mut b, 30), ETIMEDOUT);
+    lent_listener();
     // not a socket, not a handle
     expect("send on an unknown handle", sock_send(60, b"x", 10), EBADF);
     let ep = ep_create();

@@ -55,6 +55,8 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
+- What a program is given can be taken back: `SYS_LEND` (106) lends a capability, and ending the loan closes every copy of it, wherever it was passed on, and ends calls that wait with one. Shared memory cannot be lent.
+- A process can have made at most 128 endpoints, pipes and loans that still exist, and a job 512; a user other than root can have at most 96 processes and 640 threads.
 - Audit log: what the kernel refuses a program (system calls, programs it may not start, memory and message limits, processes it may not end) and every fault that ends one is a line in `/var/log/audit/log`, which only root can read. A program that is refused things in a loop is cut short in the log, counted, and holds nothing up. New system call `SYS_AUDIT` (105), for the log's own service only.
 - The attack table of `docs/SANDBOXING.md` (9.1) runs in the boot test, every row: a sandboxed application tries to leave its directory, guess handles, flood services, exhaust memory and processes, and run data, and login and `init` work meanwhile.
 - A closed handle never names another capability later: handles are no longer small consecutive numbers. `SYS_CAP_DERIVE` with a right the capability does not have is `EPERM` (the right was left out silently).

@@ -536,7 +536,7 @@ fn primitives_selftest() {
 /// started under a utility's name; it reports through a pipe.
 fn confinement_selftest() {
     settle();
-    let (read, write) = pipe::create().expect("pipe");
+    let (read, write) = pipe::create(sched::charge_object().expect("a charge")).expect("pipe");
     let image = proc::find_program("sandbox-probe").expect("embedded test program");
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
@@ -621,7 +621,11 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
 fn mm_selftest() {
     let slots = mm::kstack::free_slots();
     run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
-    run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
+    run_probe(
+        "forkcheck",
+        15,
+        "fork, copy-on-write, exec, the limits of a job, a user and the kernel",
+    );
     run_probe(
         "threadcheck",
         4,
@@ -670,7 +674,7 @@ fn exec_selftest() {
         ok0 + 2,
         "the exec probe failed (see its output above)"
     );
-    let (read, write) = pipe::create().expect("pipe");
+    let (read, write) = pipe::create(sched::charge_object().expect("a charge")).expect("pipe");
     let image = proc::find_program("exec-probe").expect("embedded test program");
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");

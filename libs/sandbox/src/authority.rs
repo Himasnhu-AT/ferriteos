@@ -249,6 +249,15 @@ pub const TABLE: &[Rule] = &[
         ],
     ),
     rule(105, "AUDIT", AuditService, &[]),
+    rule(
+        106,
+        "LEND",
+        Open,
+        &[
+            Held("any but shared memory; the copy has no more rights"),
+            Held("loan, to take it back"),
+        ],
+    ),
 ];
 
 /// Position in [TABLE] plus one for every number a syscall filter covers; 0 = no entry.

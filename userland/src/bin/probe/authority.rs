@@ -372,7 +372,7 @@ pub fn fuzz() -> ! {
         match n {
             SYS_EP_CREATE | SYS_SHM_CREATE | SYS_CAP_DERIVE | SYS_CONSOLE_CAP | SYS_SOCKET
             | SYS_ACCEPT | SYS_SERVICE => held.learn(r0 as u64),
-            SYS_PIPE if r0 >= 0 => {
+            SYS_PIPE | SYS_LEND if r0 >= 0 => {
                 held.learn(r0 as u64);
                 held.learn(r1);
             }

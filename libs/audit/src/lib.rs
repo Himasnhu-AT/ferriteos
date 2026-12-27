@@ -46,17 +46,22 @@ pub enum Kind {
     Kill = 7,
     /// The process was ended for an access its memory does not allow; `detail` is the address.
     Fault = 8,
+    /// The process or its job has all the kernel objects it may have; `detail` says which (the number of
+    /// `sandbox::quota::Refused`).
+    Objects = 9,
 }
 
 impl Kind {
     /// They are numbered from 1 up.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 9;
 
     fn from_u8(n: u8) -> Option<Kind> {
         use Kind::*;
-        [Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault]
-            .into_iter()
-            .find(|k| *k as u8 == n)
+        [
+            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Objects,
+        ]
+        .into_iter()
+        .find(|k| *k as u8 == n)
     }
 
     fn word(self) -> &'static str {
@@ -69,6 +74,7 @@ impl Kind {
             Kind::Rate => "send-rate",
             Kind::Kill => "kill-denied",
             Kind::Fault => "fault",
+            Kind::Objects => "object-quota",
         }
     }
 }

@@ -11,8 +11,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// How many loans can be under each other. A capability is looked up on every use and the whole chain
-/// is asked each time.
-pub const MAX_DEPTH: u8 = 8;
+/// is asked each time, and each capability can keep this many alive (see the kernel's `mm::heap`).
+pub const MAX_DEPTH: u8 = 4;
 
 /// One act of lending. `T` is what it keeps as long as anybody knows of it (its charge).
 #[derive(Debug)]

@@ -58,15 +58,16 @@ pub fn page_limit(class: Class) -> usize {
 
 /// Why a charge was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
 pub enum Refused {
     /// The job would hold more than its limit.
-    JobLimit,
+    JobLimit = 0,
     /// Fewer than [FRAME_RESERVE] free frames would be left after the charge.
-    FrameReserve,
+    FrameReserve = 1,
     /// The process would have more kernel objects than its limit.
-    ProcessObjects,
+    ProcessObjects = 2,
     /// The job would.
-    JobObjects,
+    JobObjects = 3,
 }
 
 /// How many of something there are, against a fixed limit.

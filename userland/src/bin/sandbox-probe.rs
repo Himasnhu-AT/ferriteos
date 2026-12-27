@@ -11,6 +11,8 @@ use userland::*;
 
 #[path = "probe/authority.rs"]
 mod authority;
+#[path = "probe/lending.rs"]
+mod lending;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -69,6 +71,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("provider-after-exec"), _) => authority::provider_after_exec(),
         (Some("provider-threads"), _) => authority::provider_threads(),
         (Some("impostor"), _) => authority::impostor(),
+        (Some("borrower"), what) => lending::borrower(what.unwrap_or("")),
+        (Some("passer"), _) => lending::passer(),
+        (Some("hoarder"), _) => lending::hoarder(),
+        (Some("hoarders"), _) => lending::hoarders(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),
         (Some("filter-self"), _) => authority::filter_self(),
@@ -298,6 +304,7 @@ fn kernel() -> ! {
     el0_state();
     long_write();
     authority::run();
+    lending::run();
     uprintln!("sandbox-probe: kernel primitives OK");
     exit(0)
 }

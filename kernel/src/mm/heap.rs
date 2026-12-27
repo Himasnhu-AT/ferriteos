@@ -21,9 +21,11 @@
 //!   gives memory back as it empties, so 1024 entries of under 100 bytes, four times over: under 1 MiB;
 //! - thread records, capability tables, exit records (64 per process) and messages in flight: 3 MiB;
 //! - a program image copied from the caller (up to 32 MiB), which is [admit_copy]ed: it is only
-//!   made while its size and all the copies in progress still leave the reserve free.
+//!   made while its size and all the copies in progress still leave the reserve free;
+//! - the loans that lent capabilities are on: each capability keeps at most loans::MAX_DEPTH = 4 alive, of
+//!   64 bytes: under 3 MiB.
 //!
-//! That is under 28 MiB besides the image copies. The one structure that grew with neither a
+//! That is under 31 MiB besides the image copies. The one structure that grew with neither a
 //! capability slot nor a quota page was an address space's list of shared-memory mappings, which is
 //! why those are limited ([super::uspace::MAX_SHM_MAPPINGS]: 128 unprivileged processes x 1024
 //! mappings x 16 bytes = 2 MiB). The same holds for the address space's list of memory regions
@@ -115,6 +117,7 @@ fn creates(call: u64) -> bool {
             | syscall::SYS_THREAD
             | syscall::SYS_FORK
             | syscall::SYS_PIPE
+            | syscall::SYS_LEND
             | syscall::SYS_SOCKET
             | syscall::SYS_ACCEPT
     )
