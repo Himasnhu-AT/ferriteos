@@ -26,6 +26,8 @@
 //! | [`x25519::x25519`], [`x25519::x25519_base`] | RFC 7748; the shared secret is refused when it is all zero |
 //! | [`ed25519::public_key`], [`ed25519::sign`], [`ed25519::verify`] | RFC 8032 pure Ed25519; verification is strict |
 //! | [`p256::public_key`], [`p256::ecdh`], [`p256::secret_from_random`] | ECDH on NIST P-256; points are uncompressed and must be on the curve |
+//! | [`ecdsa::verify`] | ECDSA verification on P-256 and P-384 with any SHA-2 hash; r and s have a fixed length |
+//! | [`rsa::PublicKey`] | RSA verification, 2048, 3072 and 4096 bits: `verify_pkcs1` and `verify_pss` |
 //! | [`ct::eq`] | constant-time slice comparison |
 //!
 //! AEAD calling convention: `seal(&self, nonce, aad, buf) -> Result<[u8; 16], Error>` encrypts
@@ -40,18 +42,23 @@ pub mod aes_gcm;
 pub mod chacha20;
 pub mod chacha20poly1305;
 pub mod ct;
+pub mod ecdsa;
 pub mod ed25519;
 mod fe25519;
 mod ghash;
+mod hash_alg;
 pub mod hkdf;
 pub mod hmac;
 mod mont;
 pub mod p256;
 pub mod poly1305;
+pub mod rsa;
 pub mod sha2;
 mod sha2_consts;
 mod weierstrass;
 pub mod x25519;
+
+pub use hash_alg::{Digest, HashAlg};
 
 /// Everything that can go wrong. Flat, so tests and logs name the exact reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

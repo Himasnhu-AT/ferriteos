@@ -6,6 +6,7 @@ pub mod nist;
 pub mod oracle;
 pub mod py;
 pub mod sc;
+pub mod sig;
 
 pub fn hex(s: &str) -> Vec<u8> {
     let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
