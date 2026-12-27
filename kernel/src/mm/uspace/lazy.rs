@@ -535,7 +535,7 @@ impl AddrSpace {
 
     /// Answers a fault of `acc` at `va`: true if the page is there now and the access can be tried
     /// again, false if the access is an error (nothing maps the address, the mapping does not allow it,
-    /// or no memory or quota is left for the page).
+    /// or no memory or quota is left for the page; [AddrSpace::take_refused] tells about a quota).
     pub fn resolve(&mut self, va: usize, acc: Access) -> bool {
         if !(USER_LO..USER_HI).contains(&va) {
             return false;
@@ -571,6 +571,7 @@ impl AddrSpace {
         if let Some((m, reserve)) = &self.meter
             && m.charge(WORST, frame::free_count(), *reserve).is_err()
         {
+            self.refused = Some(page);
             return false;
         }
         let before = self.owned.len();
@@ -584,6 +585,12 @@ impl AddrSpace {
             publish_tables();
         }
         done
+    }
+
+    /// The page that [AddrSpace::resolve] last had no quota for, if nobody has asked since. For the audit
+    /// log, which must not be written to with this space locked.
+    pub fn take_refused(&mut self) -> Option<usize> {
+        self.refused.take()
     }
 
     /// Gives `page` its frame, by what backs the region.

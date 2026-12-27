@@ -1246,7 +1246,7 @@ extern "C" fn thread_exit() -> ! {
     // moment it is Dead, whenever the next schedule() call happens.
     let mut group_cpus = 0u64;
     let mut ended_child = None;
-    let (space, caps) = {
+    let (space, caps, over) = {
         let mut s = SCHED.lock();
         let c = s.current();
         s.threads[c].state = State::Dead;
@@ -1256,6 +1256,7 @@ extern "C" fn thread_exit() -> ! {
         let released = (
             s.threads[c].space.take(),
             core::mem::take(&mut s.threads[c].caps),
+            job_over(&s, c),
         );
         let t = &s.threads[c];
         let (me, parent) = (t.id, t.parent);
@@ -1302,6 +1303,9 @@ extern "C" fn thread_exit() -> ! {
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    if let Some((meter, who)) = over {
+        crate::audit::job_ended(&meter, who);
+    }
     #[cfg(feature = "selftest")]
     RELEASING.fetch_sub(1, core::sync::atomic::Ordering::Release);
     // a thread of a process that is ending can have registered a service after the first one let go of
@@ -1318,6 +1322,14 @@ extern "C" fn thread_exit() -> ! {
     loop {
         crate::irq::wait();
     }
+}
+
+/// For the audit log, if nobody is left who shares the meter of the thread in slot `c`, which is Dead: a job
+/// is over, and only a member could have added one.
+fn job_over(s: &Sched, c: usize) -> Option<(Arc<Meter>, audit::Event)> {
+    let t = &s.threads[c];
+    let left = |o: &Thread| o.state != State::Dead && Arc::ptr_eq(&o.meter, &t.meter);
+    (!s.threads.iter().any(left)).then(|| (t.meter.clone(), crate::audit::of(t)))
 }
 
 /// Index of the record of the first thread of the process that the thread in slot `i` belongs to.

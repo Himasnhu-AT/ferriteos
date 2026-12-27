@@ -475,6 +475,10 @@ impl fsproto::sysfs::SystemFs for Fs {
         f.replace(data).map_err(|e| e.0)?;
         f.close().map_err(|e| e.0)
     }
+    fn volume(&mut self) -> Result<Option<u64>, i32> {
+        let stat = self.statfs().map_err(|e| e.0)?;
+        Ok(stat.map(|(s, _)| s.block_size.saturating_mul(s.total_blocks)))
+    }
 }
 
 /// A directory entry name (fixed capacity, no allocation).

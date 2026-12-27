@@ -115,6 +115,8 @@ pub struct AddrSpace {
     meter: Option<(Arc<Meter>, bool)>,
     /// Pages charged to `meter` by this space, not counting those of its image.
     lazy_pages: usize,
+    /// A page that was touched and is not there because of a quota (see [AddrSpace::take_refused]).
+    refused: Option<usize>,
     /// What the process asked to happen on each signal (see [crate::signal]): kept here because
     /// its threads share it, a fork copies it and an exec leaves it behind.
     pub sig: [crate::signal::SigAction; crate::signal::NSIG],
@@ -174,6 +176,7 @@ impl AddrSpace {
             regions: Vec::new(),
             meter: None,
             lazy_pages: 0,
+            refused: None,
             sig: [crate::signal::SigAction::default(); crate::signal::NSIG],
         })
     }

@@ -1,8 +1,9 @@
 //! Writes what the kernel refused to the audit log, one line for each record (SANDBOXING.md 6.11).
 //!
 //! Handle 0 is a file-service session that can do nothing but add to the end of files in the log's
-//! directory. Whatever happens to the log, the records are fetched: a disk that is full or refuses
-//! writes costs lines, which is counted and said, but the kernel never waits for this program.
+//! directory, up to a size that the file service sets. Whatever happens to the log, the records are
+//! fetched: a log or a disk that is full, or one that refuses writes, costs lines, which is counted and
+//! said, but the kernel never waits for this program.
 #![no_std]
 #![no_main]
 
@@ -57,7 +58,7 @@ pub extern "C" fn _start() -> ! {
         );
         exit(1)
     });
-    // lines the log does not have, since the last that it has
+    // refusals the log does not have, since the last that it has
     let mut unwritten = 0;
     loop {
         let mut raw = [0u8; BATCH * Event::SIZE];
@@ -71,20 +72,24 @@ pub extern "C" fn _start() -> ! {
             b: [0; Text::SIZE],
             n: 0,
         };
+        let mut refusals = 0;
         let mut fits = Ok(());
         if lost + unwritten != 0 {
             fits = writeln!(text, "missing lost={lost} unwritten={unwritten}");
         }
         for raw in raw.chunks_exact(Event::SIZE).take(n as usize) {
             fits = fits.and(match Event::decode(raw) {
-                Some(event) => writeln!(
-                    text,
-                    "{}",
-                    Line {
-                        event: &event,
-                        started_at
-                    }
-                ),
+                Some(event) => {
+                    refusals += event.refusals();
+                    writeln!(
+                        text,
+                        "{}",
+                        Line {
+                            event: &event,
+                            started_at
+                        }
+                    )
+                }
                 None => writeln!(text, "missing: a record that is none"),
             });
         }
@@ -98,7 +103,7 @@ pub extern "C" fn _start() -> ! {
                 if unwritten == 0 {
                     uprintln!("auditd: cannot write {}: {}", audit::LOG, status_msg(e));
                 }
-                unwritten += lost + n as u64;
+                unwritten += lost + refusals;
             }
         }
     }

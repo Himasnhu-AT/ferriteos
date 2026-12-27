@@ -24,7 +24,8 @@ use core::sync::atomic::{AtomicI64, Ordering};
 
 /// Pids of the services started so far, so a failure can stop them (a process left behind would
 /// outlive the test).
-static SERVICES: [AtomicI64; 3] = [const { AtomicI64::new(-1) }; 3];
+static SERVICES: [AtomicI64; 2] = [const { AtomicI64::new(-1) }; 2];
+static AUDITD: Auditd = Auditd::new();
 
 /// How long the file service may take to start answering: before its first receive it mounts the
 /// disk, or formats a blank one, which takes many seconds on a slow disk.
@@ -53,6 +54,7 @@ const GRANTED: &str = "/apps/escape/granted/shadow";
 
 fn fail(why: &str) -> ! {
     uprintln!("login-demo: FAILED: {why}");
+    AUDITD.stop();
     for s in &SERVICES {
         let pid = s.load(Ordering::Relaxed);
         if pid >= 0 {
@@ -97,9 +99,15 @@ fn ask_registered_authd() {
     cap_close(authd as u64);
 }
 
-/// Waits for one particular child; any other child that exits first is a failure of the setup.
+/// Waits for one particular child; any other child that exits first is a failure of the setup, except the
+/// audit service, which is started again.
 fn wait_for(pid: i64, what: &str) -> i64 {
-    let (p, code) = wait();
+    let (p, code) = loop {
+        let ended = wait();
+        if !AUDITD.ended("login-demo", ended.0) {
+            break ended;
+        }
+    };
     if p == pid {
         return code;
     }
@@ -1228,22 +1236,33 @@ fn logged(fs: &Fs, words: &[&str]) -> (u64, u64) {
 }
 
 #[cfg(feature = "selftest")]
-/// What the sandboxed application was refused is in the audit log. Then a program that is refused
-/// something without a pause leaves few lines, holds nobody up and hides nobody else's.
-fn audit_test(fs: &Fs, auth_ep: u64) {
-    const FLOOD: u32 = 10_001;
-    const QUIET: u32 = 10_002;
-    let arrives = |words: &[&str]| {
-        let t0 = uptime_ms();
-        while logged(fs, words).0 == 0 {
-            if uptime_ms() > t0 + 10_000 {
-                uprintln!("login-demo: no line with {words:?}");
-                fail("something that was refused is not in the audit log");
-            }
-            sleep_ms(50);
+/// Waits until the audit log has a line with all of these words.
+fn arrives(fs: &Fs, words: &[&str]) {
+    let t0 = uptime_ms();
+    while logged(fs, words).0 == 0 {
+        if uptime_ms() > t0 + PATIENCE_MS {
+            uprintln!("login-demo: no line with {words:?}");
+            fail("something that was refused is not in the audit log");
         }
-    };
-    arrives(&["boot", "pid=0"]);
+        sleep_ms(50);
+    }
+}
+
+#[cfg(feature = "selftest")]
+/// Starts a mode of sandbox-probe that is refused something, as an application with this uid.
+fn start_refused(mode: &str, uid: u32, caps: &[(u64, u64)]) -> i64 {
+    let pid = spawn_caps_user_nonet("sandbox-probe", &[mode], caps, uid);
+    check(pid >= 0, "cannot start a program that will be refused");
+    pid
+}
+
+#[cfg(feature = "selftest")]
+/// What the sandboxed application was refused is in the audit log, and so is what ends a program. Then a
+/// program that is refused something without a pause leaves few lines, holds nobody up, and hides neither
+/// what others are refused nor what it does itself behind that.
+fn audit_test(fs: &Fs, auth_ep: u64) {
+    /// How long an answer may take during the flood. It is quick; this is for a machine that is slow.
+    const ANSWER_MS: u64 = 10_000;
     for kind in [
         "denied",
         "filtered",
@@ -1253,45 +1272,85 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
         "kill-denied",
         "fault",
     ] {
-        arrives(&[kind, "uid=10000", "program=escape"]);
+        arrives(fs, &[kind, "uid=10000", "program=escape"]);
     }
-    let start = |mode: &str, uid: u32| {
-        let pid = spawn_caps_user_nonet("sandbox-probe", &[mode], &[], uid);
-        check(pid >= 0, "cannot start a program that will be refused");
-        pid
-    };
+
+    // a program that has used up its memory, seen by the kernel writing for it and by itself
+    let hog = start_refused("audit-memory", 10_003, &[]);
+    let code = wait_for(hog, "a program that uses up its memory");
+    check(
+        code != 0 && code != 1 && code != HELD,
+        "a program with too much memory",
+    );
+    arrives(fs, &["memory-quota", "uid=10003", "call=23"]); // SYS_STREAM_READ
+    arrives(fs, &["memory-quota", "uid=10003", "call=0"]);
+
+    // the return from a signal handler has no result, whatever is in x0 then
+    let signal = start_refused("audit-signal", 10_004, &[]);
+    check(
+        wait_for(signal, "a program with a signal handler") == HELD,
+        "a program with a signal handler",
+    );
+    arrives(fs, &["denied", "uid=10004", "call=60"]);
+    check(
+        logged(fs, &["uid=10004", "call=56"]).0 == 0,
+        "the return from a signal handler was logged as refused",
+    );
+
+    // the address of a fault is of that fault, not of one before
+    let stopped = start_refused("audit-break", 10_005, &[]);
+    check(
+        wait_for(stopped, "a program that stops itself") != HELD,
+        "a breakpoint instruction did not end its program",
+    );
+    arrives(fs, &["fault", "uid=10005", "detail=0x0"]);
+
     let t0 = uptime_ms();
-    let flood = start("audit-flood", FLOOD);
+    let (stop, go_on) = pipe().unwrap_or_else(|_| fail("no pipe for the flood"));
+    let flood = start_refused("audit-flood", 10_001, &[(stop, R_RECV)]);
+    cap_close(stop);
+    arrives(fs, &["denied", "uid=10001", "call=25"]);
     for _ in 0..5 {
+        let asked = uptime_ms();
         ask_login_service(auth_ep, &authproto::Request::Setup);
         check(fs.stat("/etc/shadow").is_ok(), "the file service is stuck");
-    }
-    let quiet = start("audit-quiet", QUIET);
-    for _ in 0..2 {
-        let (pid, code) = wait();
         check(
-            (pid == flood || pid == quiet) && code == HELD,
-            "a program that floods the audit log",
+            uptime_ms() - asked < ANSWER_MS,
+            "a flood of the audit log holds the services up",
         );
     }
-    arrives(&["denied", "uid=10002", "call=60"]);
-    arrives(&["denied", "uid=10002", "call=105"]);
-    // every refusal of the flood is a line or in the count of one
-    let end = uptime_ms() + 10_000;
-    let (lines, left_out) = loop {
-        let got = logged(fs, &["denied", "uid=10001", "call=25"]);
-        if got.0 + got.1 == AUDIT_FLOOD + 1 || uptime_ms() > end {
-            break got;
-        }
-        sleep_ms(50);
-    };
-    let most = audit::Gate::BURST + (uptime_ms() - t0) / audit::Gate::EVERY_MS + 1;
-    if lines + left_out != AUDIT_FLOOD + 1 || !(audit::Gate::BURST..=most).contains(&lines) {
-        uprintln!("login-demo: {lines} lines (at most {most}), {left_out} left out");
+    let quiet = start_refused("audit-quiet", 10_002, &[]);
+    check(wait_for(quiet, "a refused program") == HELD, "audit-quiet");
+    arrives(fs, &["denied", "uid=10002", "call=60"]);
+    arrives(fs, &["denied", "uid=10002", "call=105"]);
+    check(
+        wait_timeout(0).0 == ETIMEDOUT,
+        "the flood of the audit log was over too early",
+    );
+    // it stops, does one other thing that is refused, goes on for a moment and ends at once
+    cap_close(go_on);
+    let refused = wait_for(flood, "the flood of the audit log");
+    check(
+        refused > AUDIT_FLOOD as i64,
+        "a program that floods the audit log",
+    );
+    let most = audit::Gate::BURST + (uptime_ms() - t0) / audit::Gate::EVERY_MS + 3;
+    arrives(fs, &["denied", "uid=10001", "call=60"]);
+    arrives(fs, &["not-shown", "uid=10001", "of=denied"]);
+    // every refusal is a line, or in the count of one
+    let (lines, left_out) = logged(fs, &["denied", "uid=10001"]);
+    let rest = logged(fs, &["not-shown", "uid=10001"]);
+    if lines + left_out + rest.1 != refused as u64
+        || rest.0 != 1
+        || !(audit::Gate::BURST..=most).contains(&lines)
+    {
+        uprintln!(
+            "login-demo: {refused} refusals, {lines} lines (at most {most}), {left_out} left out, {rest:?} at the end"
+        );
         fail("a flood is not in the audit log as it should be");
     }
     uprintln!(
-        "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted)"
+        "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted, and hides nothing)"
     );
 }
 
@@ -1423,13 +1482,24 @@ fn check_scenario(
     fs: &Fs,
     app: Option<(AppControl, Bomb)>,
     (ep, auth_ep): (u64, u64),
-    services: [i64; 3],
+    services: [i64; 2],
 ) -> ! {
+    // the audit service stops while somebody signs in: that session goes on, and there is another one
+    arrives(fs, &["boot", "pid=0"]);
+    check(AUDITD.pid().is_some(), "the audit service does not run");
+    AUDITD.stop();
     check(wait_for(login, "login") == 0, "login failed");
     let apps = app.map(|(apps, bomb)| {
         bomb.stop();
         apps
     });
+    check(
+        AUDITD.starts() == 2 && AUDITD.pid().is_some(),
+        "the audit service was not started again",
+    );
+    let quiet = start_refused("audit-quiet", 10_006, &[]);
+    check(wait_for(quiet, "a refused program") == HELD, "audit-quiet");
+    arrives(fs, &["denied", "uid=10006", "call=105"]);
 
     // what the session left behind, seen as root (the checker session was opened before authd
     // took over the control channel)
@@ -1487,6 +1557,8 @@ fn check_scenario(
     accounts_test(fs, auth_ep);
     big_program_test(fs);
     file_map_test(fs);
+    let auditd = AUDITD.pid().unwrap_or(-1);
+    let services = [services[0], services[1], auditd];
     for pid in services {
         check(kill(pid) == 0, "cannot stop the services");
     }
@@ -1558,9 +1630,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let (fs, apps) = prepare_scenario(ep, interactive);
 
     // what is refused from here on, and was since the machine started, goes to the audit log
-    let (auditd, auditd_cap) = start_auditd(&control, ep).unwrap_or_else(|why| fail(why));
-    cap_close(auditd_cap);
-    SERVICES[2].store(auditd, Ordering::Relaxed);
+    AUDITD.start("login-demo", &control, ep);
 
     // authd: its request endpoint is handle 0; the root capability follows as its first message
     let auth_ep = ep_create();
@@ -1608,7 +1678,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(login >= 0, "cannot start login");
     #[cfg(feature = "selftest")]
     if !interactive {
-        check_scenario(login, &fs, app, (ep, auth_ep), [authd, vfsd, auditd]);
+        check_scenario(login, &fs, app, (ep, auth_ep), [authd, vfsd]);
     }
     loop {
         wait_for(login, "login");

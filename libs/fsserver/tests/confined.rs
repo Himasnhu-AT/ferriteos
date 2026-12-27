@@ -838,6 +838,41 @@ fn an_append_session_only_adds_to_the_end() {
     };
     assert_eq!(t.call(ROOT, read).a, 8);
     assert_eq!(&t.buf[..8], b"one two ");
+
+    // the log has an end: a write that does not fit adds nothing, a shorter one still does
+    let size = |t: &T| t.s.vfs().stat("/", "/log/a", true).unwrap().size as u64;
+    let volume = t.s.vfs().fs_stats().map(|s| s.block_size * s.total_blocks);
+    let limit = append_limit(volume);
+    let write = |len| Request::Write {
+        handle,
+        offset: 0,
+        len,
+    };
+    while size(&t) + 4096 <= limit {
+        assert_eq!(t.call(LOG, write(4096)).status, 0);
+    }
+    let left = (limit - size(&t)) as u32;
+    assert!(left > 0);
+    assert_eq!(t.call(LOG, write(left + 1)).status, ENOSPC);
+    assert_eq!(size(&t), limit - u64::from(left));
+    assert_eq!(t.call(LOG, write(left)).status, 0);
+    assert_eq!(t.call(LOG, write(1)).status, ENOSPC);
+    assert_eq!(size(&t), limit);
+    // and there is room for everybody else
+    let other = t.call(
+        ROOT,
+        Request::Open {
+            flags: O_WRITE | O_CREATE,
+            path: "/note",
+        },
+    );
+    let handle = other.a as u32;
+    let write = Request::Write {
+        handle,
+        offset: 0,
+        len: 4096,
+    };
+    assert_eq!(t.call(ROOT, write).status, 0);
 }
 
 fn app_directory(t: &mut T, path: &str, uid: u32) {

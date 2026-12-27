@@ -23,6 +23,10 @@ impl Disk {
     fn blank() -> Disk {
         Disk(Rc::new(RefCell::new(vec![[0; BLOCK_SIZE]; 512])))
     }
+    /// Another disk with the same contents.
+    fn copy(&self) -> Disk {
+        Disk(Rc::new(RefCell::new(self.0.borrow().clone())))
+    }
 }
 
 impl BlockDevice for Disk {
@@ -194,6 +198,15 @@ impl SystemFs for Machine {
         let len = data.len() as u32;
         self.call(Request::Replace { handle, len })?;
         self.call(Request::Close { handle }).map(|_| ())
+    }
+    fn volume(&mut self) -> Result<Option<u64>, Errno> {
+        if self.call(Request::StatFs)? == 0 {
+            return Ok(None);
+        }
+        let mut b = [0; FsStat::BYTES];
+        b.copy_from_slice(&self.buf[..FsStat::BYTES]);
+        let s = FsStat::from_bytes(&b);
+        Ok(Some(s.block_size * s.total_blocks))
     }
 }
 
@@ -545,6 +558,51 @@ fn a_power_cut_while_accounts_change_leaves_the_old_accounts_or_the_new_ones() {
                 assert!(cut > 10, "the change took {cut} requests");
                 break;
             }
+        }
+    }
+}
+
+/// The log that a start of the machine finds half full makes room for a new one, and nothing of it is
+/// lost by a power cut on the way.
+#[test]
+fn a_long_audit_log_becomes_the_old_one_at_the_next_start() {
+    let disk = Disk::blank();
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    let limit = append_limit(m.volume().unwrap()) as usize;
+    drop(m);
+    let write = |path: &str, c: char, len: usize| {
+        let mut m = Machine::boot(&disk);
+        let v = m.server.vfs_mut();
+        v.write_file("/", path, c.to_string().repeat(len).as_bytes(), false)
+            .unwrap();
+        v.commit().unwrap();
+    };
+    write(audit::OLD_LOG, 'o', 10);
+    write(audit::LOG, 'n', limit / 2);
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    assert_eq!(m.size(audit::LOG).unwrap(), Some(limit as u64 / 2));
+    drop(m);
+    write(audit::LOG, 'n', limit / 2 + 1);
+    for cut in 0.. {
+        let disk = disk.copy();
+        let mut m = Machine::boot(&disk);
+        m.budget = cut;
+        let finished = install(&mut m).is_ok();
+        drop(m);
+        let mut m = Machine::boot(&disk);
+        install(&mut m).unwrap();
+        assert_eq!(m.size(audit::LOG).unwrap(), Some(0), "{cut}");
+        assert_eq!(m.size(audit::OLD_LOG).unwrap(), Some(limit as u64 / 2 + 1));
+        let v = m.server.vfs();
+        let log = v.stat("/", audit::LOG, true).unwrap();
+        assert_eq!(
+            (log.mode, log.uid, log.gid),
+            (0o600, audit::UID, audit::GID)
+        );
+        if finished {
+            break;
         }
     }
 }

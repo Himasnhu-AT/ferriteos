@@ -2158,7 +2158,23 @@ fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
         0x24 => Access::Read,
         _ => return false,
     };
-    current_space().is_some_and(|s| s.lock().resolve(far as usize, acc))
+    let Some(space) = current_space() else {
+        return false;
+    };
+    let done = space.lock().resolve(far as usize, acc);
+    if !done {
+        audit_page(&space, 0);
+    }
+    done
+}
+
+/// Leaves a record if the process touched a page that its job has no quota left for, itself or by a buffer
+/// it gave to the call `call`.
+fn audit_page(space: &spin::Mutex<AddrSpace>, call: u64) {
+    let refused = space.lock().take_refused();
+    if let Some(page) = refused {
+        crate::audit::record(Kind::Memory, call, page as u64);
+    }
 }
 
 /// Called from the vector of interrupts taken in user mode, after the interrupt was handled, with the
@@ -2196,6 +2212,13 @@ fn restartable(call: u64) -> bool {
 /// are found, since their error numbers have other causes too; a spawn that is EPERM leaves both records.)
 fn audit_refusal(call: u64, a0: u64, result: u64) {
     match result {
+        // no result of its own: x0 is what the interrupted code had there
+        _ if call == SYS_SIGRETURN => {}
+        EFAULT => {
+            if let Some(space) = current_space() {
+                audit_page(&space, call);
+            }
+        }
         EPERM => {
             let allowed = sched::with_process(|t| sandbox::filter::allows(t.filter, call));
             let kind = if allowed {
@@ -2242,6 +2265,8 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     let far: u64;
     // SAFETY: reading FAR_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
+    // for any other exception the register still holds the address of an earlier fault
+    let far = if matches!(ec, 0x20 | 0x24) { far } else { 0 };
     if resolve_fault(ec, esr, far) {
         if sched::killed_user() {
             sched::exit_current(sched::EXIT_KILLED);
@@ -2262,6 +2287,9 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         f.elr,
         far
     ));
+    if let Some(space) = current_space() {
+        audit_page(&space, 0); // no memory for a signal handler's frame
+    }
     crate::audit::record(Kind::Fault, 0, far);
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);

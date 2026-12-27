@@ -498,8 +498,8 @@ done
 for group in files handles processes memory messages services ambient; do
   echo "$out" | grep -qF "login-demo: after $group: nothing left behind, the services answer" || { echo "boot test FAILED: something was left behind after the escape suite's group $group"; exit 1; }
 done
-# what they were refused is in the audit log, and a flood of refusals neither fills it nor holds anybody up
-echo "$out" | grep -qF "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted)" || { echo "boot test FAILED: the audit log"; exit 1; }
+# what they were refused is in the audit log, and a flood of refusals neither fills it, nor holds anybody up, nor hides what comes behind it
+echo "$out" | grep -qF "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted, and hides nothing)" || { echo "boot test FAILED: the audit log"; exit 1; }
 while IFS= read -r row; do
   echo "$out" | grep -q "escape: $row: [1-9][0-9]* attempts refused" || { echo "boot test FAILED: the escape suite did not run: $row"; exit 1; }
 done <<'ROWS'
@@ -1015,6 +1015,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "Password: " && feed 'correct horse\n'
     await "Login incorrect" 90
     sign_in root 'better horse' '# '
+    # for the thirteenth boot: a disk from before there was an audit log
+    feed 'rm -r /var/log/audit\n' && await '# '
     sign_out
   }
   console_boot feeder12 "$dir/log12"
@@ -1026,5 +1028,18 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     ! printf '%s\n' "$clean11$clean12" | grep -qF -- "$pw" || { echo "twelfth boot FAILED: a password appeared in the console output"; exit 1; }
   done
   echo "twelfth boot passed: an account and its changed password outlived the power going off, a deleted one cannot sign in, and root changed its own password"
+
+  # Thirteenth boot: that disk read-only, so there is no audit log and none can be made. The reason is
+  # said, and people sign in.
+  drive_opts=",readonly=on"
+  feeder13() {
+    await "no display device: headless mode" 180
+    sign_in root 'better horse' '# '
+    feed 'ls /var/log\n' && await '# '
+    sign_out
+  }
+  console_boot feeder13 "$dir/log13"
+  tr -d '\r' <"$dir/log13" | grep -a -q "no audit log, /var/log/audit: .*; what is refused is not logged" || { echo "thirteenth boot FAILED: it does not say that there is no audit log"; exit 1; }
+  echo "thirteenth boot passed: without an audit log, on a read-only disk, people can sign in"
 fi
 echo "boot test passed"
