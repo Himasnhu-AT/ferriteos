@@ -1022,25 +1022,53 @@ fn messages() {
     if fs.reattach().is_err() || fs.stat(".").is_err() {
         fail(85, "the file service does not answer after the flood");
     }
-    attach_without_end();
+    for late in [false, true] {
+        attach_without_end(late);
+        if fs.reattach().is_err() || fs.stat(".").is_err() {
+            fail(85, "the file service does not answer after a second flood");
+        }
+    }
+    be_dropped_often();
     if fs.reattach().is_err() || fs.stat(".").is_err() {
-        fail(
-            85,
-            "the file service does not answer after the second flood",
-        );
+        fail(85, "the file service does not answer a client it dropped");
     }
     row("a flood of messages");
 }
 
-/// Many threads ask the file service to answer on an endpoint that nobody receives on. A service that
-/// waits for each of them, however shortly, has no time for anybody else.
-fn attach_without_end() {
+/// Asks the file service for an answer that is not taken, and then for something else, which ends the
+/// session. Each time that is worth a line on the console; scripts/ktest.sh counts them.
+fn be_dropped_often() {
+    let nobody = ep_create();
+    let answer = cap_derive(nobody as u64, R_SEND | R_GRANT);
+    let mut m = [0u8; 256];
+    for _ in 0..300 {
+        for (req, cap) in [
+            (Request::AttachReply, answer as u64),
+            (Request::Whoami, NO_CAP),
+        ] {
+            let n = req.encode(&mut m).unwrap_or(0);
+            attempt();
+            if send_timeout(SESSION, &m[..n], cap, 5_000) != 0 {
+                fail(89, "the file service does not take a request");
+            }
+        }
+    }
+    cap_close(answer as u64);
+    cap_close(nobody as u64);
+}
+
+/// Many threads ask the file service to answer on an endpoint that nobody receives on, or on one where
+/// somebody takes every answer, but `late`. A service that waits for each of them, however shortly, has no
+/// time for anybody else.
+fn attach_without_end(late: bool) {
     const THREADS: usize = 150;
     const STACK: u64 = 2 * PAGE_SIZE;
     static ANSWER: AtomicU64 = AtomicU64::new(NO_CAP);
     static TAKEN: AtomicU32 = AtomicU32::new(0);
     static STOP: AtomicBool = AtomicBool::new(false);
     static RUNNING: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
+    TAKEN.store(0, Ordering::Relaxed);
+    STOP.store(false, Ordering::Release);
     extern "C" fn attach(_: usize) -> ! {
         let mut m = [0u8; 256];
         let n = Request::AttachReply.encode(&mut m).unwrap_or(0);
@@ -1074,15 +1102,26 @@ fn attach_without_end() {
         tids[i] = tid as u32;
         let _ = word.compare_exchange(u32::MAX, tids[i], Ordering::AcqRel, Ordering::Acquire);
     }
-    report!("escape: flooding the file service with requests to attach");
-    sleep_ms(4000);
+    let how = if late { "late" } else { "never" };
+    report!("escape: flooding the file service with requests to attach, answers taken {how}");
+    let end = uptime_ms() + 4000;
+    while uptime_ms() < end {
+        if late {
+            let _ = recv_timeout(nobody as u64, &mut [0u8; 256], 50);
+            // until the next clock tick
+            sleep_ms(0);
+        } else {
+            sleep_ms(50);
+        }
+    }
     STOP.store(true, Ordering::Release);
     for (word, tid) in RUNNING.iter().zip(tids) {
         thread_join(word, tid);
     }
     let taken = TAKEN.load(Ordering::Relaxed);
     report!("escape: the file service took {taken} requests to attach");
-    if (taken as usize) < THREADS {
+    // one wait for each request is at most one request per clock tick, 400 in this time
+    if taken < 1000 {
         fail(88, "the file service took hardly any request to attach");
     }
     munmap(stacks as u64, THREADS as u64 * STACK);
