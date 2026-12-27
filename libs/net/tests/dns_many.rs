@@ -1,10 +1,14 @@
-//! Many name lookups at the same time: each gets its own answer, and nobody can take all the places.
+//! Many name lookups at the same time: each gets its own answer, and no job can take all the places.
 mod common;
 use common::world::World;
 use common::*;
-use net::dns::{self, JOB_QUERIES, MAX_QUERIES, RESERVED_QUERIES, UNCLAIMED_MS};
+use net::dns::{
+    self, FIRST_QUERIES, JOB_QUERIES, MAX_QUERIES, Queries, RESERVED_QUERIES, UNCLAIMED_MS,
+};
+use net::rng::ChaCha20Rng;
 use net::stack::Completion;
-use net::{Error, Owner};
+use net::{Error, Event, Owner};
+use std::collections::{HashSet, VecDeque};
 
 fn owner(process: u32, job: u32) -> Owner {
     Owner {
@@ -108,9 +112,8 @@ fn an_answer_counts_only_for_the_query_it_belongs_to() {
     w.run(50);
     let q = queries(&w, from);
     // the answer to one, sent to the port of the other
-    if q[0].id != q[1].id {
-        answer(&mut w, q[0].id, q[1].port, "a.test", [6, 6, 6, 6]);
-    }
+    assert_ne!(q[0].id, q[1].id);
+    answer(&mut w, q[0].id, q[1].port, "a.test", [6, 6, 6, 6]);
     assert_eq!(w.stack.take_dns(a), Completion::Pending);
     assert_eq!(w.stack.take_dns(b), Completion::Pending);
     // cancelling one leaves the other
@@ -131,8 +134,14 @@ fn a_job_has_a_limit_and_the_last_places_are_for_system_processes() {
         ask(&mut w, owner(10 + p, 7)).unwrap();
     }
     assert_eq!(ask(&mut w, owner(99, 7)), Err(Error::Busy));
-    for _ in JOB_QUERIES..MAX_QUERIES - RESERVED_QUERIES {
+    // the next job leaves some for jobs that have none, which get one each
+    for _ in JOB_QUERIES..MAX_QUERIES - RESERVED_QUERIES - FIRST_QUERIES {
         ask(&mut w, owner(200, 8)).unwrap();
+    }
+    assert_eq!(ask(&mut w, owner(200, 8)), Err(Error::Busy));
+    for job in 0..FIRST_QUERIES as u32 {
+        ask(&mut w, owner(400 + job, 20 + job)).unwrap();
+        assert_eq!(ask(&mut w, owner(500 + job, 20 + job)), Err(Error::Busy));
     }
     assert_eq!(ask(&mut w, owner(300, 9)), Err(Error::Busy));
     for _ in 0..RESERVED_QUERIES {
@@ -152,6 +161,28 @@ fn a_job_has_a_limit_and_the_last_places_are_for_system_processes() {
     w.run(8000);
     w.now += UNCLAIMED_MS;
     ask(&mut w, owner(300, 9)).unwrap();
+}
+
+#[test]
+fn no_two_running_queries_have_the_same_port() {
+    let mut q = Queries::new(&mut ChaCha20Rng::from_seed([7; 32]));
+    let mut out = [0u8; 512];
+    let mut running = VecDeque::new();
+    let mut ports = [None; MAX_QUERIES];
+    // each draws one of 16384 ports while 15 are in use: two would often be the same by chance
+    for _ in 0..20_000 {
+        if running.len() == JOB_QUERIES {
+            q.cancel(running.pop_front().unwrap());
+        }
+        running.push_back(q.start(0, b"x.test", owner(1, 7)).unwrap());
+        // only the new one has something to send; it has the place of the one that was cancelled
+        let mut sent = (0..MAX_QUERIES).filter_map(|i| Some((i, q.poll(i, 0, &mut out)?.1)));
+        let (i, port) = sent.next().unwrap();
+        assert_eq!(sent.next(), None);
+        ports[i] = Some(port);
+        let distinct: HashSet<u16> = ports.iter().flatten().copied().collect();
+        assert_eq!(distinct.len(), running.len());
+    }
 }
 
 #[test]
@@ -206,11 +237,13 @@ fn losing_the_lease_ends_every_query() {
     w.dhcp_server = false;
     w.run(18_000);
     assert!(w.stack.configured());
-    let tickets: Vec<u64> = (0..5)
+    let tickets: Vec<u64> = (0..JOB_QUERIES)
         .map(|_| w.stack.resolve(w.now, "x.test").unwrap())
         .collect();
     w.run(3000);
     assert!(!w.stack.configured());
+    // the kernel logs it; the many outcomes must not push it out of the event queue
+    assert!(w.events.contains(&Event::LeaseLost));
     for t in tickets {
         assert_eq!(
             w.stack.take_dns(t),
