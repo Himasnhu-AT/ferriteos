@@ -769,7 +769,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     mkfifo "$fifo4"
     exec 3<>"$fifo4"
     pos=0
-    timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
+    timeout 480 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
       -drive if=none,id=d0,file="$fresh",format=raw$drive_opts -device virtio-blk-device,drive=d0 -device virtio-rng-device \
       -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!

@@ -312,7 +312,7 @@ pub enum Status {
     WrongPassword = 46,
     /// The session has to say its own password before it changes it.
     ConfirmFirst = 47,
-    /// The new password counts.
+    /// The new password counts. ([Status::AccountUnfinished] if it is not in all files yet.)
     PasswordSet = 48,
 }
 
