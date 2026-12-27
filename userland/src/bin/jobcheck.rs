@@ -526,6 +526,8 @@ fn spawned() -> ! {
     for _ in 0..2 {
         check(wait_for(-b, 0, SOON).is_ok(), "the group does not end");
     }
+    let r = spawn("spin", NO_CAP, 0);
+    check(r == EPERM, "spawned into a group that is gone");
     check(spawn_into(b) == EPERM, "joined a group that is gone");
     check(spawn_into(2) == EINVAL, "a group from nowhere");
     // fork does not follow the choice: the child can choose for itself

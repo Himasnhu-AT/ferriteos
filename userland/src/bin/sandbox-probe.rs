@@ -1100,6 +1100,15 @@ fn file_session_after_an_abandoned_answer(slow: bool) {
     );
     if slow {
         stopped_clients(&fs, &control, ep);
+        for sig in [SIGSTOP, SIGTSTP] {
+            let sent = kill_signal(service, sig) == 0;
+            if !sent || wait_for(service, WUNTRACED, 100) != Err(ETIMEDOUT) {
+                fail(289, "a system process was stopped");
+            }
+        }
+        if fs.stat("/f").is_err() {
+            fail(289, "a stop signal keeps the file service from answering");
+        }
     }
     fs.close();
     drop(control);
