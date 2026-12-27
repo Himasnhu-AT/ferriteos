@@ -62,6 +62,16 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("no-output-child"), _) => authority::no_output_child(),
         (Some("output-holder"), _) => authority::output_holder(),
         (Some("output-child"), _) => authority::output_child(),
+        (Some("no-registry"), _) => authority::no_registry(),
+        (Some("provider"), _) => authority::provider(),
+        (Some("provider-stays"), _) => authority::provider_stays(),
+        (Some("client"), _) => authority::client(),
+        (Some("provider-parent"), _) => authority::provider_parent(),
+        (Some("provider-forks"), _) => authority::provider_forks(),
+        (Some("provider-execs"), _) => authority::provider_execs(),
+        (Some("provider-after-exec"), _) => authority::provider_after_exec(),
+        (Some("provider-threads"), _) => authority::provider_threads(),
+        (Some("impostor"), _) => authority::impostor(),
         (Some("panic"), _) => authority::panics(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),
@@ -1224,9 +1234,9 @@ fn interrupted<T>(bell: u64, request: impl FnOnce() -> T) -> T {
     r
 }
 
-/// The file service drops a session that sends a request while an answer is owed to it, which is
-/// what the Close of a file does when the answer before it came too late. After a reattach the
-/// session serves requests again, data included (the login service reads /etc/shadow back so).
+/// The file service drops a session that sends a request while an answer is owed to it. After a
+/// reattach the session serves requests again, data included (the login service reads /etc/shadow
+/// back so).
 fn file_session_after_an_abandoned_answer(slow: bool) {
     use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
     use userland::fs::{Control, Fs};
@@ -1335,11 +1345,11 @@ fn file_session_after_an_abandoned_answer(slow: bool) {
         for sig in [SIGSTOP, SIGTSTP] {
             let sent = kill_signal(service, sig) == 0;
             if !sent || wait_for(service, WUNTRACED, 100) != Err(ETIMEDOUT) {
-                fail(289, "a system process was stopped");
+                fail(339, "a system process was stopped");
             }
         }
         if fs.stat("/f").is_err() {
-            fail(289, "a stop signal keeps the file service from answering");
+            fail(339, "a stop signal keeps the file service from answering");
         }
     }
     fs.close();
@@ -1373,18 +1383,18 @@ fn stopped_clients(fs: &userland::fs::Fs, control: &userland::fs::Control, ep: u
             *b = big_byte(at + i);
         }
         if !matches!(&big, Ok(f) if f.write(at as u64, &part) == Ok(part.len())) {
-            fail(270, "cannot write the long file");
+            fail(320, "cannot write the long file");
         }
     }
     drop(big);
     let client = |badge: u64, mode: &str| {
         if control.bind(badge, 0, 0, &[]).is_err() {
-            fail(270, "cannot bind a session");
+            fail(320, "cannot bind a session");
         }
         let cap = cap_derive_badged(ep, R_SEND | R_GRANT, badge);
         let pid = spawn_args("sandbox-probe", &[mode], cap as u64, R_SEND | R_GRANT);
         if cap < 0 || pid < 0 {
-            fail(270, "cannot start a client");
+            fail(320, "cannot start a client");
         }
         cap_close(cap as u64);
         pid
@@ -1407,10 +1417,10 @@ fn file_reader() -> ! {
     use fsproto::wire::{ENOENT, O_READ};
     use userland::fs::{Fs, FsError};
     let Ok(fs) = Fs::connect(0) else {
-        fail(271, "the reader cannot open a session")
+        fail(321, "the reader cannot open a session")
     };
     let Ok(f) = fs.open(BIG, O_READ) else {
-        fail(272, "the reader cannot open the file")
+        fail(322, "the reader cannot open the file")
     };
     let mut buf = [0u8; 5000];
     loop {
@@ -1420,20 +1430,20 @@ fn file_reader() -> ! {
                 Ok(0) => break,
                 Ok(n) => {
                     if (0..n).any(|i| buf[i] != big_byte(at + i)) {
-                        fail(273, "the reader got a wrong byte");
+                        fail(323, "the reader got a wrong byte");
                     }
                     at += n;
                 }
-                Err(_) => fail(274, "a stop cost the reader a request"),
+                Err(_) => fail(324, "a stop cost the reader a request"),
             }
         }
         if at != BIG_LEN {
-            fail(275, "the reader missed something");
+            fail(325, "the reader missed something");
         }
         match fs.stat(ENOUGH) {
             Ok(_) => exit(0),
             Err(FsError(ENOENT)) => {}
-            Err(_) => fail(276, "a stop cost the reader its session"),
+            Err(_) => fail(326, "a stop cost the reader its session"),
         }
     }
 }
@@ -1442,7 +1452,7 @@ fn stop_client(pid: i64) {
     if kill_signal(pid, SIGSTOP) != 0
         || wait_for(pid, WUNTRACED, 20_000) != Ok((pid, ChildEvent::Stopped(SIGSTOP)))
     {
-        fail(277, "cannot stop a client");
+        fail(327, "cannot stop a client");
     }
 }
 
@@ -1457,16 +1467,16 @@ fn client_that_is_stopped_often(fs: &userland::fs::Fs, pid: i64) {
             sleep_ms(2500);
         }
         if kill_signal(pid, SIGCONT) != 0 {
-            fail(278, "cannot continue the reader");
+            fail(328, "cannot continue the reader");
         }
         // on one CPU the reader runs only now; a sleep ends at a tick, wherever the reader is then
         sleep_ms(1);
     }
     if fs.open(ENOUGH, O_WRITE | O_CREATE).is_err() {
-        fail(279, "cannot tell the reader to end");
+        fail(329, "cannot tell the reader to end");
     }
     if reap() != 0 {
-        fail(280, "the reader failed");
+        fail(330, "the reader failed");
     }
     let ms = uptime_ms() - t0;
     uprintln!("sandbox-probe: a client of the file service was stopped 60 times in {ms} ms");
@@ -1478,7 +1488,7 @@ fn mute_client() -> ! {
     use fsproto::wire::{MAX_MSG, Request};
     let reply = ep_create();
     if reply < 0 {
-        fail(281, "no endpoint");
+        fail(331, "no endpoint");
     }
     let reply = reply as u64;
     let tx = cap_derive(reply, R_SEND | R_GRANT);
@@ -1487,19 +1497,19 @@ fn mute_client() -> ! {
         let mut m = [0u8; MAX_MSG];
         let sent = r.encode(&mut m).map(|n| send(0, &m[..n], xfer));
         if sent != Ok(0) {
-            fail(282, "the file service did not take a request");
+            fail(332, "the file service did not take a request");
         }
     };
     ask(Request::AttachReply, tx as u64);
     if recv_reply(reply, &mut buf, 20_000).0 < 0 {
-        fail(283, "no session");
+        fail(333, "no session");
     }
     cap_close(tx as u64);
     ask(Request::Stat { path: "/f" }, NO_CAP);
     kill_signal(getpid() as i64, SIGSTOP);
     ask(Request::Stat { path: "/f" }, NO_CAP);
     if recv_reply(reply, &mut buf, 500).0 >= 0 {
-        fail(284, "a session outlived an answer nobody took");
+        fail(334, "a session outlived an answer nobody took");
     }
     exit(0)
 }
@@ -1507,21 +1517,21 @@ fn mute_client() -> ! {
 /// The file service does not wait for a client that does not take its answer: others are served.
 fn client_that_stops_without_its_answer(fs: &userland::fs::Fs, pid: i64) {
     if wait_for(pid, WUNTRACED, 20_000) != Ok((pid, ChildEvent::Stopped(SIGSTOP))) {
-        fail(285, "the mute client did not stop");
+        fail(335, "the mute client did not stop");
     }
     // less than the service would wait for one answer
     let t0 = uptime_ms();
     for _ in 0..5 {
         if fs.stat("/f").is_err() {
-            fail(286, "a stopped client keeps others from being served");
+            fail(336, "a stopped client keeps others from being served");
         }
     }
     if uptime_ms() - t0 >= 1500 {
-        fail(287, "a stopped client holds up others");
+        fail(337, "a stopped client holds up others");
     }
     sleep_ms(3000);
     if kill_signal(pid, SIGCONT) != 0 || reap() != 0 {
-        fail(288, "the mute client failed");
+        fail(338, "the mute client failed");
     }
     let ms = uptime_ms() - t0;
     uprintln!("sandbox-probe: a client that took no answer was over after {ms} ms");

@@ -130,7 +130,8 @@ pub const TABLE: &[Rule] = &[
         "SANDBOX_INFO",
         Open,
         &[Relation(
-            "a child of the caller, for the query about a filter",
+            "a child of the caller, for the query about a filter; a system process, for the machine's \
+             counters (test kernels only)",
         )],
     ),
     rule(22, "PIPE", Open, &[]),
@@ -231,6 +232,18 @@ pub const TABLE: &[Rule] = &[
     rule(61, "BLK_READ", FileService, &[DiskClaim]),
     rule(62, "BLK_WRITE", FileService, &[DiskClaim]),
     rule(63, "BLK_FLUSH", FileService, &[DiskClaim]),
+    rule(
+        104,
+        "SERVICE",
+        Open,
+        &[
+            Held(
+                "service registry, receive to register, send to connect and grant to narrow, for the name",
+            ),
+            Held("endpoint, send, receive and grant, to offer it"),
+            Relation("a system process, to register a reserved name"),
+        ],
+    ),
     rule(
         120,
         "PROCESS_GROUP",

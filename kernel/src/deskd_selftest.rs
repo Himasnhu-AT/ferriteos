@@ -8,7 +8,8 @@
 //! the daemon from its commands, what a session left running dies at sign-out and when the shell
 //! exits, and a new session replaces one that was never stopped. Without them (a release image) the
 //! check is that nobody can sign in until a first password is chosen, and that it then works.
-use crate::{deskd, desktop, irq, sched};
+use crate::selftest::next_tick;
+use crate::{deskd, desktop, sched};
 use alloc::{format, string::String, vec::Vec};
 use deskproto::{AuthReply, FromDeskd, ToDeskd};
 #[cfg(feature = "dev-accounts")]
@@ -32,7 +33,7 @@ fn arrives(
         if desktop::uptime_ms() >= t0 + ms {
             return false;
         }
-        irq::wait();
+        next_tick();
     }
 }
 
@@ -214,7 +215,7 @@ fn supervised<T>(
             "service supervision: timed out waiting for {what}"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
 }
 
@@ -302,7 +303,7 @@ fn supervision() {
             "service supervision: the file service never went to the disk"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
     let services = sched::live_named("vfsd");
     assert_eq!(services.len(), 1, "one file service is running");
@@ -525,7 +526,7 @@ fn close(link: deskd::Link) {
             "deskd did not exit when the link closed"
         );
         sched::yield_now();
-        irq::wait();
+        next_tick();
     }
 }
 

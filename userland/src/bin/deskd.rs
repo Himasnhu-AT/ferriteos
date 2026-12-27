@@ -1,7 +1,8 @@
 //! `deskd`: the desktop's session daemon in EL0.
 //!
 //! Started by the kernel at boot with two stream capabilities: handle 0 is the pipe the desktop
-//! sends [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from. The daemon
+//! sends [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from. Handle 2 is the
+//! service registry, where the login service is registered. The daemon
 //! starts the file service, runs the installer (the system files and the accounts), starts the
 //! login service authd and says [`FromDeskd::Ready`].
 //!
@@ -39,6 +40,8 @@ use userland::*;
 const HEAP_SIZE: usize = 1024 * 1024;
 const CMD_IN: u64 = 0;
 const EVENTS_OUT: u64 = 1;
+/// The service registry.
+const REGISTRY: u64 = 2;
 /// How long the daemon waits for the desktop between looks at the shell's output.
 const TICK_MS: u64 = 10;
 /// How long it waits between looks at its services while nobody is signed in.
@@ -462,6 +465,9 @@ impl Daemon {
             die("the login service did not take its bootstrap message")
         }
         cap_close(root as u64);
+        if service_register(REGISTRY, "authd", auth_ep) != 0 {
+            die("cannot register the login service")
+        }
         let users = db
             .users()
             .iter()

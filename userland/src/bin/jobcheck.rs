@@ -42,6 +42,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     scenario("a signal during a request", signals_during_a_request);
     scenario("a signal before a request", signals_before_a_request);
     scenario("a request whose answer has no place", no_place);
+    scenario("a request that was not sent", unsent);
     scenario("SIGCONT for a grandchild", grandchildren);
     scenario("a job full of stopped processes", stopped_processes_count);
     stopped_job_is_ended();
@@ -713,6 +714,49 @@ fn no_place() -> ! {
     sleep_ms(50);
     check(word(2).load(SeqCst) == 0, "the request was sent");
     exit(OK)
+}
+
+/// A request that nobody took leaves nothing behind at the endpoint for the answer, where another thread
+/// waits for its own. And a request takes its turn like any message.
+fn unsent() -> ! {
+    let (ep, reply) = server();
+    start(asks_nobody, 0);
+    passes(word(1), 0, "the thread does not end");
+    sleep_ms(50); // it has said so just before
+    child(|| {
+        // before anybody has come for it
+        let r = send_timeout(EPS[1].load(SeqCst), b"answer", NO_CAP, SOON);
+        word(2).store(if r == 0 { 1 } else { 2 }, SeqCst);
+        naps()
+    });
+    sleep_ms(50);
+    check(word(2).load(SeqCst) == 0, "the answer did not wait");
+    let mut b = [0u8; 256];
+    let n = recv_reply(reply, &mut b, SOON).0;
+    check(n == 6 && &b[..6] == b"answer", "no answer");
+    passes(word(2), 0, "the answer was not taken");
+    check(word(2).load(SeqCst) == 1, "the answer was refused");
+    // the bare call, which does not wait for its turn
+    let (msg, buf) = (b"question", b.as_mut_ptr() as u64);
+    let (at, len) = (msg.as_ptr() as u64, msg.len() as u64);
+    let t0 = uptime_ms();
+    loop {
+        match syscall8(SYS_CALL, [ep, at, len, NO_CAP, 0, reply, buf, 0]).0 {
+            EAGAIN => break,
+            ETIMEDOUT => check(uptime_ms() < t0 + SOON, "requests are not counted"),
+            _ => check(false, "a request to nobody"),
+        }
+    }
+    exit(OK)
+}
+
+extern "C" fn asks_nobody(_: usize) -> ! {
+    let mut b = [0u8; 256];
+    let (ep, reply) = (EPS[0].load(SeqCst), EPS[1].load(SeqCst));
+    let r = call(ep, b"question", NO_CAP, reply, &mut b, 20).0;
+    check(r == ETIMEDOUT, "somebody took the request");
+    word(1).store(1, SeqCst);
+    thread_exit()
 }
 
 /// A handler that runs before the server has taken the request takes the request back: the call is made
