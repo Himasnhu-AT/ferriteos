@@ -2,7 +2,8 @@ Ferrite OS bundles data derived from third-party fonts and from Mozilla's list o
 
 libs/roots/roots.der and roots.txt are made by scripts/make-root-store.py from the root certificates that
 Mozilla trusts for servers (certdata.txt of the NSS project, in the PEM form that
-https://curl.se/docs/caextract.html publishes; roots.txt records date and checksum):
+https://curl.se/docs/caextract.html publishes, as Homebrew packages it: without three roots that Homebrew
+removes, see docs/ROADMAP.md; roots.txt records date and checksum):
 
   Mozilla CA certificate list          Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 
