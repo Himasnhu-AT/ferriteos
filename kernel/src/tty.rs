@@ -364,8 +364,13 @@ impl End {
                 })
             });
             match got {
-                Ok(0) => break,
-                Ok(k) => n += k,
+                Ok(k) => {
+                    n += k;
+                    // the next bytes belong right behind these, not into the next piece
+                    if k < part.len() {
+                        break;
+                    }
+                }
                 Err(_) if n > 0 => break,
                 Err(e) => return Err(e.code()),
             }
