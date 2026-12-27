@@ -160,7 +160,7 @@ fn as_system() {
             "a system caller's program is not an ordinary process",
         );
     }
-    let pid = spawn_user("exec-probe", &["user"], NO_CAP, 0, UID);
+    let pid = spawn_user_printing("exec-probe", &["user"], UID);
     check(pid >= 0, "cannot start the user half");
     let (p, code) = wait();
     check(p == pid && code == 0, "the user half failed");

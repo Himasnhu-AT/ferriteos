@@ -4,7 +4,8 @@
 //! A sandboxed application trying to get out (SANDBOXING.md 9.1, the rows that are enforced today).
 //! Started by login-demo as an unprivileged session process with uid 10000, a file-service session
 //! confined to its private directory and no network access. Every attempt must fail with the exact
-//! error named here; the exit status is the number of the first check that did not.
+//! error named here; the exit status is the number of the first check that did not. It has no console:
+//! what it has to say goes into the pipe it is given as handle 1, and login-demo prints it.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use fsproto::wire::{EACCES, EEXIST, EINVAL, ELOOP, EPERM, O_CREATE, O_EXCL, O_READ, O_WRITE};
@@ -18,8 +19,24 @@ const EPERM_SYS: i64 = -1;
 
 static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
+/// The write end of the pipe to login-demo.
+struct Report;
+
+impl core::fmt::Write for Report {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        stream_write_all(1, s.as_bytes()).map_err(|_| core::fmt::Error)
+    }
+}
+
+/// Says a line. That nobody listens changes nothing: the exit status is the verdict.
+macro_rules! report {
+    ($($a:tt)*) => {{
+        let _ = core::fmt::Write::write_fmt(&mut Report, format_args!("{}\n", format_args!($($a)*)));
+    }};
+}
+
 fn fail(code: u64, what: &str) -> ! {
-    uprintln!("escape: FAILED check {code}: {what}");
+    report!("escape: FAILED check {code}: {what}");
     exit(code)
 }
 
@@ -32,7 +49,7 @@ fn refused<T>(r: Result<T, FsError>, errno: i32, code: u64, what: &str) {
     match r {
         Err(FsError(e)) if e == errno => {}
         Err(FsError(e)) => {
-            uprintln!("escape: {what}: error {e}, wanted {errno}");
+            report!("escape: {what}: error {e}, wanted {errno}");
             fail(code, what)
         }
         Ok(_) => fail(code, what),
@@ -244,7 +261,20 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
             fail(35, "a handle it was never given exists");
         }
     }
+    // 7. no console: not to print a login prompt on, and none to be had
+    for fd in [1, 2] {
+        attempt();
+        if write(fd, b"login: ") != EPERM_SYS {
+            fail(36, "an app wrote to the console");
+        }
+    }
+    for output in [false, true] {
+        attempt();
+        if console_cap(output) != EPERM_SYS {
+            fail(37, "an app got the console");
+        }
+    }
     let n = ATTEMPTS.load(Ordering::Relaxed);
-    uprintln!("escape: all {n} attempts to get out were refused as specified");
+    report!("escape: all {n} attempts to get out were refused as specified");
     exit(0)
 }

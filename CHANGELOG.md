@@ -54,6 +54,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
+- Console output is a capability: a program that is started as a user, such as a desktop session's shell or a sandboxed application, can write to the console only if it was handed it. Programs that print with `SYS_WRITE` in a desktop session now get `EPERM` (nothing they printed there was shown in the Terminal).
 - Failed sign-ins and the locks they cause are kept across restarts of the login service and of the machine.
 - Production lockout policy in every image without the development accounts: the 4th wrong password for a name locks it for 30 s (it was 3 s), then for 1, 2, 4, 8 and at most 15 minutes; a day without a wrong attempt clears the count.
 - Passwords are hashed with production parameters (Argon2id, 19 MiB, 2 passes) in every image without the development accounts; until now all images used 4 MiB. A password that is stored with weaker parameters is hashed again at its next successful sign-in. A development image from before this change cannot use a disk whose password was set by a newer release image: its login service does not have the memory.

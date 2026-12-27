@@ -18,7 +18,7 @@
 //! - A thread that blocked itself and is woken before it has switched away is still its CPU's
 //!   current thread; that CPU's next `schedule()` sees it ready and keeps running it.
 use crate::cpu::{self, MAX_CPUS};
-use crate::ipc::{Cap, CapTable};
+use crate::ipc::{Cap, CapTable, Console, Obj};
 use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
@@ -712,11 +712,15 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
 /// - **job**: a system process's child heads a new job, which that system process owns and may end
 ///   ([kill_job]). Any other child is in its parent's job, with the same owner. The job's page meter
 ///   goes with it, except that a system program always gets a meter of its own.
-/// - **capabilities**: none implicitly. The child's table holds exactly `caps`, in order: for a
+/// - **capabilities**: none implicitly but console output. The child's table holds exactly `caps`, in order: for a
 ///   process's child, the ones the parent named in the call, each of which needed the grant right
 ///   and was narrowed to the mask given.
 /// - **console input**: not a property of a process but a capability, so the previous rule covers
 ///   it. The kernel creates it only for a few programs it starts itself (`proc::kernel_caps`).
+/// - **console output**: a capability as well, which the kernel gives the programs it starts. A child
+///   has it if the parent named it in the call, or else if the parent holds it with the grant right
+///   and did not choose a uid for the child ([sandbox::inherits_console]). A confined process never
+///   has it in this sense: it can only be given it as a stream.
 ///
 /// What a process may do with what it got is checked per system call: [sandbox::authority].
 fn spawn_inner(
@@ -879,8 +883,28 @@ fn spawn_inner(
         t.ctx = ctx;
         t.clear_tid = clear_tid;
         t.kstack_top = top;
+        // what is confined writes to the streams it was given and nowhere else
+        let stdout = match origin {
+            _ if confined || parent_confined => None,
+            Origin::Kernel => Some(Cap::console_output()),
+            // looked up in the table of the process, like every other capability
+            Origin::Thread => None,
+            Origin::Process | Origin::ProcessAs(_) => caps
+                .iter()
+                .find(|c| matches!(c.obj, Obj::Console(Console::Out)))
+                .or_else(|| {
+                    let parent = &s.threads[leader_of(&s, s.current())];
+                    let held = parent
+                        .caps
+                        .console_output(crate::ipc::R_SEND | crate::ipc::R_GRANT);
+                    let chosen_uid = matches!(origin, Origin::ProcessAs(_));
+                    held.filter(|_| sandbox::inherits_console(chosen_uid))
+                })
+                .cloned(),
+        };
         t.caps = table.unwrap_or_else(|| {
             let mut c = CapTable::default();
+            c.set_console_output(stdout);
             for cap in caps {
                 // the callers check that they fit (at most 8, the table holds 64)
                 assert!(c.insert(cap).is_ok(), "spawn: capability table too small");

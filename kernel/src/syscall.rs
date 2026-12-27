@@ -706,8 +706,10 @@ fn dispatch(f: &mut Frame) {
             if fd != 1 && fd != 2 || len > 64 * 1024 {
                 return f.x[0] = EINVAL;
             }
-            if confined() {
-                return f.x[0] = EPERM; // a utility writes only to the capabilities it was given
+            // console output is never ambient: the caller must hold it. What is confined never does
+            // and writes only to the streams it was given
+            if sched::with_process(|t| t.caps.console_output(ipc::R_SEND).is_none()) {
+                return f.x[0] = EPERM;
             }
             let (len, _io) = crate::mm::heap::io_len(len);
             match user_read(ptr, len) {
@@ -1167,30 +1169,22 @@ fn dispatch(f: &mut Frame) {
             rh
         }
         SYS_CONSOLE_CAP => {
-            // a0 = 0 for input, 1 for output. Output can be minted by any process that is not a
-            // confined utility. Input cannot be minted: the result is a copy of a capability for it
-            // that the caller already holds and may pass on (R_GRANT), and EPERM without one.
+            // a0 = 0 for input, 1 for output. Neither can be made from nothing: the result is a copy
+            // of a capability for it that the caller already holds and may pass on (R_GRANT), and
+            // EPERM without one. The copy has a handle, to be given to a child as a stream.
             if confined() {
                 return f.x[0] = EPERM;
             }
-            let cap = match a0 {
-                0 => {
-                    let held = sched::with_process(|t| {
-                        t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
-                    });
-                    match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
-                        Some(Ok(c)) => c,
-                        _ => return f.x[0] = EPERM,
-                    }
-                }
-                1 => Cap {
-                    obj: Obj::Console(ipc::Console::Out),
-                    rights: ipc::R_SEND | ipc::R_GRANT,
-                    badge: 0,
-                },
+            let (input, output) = (ipc::R_RECV | ipc::R_GRANT, ipc::R_SEND | ipc::R_GRANT);
+            let held = match a0 {
+                0 => sched::with_process(|t| t.caps.console_input(input).cloned()),
+                1 => sched::with_process(|t| t.caps.console_output(output).cloned()),
                 _ => return f.x[0] = EINVAL,
             };
-            add_cap_emfile(cap)
+            match held {
+                Some(c) => add_cap_emfile(c),
+                None => EPERM,
+            }
         }
         SYS_STREAM_WRITE => {
             // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout

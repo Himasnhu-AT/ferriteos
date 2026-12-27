@@ -461,6 +461,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
 else
   echo "$out" | grep -q "login-demo: no disk: the big program test is skipped"
 fi
+! echo "$out" | grep -q "a fake login prompt" || { echo "boot test FAILED: a program without the console capability wrote to the console"; exit 1; }
 ! echo "$out" | grep -q "escape: FAILED" || { echo "boot test FAILED: the sandboxed application reported a failed check"; exit 1; }
 # per-job memory quota: the user's memory bomb ends at the limit, in an error
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"

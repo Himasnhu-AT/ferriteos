@@ -52,6 +52,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("kernel"), _) => kernel(),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("no-output"), _) => authority::no_output(),
+        (Some("no-output-child"), _) => authority::no_output_child(),
+        (Some("output-holder"), _) => authority::output_holder(),
+        (Some("output-child"), _) => authority::output_child(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),
         (Some("filter-self"), _) => authority::filter_self(),
@@ -117,7 +121,7 @@ fn system_choose_uid() {
         fail(53, "an unknown program was not reported");
     }
     // a child as the user: it checks its own identity and what it cannot do
-    if spawn_user("sandbox-probe", &["asuser"], NO_CAP, 0, USER_UID) < 0 {
+    if spawn_user_printing("sandbox-probe", &["asuser"], USER_UID) < 0 {
         fail(54, "cannot start a child as a user");
     }
     if reap() != 0 {

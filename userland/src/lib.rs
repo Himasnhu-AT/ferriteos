@@ -105,6 +105,8 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     syscall(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64)
 }
 
+/// Prints on the console, if this process holds console output: it was started by the kernel, was
+/// handed it, or has it from a parent that did not choose its uid. Otherwise nothing is printed.
 pub fn print(s: &str) {
     write(1, s.as_bytes());
 }
@@ -832,9 +834,8 @@ pub fn pipe() -> Result<(u64, u64), i64> {
     }
 }
 
-/// A capability for the console's input or output. Not available to utilities. Output can be had by
-/// any other process; input is a copy of a capability for it that the caller holds with R_GRANT,
-/// and EPERM without one.
+/// A copy of the caller's capability for the console's input or output, with a handle, to give to a
+/// child. EPERM for a utility and for a caller that does not hold it with R_GRANT.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
 }
@@ -1028,6 +1029,17 @@ pub fn spawn_user(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i
         blob.as_ptr() as u64,
         n as u64,
     )
+}
+
+/// [spawn_user] for a child that may print: it gets the caller's console output, as handle 0.
+pub fn spawn_user_printing(name: &str, args: &[&str], uid: u32) -> i64 {
+    let out = console_cap(true);
+    if out < 0 {
+        return out;
+    }
+    let pid = spawn_user(name, args, out as u64, R_SEND | R_GRANT, uid);
+    cap_close(out as u64);
+    pid
 }
 
 /// [spawn_user] for a child that must have no network access (a sandboxed application).

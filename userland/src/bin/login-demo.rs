@@ -441,9 +441,24 @@ fn stage_programs(fs: &Fs) {
 /// Starts the sandboxed application (uid 10000, session confined to its private directory, no
 /// network) that tries to get out, and checks from outside that it only touched its own directory.
 fn escape_test(fs: &Fs, cap: u64) {
-    let app = spawn_user_nonet("escape", &[], cap, R_SEND, APP_UID);
+    // it has no console; what it says comes through a pipe and is printed here
+    let (said, say) = pipe().unwrap_or_else(|_| fail("no pipe for the sandboxed application"));
+    let caps = [(cap, R_SEND), (say, R_SEND)];
+    let app = spawn_caps_user_nonet("escape", &[], &caps, APP_UID);
     cap_close(cap);
+    cap_close(say);
     check(app >= 0, "cannot start the sandboxed application");
+    let mut text = [0u8; 256];
+    loop {
+        match stream_read(said, &mut text, u64::MAX) {
+            0 => break,
+            n if n > 0 => {
+                write(1, &text[..n as usize]);
+            }
+            _ => fail("cannot read what the sandboxed application says"),
+        }
+    }
+    cap_close(said);
     check(
         wait_for(app, "the sandboxed application") == 0,
         "the sandboxed application got out or failed (see escape: above)",

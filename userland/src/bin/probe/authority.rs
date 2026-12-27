@@ -13,6 +13,7 @@ pub const HELD: u64 = 42;
 
 pub fn run() {
     console_input();
+    console_output();
     process_list();
     syscall_filters();
     utility_scope();
@@ -366,7 +367,7 @@ fn process_list() {
     if !all.contains(&getpid()) || !all.contains(&(other as u64)) {
         fail(243, "a system process was not shown every process");
     }
-    if spawn_user("sandbox-probe", &["ps-own"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+    if spawn_user_printing("sandbox-probe", &["ps-own"], UID) < 0 || reap() != 0 {
         fail(
             244,
             "a user's process was not shown exactly the processes of its own uid",
@@ -482,7 +483,7 @@ fn syscall_filters() {
     if spawn_args("sandbox-probe", &["filter-children"], NO_CAP, 0) < 0 || reap() != 0 {
         fail(251, "a syscall filter for children does not hold");
     }
-    if spawn_user("sandbox-probe", &["filter-image"], NO_CAP, 0, UID) < 0 || reap() != 0 {
+    if spawn_user_printing("sandbox-probe", &["filter-image"], UID) < 0 || reap() != 0 {
         fail(249, "a syscall filter does not cover programs from memory");
     }
     // a utility is filtered from its first instruction, a program that is no utility is not
@@ -663,6 +664,83 @@ fn without_console() -> bool {
     console_read(&mut b, 0) == EPERM
         && console_cap(false) == EPERM
         && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// Printed by a process that must not be able to; the boot test looks for it.
+const FAKE_PROMPT: &str = "sandbox-probe: a fake login prompt\n";
+
+/// Is this process refused every way to write to the console? Whatever handles it has are tried too,
+/// so it must not hold a stream for another purpose.
+fn without_output() -> bool {
+    let text = FAKE_PROMPT.as_bytes();
+    write(1, text) == EPERM
+        && write(2, text) == EPERM
+        && console_cap(true) == EPERM
+        && (0..64).all(|h| matches!(stream_write(h, text, 0), -9 | -1))
+}
+
+/// Console output is a capability. This process was started by the kernel, which gave it one.
+fn console_output() {
+    if write(1, b"") != 0 {
+        fail(280, "a process the kernel started cannot print");
+    }
+    if spawn_user("sandbox-probe", &["no-output"], NO_CAP, 0, UID) < 0 || reap() != HELD as i64 {
+        fail(
+            281,
+            "a user's program that was not given the console can write to it",
+        );
+    }
+    // a child of the same identity has it from its parent
+    if spawn_args("sandbox-probe", &["output-child"], NO_CAP, 0) < 0 || reap() != HELD as i64 {
+        fail(282, "a child cannot print where its parent does");
+    }
+    // handed on with the right to pass it on, and without
+    if spawn_user_printing("sandbox-probe", &["output-child"], UID) < 0 || reap() != HELD as i64 {
+        fail(
+            283,
+            "a user's program that was given the console cannot write to it",
+        );
+    }
+    let out = console_cap(true);
+    if out < 0
+        || spawn_user("sandbox-probe", &["output-holder"], out as u64, R_SEND, UID) < 0
+        || reap() != HELD as i64
+    {
+        fail(
+            284,
+            "console output without the grant right could be passed on",
+        );
+    }
+    cap_close(out as u64);
+}
+
+/// Mode `no-output`, also run from the desktop's shell: this process and a program it starts must
+/// both be refused console output.
+pub fn no_output() -> ! {
+    let ok = without_output()
+        && spawn_args("sandbox-probe", &["no-output-child"], NO_CAP, 0) >= 0
+        && reap() == HELD as i64;
+    exit(if ok { HELD } else { 1 })
+}
+
+pub fn no_output_child() -> ! {
+    exit(if without_output() { HELD } else { 1 })
+}
+
+/// Mode `output-holder`: started with console output as handle 0, without the right to grant it.
+pub fn output_holder() -> ! {
+    let ok = write(1, b"") == 0
+        && stream_write(0, b"", 0) == 0
+        && console_cap(true) == EPERM
+        && spawn_args("sandbox-probe", &["no-output-child"], 0, R_SEND) == EPERM
+        && spawn_caps("sandbox-probe", &["no-output-child"], &[(0, R_SEND)]) == EPERM
+        && spawn_args("sandbox-probe", &["no-output-child"], NO_CAP, 0) >= 0
+        && reap() == HELD as i64;
+    exit(if ok { HELD } else { 1 })
+}
+
+pub fn output_child() -> ! {
+    exit(if write(1, b"") == 0 { HELD } else { 1 })
 }
 
 /// Mode `no-console`, also run from a session's shell (`run sandbox-probe no-console`): this process
