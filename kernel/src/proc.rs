@@ -222,6 +222,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::Denied(d) => write!(f, "refused by the sandbox policy: {d}"),
             SpawnError::Quota(r) => write!(f, "refused by the job memory quota: {r:?}"),
             SpawnError::Killed => write!(f, "the spawning process was killed"),
+            SpawnError::NoGroup => write!(f, "the process group is gone"),
         }
     }
 }
