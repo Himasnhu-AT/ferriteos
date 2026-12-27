@@ -256,6 +256,8 @@ pub struct Ring<const N: usize> {
     first: usize,
     len: usize,
     lost: u64,
+    /// Kept until it is taken, whatever comes after it (see [Ring::push_first]).
+    kept: Option<Event>,
 }
 
 impl<const N: usize> Default for Ring<N> {
@@ -272,11 +274,18 @@ impl<const N: usize> Ring<N> {
             first: 0,
             len: 0,
             lost: 0,
+            kept: None,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len == 0 && self.kept.is_none()
+    }
+
+    /// Adds the one record that comes before all others and is not lost in a full ring: how the machine
+    /// was started. A later one takes the place of one that is still there.
+    pub fn push_first(&mut self, e: Event) {
+        self.kept = Some(e);
     }
 
     /// Adds a record; in a full ring the oldest makes room and is counted as lost.
@@ -292,6 +301,9 @@ impl<const N: usize> Ring<N> {
 
     /// Takes the oldest record.
     pub fn pop(&mut self) -> Option<Event> {
+        if self.kept.is_some() {
+            return self.kept.take();
+        }
         if self.len == 0 {
             return None;
         }
@@ -467,5 +479,19 @@ mod tests {
             let got: Vec<u32> = core::iter::from_fn(|| r.pop()).map(|e| e.pid).collect();
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn the_first_record_is_not_lost() {
+        let mut r = Ring::<4>::new();
+        r.push_first(event(0));
+        assert!(!r.is_empty());
+        for i in 1..=6 {
+            r.push(event(i));
+        }
+        assert_eq!(r.take_lost(), 2);
+        let got: Vec<u32> = core::iter::from_fn(|| r.pop()).map(|e| e.pid).collect();
+        assert_eq!(got, [0, 3, 4, 5, 6]);
+        assert!(r.is_empty());
     }
 }
