@@ -30,7 +30,7 @@ use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{DEV_POLICY, PARAMS};
 use authd::firstboot::{self, Refused};
 use authd::phc::NEW_SALT_LEN;
-use authd::sysfs::{SHADOW, Stored};
+use authd::sysfs::{SHADOW, Stored, settled, swap_shadow};
 use authd::userdb::UserDb;
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
@@ -107,7 +107,7 @@ fn read_shadow_back(fs: &mut Fs) -> Option<String> {
     let t0 = uptime_ms();
     loop {
         if fs.reattach().is_ok()
-            && let Some(text) = try_read(fs, SHADOW)
+            && let Ok(text) = try_read(fs, SHADOW)
         {
             return Some(text);
         }
@@ -118,15 +118,19 @@ fn read_shadow_back(fs: &mut Fs) -> Option<String> {
     }
 }
 
-fn try_read(fs: &Fs, path: &str) -> Option<String> {
-    let f = fs.open(path, fsproto::wire::O_READ).ok()?;
+fn reattach(fs: &mut Fs) -> Result<(), i32> {
+    fs.reattach().map_err(|e| e.0)
+}
+
+fn try_read(fs: &Fs, path: &str) -> Result<String, i32> {
+    let f = fs.open(path, fsproto::wire::O_READ).map_err(|e| e.0)?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
-        match f.read(data.len() as u64, &mut chunk).ok()? {
-            0 => return String::from_utf8(data).ok(),
+        match f.read(data.len() as u64, &mut chunk).map_err(|e| e.0)? {
+            0 => return String::from_utf8(data).map_err(|_| fsproto::wire::EIO),
             n if data.len() + n <= 64 * 1024 => data.extend_from_slice(&chunk[..n]),
-            _ => return None,
+            _ => return Err(fsproto::wire::EIO),
         }
     }
 }
@@ -170,6 +174,8 @@ struct Service {
     root: u64,
     /// The service's own file-service session (it owns /etc/shadow).
     fs: Fs,
+    /// A request on it had no answer (see [settled]).
+    in_doubt: bool,
     control: Control,
     /// The text of /etc/shadow as this service last read or stored it.
     shadow: String,
@@ -233,18 +239,16 @@ impl Service {
             Err(e) => return Err(alloc::format!("{e:?}")),
         };
         let text = db.to_shadow();
-        // the whole file is replaced: a change root made to it since it was read must not be undone
-        match try_read(&self.fs, SHADOW) {
-            Some(now) if now == self.shadow => {}
-            Some(_) => return Err("/etc/shadow was changed; restart to use it".into()),
-            None => return Err("cannot read /etc/shadow".into()),
-        }
-        // whatever became of a store without an answer, either text lets the same people in
-        match authd::sysfs::store_shadow_settled(&mut self.fs, &text, |fs| try_read(fs, SHADOW)) {
-            Stored::Yes => {}
-            Stored::No(e) | Stored::Unknown(e) => {
-                return Err(fsproto::wire::status_msg(e).into());
-            }
+        // the whole file is replaced: a change root made to it since it was read must not be undone.
+        // If it stays unknown what became of the store, either text lets the same people in, and the
+        // next sign-in finds the one there is (the same password gives the same text)
+        let stored = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            swap_shadow(fs, &self.shadow, &text, |fs| try_read(fs, SHADOW))
+        });
+        match stored {
+            Ok(true) => {}
+            Ok(false) => return Err("/etc/shadow was changed; restart to use it".into()),
+            Err(e) => return Err(fsproto::wire::status_msg(e).into()),
         }
         *self.auth.db_mut() = db;
         self.shadow = text;
@@ -491,6 +495,7 @@ pub extern "C" fn _start() -> ! {
         scratch: vec![ZERO_BLOCK; blocks],
         root,
         fs,
+        in_doubt: false,
         control,
         shadow,
         next_badge: SESSION_BADGE_BASE,
