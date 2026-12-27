@@ -469,8 +469,9 @@ fn confined() -> ! {
         b's'
     } else {
         match reap() {
-            0 => kill_scope("confined-killer"),
-            _ => b'n',
+            0 => b'y',
+            1 => b'n',
+            v => u8::try_from(v).unwrap_or(b'?'),
         }
     };
     stream_write(0, &[verdict], 1000);
@@ -505,6 +506,7 @@ fn kill_scope(mode: &str) -> u8 {
                 0 => b'y',
                 1 => b'o',
                 2 => b'k',
+                4 => b'd',
                 _ => b'?',
             };
         } else if p == sibling {
@@ -519,15 +521,14 @@ fn kill_scope(mode: &str) -> u8 {
 }
 
 /// It may kill the child it starts (exit 1 if it cannot) and must not be able to kill its sibling
-/// (exit 2 if it can). SIGCONT reaches a whole session, but not for a confined process. That one
-/// may not ask for its session: that the two are in one is seen by the same program, started the
-/// same way, that is not confined.
+/// (exit 2 if it can). SIGCONT reaches a whole session (exit 4 if the sibling is in another one: then
+/// this tests nothing), but not for a confined process.
 fn killer(sibling: &str, confined: bool) -> ! {
     let Ok(sibling) = sibling.parse::<i64>() else {
         exit(3)
     };
-    if !confined && (getsid(0) <= 0 || getsid(sibling) != getsid(0)) {
-        exit(3)
+    if getsid(0) <= 0 || getsid(sibling) != getsid(0) {
+        exit(4)
     }
     let continued = if confined { ESRCH } else { 0 };
     if kill(sibling) != ESRCH || kill_signal(sibling, SIGCONT) != continued {
@@ -549,7 +550,15 @@ fn confined_child() -> ! {
         || console_cap(false) != EPERM
         || console_cap(true) != EPERM
         || console_read(&mut b, 0) != EPERM;
-    exit(u64::from(free))
+    if free {
+        exit(1)
+    }
+    // from here and not from the first process: that one is a system process, and each child of such
+    // a process has a job and a session of its own
+    match kill_scope("confined-killer") {
+        b'y' => exit(0),
+        v => exit(v.into()),
+    }
 }
 
 fn thread_pointer() -> u64 {
