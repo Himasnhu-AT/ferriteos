@@ -489,11 +489,12 @@ impl Link {
                 let opened = read
                     .cipher
                     .open(&nonce, &aad, &mut rec[HEADER_LEN..split], &tag);
-                if opened.is_err() && self.skip_early_data(rec.len()) {
+                if opened.is_ok() {
+                    read.seq += 1;
+                } else if self.skip_early_data(rec.len()) {
                     return Ok(Step::Continue);
                 }
                 opened?;
-                read.seq += 1;
                 self.early_data_to_skip = 0;
                 self.plain_alert_allowed = false;
                 let (clen, ity) = record::split_inner(&rec[HEADER_LEN..split])?;

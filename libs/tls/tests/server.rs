@@ -1103,6 +1103,7 @@ fn long_chains_and_the_output_buffer() {
 #[test]
 fn configurations_that_are_refused() {
     let (leaf, root) = (leaf_cert(), root_cert());
+    let (leaf, root) = (&leaf[..], &root[..]);
     let p384 = include_bytes!("../../../fuzz/corpus/tls_x509/ok-p384");
     let new = |chain: &[&[u8]], key: &[u8; 32], suites: &[CipherSuite]| {
         let mut mem = Mem::new();
@@ -1114,14 +1115,14 @@ fn configurations_that_are_refused() {
         server::Server::new(cfg, server_seed(), bufs).err()
     };
     let suites = &ALL_SUITES[..];
-    assert_eq!(new(&[&leaf], &LEAF_SEED, suites), None);
-    assert_eq!(new(&[&leaf; 8], &LEAF_SEED, suites), None);
+    assert_eq!(new(&[leaf], &LEAF_SEED, suites), None);
+    assert_eq!(new(&[leaf; 8], &LEAF_SEED, suites), None);
     let cases: [(&[&[u8]], _, _, _); 6] = [
-        (&[&leaf], &LEAF_SEED, &[][..], Error::IllegalParameter),
+        (&[leaf], &LEAF_SEED, &[][..], Error::IllegalParameter),
         (&[], &LEAF_SEED, suites, Error::NoCertificate),
-        (&[&leaf; 9], &LEAF_SEED, suites, Error::ChainTooLong),
-        (&[&leaf], &ROOT_SEED, suites, Error::KeyMismatch),
-        (&[&root, &leaf], &LEAF_SEED, suites, Error::KeyMismatch),
+        (&[leaf; 9], &LEAF_SEED, suites, Error::ChainTooLong),
+        (&[leaf], &ROOT_SEED, suites, Error::KeyMismatch),
+        (&[root, leaf], &LEAF_SEED, suites, Error::KeyMismatch),
         (
             &[&leaf[1..]],
             &LEAF_SEED,
