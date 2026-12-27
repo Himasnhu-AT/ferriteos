@@ -432,10 +432,15 @@ fn directed() -> ! {
         HIT_TID.load(SeqCst) == u64::from(id),
         "the wrong thread ran the signal",
     );
-    check(
-        thread_kill(u64::from(id), SIGUSR) == ESRCH,
-        "a thread that has ended was signalled",
-    );
+    // whoever joins a thread is told a moment before it is gone: until then the signal is lost with it
+    let t0 = uptime_ms();
+    while thread_kill(u64::from(id), SIGUSR) != ESRCH {
+        check(
+            uptime_ms() < t0 + 60_000,
+            "a thread that has ended can still be signalled",
+        );
+        sleep_ms(1);
+    }
     check(thread_kill(1, SIGUSR) == ESRCH, "no thread, no ESRCH");
     check(thread_kill(me, 9) == EINVAL, "SIGKILL for one thread");
     exit(OK)
