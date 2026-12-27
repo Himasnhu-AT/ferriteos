@@ -28,6 +28,7 @@ use authd::userdb::UserDb;
 use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, MAX_MSG, Reply, Request, Status};
 use deskproto::files::{Files, Ident, UserFs};
 use deskproto::session::{Drained, PUMP_BUDGET, drain};
+use deskproto::typed::{Typed, wipe};
 use deskproto::{
     AuthReply, Framer, FromDeskd, FsRep, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
 };
@@ -84,12 +85,6 @@ fn fail(session: u32, why: &str) {
         session,
         why: String::from(why),
     });
-}
-
-/// Overwrites a password that has done its job.
-fn wipe(b: &mut [u8]) {
-    b.fill(0);
-    core::hint::black_box(b);
 }
 
 /// What authd answered. `cap` is the session capability of a granted login, owned by the receiver.
@@ -202,7 +197,7 @@ struct Session {
     to_shell: u64,
     from_shell: u64,
     /// Keystrokes the pipe did not take yet.
-    pending: Vec<u8>,
+    pending: Typed,
 }
 
 struct Daemon {
@@ -676,7 +671,7 @@ impl Daemon {
             files: Files::new(&home, uid),
             to_shell: in_w,
             from_shell: out_r,
-            pending: Vec::new(),
+            pending: Typed::new(),
         });
         send(&FromDeskd::Started { session: id });
     }
@@ -728,11 +723,12 @@ impl Daemon {
                 send(&FromDeskd::Setup { id, reply });
             }
             ToDeskd::Start { session } => self.start(session),
-            ToDeskd::Input(b) => {
+            ToDeskd::Input(mut b) => {
                 // without a session this was typed at one that has just ended
                 if let Some(s) = &mut self.session {
-                    s.pending.extend_from_slice(&b);
+                    s.pending.push(&b);
                 }
+                wipe(&mut b);
             }
             // the shell may have ended by itself while the request was on its way
             ToDeskd::Stop => {
@@ -765,11 +761,11 @@ impl Daemon {
             return false;
         };
         while !s.pending.is_empty() {
-            let n = stream_write(s.to_shell, &s.pending, 0);
+            let n = stream_write(s.to_shell, s.pending.as_slice(), 0);
             if n <= 0 {
                 break; // full (the shell is busy) or gone: try again next tick
             }
-            s.pending.drain(..n as usize);
+            s.pending.take(n as usize);
         }
         let (id, out) = (s.id, s.from_shell);
         let forward = |bytes: &[u8]| {
@@ -835,6 +831,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         let n = stream_read(CMD_IN, &mut buf, wait_ms);
         if n > 0 {
             framer.push(&buf[..n as usize]);
+            wipe(&mut buf[..n as usize]);
             loop {
                 match framer.pop::<ToDeskd>() {
                     Ok(Some(m)) => d.handle(m),

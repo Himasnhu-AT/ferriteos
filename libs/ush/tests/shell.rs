@@ -1750,6 +1750,15 @@ fn useradd_asks_twice_and_puts_it_to_the_login_service() {
         password: b"correct horse",
     };
     assert_eq!(t.sys.asked, [format!("{want:?}")]);
+    // the account is there, but nobody is told that all is well
+    t.sys.login = Some((Status::AccountUnfinished, 1003));
+    typed(&mut t, ["correct horse", "correct horse"]);
+    let r = t.out("useradd erin");
+    assert!(
+        r.contains("not in all files yet") && r.contains("uid 1003"),
+        "{r}"
+    );
+    assert!(!r.contains("can sign in now"), "{r}");
     // nothing is asked for a password that was typed differently, given up or too long
     t.sys.asked.clear();
     typed(&mut t, ["correct horse", "correct house"]);
@@ -1774,6 +1783,7 @@ fn useradd_asks_twice_and_puts_it_to_the_login_service() {
         (Status::TooMany, "(16)"),
         (Status::Full, "no room"),
         (Status::Changed, "changed by hand"),
+        (Status::Conflict, "in each other's way"),
         (Status::Failed, "could not do it"),
     ] {
         t.sys.login = Some((status, 0));
@@ -1804,6 +1814,12 @@ fn userdel_leaves_the_decision_to_the_login_service() {
     t.fails("userdel nobody", 1, "no such account");
     t.sys.login = Some((Status::AccountDone, 1001));
     assert!(t.out("userdel bob").contains("still belong to uid 1001"));
+    t.sys.login = Some((Status::AccountUnfinished, 1001));
+    let r = t.out("userdel bob");
+    assert!(
+        r.contains("not in all files yet") && r.contains("uid 1001"),
+        "{r}"
+    );
     t.sys.login = None;
     t.fails("userdel bob", 1, "no way to the login service");
     t.fails("userdel", 2, "usage: userdel NAME");

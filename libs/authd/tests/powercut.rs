@@ -14,6 +14,7 @@ use std::{cell::RefCell, rc::Rc};
 
 const CAPACITY: usize = 256 * 1024;
 const POWER_OFF: Errno = -32;
+const ETIMEDOUT: Errno = -110;
 
 #[derive(Clone)]
 struct Disk(Rc<RefCell<Vec<[u8; BLOCK_SIZE]>>>);
@@ -48,6 +49,10 @@ struct Machine {
     buf: Vec<u8>,
     budget: usize,
     requests: usize,
+    /// The answer to this request (by number) is lost, and whether the request is carried out.
+    lose: Option<(usize, bool)>,
+    /// That has happened: nothing is answered until the client attaches again.
+    silent: bool,
 }
 
 impl Machine {
@@ -65,18 +70,43 @@ impl Machine {
             buf: vec![0; BUF_SIZE],
             budget: usize::MAX,
             requests: 0,
+            lose: None,
+            silent: false,
         }
     }
 
-    fn call(&mut self, r: Request) -> Result<u64, Errno> {
+    /// Counts a request that is to be carried out; true if nobody will hear of it.
+    fn begin(&mut self) -> Result<bool, Errno> {
+        if self.silent {
+            return Err(ETIMEDOUT);
+        }
         if self.requests == self.budget {
             return Err(POWER_OFF);
         }
+        let lost = self.lose.filter(|(at, _)| *at == self.requests);
         self.requests += 1;
+        self.silent = lost.is_some();
+        match lost {
+            Some((_, false)) => Err(ETIMEDOUT),
+            lost => Ok(lost.is_some()),
+        }
+    }
+
+    /// The client has attached again, and from now on every answer arrives.
+    fn reattach(&mut self) {
+        self.silent = false;
+        self.lose = None;
+    }
+
+    fn call(&mut self, r: Request) -> Result<u64, Errno> {
+        let lost = self.begin()?;
         let slot = self.server.session_for(1).unwrap();
         let reply = self.server.handle(slot, r, &mut self.buf);
         if r.mutates() {
             self.server.vfs_mut().commit().unwrap();
+        }
+        if lost {
+            return Err(ETIMEDOUT);
         }
         if reply.status < 0 {
             Err(reply.status)
@@ -124,10 +154,9 @@ impl SystemFs for Machine {
         Ok(Some(n))
     }
     fn size(&mut self, path: &str) -> Result<Option<u64>, Errno> {
-        if self.requests == self.budget {
-            return Err(POWER_OFF);
+        if self.begin()? {
+            return Err(ETIMEDOUT);
         }
-        self.requests += 1;
         match self.server.vfs().stat("/", path, true) {
             Ok(st) => Ok(Some(st.size as u64)),
             Err(_) => Ok(None),
@@ -457,10 +486,11 @@ fn a_power_cut_while_accounts_change_leaves_the_old_accounts_or_the_new_ones() {
     for (new, home, last_id) in [(added, home, id), (deleted, None, 1001)] {
         let change = accounts::State {
             last_id,
-            pending: Some(accounts::Change {
-                files: files_of(&new),
-                home: home.clone(),
-            }),
+            pending: Some(accounts::Change::new(
+                &files(),
+                files_of(&new),
+                home.clone(),
+            )),
         };
         for cut in 0.. {
             let disk = Disk::blank();
@@ -515,6 +545,137 @@ fn a_power_cut_while_accounts_change_leaves_the_old_accounts_or_the_new_ones() {
                 assert!(cut > 10, "the change took {cut} requests");
                 break;
             }
+        }
+    }
+}
+
+/// carol is added.
+fn addition() -> accounts::State {
+    let mut mem = vec![ZERO_BLOCK; TINY.blocks()];
+    let hash = PasswordHash::create(TINY, b"carols", &[3; 16], &mut mem).unwrap();
+    let (new, id) = db_of(&files()).with_user("carol", 0, hash).unwrap();
+    let home = Some((String::from("/home/carol"), id));
+    accounts::State {
+        last_id: id,
+        pending: Some(accounts::Change::new(&files(), files_of(&new), home)),
+    }
+}
+
+fn account_files(m: &mut Machine) -> authd::defaults::Files {
+    authd::defaults::Files {
+        passwd: m.read("/etc/passwd").unwrap(),
+        group: m.read("/etc/group").unwrap(),
+        shadow: m.read("/etc/shadow").unwrap(),
+    }
+}
+
+/// A change counts, and before it is in all files somebody edits one of them: nothing is overwritten,
+/// and once the edit is undone the change is finished.
+#[test]
+fn a_file_changed_by_hand_is_not_overwritten_by_an_earlier_change() {
+    let change = addition();
+    let new = change.pending.clone().unwrap().files;
+    for path in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+        // behind every request of the finish: before, between and after the three files
+        for cut in 0.. {
+            let disk = Disk::blank();
+            let mut m = Machine::boot(&disk);
+            install(&mut m).unwrap();
+            accounts::store(&mut m, &change).unwrap();
+            m.requests = 0;
+            m.budget = cut;
+            if accounts::finish(&mut m, &change).is_ok() {
+                assert!(cut > 10);
+                break;
+            }
+            drop(m);
+            let mut m = Machine::boot(&disk);
+            if accounts::state(&mut m).unwrap().pending.is_none() {
+                continue; // finished, and only the answer was missing
+            }
+            let before = m.read(path).unwrap();
+            let mut edited = before.clone();
+            edited.insert_str(0, "eve:");
+            m.replace(path, edited.as_bytes()).unwrap();
+            let files = account_files(&mut m);
+            let got = accounts::finish(&mut m, &change);
+            assert_eq!(got, Err(accounts::Unfinished::Changed(path)), "{cut}");
+            assert_eq!(account_files(&mut m), files, "{cut}: something was written");
+            // the change counts all the same
+            assert_eq!(accounts::read(&mut m).unwrap().0, new);
+            m.replace(path, before.as_bytes()).unwrap();
+            accounts::finish(&mut m, &change).unwrap();
+            assert_eq!(account_files(&mut m), new);
+        }
+    }
+}
+
+/// The file service does not answer one of the requests in time, whether it has carried it out or not.
+#[test]
+fn a_change_with_a_lost_answer_counts_if_and_only_if_it_is_stored() {
+    let change = addition();
+    let quiet = accounts::State::default();
+    for done in [false, true] {
+        for before in [None, Some(&quiet)] {
+            for at in 0.. {
+                let mut m = Machine::boot(&Disk::blank());
+                install(&mut m).unwrap();
+                if let Some(state) = before {
+                    accounts::store(&mut m, state).unwrap();
+                }
+                m.requests = 0;
+                m.lose = Some((at, done));
+                let got = accounts::commit(&mut m, &change, |m| {
+                    m.reattach();
+                    Some(m.read(accounts::STATE).unwrap_or_default())
+                });
+                // (reading back clears it)
+                let all_answered = m.lose.is_some() && !m.silent;
+                m.reattach();
+                let stored = m.read(accounts::STATE) == Some(change.encode());
+                match got {
+                    sysfs::Stored::Yes => assert!(stored, "{at} {done}"),
+                    sysfs::Stored::No(_) => assert!(!stored, "{at} {done}"),
+                    sysfs::Stored::Unknown(_) => panic!("{at} {done}: it was read back"),
+                }
+                if all_answered {
+                    assert!(stored && at > 1);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finish_that_fails_is_done_by_the_next_one() {
+    let change = addition();
+    let new = change.pending.clone().unwrap().files;
+    for done in [false, true] {
+        for at in 0.. {
+            let mut m = Machine::boot(&Disk::blank());
+            install(&mut m).unwrap();
+            accounts::store(&mut m, &change).unwrap();
+            m.requests = 0;
+            m.lose = Some((at, done));
+            let first = accounts::finish(&mut m, &change);
+            if m.lose.is_some() && !m.silent {
+                assert_eq!(first, Ok(()));
+                assert!(at > 10);
+                break;
+            }
+            assert!(
+                matches!(first, Err(accounts::Unfinished::Fs(_, ETIMEDOUT))),
+                "{at} {done}: {first:?}"
+            );
+            m.reattach();
+            // until then the change counts all the same
+            assert_eq!(accounts::read(&mut m).unwrap().0, new, "{at} {done}");
+            accounts::finish(&mut m, &change).unwrap();
+            assert_eq!(account_files(&mut m), new, "{at} {done}");
+            assert_eq!(accounts::state(&mut m).unwrap().pending, None);
+            let home = m.server.vfs().stat("/", "/home/carol", false).unwrap();
+            assert_eq!((home.mode, home.uid), (0o700, change.last_id));
         }
     }
 }

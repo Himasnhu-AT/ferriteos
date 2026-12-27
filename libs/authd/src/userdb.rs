@@ -348,6 +348,16 @@ impl UserDb {
         Ok(())
     }
 
+    /// The highest id of [PEOPLE] that an account or a group has, or 0. What a deleted account had must be
+    /// remembered: its files keep the group too, which need not have the number of the user.
+    pub fn highest_id(&self) -> u32 {
+        let used = self.users.iter().flat_map(|u| [u.uid, u.gid]);
+        used.chain(self.groups.iter().map(|g| g.gid))
+            .filter(|id| PEOPLE.contains(id))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The database with a new account, in a group of its own with the same name and number. The id is
     /// above every one in use and above `last_id`, the highest that was ever given out: files of a
     /// deleted account must not become somebody else's. Returns the id too.
@@ -366,13 +376,11 @@ impl UserDb {
         if self.users.iter().filter(|u| u.hash.is_some()).count() >= MAX_SIGN_INS {
             return Err(AddError::TooMany);
         }
-        let used = self.users.iter().flat_map(|u| [u.uid, u.gid]);
-        let id = used
-            .chain(self.groups.iter().map(|g| g.gid))
-            .chain([last_id])
-            .filter(|id| PEOPLE.contains(id))
-            .max()
-            .map_or(*PEOPLE.start(), |id| id + 1);
+        let id = self
+            .highest_id()
+            .max(last_id)
+            .saturating_add(1)
+            .max(*PEOPLE.start());
         if !PEOPLE.contains(&id) {
             return Err(AddError::NoIdLeft);
         }
@@ -489,6 +497,20 @@ mod tests {
         let without = with.without_user("carol").unwrap();
         assert_eq!(without, db, "nothing of the account is left");
         assert_eq!(without.with_user("dave", id, new()).unwrap().1, id + 1);
+        // the group of a deleted account can have a higher number than any user, also one shared with it
+        let high = parse(
+            "root:x:0:0::/root:/bin/sh\nann:x:1000:1700::/home/ann:/bin/sh\n",
+            "root:x:0:\nann:x:1700:\n",
+            &alloc::format!("root:!\nann:{}\n", hash(b"a")),
+        )
+        .unwrap();
+        assert_eq!(high.highest_id(), 1700);
+        let none = high.without_user("ann").unwrap();
+        assert_eq!(none.highest_id(), 0);
+        assert_eq!(
+            none.with_user("dave", high.highest_id(), new()).unwrap().1,
+            1701
+        );
         // names and ids that cannot be given
         for name in ["alice", "wheel"] {
             assert_eq!(db.with_user(name, 0, new()), Err(AddError::NameTaken));

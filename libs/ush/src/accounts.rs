@@ -8,7 +8,9 @@ use authproto::{MAX_PASSWORD, MAX_USER, Request, Status};
 use fsproto::wire::ENOSYS;
 
 const ONLY_ROOT: &str = "only root can change the accounts";
-const BAD_NAME: &str = "not a name for an account: use small letters, digits, _ and -, starting with a letter, at most 32 in all";
+const BAD_NAME: &str = "not a name for an account: use small letters, digits, _ and -, starting with a letter or _, at most 32 in all";
+
+const UNFINISHED: &str = "the change is not in all files yet (the login service says why on the console, and carries on before the next change or at the next start)";
 
 /// Overwrites a password that has done its job.
 fn wipe(s: String) {
@@ -30,14 +32,26 @@ fn name_arg<'a, P: Procs>(sys: &mut P, who: &str, args: &'a [String]) -> Result<
     Ok(name)
 }
 
-/// Puts the request to the login service; its answer in words, or the uid of the account.
-fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<u64, String> {
+/// A change that the login service made.
+struct Done {
+    uid: u64,
+    /// Whether it is in all files.
+    finished: bool,
+}
+
+/// Puts the request to the login service; its answer in words, or what it did.
+fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<Done, String> {
     let (status, value) = sys.change_account(req).map_err(|e| match e {
         ENOSYS => String::from("this shell has no way to the login service"),
         e => format!("the login service does not answer: {}", errmsg(e)),
     })?;
     Err(String::from(match status {
-        Status::AccountDone => return Ok(value),
+        Status::AccountDone | Status::AccountUnfinished => {
+            return Ok(Done {
+                uid: value,
+                finished: status == Status::AccountDone,
+            });
+        }
         Status::Denied => ONLY_ROOT,
         Status::TooShort => "a password has at least 8 characters",
         Status::NoEntropy => {
@@ -53,6 +67,9 @@ fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<u64, String> {
         Status::TooMany => "as many accounts can sign in as there may be (16)",
         Status::Changed => {
             "the files in /etc were changed by hand; restart before changing accounts"
+        }
+        Status::Conflict => {
+            "an earlier change of the accounts and one by hand in /etc are in each other's way (the login service says on the console what can be done)"
         }
         _ => "the login service could not do it (it says why on the console)",
     }))
@@ -122,11 +139,21 @@ pub(crate) fn useradd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
     );
     wipe(password);
     match answer {
-        Ok(uid) => {
+        Ok(Done {
+            uid,
+            finished: true,
+        }) => {
             say(
                 sys,
                 &format!("useradd: {name} can sign in now (uid {uid}, home /home/{name})\n"),
             );
+            0
+        }
+        Ok(Done { uid, .. }) => {
+            let what = format!(
+                "{name} is an account now (uid {uid}), but {UNFINISHED}; until then it may have no home directory"
+            );
+            Shell::err(sys, "useradd", &what);
             0
         }
         Err(why) => {
@@ -142,7 +169,10 @@ pub(crate) fn userdel<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
         Err(status) => return status,
     };
     match change(sys, &Request::DeleteUser { user: name }) {
-        Ok(uid) => {
+        Ok(Done { uid, finished }) => {
+            if !finished {
+                Shell::err(sys, "userdel", &format!("{name}: {UNFINISHED}"));
+            }
             say(
                 sys,
                 &format!(

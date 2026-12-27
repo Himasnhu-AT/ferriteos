@@ -6,12 +6,19 @@
 //! [finish] brings them up to date, as often as it takes. The installer calls it at every boot, and
 //! authd before the next change.
 //!
+//! A file that somebody changed by hand in between is not overwritten: [finish] then does nothing until
+//! a person has decided ([Unfinished::Changed]).
+//!
 //! [STATE] also remembers the highest id ever given out, so that a new account never gets the id, and
 //! with it the leftover files, of a deleted one.
+use crate::blake2b::Blake2b;
 use crate::defaults::{AUTHD_GID, AUTHD_UID, Files};
-use crate::sysfs::{Errno, GROUP, PASSWD, SHADOW, SystemFs, outcome_unknown, own, put};
+use crate::sysfs::{
+    Errno, GROUP, PASSWD, SHADOW, Stored, SystemFs, outcome, outcome_unknown, own, put,
+};
 use crate::userdb::{PEOPLE, UserDb};
 use alloc::{format, string::String, vec};
+use core::fmt;
 use fsproto::wire;
 
 /// Mode 0600 in authd's directory: a change holds password hashes.
@@ -21,9 +28,58 @@ const HEADER: &str = "ferrite accounts 1\n";
 /// The new contents of the three files, and the home directory to make.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Change {
+    /// What the three files held when the change was made. A file that holds neither this nor the new
+    /// contents was changed by hand since, and [finish] leaves it alone.
+    was: [Digest; 3],
     pub files: Files,
     /// Path and id of its owner.
     pub home: Option<(String, u32)>,
+}
+
+/// BLAKE2b of a file, 32 bytes.
+type Digest = [u8; 32];
+
+fn digest(text: &str) -> Digest {
+    let mut h = Blake2b::new(32);
+    h.update(text.as_bytes());
+    let mut d = [0; 32];
+    h.finalize(&mut d);
+    d
+}
+
+fn digests(f: &Files) -> [Digest; 3] {
+    [&f.passwd, &f.group, &f.shadow].map(|t| digest(t))
+}
+
+/// Lower-case hexadecimal digits, and nothing else.
+fn from_hex(s: &str) -> Option<Digest> {
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let (pairs, []) = s.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    if pairs.len() != 32 {
+        return None;
+    }
+    let mut d = [0; 32];
+    for (to, [high, low]) in d.iter_mut().zip(pairs) {
+        *to = nibble(*high)? << 4 | nibble(*low)?;
+    }
+    Some(d)
+}
+
+impl Change {
+    /// The change from the files `old` to `files`.
+    pub fn new(old: &Files, files: Files, home: Option<(String, u32)>) -> Change {
+        Change {
+            was: digests(old),
+            files,
+            home,
+        }
+    }
 }
 
 /// What [STATE] says.
@@ -33,6 +89,28 @@ pub struct State {
     pub last_id: u32,
     /// A change that counts and is not in the three files yet, or not in all of them.
     pub pending: Option<Change>,
+}
+
+/// Why a change that counts is not in the three files.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Unfinished {
+    /// This could not be read or written.
+    Fs(String, Errno),
+    /// This file was changed by hand after the change was made. Nothing was written: only a person can
+    /// say which of the two is wanted.
+    Changed(&'static str),
+}
+
+impl fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Unfinished::Fs(path, e) => write!(f, "{path}: {}", wire::status_msg(*e)),
+            Unfinished::Changed(path) => write!(
+                f,
+                "{path} was changed by hand meanwhile. Undo that, or delete {STATE} to drop the change of the accounts, and restart"
+            ),
+        }
+    }
 }
 
 /// Why [STATE] is of no use.
@@ -57,6 +135,14 @@ impl State {
                 Some((path, id)) => format!("home {id} {path}\n"),
                 None => String::from("home -\n"),
             };
+            s += "was";
+            for d in &c.was {
+                s += " ";
+                for b in d {
+                    s += &format!("{b:02x}");
+                }
+            }
+            s += "\n";
             let f = &c.files;
             let (p, g, h) = (f.passwd.len(), f.group.len(), f.shadow.len());
             s += &format!("files {p} {g} {h}\n{}{}{}", f.passwd, f.group, f.shadow);
@@ -89,6 +175,12 @@ impl State {
             }
         };
         let (line, rest) = rest.split_once('\n')?;
+        let mut hex = line.strip_prefix("was ")?.split(' ').map(from_hex);
+        let was = [hex.next()??, hex.next()??, hex.next()??];
+        if hex.next().is_some() {
+            return None;
+        }
+        let (line, rest) = rest.split_once('\n')?;
         let mut sizes = line.strip_prefix("files ")?.split(' ');
         let mut size = || Some(number(sizes.next()?)? as usize);
         let (p, g, h) = (size()?, size()?, size()?);
@@ -107,7 +199,7 @@ impl State {
         };
         Some(State {
             last_id,
-            pending: Some(Change { files, home }),
+            pending: Some(Change { was, files, home }),
         })
     }
 }
@@ -176,25 +268,48 @@ pub fn store<F: SystemFs>(fs: &mut F, state: &State) -> Result<(), Errno> {
     }
 }
 
+/// [store], settled like [store_shadow_settled](crate::sysfs::store_shadow_settled): `read_back` tells what
+/// [STATE] holds now, on a connection where the answer that did not come cannot be mistaken for its own.
+pub fn commit<F: SystemFs>(
+    fs: &mut F,
+    state: &State,
+    read_back: impl FnOnce(&mut F) -> Option<String>,
+) -> Stored {
+    let done = store(fs, state);
+    outcome(fs, done, &state.encode(), read_back)
+}
+
 /// Brings the three files up to date with a change that counts, makes the new account's home
-/// directory, and then forgets the change. `fs` acts as root. Whatever part of it was done before is
-/// done again. Returns what could not be written; the change counts all the same.
-pub fn finish<F: SystemFs>(fs: &mut F, state: &State) -> Result<(), (String, Errno)> {
+/// directory, and then forgets the change. `fs` acts as root. What was done before is not done again,
+/// and if one of the files was changed by hand since, nothing is done. Whatever the error, the change
+/// counts all the same.
+pub fn finish<F: SystemFs>(fs: &mut F, state: &State) -> Result<(), Unfinished> {
     let Some(change) = &state.pending else {
         return Ok(());
     };
     let at = |p: &str| {
         let p = String::from(p);
-        move |e| (p, e)
+        move |e| Unfinished::Fs(p, e)
     };
+    let f = &change.files;
+    let mut behind = vec![];
+    for ((path, new), was) in [(PASSWD, &f.passwd), (GROUP, &f.group), (SHADOW, &f.shadow)]
+        .into_iter()
+        .zip(&change.was)
+    {
+        match text(fs, path).map_err(at(path))? {
+            Some(now) if now == *new => {}
+            Some(now) if digest(&now) == *was => behind.push((path, new)),
+            _ => return Err(Unfinished::Changed(path)),
+        }
+    }
     if let Some((home, id)) = &change.home {
         if fs.size(home).map_err(at(home))?.is_none() {
             fs.mkdir(home).map_err(at(home))?;
         }
         own(fs, home, 0o700, Some((*id, *id))).map_err(at(home))?;
     }
-    let f = &change.files;
-    for (path, text) in [(PASSWD, &f.passwd), (GROUP, &f.group), (SHADOW, &f.shadow)] {
+    for (path, text) in behind {
         fs.replace(path, text.as_bytes()).map_err(at(path))?;
     }
     let done = State {
@@ -212,10 +327,15 @@ mod tests {
     fn pending(home: Option<(&str, u32)>) -> State {
         State {
             last_id: 1002,
-            pending: Some(Change {
-                files: firstboot::files(),
-                home: home.map(|(p, id)| (p.into(), id)),
-            }),
+            pending: Some(Change::new(
+                &Files {
+                    passwd: "p".into(),
+                    group: "g".into(),
+                    shadow: "s".into(),
+                },
+                firstboot::files(),
+                home.map(|(p, id)| (p.into(), id)),
+            )),
         }
     }
 
@@ -238,6 +358,8 @@ mod tests {
     #[test]
     fn no_shortened_state_and_no_changed_header_is_accepted() {
         let good = pending(Some(("/home/carol", 1002))).encode();
+        let was = good.lines().find(|l| l.starts_with("was ")).unwrap();
+        let (two, last) = was.rsplit_once(' ').unwrap();
         for cut in 0..good.len() {
             // the one shorter text that means something is the state without a change
             let quiet = good[..cut].ends_with("last-id 1002\n");
@@ -252,6 +374,12 @@ mod tests {
             ("home 1002 /home/carol", "home 0 /home/carol"),
             ("home 1002 /home/carol", "home 1002 /home/../etc"),
             ("home 1002 /home/carol", "home 1002 /etc"),
+            (was, two),
+            (was, &format!("{was} {last}")),
+            (last, &last.to_uppercase()),
+            (last, &last[1..]),
+            (last, &format!("{last}00")),
+            (last, &last.replacen(|c| c != 'x', "g", 1)),
             ("files ", "files 0 "),
             ("root:x:0:0", "root:x:0:1"),
         ] {

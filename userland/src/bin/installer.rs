@@ -90,10 +90,9 @@ fn finish_accounts(fs: &mut Fs) {
         Ok(state) if state.pending.is_none() => return,
         Ok(state) => match accounts::finish(fs, &state) {
             Ok(()) => String::from("finished a change of the accounts that was cut short"),
-            Err((path, e)) => alloc::format!(
-                "a change of the accounts is not in all files yet: {path}: {}",
-                status_msg(e)
-            ),
+            Err(why) => {
+                alloc::format!("a change of the accounts counts but is not in all files yet: {why}")
+            }
         },
         Err(why) => alloc::format!("{} is of no use ({why:?})", accounts::STATE),
     };

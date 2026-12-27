@@ -40,6 +40,8 @@ what the login screen has places for.
 An account is spread over three files that are only valid together. `authd` therefore writes a change whole to `/var/lib/authd/accounts` first (`libs/authd/src/accounts.rs`).
 From then on it counts, and whoever reads the accounts looks there first. Then it is carried through to `/etc/passwd`, `/etc/group` and `/etc/shadow`; the installer
 finishes that at the next boot if the power went off. If one of the three files was edited by hand since `authd` read it, a change is refused until the next start.
+A file edited by hand while a change was still on its way into it is not overwritten either: the change counts, says on the console that it waits, and further
+changes are refused until somebody undoes the edit or deletes `/var/lib/authd/accounts` (which drops the change, and the memory of ids given out) and restarts.
 
 The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id: 19 MiB and 2 passes (OWASP's minimum), and 4 MiB and 2 passes in an
 image with `dev-accounts`, whose passwords are public anyway. A password is checked with the parameters its hash was stored with; if they are weaker than what the

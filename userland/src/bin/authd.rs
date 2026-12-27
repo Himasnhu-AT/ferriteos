@@ -36,7 +36,7 @@
 extern crate alloc;
 
 use alloc::{string::String, vec, vec::Vec};
-use authd::accounts::{self, Accounts, Change, State, Trouble};
+use authd::accounts::{self, Accounts, Change, State, Trouble, Unfinished};
 use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{Files, PARAMS, POLICY};
@@ -338,9 +338,8 @@ impl Service {
 
     fn store_new_hash(&mut self, user: &str, password: &[u8]) -> Result<(), String> {
         // a change of the accounts that is not in the files yet would undo this one
-        if !self.finish() {
-            return Err("an earlier change is not in the account files yet".into());
-        }
+        self.finish()
+            .map_err(|_| "an earlier change is not in the account files yet")?;
         let db = match self.auth.with_new_hash(user, password, &mut self.scratch) {
             Ok(Some(db)) => db,
             Ok(None) => return Err("the account has no password".into()),
@@ -508,9 +507,7 @@ impl Service {
             Refused::NoAccount | Refused::Hash(_) => Status::Failed,
         };
         firstboot::check(self.auth.db(), password).map_err(refused)?;
-        if !self.finish() {
-            return Err(Status::Failed);
-        }
+        self.finish()?;
         let salt = new_salt()?;
         let db =
             firstboot::with_password(self.auth.db(), password, PARAMS, &salt, &mut self.scratch)
@@ -556,7 +553,12 @@ impl Service {
                 print(&alloc::format!(
                     "authd: {what} the account {user} (uid {uid})\n"
                 ));
-                reply(ep, Status::AccountDone, u64::from(uid), "", NO_CAP);
+                // why it is not has been said
+                let status = match &self.accounts {
+                    Ok(s) if s.pending.is_some() => Status::AccountUnfinished,
+                    _ => Status::AccountDone,
+                };
+                reply(ep, status, u64::from(uid), "", NO_CAP);
             }
             Err(status) => {
                 reply(ep, status, 0, "", NO_CAP);
@@ -614,7 +616,9 @@ impl Service {
         if self.live.iter().any(|l| l.cred.uid() == uid) || processes_of(uid) != 0 {
             return Err(Status::SignedIn);
         }
-        self.store_accounts(db, last_id.max(uid), None)?;
+        // not only the uid: files can also carry the number of a group that is deleted with the account
+        let last_id = last_id.max(self.auth.db().highest_id());
+        self.store_accounts(db, last_id, None)?;
         self.forget_failures(name);
         Ok(uid)
     }
@@ -631,9 +635,7 @@ impl Service {
                 return Err(Status::Failed);
             }
         };
-        if !self.finish() {
-            return Err(Status::Failed);
-        }
+        self.finish()?;
         // the whole files are replaced: a change root made to them must not be undone
         match read_accounts(&mut self.fs, &mut self.in_doubt) {
             Ok((files, _)) if files == self.files => Ok(last_id),
@@ -663,23 +665,19 @@ impl Service {
         };
         let state = State {
             last_id,
-            pending: Some(Change {
-                files: files.clone(),
-                home,
-            }),
+            pending: Some(Change::new(&self.files, files.clone(), home)),
         };
-        let text = state.encode();
-        if text.len() > fsproto::wire::BUF_SIZE {
+        if state.encode().len() > fsproto::wire::BUF_SIZE {
             return Err(Status::Full);
         }
-        let done = accounts::store(&mut self.fs, &state);
         let read_back = |fs: &mut Fs| read_back(fs, accounts::STATE);
-        let e = match authd::sysfs::outcome(&mut self.fs, done, &text, read_back) {
+        let e = match accounts::commit(&mut self.fs, &state, read_back) {
             Stored::Yes => {
                 self.files = files;
                 self.accounts = Ok(state);
                 *self.auth.db_mut() = db;
-                self.finish();
+                // if this fails, what is still pending says so
+                let _ = self.finish();
                 return Ok(());
             }
             Stored::No(e) => e,
@@ -695,14 +693,14 @@ impl Service {
         Err(Status::Failed)
     }
 
-    /// Carries a change that counts through to the account files; true if there is none left to carry.
+    /// Carries a change that counts through to the account files; Ok if there is none left to carry.
     /// /etc is root's, so this takes a session as root, which exists only for as long as that takes.
-    fn finish(&mut self) -> bool {
+    fn finish(&mut self) -> Result<(), Status> {
         let Ok(state) = &self.accounts else {
-            return true; // nothing is known to be waiting
+            return Ok(()); // nothing is known to be waiting
         };
         if state.pending.is_none() {
-            return true;
+            return Ok(());
         }
         let badge = self.next_badge;
         let Some(next) = badge.checked_add(1) else {
@@ -716,7 +714,7 @@ impl Service {
                 let _ = self.control.unbind(badge);
                 done
             }
-            Err(e) => Err(("a session as root".into(), e.0)),
+            Err(e) => Err(Unfinished::Fs("a session as root".into(), e.0)),
         };
         match done {
             Ok(()) => {
@@ -724,14 +722,16 @@ impl Service {
                     last_id: state.last_id,
                     pending: None,
                 });
-                true
+                Ok(())
             }
-            Err((what, e)) => {
+            Err(why) => {
                 print(&alloc::format!(
-                    "authd: a change of the accounts counts but is not in all files yet: {what}: {}\n",
-                    fsproto::wire::status_msg(e)
+                    "authd: a change of the accounts counts but is not in all files yet: {why}\n"
                 ));
-                false
+                Err(match why {
+                    Unfinished::Fs(..) => Status::Failed,
+                    Unfinished::Changed(_) => Status::Conflict,
+                })
             }
         }
     }
@@ -758,11 +758,12 @@ impl Service {
 fn as_root(
     root: u64,
     badge: u64,
-    f: impl FnOnce(&mut Fs) -> Result<(), (String, i32)>,
-) -> Result<(), (String, i32)> {
+    f: impl FnOnce(&mut Fs) -> Result<(), Unfinished>,
+) -> Result<(), Unfinished> {
+    let no_session = |e| Unfinished::Fs("a session as root".into(), e);
     let cap = cap_derive_badged(root, R_SEND, badge);
     if cap < 0 {
-        return Err(("a session as root".into(), cap as i32));
+        return Err(no_session(cap as i32));
     }
     let done = match Fs::connect_at(cap as u64, ROOT_BUFFER) {
         Ok(mut fs) => {
@@ -770,7 +771,7 @@ fn as_root(
             fs.close();
             done
         }
-        Err(e) => Err(("a session as root".into(), e.0)),
+        Err(e) => Err(no_session(e.0)),
     };
     cap_close(cap as u64);
     done

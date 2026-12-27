@@ -59,7 +59,7 @@ pub enum Request<'a> {
     Share { session: u64 },
     /// Adds an account that signs in with this password. Only over a session's capability (see
     /// [session requests](Request::from_session)), and only root's. Answered with
-    /// [Status::AccountDone] and the new uid.
+    /// [Status::AccountDone] or [Status::AccountUnfinished] and the new uid.
     AddUser { user: &'a str, password: &'a [u8] },
     /// Deletes an account; its files stay. As [Request::AddUser], with the uid it had.
     DeleteUser { user: &'a str },
@@ -276,6 +276,12 @@ pub enum Status {
     Account = 41,
     /// As many accounts can sign in as there may be.
     TooMany = 42,
+    /// A change made earlier and one made by hand to the account files are in each other's way. The
+    /// service says on the console what can be done.
+    Conflict = 43,
+    /// Like AccountDone, and the change counts, but it is not in all files yet and a new account may be
+    /// without its home directory. The service carries on with it at its next chance.
+    AccountUnfinished = 44,
 }
 
 impl Status {
@@ -303,13 +309,15 @@ impl Status {
             40 => Status::Changed,
             41 => Status::Account,
             42 => Status::TooMany,
+            43 => Status::Conflict,
+            44 => Status::AccountUnfinished,
             _ => return None,
         })
     }
 }
 
 /// A reply. [value] is the session id for Ok, the wait in milliseconds for Locked, the uid for
-/// AccountDone and zero for every other status but Account (see [Reply::account]); [home] is only
+/// AccountDone and AccountUnfinished, and zero for every other status but Account (see [Reply::account]); [home] is only
 /// present for Ok.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply<'a> {
@@ -372,7 +380,7 @@ impl<'a> Reply<'a> {
         let ok = match self.status {
             Status::Ok => self.value != 0 && self.home.starts_with('/'),
             Status::Locked => self.value != 0 && self.home.is_empty(),
-            Status::AccountDone => {
+            Status::AccountDone | Status::AccountUnfinished => {
                 self.value != 0 && self.value < u64::from(u32::MAX) && self.home.is_empty()
             }
             Status::Account => {
@@ -517,6 +525,7 @@ mod tests {
         );
         let replies = [
             Reply::new(Status::AccountDone, 1002, "").unwrap(),
+            Reply::new(Status::AccountUnfinished, 1002, "").unwrap(),
             Reply::account("carol", 1002, true).unwrap(),
             Reply::account(&max_user, 0, false).unwrap(),
         ];
@@ -524,13 +533,14 @@ mod tests {
             let n = r.encode(&mut b).unwrap();
             assert_eq!(Reply::decode(&b[..n]).unwrap(), r);
         }
-        assert_eq!(replies[1].as_account(), Some(("carol", 1002, true)));
-        assert_eq!(replies[2].as_account(), Some((&*max_user, 0, false)));
+        assert_eq!(replies[2].as_account(), Some(("carol", 1002, true)));
+        assert_eq!(replies[3].as_account(), Some((&*max_user, 0, false)));
         assert_eq!(replies[0].as_account(), None);
         assert!(Reply::account("", 1, true).is_err());
         assert!(Reply::account("x", u32::MAX, true).is_err());
         assert!(Reply::new(Status::AccountDone, 0, "").is_err());
-        for s in 32..=42 {
+        assert!(Reply::new(Status::AccountUnfinished, 0, "").is_err());
+        for s in 32..=44 {
             assert_eq!(Status::from_u8(s).unwrap() as u8, s);
         }
     }

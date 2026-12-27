@@ -306,6 +306,7 @@ echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, ea
 echo "$out" | grep -q "killrules: a process can only kill its own children OK"
 echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
+echo "$out" | grep -q "vfs-client: failed connections leave nothing behind"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
