@@ -7,7 +7,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 
 ### Added
 - Network: 256 TCP sockets at once for programs (it was 8 for the whole system), and 32 more that only system processes can take. A process may have 48 (`SYS_SOCKET` and `SYS_ACCEPT` then return EMFILE) and a job 128; a connection counts until it is finished, not only until it is closed. A listener's backlog can be 16 ([#86](https://github.com/Himasnhu-AT/ferriteos/issues/86)).
-- `curl`: GET, POST and other methods with custom headers over http and https, with the trust options of `wget`.
+- `curl`: GET, POST and other methods with custom headers over http and https, with the trust options of `wget`. `curl` and `wget -p` print a `?` for each control character in a response, except newline and tab, so that a server cannot send commands to the terminal; `curl --raw` prints what comes.
 - Network: TCP uses selective acknowledgements when the peer does, so several segments lost in one window are sent again in one round trip (it was one round trip for each, or a timeout).
 - Network: packets that arrive in fragments are put together, with fixed limits on memory, on time and per sender, and refused when parts overlap. Datagrams of more than 1472 bytes are sent in fragments. A program that waits for a socket holds no kernel memory for it; a datagram of more than 4096 bytes may have to wait for some (ENOBUFS when its time is up).
 - Network: UDP sockets for programs. `SYS_SOCKET` with argument 1 makes one, and the calls for TCP sockets work on it: `SYS_SOCK_SEND` takes a destination in its fifth argument, `SYS_SOCK_RECV` a place for the sender's address (`net_udp`, `sock_send_to` and `sock_recv_from` in the userland library). 64 in the system, 16 per process.

@@ -34,6 +34,8 @@ use userland::*;
 ///   big-user none|late
 ///                 receives that and sends one back while the kernel has no memory for long datagrams:
 ///                 it never gets any, or it does after a while
+///   exits CODE PROGRAM [ARG...]
+///                 runs a program that must end with this exit status (for tools that must fail)
 ///   disabled      sockets are off in the kernel (no entropy): socket() must fail with ENOTSUP
 /// Exits 0 only if everything behaved as specified.
 const LO: [u8; 4] = [127, 0, 0, 1];
@@ -1016,6 +1018,25 @@ fn entropy() {
     );
 }
 
+fn exits(a: &spawnargs::Args) -> ! {
+    let mut all = [""; spawnargs::MAX_ARGS];
+    let mut n = 0;
+    for (to, s) in all.iter_mut().zip(a.iter().skip(1)) {
+        *to = s;
+        n += 1;
+    }
+    let [code, program, args @ ..] = &all[..n] else {
+        exit(2)
+    };
+    let Ok(code) = code.parse() else { exit(2) };
+    let p = spawn_args(program, args, NO_CAP, 0);
+    check(p >= 0, "spawn a program that must fail");
+    let (pid, got) = wait();
+    check(pid == p, "wait returned another child");
+    expect("exit status of a program that must fail", got, code);
+    exit(0)
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
@@ -1054,6 +1075,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(0)
         }
         "big-user" => big_user(a.get(1) == Some("late")),
+        "exits" => exits(&a),
         "child-denied" => denied(),
         "child-peer" => peer_only(),
         "child-filter" => {

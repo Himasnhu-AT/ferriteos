@@ -8,7 +8,7 @@ use userland::fetch::Tool;
 use userland::*;
 
 /// curl: sends one request to an http:// or https:// URL and prints the body of the response.
-///   curl [-i | -I] [-f] [-X METHOD] [-H 'NAME: VALUE']... [-d DATA]...
+///   curl [-i | -I] [-f] [--raw] [-X METHOD] [-H 'NAME: VALUE']... [-d DATA]...
 ///        [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL
 ///   -X METHOD         the method; without it GET, or POST with -d, or HEAD with -I
 ///   -H 'NAME: VALUE'  a header. It replaces the one curl sends by itself; 'NAME:' only removes that
@@ -17,14 +17,17 @@ use userland::*;
 ///   -i                prints the head of the response too
 ///   -I                sends HEAD and prints the head of the response
 ///   -f                a status of 400 or more is a failure (exit 22, no body)
+///   --raw             prints what comes as it is. Without it a ? stands for each control character
+///                     except newline and tab, so that a server cannot send commands to the terminal
 /// The TLS options are those of wget. Redirects are not followed: -i shows the Location.
 /// Exit 0 for a complete response, whatever its status, 1 for anything else, 2 for bad usage.
 const CURL: Tool = Tool("curl");
 
 fn usage() -> ! {
     print(
-        "usage: curl [-i | -I] [-f] [-X METHOD] [-H 'NAME: VALUE']... [-d DATA]... [--sni NAME]\n\
-         \x20           [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL\n",
+        "usage: curl [-i | -I] [-f] [--raw] [-X METHOD] [-H 'NAME: VALUE']... [-d DATA]...\n\
+         \x20           [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL\n\
+         \x20 control characters in the response are printed as ?, except with --raw\n",
     );
     exit(2)
 }
@@ -68,10 +71,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         uprintln!("curl: unexpected interim response {}", hd.status);
         exit(1)
     }
+    let mut out = CURL.output(opts.raw);
     if opts.show_head {
-        write_all(&head[..hd.len]);
+        out.print(&head[..hd.len]);
     }
     if opts.fail && hd.status >= 400 {
+        out.end();
         uprintln!("curl: the server answered {}", hd.status);
         exit(22)
     }
@@ -79,7 +84,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut buf = [0u8; 4096];
     let mut chunk = &head[hd.len..filled];
     loop {
-        write_all(chunk);
+        out.print(chunk);
         match body.feed(chunk.len()) {
             Ok(true) => break,
             Ok(false) => {}
@@ -97,6 +102,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         chunk = &buf[..n];
     }
+    out.end();
     conn.close();
     if body.finish().is_err() {
         uprintln!(
@@ -106,10 +112,4 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         exit(1)
     }
     exit(0)
-}
-
-fn write_all(data: &[u8]) {
-    if !data.is_empty() && write(1, data) < 0 {
-        exit(1)
-    }
 }

@@ -59,15 +59,21 @@ class H(http.server.SimpleHTTPRequestHandler):
     # /echo answers with the request: the method, the headers and the body, a line each
     def echo(self):
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
-        lines = [self.command + " " + self.path] + ["%s: %s" % h for h in self.headers.items() if h[0] != "Host"]
+        lines = [self.command + " " + self.path] + ["%s: %s" % h for h in self.headers.items() ]
         answer = "".join("echo " + l + "\n" for l in lines + ["body: " + body]).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(answer)))
         self.end_headers()
         self.wfile.write(answer)
+    # /escapes has what a terminal would obey, in the head and in the body; with ?raw all of it is UTF-8
+    def escapes(self):
+        lone = b"" if self.path.endswith("raw") else b"\x9b31m "
+        self.wfile.write(b"HTTP/1.0 200 OK\r\nX-Odd: caf\xc3\xa9 \xc2\x9b31m\r\n\r\n"
+            b"odd: \x1b[31mred\x1b[0m \x07\x7f \xc2\x9b0m " + lone + b"caf\xc3\xa9\tend\r\n")
     def do_POST(self): self.echo()
     def do_GET(self):
         if self.path.startswith("/echo"): self.echo()
+        elif self.path.startswith("/escapes"): self.escapes()
         else: super().do_GET()
 def dns(sock):
     # n0 to n9 (10.99.0.0 to 10.99.0.9) are asked for by ten programs, and answered when all ten have
@@ -128,6 +134,7 @@ if len(sys.argv) > 4:
     tls.socket = ctx.wrap_socket(tls.socket, server_side=True)
     der = ssl.PEM_cert_to_DER_cert(open(cert).read())
     open(os.path.join(out, "tls-pin"), "w").write(hashlib.sha256(der).hexdigest())
+    open(os.path.join(out, "tls-cert"), "w").write(der.hex())
     open(os.path.join(out, "tls-port"), "w").write(str(tls.server_address[1]))
     threading.Thread(target=tls.serve_forever, daemon=True).start()
 open(os.path.join(out, "port.tmp"), "w").write(str(srv.server_address[1]))
@@ -154,7 +161,7 @@ PYEOF
   http_port=$(cat "$dir/port")
   fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port -fw_cfg name=opt/ferrite/dns-port,string=$(cat "$dir/dns-port") -fw_cfg name=opt/ferrite/udp-port,string=$(cat "$dir/udp-port")"
   if [ -n "$tls_args" ]; then
-    fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
+    fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin") -fw_cfg name=opt/ferrite/https-cert,string=$(cat "$dir/tls-cert")"
   fi
 fi
 # KTEST_RAM=4G boots with that much RAM (QEMU -m); the kernel must take its size from the device tree and use all of it.
@@ -605,15 +612,31 @@ else
     echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
     # what curl sent, as the server saw it: the lines of each answer directly after one another
     echo "$out" | grep -q "selftest: net curl OK (GET and POST with headers)"
-    echoed() { # LINE...: these lines are in the output, in this order and with nothing between them
-      printf 'echo %s\n' "$@" >"$dir/want"
-      echo "$clean" >"$dir/have"
-      python3 -c 'import sys; w, h = (open(f, errors="replace").read() for f in sys.argv[1:]); sys.exit("\n" + w not in h)' "$dir/want" "$dir/have" \
-        || { echo "ktest: curl did not send this request:"; cat "$dir/want"; exit 1; }
+    printf '%s\n' "$clean" >"$dir/have"
+    printed() { # WHAT: the lines in $dir/want are in the output, in this order and with nothing between them
+      python3 -c 'import sys; w, h = (open(f, "rb").read() for f in sys.argv[1:]); sys.exit(b"\n" + w not in h)' "$dir/want" "$dir/have" \
+        || { echo "ktest: $1:"; cat "$dir/want"; exit 1; }
     }
-    echoed "GET /echo?q=1" "User-Agent: ferrite-curl" "X-Ferrite: a get" "Accept: text/plain" "Connection: close" "body: "
-    echoed "POST /echo?q=1" "User-Agent: ferrite-curl" "Content-Type: application/x-www-form-urlencoded" \
+    echoed() { # LINE...: what the server got, a line each
+      printf 'echo %s\n' "$@" >"$dir/want"
+      printed "curl did not send this request"
+    }
+    echoed "GET /echo?q=1" "Host: 10.0.2.2:$http_port" "User-Agent: ferrite-curl" "X-Ferrite: a get" "Accept: text/plain" "Connection: close" "body: "
+    echoed "POST /echo?q=1" "Host: 10.0.2.2:$http_port" "User-Agent: ferrite-curl" "Content-Type: application/x-www-form-urlencoded" \
       "Content-Length: 16" "X-Ferrite: a post" "Connection: close" "body: name=ferrite&n=2"
+    # what a terminal would obey is not printed, by curl or by wget -p, unless --raw asks for it
+    echo "$out" | grep -q "selftest: net curl output OK (-i, -I, --raw, -f)"
+    odd='odd: ?[31mred?[0m ?? ?0m ?31m caf\303\251\tend\n'
+    printf "HTTP/1.0 200 OK\nX-Odd: caf\303\251 ?31m\n\n$odd" >"$dir/want"
+    printed "curl -i did not print this response"
+    printf "${odd}wget: HTTP 200, " >"$dir/want"
+    printed "wget -p did not print this response"
+    printf 'odd: \033[31mred\033[0m \007\177 \302\2330m caf\303\251\tend\n' >"$dir/want"
+    printed "curl --raw did not print this response"
+    echo "$clean" | grep -qxF "Content-Length: 300000"
+    echo "$clean" | grep -qxF "HTTP/1.0 404 File not found"
+    echo "$clean" | grep -qxF "curl: the server answered 404"
+    ! echo "$clean" | grep -q "Error code: 404" || { echo "boot test FAILED: curl -f printed the body of an error"; exit 1; }
     if [ -n "$tls_args" ]; then
       # the guest saw the server only through the pin: wget prints the authentication it achieved
       echo "$out" | grep -q "wget: TLS 1.3 .*, server authentication: Pinned"
@@ -621,8 +644,13 @@ else
       echo "$out" | grep -q "selftest: net https OK (wget --pin, TLS 1.3 through slirp)"
       echo "$out" | grep -q "curl: TLS 1.3 .*, server authentication: Pinned"
       echo "$out" | grep -q "selftest: net curl https OK (POST with headers)"
-      echoed "POST /echo" "User-Agent: ferrite-curl" "Accept: */*" "Content-Length: 8" "X-Ferrite: a post over TLS" \
+      tls_host="Host: 10.0.2.2:$(cat "$dir/tls-port")"
+      echoed "POST /echo" "$tls_host" "User-Agent: ferrite-curl" "Accept: */*" "Content-Length: 8" "X-Ferrite: a post over TLS" \
         "Content-Type: application/json" "Connection: close" 'body: {"n": 3}'
+      echo "$out" | grep -q "curl: TLS 1.3 .*, server authentication: CertificateChain"
+      echoed "GET /echo" "$tls_host" "User-Agent: ferrite-curl" "Accept: */*" "Connection: close" "body: "
+      echo "$out" | grep -q "curl: TLS handshake failed: TLS error PinMismatch"
+      echo "$out" | grep -q "selftest: net curl trust OK (--ca-ed25519, and a wrong --pin refused)"
     else
       echo "$out" | grep -q "selftest: net https SKIPPED"
     fi

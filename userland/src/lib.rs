@@ -350,6 +350,7 @@ pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
+    pub const EIO: i64 = -5;
     pub const EBADF: i64 = -9;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;

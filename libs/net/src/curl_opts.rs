@@ -1,8 +1,9 @@
 //! Command line of the `curl` tool, parsed without a process around it so every rule is tested.
 //!
-//!   curl [-i | -I] [-f] [-X METHOD] [-H 'NAME: VALUE']... [-d DATA]... [TLS OPTIONS] URL
+//!   curl [-i | -I] [-f] [--raw] [-X METHOD] [-H 'NAME: VALUE']... [-d DATA]... [TLS OPTIONS] URL
 //!
-//! The options mean what they mean to the well-known tool of that name; what is not known is refused.
+//! The options mean what they mean to the well-known tool of that name, except `--raw`; what is not
+//! known is refused.
 //! `-X`, `-H` and `-d` may have their value attached (`-XPOST`). The TLS options are those of `wget`
 //! ([`TlsOptions`]).
 use crate::http::{self, ReqBody};
@@ -45,6 +46,8 @@ pub struct Options<'a> {
     pub show_head: bool,
     /// `-f`: a status of 400 or more is a failure.
     pub fail: bool,
+    /// `--raw`: print what comes as it is, control characters too.
+    pub raw: bool,
     pub headers: List<(&'a str, &'a str)>,
     /// The pieces of the body, which are sent with `&` between them.
     pub data: List<&'a str>,
@@ -87,7 +90,7 @@ fn once(flag: &mut bool) -> Result<(), OptError> {
 }
 
 pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Options<'a>, OptError> {
-    let (mut include, mut head, mut fail) = (false, false, false);
+    let (mut include, mut head, mut fail, mut raw) = (false, false, false, false);
     let mut method = None;
     let mut headers = List::new(("", ""));
     let mut data = List::new("");
@@ -111,6 +114,7 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Options<'a>,
             "-i" | "--include" => once(&mut include)?,
             "-I" | "--head" => once(&mut head)?,
             "-f" | "--fail" => once(&mut fail)?,
+            "--raw" => once(&mut raw)?,
             "-X" | "--request" => {
                 let v = value()?;
                 if !http::valid_method(v) {
@@ -151,6 +155,7 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Options<'a>,
         method: method.unwrap_or(default),
         show_head: include || head,
         fail,
+        raw,
         headers,
         data,
         tls,

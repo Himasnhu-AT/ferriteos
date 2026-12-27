@@ -352,23 +352,37 @@ fn http_selftest(gw: Ipv4) {
     ];
     run_programs(&[("curl", &post)], 1, 60_000);
     crate::println!("selftest: net curl OK (GET and POST with headers)");
+    // a response that would command the terminal, shown by both tools and then as it is; a head; and a
+    // file that does not exist, with -f
+    let url = |path| alloc::format!("http://{}:{port}/{path}", Ip(gw));
+    let (odd, raw) = (url("escapes"), url("escapes?raw"));
+    run_programs(&[("curl", &["-i", &odd])], 1, 60_000);
+    run_programs(&[("wget", &["-p", &odd])], 1, 60_000);
+    run_programs(&[("curl", &["--raw", &raw])], 1, 60_000);
+    run_programs(&[("curl", &["-I", &url("blob.bin")])], 1, 60_000);
+    let missing = url("missing");
+    let fails = ["exits", "22", "curl", "-f", "-i", &missing];
+    run_programs(&[("netcheck", &fails)], 1, 60_000);
+    crate::println!("selftest: net curl output OK (-i, -I, --raw, -f)");
     https_selftest(gw);
 }
 
 /// Fetches a file over TLS 1.3 from the host's test server (an Ed25519 certificate, authenticated
-/// by its SHA-256 pin, which the script passes through fw_cfg together with the port). The server
-/// is reached by IP, so the TLS host name comes from --sni. Without both fw_cfg entries the test
-/// says SKIPPED; a wrong pin, a failed handshake or a wrong byte count fail the boot (the script
+/// by its SHA-256 pin or as its own trust anchor; the script passes both and the port through fw_cfg).
+/// The server is reached by IP, so the TLS host name comes from --sni. Without the fw_cfg entries the
+/// test says SKIPPED; a wrong pin, a failed handshake or a wrong byte count fail the boot (the script
 /// compares the byte count and CRC-32 that wget prints).
 fn https_selftest(gw: Ipv4) {
     let mut port = [0u8; 8];
     let mut pin = [0u8; 64];
-    let (Some(np), Some(nh)) = (
+    let mut cert = [0u8; 1024];
+    let (Some(np), Some(nh), Some(nc)) = (
         crate::fwcfg::read_file("opt/ferrite/https-port", &mut port),
         crate::fwcfg::read_file("opt/ferrite/https-pin", &mut pin),
+        crate::fwcfg::read_file("opt/ferrite/https-cert", &mut cert),
     ) else {
         crate::println!(
-            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin)"
+            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin, https-cert)"
         );
         return;
     };
@@ -382,6 +396,8 @@ fn https_selftest(gw: Ipv4) {
         .map(str::trim)
         .filter(|p| p.len() == 64)
         .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/https-pin is not 64 hex digits"));
+    let cert = core::str::from_utf8(&cert[..nc])
+        .unwrap_or_else(|_| panic!("fw_cfg opt/ferrite/https-cert is not hex digits"));
     let url = alloc::format!("https://{}:{port}/blob.bin", Ip(gw));
     run_programs(
         &[(
@@ -408,4 +424,21 @@ fn https_selftest(gw: Ipv4) {
     ];
     run_programs(&[("curl", &args)], 1, 120_000);
     crate::println!("selftest: net curl https OK (POST with headers)");
+    let ca = ["--ca-ed25519", cert, "--sni", "ferrite.test", &url];
+    run_programs(&[("curl", &ca)], 1, 120_000);
+    // another pin: the server is not the one that was meant
+    let digit = if pin.starts_with('0') { "1" } else { "0" };
+    let wrong = alloc::format!("{digit}{}", &pin[1..]);
+    let fails = [
+        "exits",
+        "1",
+        "curl",
+        "--pin",
+        &wrong,
+        "--sni",
+        "ferrite.test",
+        &url,
+    ];
+    run_programs(&[("netcheck", &fails)], 1, 120_000);
+    crate::println!("selftest: net curl trust OK (--ca-ed25519, and a wrong --pin refused)");
 }
