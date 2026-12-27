@@ -42,8 +42,8 @@ pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[Str
             sh.say(sys, &text);
         }),
         "unset" => unset(sh, sys, args),
-        "useradd" => crate::accounts::useradd(sys, args),
-        "userdel" => crate::accounts::userdel(sys, args),
+        "useradd" => crate::accounts::useradd(sh, sys, args),
+        "userdel" => crate::accounts::userdel(sh, sys, args),
         _ => {
             Shell::err(sys, name, "not a built-in");
             127

@@ -2,7 +2,7 @@
 //! own because the capability they need, the session's way to the login service, stays with the shell:
 //! nothing the shell starts gets it. The login service decides; it knows which session asks from the
 //! capability, and refuses everybody's but root's.
-use crate::{Procs, Shell, errmsg, say};
+use crate::{Procs, Shell, errmsg};
 use alloc::{format, string::String};
 use authproto::{MAX_PASSWORD, MAX_USER, Request, Status};
 use fsproto::wire::ENOSYS;
@@ -117,7 +117,7 @@ fn new_password<P: Procs>(sys: &mut P) -> Option<String> {
     Some(first)
 }
 
-pub(crate) fn useradd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
+pub(crate) fn useradd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     let name = match name_arg(sys, "useradd", args) {
         Ok(n) => n,
         Err(status) => return status,
@@ -143,7 +143,7 @@ pub(crate) fn useradd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
             uid,
             finished: true,
         }) => {
-            say(
+            sh.say(
                 sys,
                 &format!("useradd: {name} can sign in now (uid {uid}, home /home/{name})\n"),
             );
@@ -163,7 +163,7 @@ pub(crate) fn useradd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
     }
 }
 
-pub(crate) fn userdel<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
+pub(crate) fn userdel<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     let name = match name_arg(sys, "userdel", args) {
         Ok(n) => n,
         Err(status) => return status,
@@ -173,7 +173,7 @@ pub(crate) fn userdel<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
             if !finished {
                 Shell::err(sys, "userdel", &format!("{name}: {UNFINISHED}"));
             }
-            say(
+            sh.say(
                 sys,
                 &format!(
                     "userdel: {name} is deleted; its files stay, and still belong to uid {uid}\n"
