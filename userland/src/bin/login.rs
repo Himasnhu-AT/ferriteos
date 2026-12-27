@@ -280,7 +280,7 @@ fn clean_up(master: u64) {
 
 fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool {
     uprintln!("login: starting a session for {user} (uid {uid})");
-    match tty::open(COLUMNS, ROWS) {
+    match tty::open_session(COLUMNS, ROWS) {
         Err(e) => {
             cap_close(cap);
             uprintln!("login: cannot make a terminal (error {e})");

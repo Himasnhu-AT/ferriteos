@@ -595,7 +595,7 @@ impl Daemon {
             undo();
             return fail("cannot open the user's file-service session");
         };
-        let Ok((term, slave)) = tty::open(self.size.0, self.size.1) else {
+        let Ok((term, slave)) = tty::open_session(self.size.0, self.size.1) else {
             fs.close();
             undo();
             return fail("cannot make the terminal");
@@ -686,7 +686,7 @@ impl Daemon {
             ToDeskd::Size { columns, rows } => {
                 self.size = (columns, rows);
                 if let Some(s) = &self.session {
-                    let _ = tty::set_size(s.term, window(columns, rows));
+                    let _ = tty::set_size(s.term, Winsize { rows, columns });
                 }
             }
             // the shell may have ended by itself while the request was on its way
