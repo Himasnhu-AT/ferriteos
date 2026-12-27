@@ -12,8 +12,9 @@
 //! 16 minutes and at most 96 a day from then on, and gains nothing by letting a day pass
 //! (four quick ones). There is no lock that lasts: on a machine with one account it would let anybody
 //! at the keyboard shut its owner out for good, and the longest one is the most a bystander can do.
-//! Time is a caller-supplied millisecond counter; it is only compared, never
-//! assumed to start at zero, and a clock that steps backwards cannot shorten a lock.
+//!
+//! Time is a caller-supplied millisecond counter; it is only compared, never assumed to start at
+//! zero, and a clock that steps backwards cannot shorten a lock.
 //!
 //! The table treats every name alike, whether an account of that name exists or not (anything else
 //! would tell a caller which names are real), and running out of room never buys guesses:
