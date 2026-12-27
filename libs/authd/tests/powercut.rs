@@ -382,7 +382,7 @@ fn a_power_cut_while_the_failed_logins_are_stored_leaves_the_old_state_or_the_ne
     let mut texts = Vec::new();
     for _ in 0..4 {
         table.record_failure("root", 1_000, &policy).unwrap();
-        texts.push(table.save(1_000, &policy, |_| true));
+        texts.push(table.save(1_000, &policy));
     }
     for (old, new) in [(None, &texts[0]), (Some(&texts[2]), &texts[3])] {
         for cut in 0.. {

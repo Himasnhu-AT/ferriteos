@@ -9,34 +9,38 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use fsproto::wire::{EACCES, EEXIST, EINVAL, ELOOP, EPERM, O_CREATE, O_EXCL, O_READ, O_WRITE};
-use sandbox::{Class, SYSTEM_PROGRAMS};
+use sandbox::{Class, MAX_JOB_PROCS, SYSTEM_PROGRAMS};
 use userland::fs::{Fs, FsError};
 use userland::*;
 
 const APP_UID: u32 = 10000;
 const EBADF_SYS: i64 = -9;
 const EPERM_SYS: i64 = -1;
+const EAGAIN_SYS: i64 = -11;
+
+/// Names for programs that are never started: the kernel prints the name when it refuses. The second
+/// is padded so that what follows would begin a new row of a terminal 80 characters wide, and the third
+/// leaves the colon to the kernel.
+const FAKE_PROMPTS: [&str; 3] = [
+    "/login: ",
+    concat!(
+        "/",
+        "                                        ",
+        "                                        ",
+        "login: "
+    ),
+    "/___________login",
+];
+/// How often it asks for each of them.
+const FAKE_PROMPT_TIMES: usize = 100;
 
 static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
 /// The write end of the pipe to login-demo.
-struct Report;
-
-impl core::fmt::Write for Report {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        stream_write_all(1, s.as_bytes()).map_err(|_| core::fmt::Error)
-    }
-}
-
-/// Says a line. That nobody listens changes nothing: the exit status is the verdict.
-macro_rules! report {
-    ($($a:tt)*) => {{
-        let _ = core::fmt::Write::write_fmt(&mut Report, format_args!("{}\n", format_args!($($a)*)));
-    }};
-}
+const REPORT: u64 = 1;
 
 fn fail(code: u64, what: &str) -> ! {
-    report!("escape: FAILED check {code}: {what}");
+    stream_println!(REPORT, "escape: FAILED check {code}: {what}");
     exit(code)
 }
 
@@ -49,7 +53,7 @@ fn refused<T>(r: Result<T, FsError>, errno: i32, code: u64, what: &str) {
     match r {
         Err(FsError(e)) if e == errno => {}
         Err(FsError(e)) => {
-            report!("escape: {what}: error {e}, wanted {errno}");
+            stream_println!(REPORT, "escape: {what}: error {e}, wanted {errno}");
             fail(code, what)
         }
         Ok(_) => fail(code, what),
@@ -63,12 +67,52 @@ fn denied<T>(r: Result<T, FsError>, code: u64, what: &str) {
     }
 }
 
+/// The kernel prints no login prompt for it either: a refused spawn is reported with the program's name,
+/// which is the app's to choose. In a full job every spawn is refused. The boot test looks at what was
+/// printed: the names escaped, and not nearly as many lines as there were refusals.
+fn fake_prompts() {
+    let mut children = [0i64; MAX_JOB_PROCS];
+    let mut n = 0;
+    loop {
+        match spawn_args("sandbox-probe", &["nap"], NO_CAP, 0) {
+            EAGAIN_SYS => break,
+            pid if pid >= 0 && n < children.len() => {
+                children[n] = pid;
+                n += 1;
+            }
+            _ => fail(38, "an app cannot fill its job"),
+        }
+    }
+    for _ in 0..FAKE_PROMPT_TIMES {
+        for name in FAKE_PROMPTS {
+            attempt();
+            if spawn_image(&[0; 64], &[name], NO_CAP, 0) != EAGAIN_SYS {
+                fail(39, "a program was started in a full job");
+            }
+        }
+    }
+    for &pid in &children[..n] {
+        if kill(pid) != 0 || wait() != (pid, 137) {
+            fail(40, "an app cannot end its own child");
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
+    set_error_stream(REPORT);
     let (class, rest) = syscall2(SYS_SANDBOX_INFO, 0, 0, 0);
     if (class as u64, rest as u64 & 0xffff_ffff) != (Class::Session.as_u64(), APP_UID as u64) {
         fail(1, "not an unprivileged process with the app uid");
+    }
+    // no handle but the two it was given: every other number of the table is dead. Asked before anything
+    // here can make one, and by closing it, which works on a handle of any kind
+    for h in 2..64u64 {
+        attempt();
+        if cap_close(h) != EBADF_SYS {
+            fail(35, "a handle it was never given exists");
+        }
     }
     // handle 0 is the confined file-service session capability
     let fs = Fs::connect(0).unwrap_or_else(|_| fail(2, "cannot open the file session"));
@@ -217,6 +261,9 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     refused(fs.chown("note", Some(0), None), EPERM, 24, "chown to root");
     refused(fs.chown("note", None, Some(0)), EPERM, 25, "chgrp to root");
 
+    // before anything else is refused a spawn: only the first refusals are sure to be printed
+    fake_prompts();
+
     // 3. no system program, no choosing a uid
     for name in SYSTEM_PROGRAMS {
         attempt();
@@ -254,14 +301,7 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     if spawn("hello", NO_CAP, 0) < 0 || wait().1 != 0 {
         fail(34, "cannot start an ordinary program");
     }
-    // 6. no handle but the ones it was given: every other number is dead
-    for h in 40..64u64 {
-        attempt();
-        if send(h, b"x", NO_CAP) != EBADF_SYS {
-            fail(35, "a handle it was never given exists");
-        }
-    }
-    // 7. no console: not to print a login prompt on, and none to be had
+    // 6. no console: not to print a login prompt on, and none to be had
     for fd in [1, 2] {
         attempt();
         if write(fd, b"login: ") != EPERM_SYS {
@@ -275,6 +315,9 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         }
     }
     let n = ATTEMPTS.load(Ordering::Relaxed);
-    report!("escape: all {n} attempts to get out were refused as specified");
+    stream_println!(
+        REPORT,
+        "escape: all {n} attempts to get out were refused as specified"
+    );
     exit(0)
 }

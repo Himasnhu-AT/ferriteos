@@ -7,7 +7,8 @@
 //! account, so only authd and root can read the password hashes.
 //!
 //! It runs once per disk: its last step creates `/etc/installed`. When that marker is there the
-//! accounts are checked to be present and the installer ends with status 0 without touching them.
+//! accounts are checked to be present and the installer ends with status 0 without touching them; it
+//! only makes the login service's own directory, or sets its mode and owner again.
 //! Without the marker an earlier install may have been cut short by a power cut; it is finished,
 //! without touching a password that has been set. The steps are in `authd::sysfs`, where host
 //! tests cut the power between each of them.

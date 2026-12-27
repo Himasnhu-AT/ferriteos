@@ -463,6 +463,34 @@ fn stage_programs(fs: &Fs) {
 }
 
 #[cfg(feature = "selftest")]
+/// Prints what comes through a pipe until its end, whole lines in one write each time: a line may come
+/// in several pieces, and between two writes others print on the console. Only a line longer than the
+/// buffer is split.
+fn print_lines(from: u64) -> Result<(), i64> {
+    let mut text = [0u8; 512];
+    let mut held = 0;
+    loop {
+        // there is room: a full buffer was printed
+        let n = stream_read(from, &mut text[held..], FOREVER);
+        if n < 0 {
+            return Err(n);
+        }
+        held += n as usize;
+        let whole = match text[..held].iter().rposition(|&b| b == b'\n') {
+            Some(end) => end + 1,
+            None if n == 0 || held == text.len() => held,
+            None => 0,
+        };
+        write(1, &text[..whole]);
+        text.copy_within(whole..held, 0);
+        held -= whole;
+        if n == 0 {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(feature = "selftest")]
 /// Starts the sandboxed application (uid 10000, session confined to its private directory, no
 /// network) that tries to get out, and checks from outside that it only touched its own directory.
 fn escape_test(fs: &Fs, cap: u64) {
@@ -473,16 +501,10 @@ fn escape_test(fs: &Fs, cap: u64) {
     cap_close(cap);
     cap_close(say);
     check(app >= 0, "cannot start the sandboxed application");
-    let mut text = [0u8; 256];
-    loop {
-        match stream_read(said, &mut text, u64::MAX) {
-            0 => break,
-            n if n > 0 => {
-                write(1, &text[..n as usize]);
-            }
-            _ => fail("cannot read what the sandboxed application says"),
-        }
-    }
+    check(
+        print_lines(said).is_ok(),
+        "cannot read what the sandboxed application says",
+    );
     cap_close(said);
     check(
         wait_for(app, "the sandboxed application") == 0,
