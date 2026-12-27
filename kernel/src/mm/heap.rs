@@ -30,6 +30,11 @@
 //! ([super::uspace::MAX_REGIONS], 256 entries of a few tens of bytes per process) and a thread's
 //! saved state (one box of under 1 KiB).
 //!
+//! The socket table is not in that sum: its 288 entries and their buffers (9 MiB) are allocated once,
+//! at boot, and neither programs nor peers can make them grow (see netdev). What a socket adds is one
+//! handle, which is an object behind a capability slot like the others. Who may have how many sockets
+//! is limited by process and by job (sandbox::quota).
+//!
 //! Free bytes are not contiguous bytes. Buffers whose size a caller chooses above 64 KiB (user
 //! memory copied in, program images) are therefore allocated fallibly as well.
 use crate::syscall;

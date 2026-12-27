@@ -512,12 +512,14 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
   ! echo "$out" | grep -q "selftest: tcp OK"
 else
-  echo "$out" | grep -q "^net: TCP on (8 sockets, 16 KiB buffers each way, seed from virtio-rng)"
+  echo "$out" | grep -q "^net: TCP on (288 sockets, 48 per process, 16 KiB buffers each way, seed from virtio-rng)"
   echo "$out" | grep -q "nc: connection from 127.0.0.1:"
   echo "$out" | grep -q "^hello tcp"
   echo "$out" | grep -q "nc: received 9 bytes"
   echo "$out" | grep -q "netcheck: all socket checks passed"
-  echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe"
+  # six programs hold every socket that is not reserved for the system, each up to its quota
+  echo "$out" | grep -q "^netcheck: 256 sockets at once in 6 programs"
+  echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"
   if [ -n "$http_port" ]; then
     crc=$(cat "$dir/crc")
     echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"

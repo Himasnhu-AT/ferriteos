@@ -8,6 +8,9 @@ use userland::*;
 ///   all           data transfer, errors, rights, resource limits, then the net_ok ratchet (spawns two children)
 ///   child-denied  every network entry point must refuse with EPERM (run by "all")
 ///   block-accept  listens and blocks in accept until it is killed (the kernel test checks cleanup)
+///   crowd         256 sockets at once: programs that fill the socket table up to the system reserve
+///   crowd-member PORT COUNT quota|table
+///                 opens COUNT sockets, most of them connected pairs, and holds them (run by "crowd")
 ///   disabled      TCP is off in the kernel (no entropy): socket() must fail with ENOTSUP
 /// Exits 0 only if everything behaved as specified.
 const LO: [u8; 4] = [127, 0, 0, 1];
@@ -218,28 +221,33 @@ fn errors() {
         sock_recv(c, &mut b, 1 << 40),
         EINVAL,
     );
-    // the socket table is bounded: opening sockets must end in ENOBUFS, never in a crash
-    let mut held = [0u64; 20];
+    // a process has a quota: opening sockets must end in EMFILE while others can still open some
+    let mut held = [0u64; PROCESS_SOCKETS];
     let mut n = 0;
     loop {
         let r = net_socket();
         if r < 0 {
-            expect("table full", r, ENOBUFS);
+            expect("quota reached", r, EMFILE);
             break;
         }
-        check(n < held.len(), "socket table never filled up");
+        check(n < held.len(), "the socket quota was never reached");
         held[n] = r as u64;
         n += 1;
     }
+    // the listener and the connection's two sockets are the others
+    check(n == PROCESS_SOCKETS - 3, "the quota counts something else");
     for &h in &held[..n] {
         cap_close(h);
     }
     // closed sockets are free for the next caller at once, not after the next timer tick
     let r = net_socket();
-    check(r >= 0, "no socket right after closing a full table of them");
+    check(
+        r >= 0,
+        "no socket right after closing as many as are allowed",
+    );
     cap_close(r as u64);
     // and so are connections closed at both ends, however fast they come and go
-    for _ in 0..12 {
+    for _ in 0..PROCESS_SOCKETS {
         let c2 = net_socket();
         check(c2 >= 0, "no socket right after closing connections");
         expect("connect again", sock_connect(c2 as u64, LO, 7004, 5000), 0);
@@ -250,6 +258,125 @@ fn errors() {
     }
     // kept for the ratchet test below
     SAVED.set(c, s, ln);
+}
+
+/// Sockets a process may have, and what is there for programs that are not system processes: the
+/// kernel's table of 288 less the reserve of 32 (sandbox::quota).
+const PROCESS_SOCKETS: usize = 48;
+const OPEN_TO_ALL: usize = 256;
+
+/// Programs take their full quota until the table has only the reserve left, and all of it is held
+/// at the same time; this process, a system process, can still open a socket. Each program is its own
+/// job, since a system process starts it.
+fn crowd() {
+    let ep = ep_create();
+    check(ep >= 0, "endpoint");
+    let ep = ep as u64;
+    let mut buf = [0u8; 256];
+    let mut go = [0u64; OPEN_TO_ALL.div_ceil(PROCESS_SOCKETS)];
+    let (mut left, mut members) = (OPEN_TO_ALL, 0);
+    while left > 0 {
+        let count = left.min(PROCESS_SOCKETS);
+        let (mut p, mut c) = (NumStr::new(), NumStr::new());
+        let args = [
+            "crowd-member",
+            p.of(7100 + members),
+            c.of(count),
+            if count == PROCESS_SOCKETS {
+                "quota"
+            } else {
+                "table"
+            },
+        ];
+        check(
+            spawn_args("netcheck", &args, ep, R_SEND) >= 0,
+            "spawn a crowd member",
+        );
+        // it answers when it holds its sockets, with the capability to let it go on
+        let (n, h) = recv_timeout(ep, &mut buf, 20_000);
+        expect("a message from a crowd member", n, 1);
+        check(h >= 0, "a crowd member sent no capability");
+        go[members] = h as u64;
+        left -= count;
+        members += 1;
+    }
+    let s = net_socket();
+    check(s >= 0, "no socket from the reserve for a system process");
+    cap_close(s as u64);
+    // everybody has what they asked for; now they use it and go
+    for &h in &go[..members] {
+        expect("let a member go on", send_timeout(h, b"g", NO_CAP, 5000), 0);
+    }
+    for _ in 0..members {
+        let (pid, code) = wait();
+        check(pid >= 0, "wait for a crowd member");
+        expect("a crowd member's exit status", code, 0);
+    }
+    uprintln!("netcheck: {OPEN_TO_ALL} sockets at once in {members} programs");
+}
+
+fn crowd_member(port: u16, count: usize, refused: i64) -> ! {
+    let ln = net_socket();
+    check(ln >= 0, "socket");
+    expect("bind", sock_bind(ln as u64, LO, port), 0);
+    expect("listen", sock_listen(ln as u64, 1), 0);
+    let mut pairs = [(0u64, 0u64); PROCESS_SOCKETS / 2];
+    let pairs = &mut pairs[..(count - 1) / 2];
+    for (c, s) in pairs.iter_mut() {
+        let a = net_socket();
+        check(a >= 0, "socket");
+        expect("connect", sock_connect(a as u64, LO, port, 5000), 0);
+        let (b, ..) = sock_accept(ln as u64, 5000);
+        check(b >= 0, "accept");
+        (*c, *s) = (a as u64, b as u64);
+    }
+    for _ in 1 + 2 * pairs.len()..count {
+        check(net_socket() >= 0, "the last socket");
+    }
+    expect("one socket too many", net_socket(), refused);
+    let go = ep_create();
+    check(go >= 0, "endpoint");
+    let tell = cap_derive(go as u64, R_SEND | R_GRANT);
+    check(tell >= 0, "derive");
+    expect("report", send(0, b"o", tell as u64), 0);
+    // the answer comes when all the others hold theirs as well
+    let mut msg = [0u8; 256];
+    expect("wait for the others", recv(go as u64, &mut msg).0, 1);
+    let mut got = [0u8; 4];
+    for (i, (c, s)) in pairs.iter().enumerate() {
+        let (there, back) = (i as u8, !(i as u8));
+        expect("send", sock_send(*c, &[there; 2], 5000), 2);
+        expect("send back", sock_send(*s, &[back; 3], 5000), 3);
+    }
+    for (i, (c, s)) in pairs.iter().enumerate() {
+        expect("recv", sock_recv(*s, &mut got, 5000), 2);
+        check(got[..2] == [i as u8; 2], "data of another connection");
+        expect("recv back", sock_recv(*c, &mut got, 5000), 3);
+        check(got[..3] == [!(i as u8); 3], "data of another connection");
+    }
+    exit(0)
+}
+
+/// A small number as text.
+struct NumStr([u8; 5]);
+
+impl NumStr {
+    fn new() -> NumStr {
+        NumStr([b'0'; 5])
+    }
+
+    fn of(&mut self, mut n: usize) -> &str {
+        let mut at = self.0.len();
+        loop {
+            at -= 1;
+            self.0[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 || at == 0 {
+                break;
+            }
+        }
+        core::str::from_utf8(&self.0[at..]).unwrap_or("")
+    }
 }
 
 struct Saved(core::cell::Cell<(u64, u64, u64)>);
@@ -345,6 +472,22 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(0)
         }
         "child-denied" => denied(),
+        "crowd" => {
+            crowd();
+            exit(0)
+        }
+        "crowd-member" => {
+            let port = a.get(1).and_then(parse_port);
+            let count = a.get(2).and_then(parse_port).map(usize::from);
+            let refused = match a.get(3) {
+                Some("quota") => EMFILE,
+                _ => ENOBUFS,
+            };
+            match (port, count) {
+                (Some(p), Some(n @ 1..=PROCESS_SOCKETS)) => crowd_member(p, n, refused),
+                _ => exit(2),
+            }
+        }
         "block-accept" => {
             let s = net_socket();
             check(s >= 0, "socket");

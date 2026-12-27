@@ -352,6 +352,7 @@ pub mod errno {
     pub const EBADF: i64 = -9;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
+    pub const EMFILE: i64 = -24;
     pub const ENOTSUP: i64 = -95;
     pub const ECONNRESET: i64 = -104;
     pub const ENOBUFS: i64 = -105;
@@ -373,7 +374,8 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i64> {
 
 /// Creates a TCP socket; returns its capability handle (rights send, recv, grant, connect), or
 /// -EPERM when this process gave up network access, -ENOTSUP when the kernel has no entropy source
-/// (TCP is then off), -ENOBUFS when the socket table is full.
+/// (TCP is then off), -EMFILE when this process or its job has as many sockets as it may, -ENOBUFS
+/// when the socket table is full.
 pub fn net_socket() -> i64 {
     syscall(SYS_SOCKET, 0, 0, 0)
 }
