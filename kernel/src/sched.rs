@@ -236,8 +236,8 @@ pub struct Thread {
     acts_for_parent: bool,
     /// The system calls the process may make (see [sandbox::filter]), and the ones what it starts
     /// from now on may make, which are never more. Both only narrow.
-    pub filter: u64,
-    pub child_filter: u64,
+    pub filter: u128,
+    pub child_filter: u128,
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
@@ -1521,7 +1521,7 @@ pub fn replace_image(
     space: Box<AddrSpace>,
     name: &str,
     image: Option<Charge<Arc<Meter>>>,
-    utility_filter: Option<u64>,
+    utility_filter: Option<u128>,
 ) -> Option<Arc<Mutex<AddrSpace>>> {
     let root = space.root();
     let new = Arc::new(Mutex::new(*space));
@@ -1801,7 +1801,7 @@ pub fn may_signal(caller: u32, target: u32) -> bool {
 }
 
 /// The syscall filter of the live process `child`, if `caller` started it.
-pub fn filter_of_child(caller: u32, child: u32) -> Option<u64> {
+pub fn filter_of_child(caller: u32, child: u32) -> Option<u128> {
     without_irq(|| {
         SCHED
             .lock()
