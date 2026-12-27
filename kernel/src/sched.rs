@@ -247,6 +247,8 @@ pub struct Thread {
     pub parent: Option<u32>,
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
+    /// A client that a send of this thread without a wait had missed has come to receive since.
+    pub nudged: bool,
     /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
     pub serving: Vec<alloc::sync::Weak<crate::ipc::Ep>>,
     /// Class, uid and spawn depth, fixed when the process is created (see the sandbox crate).
@@ -320,6 +322,7 @@ impl Thread {
             parent: None,
             exit_code: 0,
             mailbox: None,
+            nudged: false,
             serving: Vec::new(),
             ident,
             job,
@@ -2049,6 +2052,30 @@ pub fn deliver(id: u32, msg: crate::ipc::Msg) -> Result<(), crate::ipc::Msg> {
         kick_idle();
     }
     r
+}
+
+/// Tells a thread that somebody whom it could not send to is receiving now. It is remembered until its
+/// next glance (see [crate::ipc::recv]).
+pub fn nudge(id: u32) {
+    without_irq(|| {
+        if let Some(t) = SCHED.lock().threads.iter_mut().find(|t| t.id == id) {
+            t.nudged = true;
+        }
+    });
+    wake(id);
+}
+
+/// Was the current thread nudged since it last asked?
+pub fn take_nudge() -> bool {
+    with_current(|t| core::mem::take(&mut t.nudged))
+}
+
+/// Between [set_blocked] and [block]: a nudge that came before the thread counted as blocked did not wake
+/// it, so it does not go to sleep now.
+pub fn stay_awake_if_nudged() {
+    if let Some(id) = with_current(|t| t.nudged.then_some(t.id)) {
+        wake(id);
+    }
 }
 
 /// Takes the message delivered to the current thread, if any.

@@ -1,15 +1,14 @@
 //! Answers that their clients have not taken yet.
 //!
 //! A reply is delivered by rendezvous: it goes out only while the client is waiting in receive. The
-//! file service serves everybody from one thread, so it must not wait long for a client. It tries once
+//! file service serves everybody from one thread, so it waits for no client, not even a moment: one that
+//! comes late, or never, would cost everybody else that moment with every request it sends. It tries once
 //! ([Outbox::offer]), and an answer that is not taken is parked here; between requests [Outbox::turn]
-//! retries one parked answer at a time, without waiting, and gives up on it at its deadline.
+//! retries one parked answer at a time, also without waiting, and gives up on it at its deadline.
 //!
-//! A client that asked a moment ago is on its way to its receive. If it is not there yet, a second attempt
-//! may wait for it that moment. A client that comes late, or never, could cost everybody else that moment
-//! with every request it sends, so whoever was waited for once is not waited for again for [IMPATIENT_MS],
-//! whether it came or not: a client can hold up the others for one moment in that time, however many
-//! requests it sends and from however many threads.
+//! An honest client is late too, by the moment between its request and its receive. The kernel ends the
+//! service's look for requests when a client it has missed comes to receive, so that client need not
+//! wait for the next clock tick.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -25,10 +24,6 @@ pub enum Sent {
     Gone,
 }
 
-/// How long a client is not waited for after it has been waited for once. It counts for the key
-/// and not for the client, so that starting a new session does not end it.
-pub const IMPATIENT_MS: u64 = 2000;
-
 struct Parked<T> {
     key: usize,
     deadline: u64,
@@ -41,8 +36,8 @@ pub struct Outbox<T> {
     parked: Vec<Parked<T>>,
     /// Whose turn it is.
     next: usize,
-    /// Keys whose client was waited for, and until when it is not waited for again.
-    impatient: Vec<(usize, u64)>,
+    /// The last answer was parked just now, after an attempt that failed.
+    fresh: bool,
 }
 
 impl<T> Outbox<T> {
@@ -50,7 +45,7 @@ impl<T> Outbox<T> {
         Outbox {
             parked: Vec::new(),
             next: 0,
-            impatient: Vec::new(),
+            fresh: false,
         }
     }
 
@@ -58,30 +53,35 @@ impl<T> Outbox<T> {
         self.parked.is_empty()
     }
 
-    /// Hands `item` to the client of `key`, which must not have an answer parked. `try_send` is called without
-    /// leave to wait first, and once more with it if the client was not there and may be waited for. Returns
-    /// the answer if that settled it, and what the last attempt came to; else it is parked until `deadline`.
+    pub fn len(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// How many answers to try before the next request, 0 or 1: the only one there is need not be tried
+    /// when that has just been done.
+    pub fn due(&mut self) -> usize {
+        let fresh = core::mem::take(&mut self.fresh);
+        usize::from(self.parked.len() > usize::from(fresh))
+    }
+
+    /// Hands `item` to the client of `key`, which must not have an answer parked. `try_send` is called once and
+    /// must not wait. Returns the answer if that settled it, and what the attempt came to; else it is parked
+    /// until `deadline`.
     pub fn offer(
         &mut self,
         key: usize,
-        (now, deadline): (u64, u64),
+        deadline: u64,
         item: T,
-        mut try_send: impl FnMut(&T, bool) -> Sent,
+        try_send: impl FnOnce(&T) -> Sent,
     ) -> Option<(T, Sent)> {
-        let mut sent = try_send(&item, false);
-        if sent == Sent::Waiting {
-            self.impatient.retain(|(_, until)| now < *until);
-            if !self.impatient.iter().any(|(k, _)| *k == key) {
-                // before the wait: it has cost the others the moment however it ends
-                self.impatient.push((key, now + IMPATIENT_MS));
-                sent = try_send(&item, true);
+        match try_send(&item) {
+            Sent::Waiting => {
+                self.park(key, deadline, item);
+                self.fresh = true;
+                None
             }
+            sent => Some((item, sent)),
         }
-        if sent == Sent::Waiting {
-            self.park(key, deadline, item);
-            return None;
-        }
-        Some((item, sent))
     }
 
     /// Keeps `item` for retrying until `deadline` (same clock as the `now` of [Outbox::turn]). The
@@ -155,52 +155,24 @@ mod tests {
     }
 
     #[test]
-    fn a_client_that_does_not_come_is_waited_for_once_in_a_while() {
+    fn an_answer_that_is_not_taken_at_once_is_parked() {
         let mut o = Outbox::new();
-        let mut waited = 0;
-        for now in 0..2 * IMPATIENT_MS {
-            let r = o.offer(3, (now, now + 100), 'w', |_, wait| {
-                waited += u32::from(wait);
-                Sent::Waiting
-            });
-            assert!(r.is_none());
-            // it asks again without having taken the answer, or its slot goes to another session
-            assert!(o.take(3).is_some());
-        }
-        assert_eq!(waited, 2);
-        // one that is there gets its answers without a wait, and the others are still waited for
-        for now in 0..10 {
-            let got = o.offer(4, (now, now + 100), 'x', |_, wait| {
-                assert!(!wait);
-                Sent::Taken
-            });
-            assert_eq!(got, Some(('x', Sent::Taken)));
-        }
-        let got = o.offer(4, (10, 110), 'x', |_, wait| {
-            if wait { Sent::Taken } else { Sent::Waiting }
-        });
+        let got = o.offer(4, 100, 'x', |_| Sent::Taken);
         assert_eq!(got, Some(('x', Sent::Taken)));
+        let got = o.offer(4, 100, 'x', |_| Sent::Gone);
+        assert_eq!(got, Some(('x', Sent::Gone)));
         assert!(o.is_empty());
-    }
-
-    #[test]
-    fn a_client_that_always_comes_late_is_waited_for_once_in_a_while() {
-        let mut o = Outbox::new();
-        let mut waits = Vec::new();
-        for now in 0..3 * IMPATIENT_MS {
-            let r = o.offer(3, (now, now + 100), 'l', |_, wait| {
-                if wait {
-                    waits.push(now);
-                    Sent::Taken
-                } else {
-                    Sent::Waiting
-                }
-            });
-            // without a wait the answer is parked, and the client fetches it when it does come
-            assert_eq!(r.is_some(), waits.last() == Some(&now));
-            assert_eq!(o.take(3).is_some(), r.is_none());
-        }
-        assert_eq!(waits, [0, IMPATIENT_MS, 2 * IMPATIENT_MS]);
+        assert!(o.offer(4, 100, 'x', |_| Sent::Waiting).is_none());
+        assert_eq!(o.len(), 1);
+        // it has just been tried, so not again before the next request, but before the one after that
+        assert_eq!((o.due(), o.due()), (0, 1));
+        // with others waiting there is always one to try
+        assert!(o.offer(5, 100, 'y', |_| Sent::Waiting).is_none());
+        assert_eq!(o.due(), 1);
+        assert_eq!(o.take(5), Some('y'));
+        // the client comes a moment later
+        assert_eq!(o.turn(0, |_| Sent::Taken), Some((4, 'x', true)));
+        assert!(o.is_empty());
     }
 
     #[test]
