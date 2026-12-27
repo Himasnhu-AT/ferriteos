@@ -166,6 +166,9 @@ impl<'a> Sys for UserSys<'a> {
     fn write(&mut self, f: &File<'a>, off: u64, data: &[u8]) -> Res<usize> {
         f.write(off, data).map_err(code)
     }
+    fn rewrite(&mut self, f: &File<'a>, data: &[u8]) -> Res<()> {
+        f.replace(data).map_err(code)
+    }
     fn close(&mut self, f: File<'a>) -> Res<()> {
         f.close().map_err(code)
     }
@@ -409,7 +412,8 @@ fn open_history(sys: &mut UserSys, home: &str, rd: &mut LineReader) -> Option<Hi
 
 fn history_lost(e: E) {
     say(&alloc::format!(
-        "sh: the history is not kept: {}\n",
+        "sh: {}: {}; the history is not kept\n",
+        ush::history::FILE,
         ush::errmsg(e)
     ));
 }

@@ -4,7 +4,11 @@
 //! A shell writes each line before it runs it, so a session that is ended from outside loses nothing.
 //! Several shells of one user can share the file: each takes what is there when it starts and appends
 //! what is typed into it. Only the end of a long file is read, and a file longer than [MAX] is cut
-//! down to that part when a shell starts.
+//! down to that part. Every change is a single request to the file service, so a power cut leaves the
+//! file as it was before or after it.
+//!
+//! A line that begins with a space is not written to the file: that is how one keeps a line with a
+//! password in it out of there. (What a program reads itself, such as the login, never gets here.)
 use crate::{Res, Sys, path};
 use alloc::{format, string::String, vec, vec::Vec};
 use fsproto::wire::*;
@@ -13,7 +17,7 @@ use fsproto::wire::*;
 pub const FILE: &str = ".sh_history";
 /// How much of the end of the file a shell looks at.
 pub const TAIL: u64 = 32 * 1024;
-/// Length from which on a shell that starts drops all but [TAIL].
+/// Length over which the file is cut down to [TAIL].
 pub const MAX: u64 = 4 * TAIL;
 
 /// The history file of one user.
@@ -27,35 +31,15 @@ impl History {
     /// Opens the history in the directory `home`, or starts one. Returns it with the lines at its end,
     /// the oldest first.
     pub fn open<S: Sys>(sys: &mut S, home: &str) -> Res<(History, Vec<String>)> {
-        let path = path::resolve(home, FILE)?;
         let mut history = History {
-            path,
+            path: path::resolve(home, FILE)?,
             last: String::new(),
         };
-        let size = match sys.stat(&history.path) {
-            Ok(st) if st.kind == b'-' => st.size,
-            Ok(_) => return Err(EISDIR),
-            Err(ENOENT) => {
-                history.write(sys, O_CREATE | O_EXCL | O_PRIVATE, b"")?;
-                return Ok((history, Vec::new()));
-            }
-            Err(e) => return Err(e),
+        let Some(size) = history.size(sys)? else {
+            history.append(sys, "")?;
+            return Ok((history, Vec::new()));
         };
-        let from = size.saturating_sub(TAIL);
-        let mut data = history.read(sys, from)?;
-        if from > 0 {
-            // the first line is there in part only
-            let cut = data.iter().position(|&b| b == b'\n');
-            data.drain(..cut.map_or(data.len(), |i| i + 1));
-        }
-        if data.last().is_some_and(|&b| b != b'\n') {
-            // written by something else, or cut off by a power failure
-            data.push(b'\n');
-            history.write(sys, O_APPEND, b"\n")?;
-        }
-        if size > MAX {
-            history.replace(sys, &data)?;
-        }
+        let data = history.tail(sys, size)?;
         let lines: Vec<String> = String::from_utf8_lossy(&data)
             .lines()
             .filter(|l| !l.is_empty())
@@ -65,54 +49,97 @@ impl History {
         Ok((history, lines))
     }
 
-    /// Adds a line that was typed.
+    /// Adds a line that was typed, except one that begins with a space.
     pub fn add<S: Sys>(&mut self, sys: &mut S, line: &str) -> Res<()> {
-        if line.is_empty() || line == self.last {
+        if line.is_empty() || line.starts_with(' ') || line == self.last {
             return Ok(());
         }
-        // the file can have been removed since
-        let flags = O_APPEND | O_CREATE | O_PRIVATE;
-        self.write(sys, flags, format!("{line}\n").as_bytes())?;
+        // it can have grown, or be gone
+        if let Some(size) = self.size(sys)?
+            && size > MAX
+        {
+            self.tail(sys, size)?;
+        }
+        self.append(sys, &format!("{line}\n"))?;
         self.last = String::from(line);
         Ok(())
     }
 
-    fn write<S: Sys>(&self, sys: &mut S, flags: u32, data: &[u8]) -> Res<()> {
-        write_file(sys, &self.path, flags, data)
+    /// The length of the file, None if there is none. A link is refused, wherever it leads, and a
+    /// file that others may read is made private.
+    fn size<S: Sys>(&self, sys: &mut S) -> Res<Option<u64>> {
+        let st = match sys.lstat(&self.path) {
+            Ok(st) => st,
+            Err(ENOENT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match st.kind {
+            b'-' if st.mode & 0o777 != 0o600 => sys.chmod(&self.path, 0o600)?,
+            b'-' => {}
+            b'l' => return Err(ELOOP),
+            _ => return Err(EISDIR),
+        }
+        Ok(Some(st.size))
     }
 
-    fn read<S: Sys>(&self, sys: &mut S, from: u64) -> Res<Vec<u8>> {
-        let f = sys.open(&self.path, O_READ)?;
-        let mut data = vec![0; TAIL as usize];
-        let mut len = 0;
-        let mut res = Ok(1);
-        while len < data.len() && matches!(res, Ok(1..)) {
-            res = sys.read(&f, from + len as u64, &mut data[len..]);
-            len += res.unwrap_or(0);
+    /// The whole lines in the last [TAIL] bytes of the file, which is `size` long. A file longer than
+    /// [MAX] is cut down to them.
+    fn tail<S: Sys>(&self, sys: &mut S, size: u64) -> Res<Vec<u8>> {
+        let from = size.saturating_sub(TAIL);
+        let mut data = self.read(sys, from)?;
+        if from > 0 {
+            // the first line is there in part only
+            let cut = data.iter().position(|&b| b == b'\n');
+            data.drain(..cut.map_or(data.len(), |i| i + 1));
         }
-        let closed = sys.close(f);
-        res?;
-        closed?;
-        data.truncate(len);
+        // something else wrote the file, and the next line must not be added to its last one
+        let open_end = data.last().is_some_and(|&b| b != b'\n');
+        if open_end {
+            data.push(b'\n');
+        }
+        if size > MAX {
+            with_file(sys, &self.path, O_WRITE, |sys, f| sys.rewrite(f, &data))?;
+        } else if open_end {
+            self.append(sys, "\n")?;
+        }
         Ok(data)
     }
 
-    /// Makes `data` the whole file, in one step.
-    fn replace<S: Sys>(&self, sys: &mut S, data: &[u8]) -> Res<()> {
-        let new = format!("{}.new", self.path);
-        write_file(sys, &new, O_CREATE | O_TRUNC | O_PRIVATE, data)?;
-        sys.replace_from(&new, &self.path)
+    fn append<S: Sys>(&self, sys: &mut S, text: &str) -> Res<()> {
+        let flags = O_WRITE | O_APPEND | O_CREATE | O_PRIVATE;
+        with_file(sys, &self.path, flags, |sys, f| match text {
+            "" => Ok(()),
+            _ => sys.write(f, 0, text.as_bytes()).map(|_| ()),
+        })
+    }
+
+    fn read<S: Sys>(&self, sys: &mut S, from: u64) -> Res<Vec<u8>> {
+        with_file(sys, &self.path, O_READ, |sys, f| {
+            let mut data = vec![0; TAIL as usize];
+            let mut len = 0;
+            while len < data.len() {
+                match sys.read(f, from + len as u64, &mut data[len..])? {
+                    0 => break,
+                    n => len += n,
+                }
+            }
+            data.truncate(len);
+            Ok(data)
+        })
     }
 }
 
-fn write_file<S: Sys>(sys: &mut S, path: &str, flags: u32, data: &[u8]) -> Res<()> {
-    let f = sys.open(path, O_WRITE | flags)?;
-    let written = if data.is_empty() {
-        Ok(())
-    } else {
-        sys.write(&f, 0, data).map(|_| ())
-    };
-    let closed = sys.close(f);
-    written?;
-    closed
+/// Runs `f` with the file open and closes it, whatever `f` returned.
+fn with_file<S: Sys, R>(
+    sys: &mut S,
+    path: &str,
+    flags: u32,
+    f: impl FnOnce(&mut S, &S::File) -> Res<R>,
+) -> Res<R> {
+    let file = sys.open(path, flags)?;
+    let r = f(sys, &file);
+    let closed = sys.close(file);
+    let r = r?;
+    closed?;
+    Ok(r)
 }

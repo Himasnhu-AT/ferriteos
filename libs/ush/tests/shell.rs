@@ -166,6 +166,11 @@ impl Sys for TestSys {
         }
         Ok(done)
     }
+    fn rewrite(&mut self, f: &u32, data: &[u8]) -> Res<()> {
+        self.buf[..data.len()].copy_from_slice(data);
+        let len = data.len() as u32;
+        self.call(Request::Replace { handle: *f, len }).map(|_| ())
+    }
     fn close(&mut self, f: u32) -> Res<()> {
         self.call(Request::Close { handle: f }).map(|_| ())
     }
@@ -588,6 +593,16 @@ fn history_is_kept_across_sessions() {
     h.add(&mut t.sys, "df").unwrap();
     assert_eq!(t.file(FILE), b"df\n");
     assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    // a line that begins with a space stays out of it
+    h.add(&mut t.sys, " wget --pin 0123").unwrap();
+    assert_eq!(t.file(FILE), b"df\n");
+    // others may not read it, whatever it was before
+    t.sys.chmod(FILE, 0o644).unwrap();
+    h.add(&mut t.sys, "ps").unwrap();
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    t.sys.chmod(FILE, 0o644).unwrap();
+    open(&mut t);
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
     // a last line without a newline does not swallow the next, and bytes that are not text do no harm
     t.put(FILE, b"one\n\n\xff\ntwo");
     let (mut h, lines) = open(&mut t);
@@ -622,6 +637,12 @@ fn history_is_kept_across_sessions() {
         assert_eq!(left, if cut { read } else { size }, "{size}");
         assert_eq!(open(&mut t).1.last(), lines.last());
     }
+    // also while a shell runs
+    let (mut h, _) = open(&mut t);
+    t.put(FILE, "0123456\n".repeat(MAX as usize / 8 + 1).as_bytes());
+    h.add(&mut t.sys, "newest").unwrap();
+    let left = t.file(FILE);
+    assert!(left.len() as u64 <= TAIL && left.ends_with(b"\n0123456\nnewest\n"));
     assert_eq!(t.out("ls -a /home"), ".sh_history\n");
 
     // what goes wrong is an error, and the file is as it was
@@ -638,6 +659,20 @@ fn history_is_kept_across_sessions() {
     assert_eq!(History::open(&mut t.sys, "/none").err(), Some(ENOENT));
     t.out("mkdir /other /other/.sh_history");
     assert_eq!(History::open(&mut t.sys, "/other").err(), Some(EISDIR));
+    // a link is not followed, neither at the start nor later, whether it leads somewhere or not
+    t.out("mkdir /linked; echo mine > /victim");
+    for to in ["/victim", "/nowhere"] {
+        t.sys.symlink(to, "/linked/.sh_history").unwrap();
+        assert_eq!(History::open(&mut t.sys, "/linked").err(), Some(ELOOP));
+        t.out("rm /linked/.sh_history");
+        let (mut h, _) = History::open(&mut t.sys, "/linked").unwrap();
+        t.out("rm /linked/.sh_history");
+        t.sys.symlink(to, "/linked/.sh_history").unwrap();
+        assert_eq!(h.add(&mut t.sys, "lost"), Err(ELOOP));
+        t.out("rm /linked/.sh_history");
+    }
+    assert_eq!(t.file("/victim"), b"mine\n");
+    assert!(t.sys.stat("/nowhere").is_err());
 }
 
 #[test]

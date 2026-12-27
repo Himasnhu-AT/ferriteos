@@ -106,6 +106,9 @@ pub trait Sys {
     fn read(&mut self, f: &Self::File, off: u64, buf: &mut [u8]) -> Res<usize>;
     /// Writes all of data or fails.
     fn write(&mut self, f: &Self::File, off: u64, data: &[u8]) -> Res<usize>;
+    /// Makes `data` the whole contents of the file, in one step: a failure or a power cut leaves the
+    /// old contents. At most [BUF_SIZE] bytes.
+    fn rewrite(&mut self, f: &Self::File, data: &[u8]) -> Res<()>;
     fn close(&mut self, f: Self::File) -> Res<()>;
     fn stat(&mut self, path: &str) -> Res<StatInfo>;
     /// Sets the modification time of an existing file to now.
