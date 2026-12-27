@@ -8,7 +8,7 @@ use userland::*;
 /// A uid the probes below run as.
 const UID: u32 = 1000;
 /// What a probe that was started from another boot test exits with when its checks hold: not 0,
-/// because those tests count the processes that exit with 0.
+/// because those tests count the processes that exit with 0. No [expect] may have this number.
 pub const HELD: u64 = 42;
 
 pub fn run() {
@@ -564,9 +564,11 @@ pub fn filter_image() -> ! {
 
 /// Exits with the number of the first check that does not hold, or 0.
 fn expect(n: u64, holds: bool) {
+    // a check with that number would report success when it fails
+    let holds = holds && n != HELD;
     if !holds {
         uprintln!("sandbox-probe: FAILED: syscall filter check {n}");
-        exit(n)
+        exit(if n == HELD { 1 } else { n })
     }
 }
 
@@ -647,12 +649,12 @@ pub fn filter_child() -> ! {
 }
 
 pub fn filter_grandchild() -> ! {
-    expect(41, narrowed());
+    expect(51, narrowed());
     expect(
-        42,
+        52,
         filter(sandbox::filter::ALL, FILTER_SELF) == (0, NARROWED),
     );
-    expect(43, narrowed());
+    expect(53, narrowed());
     exit(HELD)
 }
 

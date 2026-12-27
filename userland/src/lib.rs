@@ -91,12 +91,14 @@ pub const SPAWN_DISCARD: u64 = 1 << 33;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
-/// Raw system call: number in x8, up to three arguments in x0..x2, result in x0.
+/// Raw system call: number in x8, up to three arguments in x0..x2, result in x0. A call may set x1
+/// and x2 too, so every wrapper declares them as changed.
 pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let r: u64;
     // SAFETY: svc traps into the kernel, which validates every argument; no memory is touched here.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r, inlateout("x1") a1 => _,
+             inlateout("x2") a2 => _, options(nostack));
     }
     r as i64
 }
@@ -222,7 +224,8 @@ pub fn syscall2(n: u64, a0: u64, a1: u64, a2: u64) -> (i64, i64) {
     let (r0, r1): (u64, u64);
     // SAFETY: as in syscall(); the kernel validates all arguments.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r0, inlateout("x1") a1 => r1, in("x2") a2, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r0, inlateout("x1") a1 => r1,
+             inlateout("x2") a2 => _, options(nostack));
     }
     (r0 as i64, r1 as i64)
 }
@@ -238,7 +241,7 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
     // SAFETY: as in syscall(); the kernel validates all arguments.
     unsafe {
         asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
-             in("x2") a[2], in("x3") a[3], in("x4") a[4], options(nostack));
+             inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], options(nostack));
     }
     (r0 as i64, r1 as i64)
 }
@@ -301,8 +304,7 @@ fn recv_call(n: u64, ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64
     (r0, r1 as i64, r2)
 }
 
-/// Raw syscall for the calls that set x2 besides x0 and x1 (the other wrappers tell the compiler
-/// that x2 is left alone): up to four arguments, returning all three.
+/// Raw syscall for the calls that set x2 besides x0 and x1: up to four arguments, returning all three.
 pub fn syscall_ret3(n: u64, a: [u64; 4]) -> (i64, u64, u64) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates every argument, buffers included.
