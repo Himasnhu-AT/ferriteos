@@ -12,7 +12,8 @@
 //! Peer death: an endpoint remembers the processes that have received on it. Once somebody has, and
 //! all of them have exited, senders (waiting or new) get [IpcError::PeerDead] instead of blocking
 //! forever. An endpoint nobody has received on yet is not dead (its server may still be starting),
-//! and a new receiver (a restarted server) brings a dead one back. This does not depend on who still
+//! unless it was offered as a service and its provider has ended (see [offer_ends]), and a new receiver
+//! (a restarted server) brings a dead one back. This does not depend on who still
 //! holds a receive capability, because the creator of a service endpoint usually keeps one. A process
 //! that only looked for a message (its receive timed out) before anybody was served does not count.
 //!
@@ -128,9 +129,9 @@ pub struct Endpoint {
     last_looker: Option<u32>,
     /// Some thread has taken a message from this endpoint, or died while serving it.
     served: bool,
-    /// Names the endpoint is registered under in the service registry.
+    /// Names the endpoint is registered under in the service registry, or may be in a moment.
     offers: usize,
-    /// A process that had registered it has ended (see [provider_gone]).
+    /// A process that had registered it has ended (see [offer_ends]).
     orphaned: bool,
 }
 
@@ -152,7 +153,8 @@ fn trim_list(v: &mut Vec<u32>) {
 impl Endpoint {
     fn peer_dead(&self) -> bool {
         // nobody will come to serve what a provider that is gone offered, unless somebody else offers it
-        // too or has come to receive already
+        // too or has come to receive already. A child of the provider that has not come yet cannot be
+        // told from one that never will: a send is refused until it does.
         let abandoned = self.orphaned && self.offers == 0 && self.lookers.is_empty();
         self.servers.is_empty() && (self.served || abandoned)
     }
@@ -169,26 +171,27 @@ impl Endpoint {
     }
 }
 
-/// The endpoint behind `offer` is about to be registered as a service (true), or was refused (false).
-pub fn offered(offer: &Cap, yes: bool) {
+/// The endpoint behind `offer` is about to be registered as a service. Every call is taken back by one of
+/// [offer_ends].
+pub fn offered(offer: &Cap) {
     let Obj::Endpoint(r) = &offer.obj else { return };
     let d = sched::irq_save();
-    let mut e = r.ep.lock();
-    e.offers = if yes { e.offers + 1 } else { e.offers - 1 };
-    drop(e);
+    r.ep.lock().offers += 1;
     sched::irq_restore(d);
 }
 
-/// The process that registered the endpoint behind `offer` as a service has ended. If nobody else serves
-/// it, whoever waits to send is told, and so is everybody who tries later: a provider can end before its
-/// first receive, and its clients would wait for ever.
-pub fn provider_gone(offer: &Cap) {
+/// The endpoint behind `offer` is not registered under some name any more, because the process that had
+/// registered it has ended (`provider_ended`) or because the registry refused it. If that was the last
+/// name, a provider has ended and nobody else serves the endpoint, whoever waits to send is told, and so
+/// is everybody who tries later: a provider can end before its first receive, and its clients would wait
+/// for ever. That holds for a refusal too: the provider may have ended while the registry decided.
+pub fn offer_ends(offer: &Cap, provider_ended: bool) {
     let Obj::Endpoint(r) = &offer.obj else { return };
     let d = sched::irq_save();
     let waiting: Vec<u32> = {
         let mut e = r.ep.lock();
         e.offers -= 1;
-        e.orphaned = true;
+        e.orphaned |= provider_ended;
         if e.peer_dead() {
             e.senders.iter().map(|s| s.id).collect()
         } else {
@@ -378,13 +381,6 @@ pub struct Msg {
     pub badge: u64,
 }
 
-/// Why a capability was not stored; it is in here, to be dropped outside the scheduler lock.
-pub enum NoPlace {
-    Full(Cap),
-    /// It was taken back meanwhile.
-    Dead(Cap),
-}
-
 #[derive(Default)]
 pub struct CapTable {
     slots: Handles<Cap, MAX_CAPS>,
@@ -418,32 +414,28 @@ impl CapTable {
     }
     /// Stores a capability; a full table hands it back (it must not be dropped under the
     /// scheduler lock, see [crate::pipe]), and so does any table one that was taken back.
-    pub fn insert(&mut self, cap: Cap) -> Result<u64, NoPlace> {
+    pub fn insert(&mut self, cap: Cap) -> Result<u64, Cap> {
         if cap.is_dead() {
-            return Err(NoPlace::Dead(cap));
+            return Err(cap);
         }
-        self.slots.insert(cap).map_err(NoPlace::Full)
+        self.slots.insert(cap)
     }
     /// Stores a capability a new process is given, also one that was taken back: the handles of those after
     /// it are what the parent counted on.
     pub fn give(&mut self, cap: Cap) -> Result<u64, Cap> {
         self.slots.insert(cap)
     }
-    /// Stores two capabilities, or neither: (their handles). Neither if one was taken back meanwhile.
-    pub fn insert_both(&mut self, a: Cap, b: Cap) -> Result<(u64, u64), (Cap, Cap)> {
-        if self.slots.free() < 2 || a.is_dead() || b.is_dead() {
-            return Err((a, b));
+    /// Takes two capabilities out of `pair` and stores them: (their handles). If there is no place for both,
+    /// or one was taken back meanwhile, they stay there, to be dropped outside the scheduler lock.
+    pub fn insert_both(&mut self, pair: &mut Option<(Cap, Cap)>) -> Option<(u64, u64)> {
+        let alive = |(a, b): &(Cap, Cap)| !a.is_dead() && !b.is_dead();
+        if self.slots.free() < 2 || !pair.as_ref().is_some_and(alive) {
+            return None;
         }
-        let first = match self.slots.insert(a) {
-            Ok(h) => h,
-            Err(a) => return Err((a, b)),
-        };
-        match self.slots.insert(b) {
-            Ok(second) => Ok((first, second)),
-            Err(b) => match self.slots.remove(first) {
-                Some(a) => Err((a, b)),
-                None => unreachable!("the capability stored a moment ago is gone"),
-            },
+        let (a, b) = pair.take()?;
+        match (self.slots.insert(a), self.slots.insert(b)) {
+            (Ok(a), Ok(b)) => Some((a, b)),
+            _ => unreachable!("a table with two free places took no two capabilities"),
         }
     }
     /// Takes one capability out that is on `loan` or on one under it.
@@ -500,8 +492,9 @@ impl CapTable {
     }
 }
 
-/// Whether every process that served the endpoint has exited, which is when a send to it fails
-/// with [IpcError::PeerDead]. False while nobody has served it yet.
+/// Whether every process that served the endpoint has exited, or the provider that offered it as a service
+/// has and nobody else came to serve it, which is when a send to it fails with [IpcError::PeerDead].
+/// Otherwise false while nobody has served it yet.
 pub fn peer_is_dead(ep: &EpRef) -> bool {
     let d = sched::irq_save();
     let dead = ep.ep.lock().peer_dead();
@@ -524,6 +517,8 @@ pub enum IpcError {
 }
 
 /// Blocks until a receiver has taken the message (rendezvous).
+/// A deadline that has passed already means not to wait at all: the message goes to a receiver that is
+/// waiting for one, or not.
 pub fn send(ep: &EpRef, me: u32, msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let d = sched::irq_save();
     let r = send_masked(&ep.ep, me, msg, deadline);
@@ -548,6 +543,11 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         drop(e);
         drop(msg); // the transferred capability is dropped outside the endpoint lock
         return Err(IpcError::PeerDead);
+    }
+    if sched::deadline_passed(deadline) {
+        drop(e);
+        drop(msg);
+        return Err(IpcError::Timeout);
     }
     e.senders.push_back(Sender { id: me, msg });
     loop {

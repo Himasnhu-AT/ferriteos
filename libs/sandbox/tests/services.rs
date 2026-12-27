@@ -5,6 +5,14 @@ fn name(s: &str) -> Name {
     Name::new(s.as_bytes()).unwrap_or_else(|| panic!("{s:?}"))
 }
 
+/// A provider whose job has no other process.
+fn alone(id: u32) -> Provider {
+    Provider {
+        process: id,
+        job: id,
+    }
+}
+
 const UNPRIVILEGED: [Class; 3] = [Class::Session, Class::App, Class::Helper];
 
 #[test]
@@ -55,13 +63,16 @@ fn a_reserved_name_is_for_system_processes_whatever_the_capability() {
         for class in UNPRIVILEGED {
             for scope in [Scope::Any, Scope::Only(n)] {
                 let mut r = Registry::new();
-                let got = r.register(&scope, class, n, 1, 7);
+                let got = r.register(&scope, class, n, alone(1), 7);
                 assert_eq!(got, Err((Refused::Reserved, 7)), "{s} {class:?}");
                 assert_eq!(r.find(&Scope::Any, &n), Err(Refused::Unknown));
             }
         }
         let mut r = Registry::new();
-        assert_eq!(r.register(&Scope::Any, Class::System, n, 1, 7), Ok(()));
+        assert_eq!(
+            r.register(&Scope::Any, Class::System, n, alone(1), 7),
+            Ok(())
+        );
         assert_eq!(r.find(&Scope::Any, &n), Ok(&7));
     }
 }
@@ -76,15 +87,16 @@ fn a_capability_for_one_name_is_good_for_no_other() {
     let mut r = Registry::new();
     for class in [Class::System, Class::App] {
         assert_eq!(
-            r.register(&only, class, other, 1, ()),
+            r.register(&only, class, other, alone(1), ()),
             Err((Refused::Scope, ()))
         );
     }
-    r.register(&Scope::Any, Class::App, other, 1, ()).unwrap();
+    r.register(&Scope::Any, Class::App, other, alone(1), ())
+        .unwrap();
     // not even whether the other one exists
     assert_eq!(r.find(&only, &other), Err(Refused::Scope));
     assert_eq!(r.find(&only, &mine), Err(Refused::Unknown));
-    assert_eq!(r.register(&only, Class::App, mine, 2, ()), Ok(()));
+    assert_eq!(r.register(&only, Class::App, mine, alone(2), ()), Ok(()));
     assert_eq!(r.find(&only, &mine), Ok(&()));
 }
 
@@ -92,14 +104,14 @@ fn a_capability_for_one_name_is_good_for_no_other() {
 fn a_name_belongs_to_its_provider_until_that_ends() {
     let mut r = Registry::new();
     let any = Scope::Any;
-    r.register(&any, Class::System, name("authd"), 1, "first")
+    r.register(&any, Class::System, name("authd"), alone(1), "first")
         .unwrap();
-    r.register(&any, Class::System, name("clock"), 1, "second")
+    r.register(&any, Class::System, name("clock"), alone(1), "second")
         .unwrap();
-    r.register(&any, Class::App, name("notes"), 2, "third")
+    r.register(&any, Class::App, name("notes"), alone(2), "third")
         .unwrap();
     for owner in [1, 2] {
-        let again = r.register(&any, Class::System, name("authd"), owner, "thief");
+        let again = r.register(&any, Class::System, name("authd"), alone(owner), "thief");
         assert_eq!(again, Err((Refused::Taken, "thief")));
     }
     assert_eq!(r.find(&any, &name("authd")), Ok(&"first"));
@@ -109,7 +121,7 @@ fn a_name_belongs_to_its_provider_until_that_ends() {
     assert_eq!(r.take_from(1), None);
     assert_eq!(r.find(&any, &name("authd")), Err(Refused::Unknown));
     assert_eq!(r.find(&any, &name("notes")), Ok(&"third"));
-    r.register(&any, Class::System, name("authd"), 3, "next")
+    r.register(&any, Class::System, name("authd"), alone(3), "next")
         .unwrap();
     assert_eq!(r.find(&any, &name("authd")), Ok(&"next"));
 }
@@ -123,47 +135,59 @@ fn every_reserved_name_fits_whatever_applications_registered() {
     for i in 0..theirs {
         let n = name(&format!("s{i}"));
         // several processes: one cannot have that many
-        let owner = 100 + (i / MAX_PER_OWNER) as u32;
-        assert_eq!(r.register(&any, Class::App, n, owner, i), Ok(()));
+        let owner = 100 + (i / MAX_PER_JOB) as u32;
+        assert_eq!(r.register(&any, Class::App, n, alone(owner), i), Ok(()));
     }
     let more = name("more");
     for class in UNPRIVILEGED.into_iter().chain([Class::System]) {
-        let got = r.register(&any, class, more, 99, 99);
+        let got = r.register(&any, class, more, alone(99), 99);
         assert_eq!(got, Err((Refused::Full, 99)), "{class:?}");
     }
     for (i, s) in RESERVED_SERVICES.iter().enumerate() {
-        let got = r.register(&any, Class::System, name(s), 1, 1000 + i);
+        let got = r.register(&any, Class::System, name(s), alone(1), 1000 + i);
         assert_eq!(got, Ok(()), "{s}");
     }
     // a system service that starts again has its place, and an application that ends leaves one
     while r.take_from(1).is_some() {}
     assert_eq!(
-        r.register(&any, Class::App, more, 99, 99),
+        r.register(&any, Class::App, more, alone(99), 99),
         Err((Refused::Full, 99))
     );
-    assert_eq!(r.register(&any, Class::System, name("authd"), 2, 7), Ok(()));
+    assert_eq!(
+        r.register(&any, Class::System, name("authd"), alone(2), 7),
+        Ok(())
+    );
     assert!(r.take_from(100).is_some());
-    assert_eq!(r.register(&any, Class::App, more, 99, 99), Ok(()));
+    assert_eq!(r.register(&any, Class::App, more, alone(99), 99), Ok(()));
 }
 
 #[test]
-fn a_process_that_is_not_the_systems_provides_a_few_services_at_most() {
+fn a_job_that_is_not_the_systems_provides_a_few_services_at_most() {
     for class in UNPRIVILEGED {
         let mut r = Registry::new();
         let any = Scope::Any;
-        for i in 0..MAX_PER_OWNER {
+        for i in 0..MAX_PER_JOB {
             let n = name(&format!("s{i}"));
-            assert_eq!(r.register(&any, class, n, 1, i), Ok(()));
+            assert_eq!(r.register(&any, class, n, alone(1), i), Ok(()));
         }
         let more = name("more");
-        assert_eq!(r.register(&any, class, more, 1, 9), Err((Refused::Full, 9)));
-        assert_eq!(r.register(&any, class, more, 2, 9), Ok(()));
+        assert_eq!(
+            r.register(&any, class, more, alone(1), 9),
+            Err((Refused::Full, 9))
+        );
+        assert_eq!(r.register(&any, class, more, alone(2), 9), Ok(()));
+        // another process of the job does not get more, and the one it starts from does not matter
+        let child = Provider { process: 7, job: 1 };
+        let got = r.register(&any, class, name("child"), child, 9);
+        assert_eq!(got, Err((Refused::Full, 9)));
         assert!(r.take_from(1).is_some());
-        assert_eq!(r.register(&any, class, name("last"), 1, 9), Ok(()));
+        assert_eq!(r.register(&any, class, name("last"), child, 9), Ok(()));
+        let got = r.register(&any, class, name("again"), alone(1), 9);
+        assert_eq!(got, Err((Refused::Full, 9)));
         // the one process that starts the system's services registers more than that
-        for i in 0..2 * MAX_PER_OWNER {
+        for i in 0..2 * MAX_PER_JOB {
             let n = name(&format!("system{i}"));
-            assert_eq!(r.register(&any, Class::System, n, 3, i), Ok(()));
+            assert_eq!(r.register(&any, Class::System, n, alone(3), i), Ok(()));
         }
     }
 }

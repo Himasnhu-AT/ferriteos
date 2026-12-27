@@ -5,7 +5,7 @@
 //! It prints who it is running as and what it was given, and exits with status 7. With `probe` as
 //! its first argument it prints nothing and reports through its exit status:
 //! bits 0..2 its class, bit 2 "the block device is refused", bit 3 "the network is refused",
-//! bit 4 "the console is refused", bits 8.. its uid.
+//! bit 4 "the console is refused", bit 5 "it is confined", bits 8.. its uid.
 #![no_std]
 #![no_main]
 
@@ -13,6 +13,7 @@ const SYS_WRITE: u64 = 1;
 const SYS_EXIT: u64 = 2;
 const SYS_NET_INFO: u64 = 19;
 const SYS_SANDBOX_INFO: u64 = 21;
+const SYS_CONSOLE_CAP: u64 = 25;
 const SYS_BLK_OPEN: u64 = 60;
 const EPERM: i64 = -1;
 
@@ -81,9 +82,12 @@ pub extern "C" fn _start(ptr: *const u8, len: usize) -> ! {
         let blk = syscall(SYS_BLK_OPEN, 0, 0, 0).0 == EPERM;
         let net = syscall(SYS_NET_INFO, info.as_mut_ptr() as u64, info.len() as u64, 0).0 == EPERM;
         let console = syscall(SYS_WRITE, 1, info.as_ptr() as u64, 0).0 == EPERM;
-        exit(
-            class as u64 | (blk as u64) << 2 | (net as u64) << 3 | (console as u64) << 4 | uid << 8,
-        )
+        // an operation there is none of: a confined caller is refused before it is looked at, and any
+        // other is told EINVAL, whether it has the console or not
+        let confined = syscall(SYS_CONSOLE_CAP, 2, 0, 0).0 == EPERM;
+        let bits = [blk, net, console, confined];
+        let refused = bits.iter().rev().fold(0, |n, b| n << 1 | u64::from(*b));
+        exit(class as u64 | refused << 2 | uid << 8)
     }
     let mut line = Line {
         buf: [0; 512],

@@ -27,9 +27,9 @@ fn locked<R>(f: impl FnOnce(&mut Ring<WAITING>) -> R) -> R {
     r
 }
 
-/// Records that the calling process was refused something. False if its job has left enough records of
-/// this kind lately and this one was only counted: then nothing about it should go to the console either.
-pub fn record(kind: Kind, call: u64, detail: u64) -> bool {
+/// Records that the calling process was refused something. If its job has left enough records of this
+/// kind lately, this one is only counted.
+pub fn record(kind: Kind, call: u64, detail: u64) {
     let at_ms = crate::desktop::uptime_ms();
     let event = sched::with_process(|t| {
         let gate: &Gate = t.meter.audit(kind);
@@ -46,9 +46,9 @@ pub fn record(kind: Kind, call: u64, detail: u64) -> bool {
             name: audit::name(&t.name),
         })
     });
-    let Some(event) = event else { return false };
-    push(event);
-    true
+    if let Some(event) = event {
+        push(event);
+    }
 }
 
 fn push(event: Event) {
