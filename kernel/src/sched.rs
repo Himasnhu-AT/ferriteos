@@ -566,6 +566,8 @@ pub enum SpawnFail {
     Quota(Refused),
     /// The spawning process has been killed; it must not leave a child behind.
     Killed,
+    /// The group it chose for its children ([set_child_group]) is not in its session any more.
+    NoGroup,
 }
 
 /// Bytes of its name a process keeps.
@@ -892,9 +894,16 @@ fn spawn_inner(
             (id, id)
         } else {
             let p = &s.threads[leader_of(&s, s.current())];
-            let group = if forked {
+            let group = if forked || matches!(origin, Origin::Thread) {
                 p.group
             } else {
+                // looked at again: the group may be gone since it was chosen, and its first process may
+                // have started a session under the same number
+                if let jobctl::ChildGroup::Join(group) = p.child_group
+                    && !group_exists(&s, p.id, group, p.session)
+                {
+                    return Err((SpawnFail::NoGroup, caps));
+                }
                 p.child_group.of(id, p.group)
             };
             (group, p.session)
@@ -1565,7 +1574,8 @@ fn tell_waiting_parent(s: &mut Sched, l: usize) -> Option<u32> {
 /// parent to signal if the process was stopped by this.
 ///
 /// Nothing stops while every thread blocks the signal (it stays pending), when the process has been
-/// killed, or, but for SIGSTOP, in an orphaned group.
+/// killed, or, but for SIGSTOP, in an orphaned group. A system process never stops: every program that
+/// needs its service would wait with it.
 pub fn stop_process(pid: u32, sig: u64) -> Option<u32> {
     let (cpus, parent) = without_irq(|| {
         let mut s = SCHED.lock();
@@ -1573,6 +1583,9 @@ pub fn stop_process(pid: u32, sig: u64) -> Option<u32> {
             .threads
             .iter()
             .position(|t| t.id == pid && is_process(t) && !t.killed)?;
+        if s.threads[l].ident.class == sandbox::Class::System {
+            return None;
+        }
         take_back(&mut s, pid, jobctl::cancels(sig));
         if sig != jobctl::SIGSTOP {
             if jobctl::orphaned(s.threads[l].group, processes(&s)) {

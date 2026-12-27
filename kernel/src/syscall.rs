@@ -158,7 +158,8 @@ pub const SYS_PEER_DEAD: u64 = 52;
 /// 1 = its session (a1 = 0: the caller's); 2 = put the process a1 (0 = the caller) into the group a2
 /// (0 = one of its own), as POSIX's setpgid; 3 = start a session, returns its name; 4 = choose the
 /// group of the children the caller spawns from now on: a1 = 0 the caller's, 1 a new one for each,
-/// or the group to join. Children that fork makes start in the caller's.
+/// or the group to join, which a spawn looks for again (EPERM: it is gone). Children that fork makes
+/// start in the caller's.
 ///
 /// ESRCH: no such process, or not one the caller may name; EACCES: the child runs a program of its
 /// own already; EPERM: another session's process or group, or the first process of a session.
@@ -449,6 +450,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
         crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
         crate::proc::SpawnError::TooManyProcesses => EAGAIN,
         crate::proc::SpawnError::Killed => EINTR,
+        crate::proc::SpawnError::NoGroup => EPERM,
         _ => EINVAL,
     }
 }
@@ -500,6 +502,7 @@ fn spawn_image(f: &Frame) -> u64 {
                 sched::SpawnFail::Denied(d) => crate::proc::SpawnError::Denied(d),
                 sched::SpawnFail::Quota(r) => crate::proc::SpawnError::Quota(r),
                 sched::SpawnFail::Killed => crate::proc::SpawnError::Killed,
+                sched::SpawnFail::NoGroup => crate::proc::SpawnError::NoGroup,
             },
         );
     }
@@ -1934,6 +1937,7 @@ fn spawn_fail_errno(name: &str, why: sched::SpawnFail) -> u64 {
             sched::SpawnFail::Denied(d) => crate::proc::SpawnError::Denied(d),
             sched::SpawnFail::Quota(r) => crate::proc::SpawnError::Quota(r),
             sched::SpawnFail::Killed => crate::proc::SpawnError::Killed,
+            sched::SpawnFail::NoGroup => crate::proc::SpawnError::NoGroup,
         },
     )
 }

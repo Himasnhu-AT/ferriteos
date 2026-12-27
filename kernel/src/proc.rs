@@ -206,6 +206,8 @@ pub enum SpawnError {
     Quota(sandbox::quota::Refused),
     /// The spawning process was killed during the call.
     Killed,
+    /// The group chosen for the child is gone.
+    NoGroup,
 }
 
 impl core::fmt::Display for SpawnError {
@@ -260,6 +262,7 @@ fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
         sched::SpawnFail::Denied(d) => SpawnError::Denied(d),
         sched::SpawnFail::Quota(r) => SpawnError::Quota(r),
         sched::SpawnFail::Killed => SpawnError::Killed,
+        sched::SpawnFail::NoGroup => SpawnError::NoGroup,
     }
 }
 
