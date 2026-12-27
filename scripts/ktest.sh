@@ -800,8 +800,9 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await " seconds"
   }
   console_boot feeder9 "$dir/log9"
-  # more than the 3 s of an image with the development accounts, whatever the time the test took
-  tr -d '\r' <"$dir/log9" | grep -a -qE "try again in ([1-2][0-9]|30) seconds$" || { echo "ninth boot FAILED: the lock is not the one of the production policy"; exit 1; }
+  # more than the 3 s of an image with the development accounts; the last attempt has to come within
+  # 26 s of the fourth failure
+  tr -d '\r' <"$dir/log9" | grep -a -qE "try again in ([4-9]|[1-2][0-9]|30) seconds$" || { echo "ninth boot FAILED: the lock is not the one of the production policy"; exit 1; }
   ! grep -a -q "authd: the password of root" "$dir/log9" || { echo "ninth boot FAILED: the stronger hash was not kept"; exit 1; }
   stored_with "$production" "$dir/log9" || { echo "ninth boot FAILED: /etc/shadow does not hold the stronger hash"; exit 1; }
   echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in, and the production lockout holds"

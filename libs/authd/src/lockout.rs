@@ -291,12 +291,13 @@ impl Table {
 
     /// The table as text for [Table::restore]. It counts as unsaved until [Table::saved].
     pub fn save(&self, now: u64, p: &Policy) -> String {
+        // what no longer counts is left out first: merged with a new failure it would count again
         let mut buckets = self.restored.clone();
-        for (name, s) in &self.map {
+        buckets.retain(|_, s| s.matters(now, p));
+        for (name, s) in self.map.iter().filter(|(_, s)| s.matters(now, p)) {
             let b = buckets.entry(bucket(name)).or_default();
             *b = b.or_worse(*s);
         }
-        buckets.retain(|_, s| s.matters(now, p));
         let mut out = format!("{SAVE_HEADER} {now}\n");
         for (name, s) in &self.map {
             // (without a line for its bucket it starts from nothing anyway)
@@ -1047,6 +1048,30 @@ mod tests {
             }
         }
         assert!(full > 0, "the table was never full");
+    }
+
+    /// root fails 8 times, a quiet time clears that, and then `next` fails once.
+    fn fail_after_a_quiet_time(next: &str) {
+        let mut t = Table::new();
+        fail(&mut t, "root", 8, T);
+        // the 8 are in the saved bucket, or in the table itself
+        for mut t in [restarted(&t, T, 0, &P), t] {
+            let now = T + P.max_delay_ms + P.forget_after_ms;
+            fail(&mut t, next, 1, now);
+            let t = restarted(&t, now, 0, &P);
+            assert_eq!(t.state("root").failures(), 1);
+            assert_eq!(t.state(next).failures(), 1);
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_bring_back_failures_that_a_quiet_time_has_cleared() {
+        fail_after_a_quiet_time("root");
+    }
+
+    #[test]
+    fn a_failure_of_a_bucket_mate_does_not_bring_back_what_a_quiet_time_has_cleared() {
+        fail_after_a_quiet_time(&bucket_mate("root"));
     }
 
     #[test]
