@@ -8,12 +8,31 @@ use crate::{
 use alloc::{format, string::String, vec::Vec};
 use fsproto::wire::{EACCES, EISDIR, ENOTDIR, O_READ};
 
-pub(crate) const BUILTINS: &[&str] = &[
-    "cd", "exit", "wait", "jobs", "fg", "bg", "help", "id", "sh", "run", "set", "unset",
+/// The built-ins, and whether the output of each may be captured: go to a pipe, a file or a `$(...)`. One
+/// that may not runs only as a command of its own, in the foreground, with the terminal: it moves jobs
+/// between foreground and background, or asks the user something.
+pub(crate) const BUILTINS: &[(&str, bool)] = &[
+    ("cd", true),
+    ("exit", true),
+    ("wait", true),
+    ("jobs", true),
+    ("fg", false),
+    ("bg", false),
+    ("help", true),
+    ("id", true),
+    ("sh", true),
+    ("run", true),
+    ("set", true),
+    ("unset", true),
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
-    BUILTINS.contains(&name)
+    BUILTINS.iter().any(|b| b.0 == name)
+}
+
+/// Is `name` a built-in whose output may not be captured?
+pub(crate) fn needs_terminal(name: &str) -> bool {
+    BUILTINS.contains(&(name, false))
 }
 
 const HELP: &str = "built-ins: cd exit wait jobs fg bg help id sh run set unset\n\

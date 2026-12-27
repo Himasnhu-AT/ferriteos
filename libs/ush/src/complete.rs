@@ -36,7 +36,7 @@ pub fn candidates<S: Sys>(sys: &mut S, cwd: &str, before: &str, word: &str) -> R
     if word.contains('/') || !starts_command(before) {
         return files(sys, cwd, word);
     }
-    let all = BUILTINS.iter().chain(UTILITIES);
+    let all = BUILTINS.iter().map(|b| &b.0).chain(UTILITIES);
     let mut names: Vec<String> = all
         .filter(|n| n.starts_with(word))
         .map(|n| String::from(*n))

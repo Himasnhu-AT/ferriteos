@@ -2672,7 +2672,10 @@ fn which_job_goes_on() {
     t.sys.kill(spin).unwrap();
     t.fails(&format!("fg {spin}"), 1, "has ended");
     // the job table is not for a pipeline, nor for a substitution
-    t.fails("fg | cat", 2, "part of a pipeline");
+    for line in ["fg | cat", "echo x | fg", "fg > /out", "fg < /etc/passwd"] {
+        t.fails(line, 2, "'fg' cannot be redirected or part of a pipeline");
+    }
+    t.fails("cat /out", 1, "/out");
     t.fails("X=$(fg)", 2, "'fg' is not supported inside $(...)");
 }
 

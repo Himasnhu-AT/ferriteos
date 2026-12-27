@@ -859,7 +859,7 @@ impl Shell {
             return INTERRUPTED; // in a `$(...)`, where nothing can be suspended
         }
         let name = stages[0].args[0].as_str();
-        if self.capture.is_some() && (bg || matches!(name, "bg" | "fg")) {
+        if self.capture.is_some() && (bg || builtins::needs_terminal(name)) {
             let what = if bg { "&" } else { name };
             Self::err(
                 sys,
@@ -1381,7 +1381,9 @@ fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str
             Some("cannot have its error messages redirected")
         }
         "bg" if apart => Some("cannot be redirected or part of a pipeline (write 'run NAME &')"),
-        "fg" if apart => Some("cannot be redirected or part of a pipeline"),
+        name if apart && builtins::needs_terminal(name) => {
+            Some("cannot be redirected or part of a pipeline")
+        }
         "sh" if i > 0 || has(&[Redir::In]) => Some("cannot read a script's input from elsewhere"),
         _ => None,
     }
