@@ -673,7 +673,7 @@ fn no_seed_no_tcp() {
         net::tcp::Tcp::new(Config::default(), bad, seed(1)),
         Err(Error::NoSpace)
     ));
-    let mut tiny = mk();
+    let tiny = mk();
     let small = |n| Box::leak(vec![0u8; n].into_boxed_slice());
     tiny.socks[3] = Sock::new(small(10), small(4096));
     assert!(matches!(
