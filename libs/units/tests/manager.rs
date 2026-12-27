@@ -312,14 +312,10 @@ fn two_that_live_together_die_together() {
         let (d, o, panel) = (at(&m, dead), at(&m, other), at(&m, "panel"));
         m.ended(d, 9, 100);
         assert_eq!([d, o].map(|i| m.lookup(i)), [Lookup::Soon; 2]);
-        let mut asked = todo(&mut m, 100);
-        if asked == ["ask panel"] {
-            m.ended(panel, 0, 101);
-            asked = todo(&mut m, 101);
-        } else {
-            m.ended(panel, 0, 101);
-        }
-        assert!(asked.contains(&format!("ask {other}")), "{asked:?}");
+        // the panel names only deskd, and is stopped before either of the two
+        assert_eq!(todo(&mut m, 100), ["ask panel"]);
+        m.ended(panel, 0, 101);
+        assert_eq!(todo(&mut m, 101), [format!("ask {other}")]);
         // the other one's end is no failure, whatever its status, and nobody starts before the pause is over
         m.ended(o, 7, 102);
         assert_eq!(m.state(o), State::Down);
@@ -328,6 +324,33 @@ fn two_that_live_together_die_together() {
         assert_eq!(again.len(), 3, "{again:?}");
         assert_eq!([d, o].map(|i| m.lookup(i)), [Lookup::Up; 2]);
     }
+}
+
+#[test]
+fn what_needs_one_of_two_starts_both() {
+    // in the order that a file for the panel can have: between the two
+    let (mut m, bad) = Manager::new(vec![
+        ("deskd".into(), unit(&[], "with = compositor\n")),
+        ("panel".into(), unit(&["deskd"], "")),
+        ("compositor".into(), unit(&[], "")),
+    ]);
+    assert!(bad.is_empty());
+    let (deskd, compositor, panel) = (at(&m, "deskd"), at(&m, "compositor"), at(&m, "panel"));
+    assert!(panel > deskd.max(compositor));
+    m.stop_all();
+    m.start(panel);
+    assert_eq!(todo(&mut m, 0).len(), 3);
+    // also after one of the two has ended because its work was done
+    m.ended(deskd, 0, 1);
+    todo(&mut m, 1);
+    m.ended(panel, 0, 1);
+    todo(&mut m, 1);
+    m.ended(compositor, 0, 1);
+    assert_eq!(todo(&mut m, 1), [""; 0]);
+    assert_eq!(m.lookup(panel), Lookup::Gone);
+    m.start(panel);
+    assert_eq!(m.lookup(panel), Lookup::Soon);
+    assert_eq!(todo(&mut m, 1).len(), 3);
 }
 
 #[test]
@@ -422,19 +445,19 @@ fn random_events_never_break_the_rules() {
     };
     for _ in 0..500 {
         let n = 2 + random(6) as usize;
-        let joined = random(2) == 0;
+        // two next to each other live together, half of the time, and others can need them
+        let joined = (random(2) == 0).then(|| random(n as u64 - 1) as usize);
         let all = (0..n).map(|i| {
             let needs: Vec<String> = (0..i)
-                .filter(|_| random(3) == 0)
+                .filter(|j| random(3) == 0 && !(joined == Some(*j) && i == j + 1))
                 .map(|j| format!("u{j}"))
                 .collect();
             let needs: Vec<&str> = needs.iter().map(|s| &**s).collect();
             let restart = ["never", "on-failure", "always"][random(3) as usize];
             let ready = ["told", "started"][random(2) as usize];
-            // the last two live together, half of the time
-            let with = match joined && i == n - 1 && !needs.contains(&&*format!("u{}", i - 1)) {
-                true => format!("with = u{}\n", i - 1),
-                false => String::new(),
+            let with = match joined {
+                Some(j) if i == j + 1 => format!("with = u{j}\n"),
+                _ => String::new(),
             };
             let more = format!(
                 "restart = {restart}\nready = {ready}\nstart-ms = 40\nstop-ms = 30\n{with}"
@@ -447,11 +470,10 @@ fn random_events_never_break_the_rules() {
             .map(|i| m.unit(i).needs.iter().map(|x| at(&m, x)).collect())
             .collect();
         let (mut now, mut runs) = (0, vec![false; n]);
-        let pair = m
-            .unit(at(&m, &format!("u{}", n - 1)))
-            .with
-            .as_ref()
-            .map(|b| (at(&m, &format!("u{}", n - 1)), at(&m, b)));
+        let pair = joined.map(|j| {
+            let name = |j: usize| format!("u{j}");
+            (at(&m, &name(j)), at(&m, &name(j + 1)))
+        });
         let act = |m: &mut Manager, runs: &mut Vec<bool>, now: u64| {
             let mut count = 0;
             while let Some(a) = m.next(now) {

@@ -1,0 +1,4 @@
+run = deskd
+needs = vfsd, authd
+with = compositor
+ready = told

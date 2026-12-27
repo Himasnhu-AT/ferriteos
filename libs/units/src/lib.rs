@@ -14,7 +14,8 @@
 //!
 //! Its name is the file's name without `.unit`. Nothing is guessed: an unknown key, a key given twice and a
 //! value that does not fit are errors that name the line. The units that are built into the image go
-//! through the same parser, and only they may leave out `user` (they are part of the system).
+//! through the same parser. Only they may leave out `user` (they are part of the system), and only they may
+//! say `with`, the unit they live and die with.
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;

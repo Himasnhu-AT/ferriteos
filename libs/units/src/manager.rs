@@ -252,8 +252,9 @@ impl Manager {
                 wanted[n] = true;
             }
             let asked = n == i || self.list[n].partner == Some(i);
+            let there = self.both(n).all(|n| self.list[n].serves());
             let e = &mut self.list[n];
-            if !wanted[n] || !asked && e.serves() {
+            if !wanted[n] || !asked && there {
                 continue;
             }
             e.needs.iter().for_each(|need| wanted[*need] = true);
@@ -481,7 +482,8 @@ fn reaches(units: &[(String, Unit)], from: &str, to: &str) -> bool {
     false
 }
 
-/// Finds the pairs, and gives both of each what either needs.
+/// Finds the pairs, and gives both of each what either needs. Whoever needs one of a pair needs both: it is
+/// stopped before either of them, and a start of it starts both.
 fn pair_up(
     units: &mut Vec<(String, Unit)>,
     bad: &mut Vec<(String, Problem)>,
@@ -526,6 +528,14 @@ fn pair_up(
             }
         }
         i += 1;
+    }
+    for (a, b) in &pairs {
+        for (name, unit) in units.iter_mut() {
+            let (has_a, has_b) = (unit.needs.contains(a), unit.needs.contains(b));
+            if has_a != has_b && name != a && name != b {
+                unit.needs.push(if has_a { b.clone() } else { a.clone() });
+            }
+        }
     }
     pairs
 }

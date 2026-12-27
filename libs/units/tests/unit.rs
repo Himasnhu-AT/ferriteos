@@ -130,6 +130,19 @@ fn a_file_on_the_disk_is_never_root_or_the_system() {
 }
 
 #[test]
+fn only_a_built_in_unit_takes_another_down_with_it() {
+    let parse = |t: &str, origin| Unit::parse(t.as_bytes(), origin);
+    let two = "run = deskd\nwith = compositor\n";
+    let unit = parse(two, Origin::BuiltIn).unwrap();
+    assert_eq!(unit.with.as_deref(), Some("compositor"));
+    for with in ["", "a,b", "Compositor"] {
+        assert!(parse(&format!("run = deskd\nwith = {with}\n"), Origin::BuiltIn).is_err());
+    }
+    let e = parse(&format!("{LEAST}with = vfsd\n"), Origin::Disk).unwrap_err();
+    assert_eq!((e.line, e.kind), (3, Kind::BadValue("with")));
+}
+
+#[test]
 fn a_built_in_unit_names_a_program_of_the_image() {
     let parse = |t: &str| Unit::parse(t.as_bytes(), Origin::BuiltIn);
     assert_eq!(parse("run = vfsd --disk\n").unwrap().user, None);
