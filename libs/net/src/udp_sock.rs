@@ -5,10 +5,10 @@
 //! [`Owner`], and a stale handle never reaches a reused slot.
 //!
 //! What a program can rely on:
-//! - a datagram arrives whole or not at all. One that does not fit in the queue any more is dropped
-//!   and counted, and so is one for a port nobody has: UDP tells the sender nothing;
+//! - a datagram arrives whole or not at all. One that does not fit in the queue any more is dropped,
+//!   and so is one for a port nobody has. UDP tells nobody: not the sender, not the receiver;
 //! - only unicast. Nothing is sent to or accepted for a broadcast or multicast address;
-//! - a connected socket receives only from its peer. A socket that sends without having been bound
+//! - a connected socket receives only from its peer, also what was queued before it was connected. A socket that sends without having been bound
 //!   gets a random port, so that somebody off the path has to guess where an answer is expected.
 use crate::rng::ChaCha20Rng;
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Owner, dhcp, ipv4, udp};
@@ -100,6 +100,34 @@ impl Sock {
         self.head = (self.head + n) % self.queue.len();
         self.len -= n;
     }
+
+    /// Drops what others than `peer` sent, and moves the rest together.
+    fn keep_only(&mut self, peer: (Ipv4, u16)) {
+        let (head, size) = (self.head, self.queue.len());
+        let at = |i: usize| (head + i) % size;
+        let (mut from, mut to) = (0, 0);
+        while from < self.len {
+            let h: [u8; RECORD] = core::array::from_fn(|i| self.queue[at(from + i)]);
+            let (sender, len) = record(h);
+            let n = RECORD + len;
+            if sender == peer {
+                if from != to {
+                    for i in 0..n {
+                        self.queue[at(to + i)] = self.queue[at(from + i)];
+                    }
+                }
+                to += n;
+            }
+            from += n;
+        }
+        self.len = to;
+    }
+}
+
+/// The sender and the length in the header of a record.
+fn record(h: [u8; RECORD]) -> ((Ipv4, u16), usize) {
+    let word = |i| u16::from_be_bytes([h[i], h[i + 1]]);
+    (([h[0], h[1], h[2], h[3]], word(4)), usize::from(word(6)))
 }
 
 /// What [`Udp::recv`] took off the queue.
@@ -159,7 +187,7 @@ impl Udp {
         self.local_ip = ip;
     }
 
-    /// Datagrams for a socket whose queue was full.
+    /// Datagrams for a socket whose queue was full, for tests: no program is told.
     pub fn dropped(&self) -> u32 {
         self.dropped
     }
@@ -262,10 +290,13 @@ impl Udp {
     }
 
     /// Sets the peer: where datagrams go that name no destination, and the only one they are accepted
-    /// from. It can be changed. Nothing is sent. What was received before stays in the queue.
+    /// from. It can be changed. Nothing is sent. What others than the new peer sent before is dropped,
+    /// so that what is received from now on is from the peer.
     pub fn connect(&mut self, id: UdpId, peer: (Ipv4, u16)) -> Result<(), Error> {
         self.outgoing(id, Some(peer), 0)?;
-        self.sock(id)?.peer = Some(peer);
+        let s = self.sock(id)?;
+        s.peer = Some(peer);
+        s.keep_only(peer);
         Ok(())
     }
 
@@ -352,17 +383,13 @@ impl Udp {
         }
         let mut h = [0u8; RECORD];
         s.take(&mut h, 0);
-        let len = usize::from(u16::from_be_bytes([h[6], h[7]]));
+        let (from, len) = record(h);
         if out.len() < len.min(room) {
             return Err(Error::NoSpace);
         }
         s.take(&mut [], RECORD);
         let copied = len.min(out.len());
         s.take(&mut out[..copied], len);
-        Ok(Received {
-            copied,
-            len,
-            from: ([h[0], h[1], h[2], h[3]], u16::from_be_bytes([h[4], h[5]])),
-        })
+        Ok(Received { copied, len, from })
     }
 }

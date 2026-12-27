@@ -20,7 +20,7 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
         if uptime_ms() >= end {
             with_net(|g| {
                 if let Some(n) = g {
-                    n.stack.cancel_resolve(ticket);
+                    n.stack.cancel_resolve(uptime_ms(), ticket);
                 }
             });
             return Err(Error::Timeout);
@@ -88,8 +88,8 @@ fn tcp_selftest() {
         2,
         15_000,
     );
-    // the socket API, its error codes, capability rights and the net_ok ratchet (two children)
-    run_programs(&[("netcheck", &["all"])], 3, 30_000);
+    // the socket API, its error codes, capability rights and the net_ok ratchet (four children)
+    run_programs(&[("netcheck", &["all"])], 5, 30_000);
     // the earlier processes release their sockets as they are reaped, just after their exit status
     let t = uptime_ms();
     while uptime_ms() < t + 2000 && live_sockets() != 0 {

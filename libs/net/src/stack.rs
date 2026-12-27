@@ -2,10 +2,10 @@
 //!
 //! The caller owns the device and the clock. It passes each received frame to [`Stack::rx`] and
 //! calls [`Stack::poll`] regularly (at least whenever [`Stack::next_deadline`] passes); both hand
-//! frames to transmit to a callback. Results (lease, ping outcome, DNS answer) come back as
-//! [`Event`]s from a bounded queue. Ping and DNS outcomes are also kept for the request they
-//! belong to ([`Stack::take_ping`], [`Stack::take_dns`]), which is what callers that share the
-//! stack must use.
+//! frames to transmit to a callback. What happens to the interface, and echo replies, come back as
+//! [`Event`]s from a bounded queue. The outcome of a ping is also kept for the request it belongs to
+//! ([`Stack::take_ping`]), and that of a DNS query only there ([`Stack::take_dns`]): callers that
+//! share the stack must use these.
 //!
 //! Policy, in one place:
 //! - frames not addressed to our MAC or to broadcast are dropped; VLAN, IPv6 and 802.3 frames too;
@@ -18,7 +18,7 @@
 //! - UDP is accepted for DHCP (port 68 from 67), for the DNS queries in flight (each on its random
 //!   source port, from the configured server) and, after [`Stack::enable_udp`], for UDP sockets (to our
 //!   own unicast address, with the same sources refused as for TCP); everything else is counted and
-//!   dropped, no ICMP error is generated;
+//!   dropped, no ICMP error is generated. An answer to a DNS query that has ended is dropped too;
 //! - fragments are put together only after [`Stack::enable_reassembly`], for UDP and TCP to our own
 //!   address (see [`crate::reassembly`]). The DHCP client and the resolver never believe a datagram
 //!   that came in fragments: answers to them are short, and a forged fragment is easier to slip in
@@ -723,7 +723,15 @@ impl Stack {
         {
             return Ok(());
         }
-        // not an answer: a program's socket may have the same port and ask the same server
+        // An answer that comes twice, late or from a server that is not in use any more is for nobody. A
+        // program's socket may have the same port by now, and may ask the same server: it gets the rest.
+        if self
+            .queries
+            .as_ref()
+            .is_some_and(|q| q.asked(now, uh.dst_port, data))
+        {
+            return Err(Error::Unsupported);
+        }
         if self.udp.is_none() {
             return Err(Error::Unsupported);
         }
@@ -849,9 +857,9 @@ impl Stack {
 
     /// Abandons the DNS query `ticket`, whether it is still running or has an unclaimed outcome.
     /// A query with another ticket is not affected.
-    pub fn cancel_resolve(&mut self, ticket: u64) {
+    pub fn cancel_resolve(&mut self, now: u64, ticket: u64) {
         if let Some(q) = self.queries.as_mut() {
-            q.cancel(ticket);
+            q.cancel(now, ticket);
         }
     }
 
