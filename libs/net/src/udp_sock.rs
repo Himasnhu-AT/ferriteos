@@ -8,8 +8,9 @@
 //! - a datagram arrives whole or not at all. One that does not fit in the queue any more is dropped,
 //!   and so is one for a port nobody has. UDP tells nobody: not the sender, not the receiver;
 //! - only unicast. Nothing is sent to or accepted for a broadcast or multicast address;
-//! - a connected socket receives only from its peer, also what was queued before it was connected. A socket that sends without having been bound
-//!   gets a random port, so that somebody off the path has to guess where an answer is expected.
+//! - a connected socket receives only from its peer: what others sent before it was connected is
+//!   dropped. A socket that sends without having been bound gets a random port, so that somebody off
+//!   the path has to guess where an answer is expected.
 use crate::rng::ChaCha20Rng;
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Owner, dhcp, ipv4, udp};
 
