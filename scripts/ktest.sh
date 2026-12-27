@@ -289,6 +289,8 @@ echo "$out" | grep -q "timeouts: recv/send/wait timeouts and kill rules OK"
 # mmap, demand paging, munmap, mprotect
 echo "$out" | grep -q "mmapcheck: mmap, demand paging, munmap and mprotect OK"
 echo "$out" | grep -q "forkcheck: fork, copy-on-write and exec OK"
+# the chain in forkcheck: forks cost no spawn depth, and the spawn that would be too deep is refused
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 0, depth 4) may not start forkcheck: spawn depth limit"
 echo "$out" | grep -q "threadcheck: threads, mutexes and condition variables OK"
 echo "$out" | grep -q "threadcheck: 5[0-9][0-9] threads ran at once in one process"
 echo "$out" | grep -q "sigcheck: signals OK"

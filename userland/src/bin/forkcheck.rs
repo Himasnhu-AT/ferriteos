@@ -23,6 +23,8 @@ static mut WORD: u64 = 0xa0a0_a0a0;
 // - `execd ...`: what `child` becomes through exec: sees the new arguments, no old memory and no
 //   FP registers, and the capabilities it had.
 // - `bomb`: forks until the kernel says no.
+// - `chain N`: a process at spawn depth N that forks several generations deep, all of them at that
+//   depth, and spawns the next link from the last of them, until the kernel refuses the spawn.
 // - `holder N`: like `bomb`, but keeps its children alive until the parent says so, and reports how
 //   many it got. The parent starts five of them at once: together they would hold more than the
 //   kernel allows unprivileged processes in all (sched::MAX_UNPRIVILEGED), though each is within its
@@ -34,6 +36,7 @@ extern "C" fn run(ptr: usize, len: usize, fp: u64) -> ! {
     match a.get(0) {
         Some("execd") => execd(&a, fp),
         Some("bomb") => bomb(),
+        Some("chain") => chain(a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0)),
         Some("holder") => holder(a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0)),
         _ => parent(),
     }
@@ -210,6 +213,14 @@ fn parent() -> ! {
         16,
         "the fork bomb was not stopped by the job limit",
     );
+    // forks cost no spawn depth, spawns from them do
+    let pid = spawn_args("forkcheck", &["chain", "1"], NO_CAP, 0);
+    check(pid > 0, 17, "cannot start the chain");
+    check(
+        wait() == (pid, CHAIN_OK as i64),
+        18,
+        "the chain of forks and spawns failed (see its line above)",
+    );
     fleet();
     munmap(s, PAGE_SIZE);
     cap_close(shm as u64);
@@ -234,6 +245,12 @@ fn child(anon: u64, s: u64, copied: bool) -> ! {
         "the child sees the parent's write to private memory",
     );
     check(copied, 23, "the FP registers were not copied");
+    // the parent is a system process, and the fork of one is a level below it
+    check(
+        depth() == 1,
+        26,
+        "the fork of a system process is not at depth 1",
+    );
     // the child's own writes
     // SAFETY: as above.
     unsafe { (&raw mut WORD).write_volatile(0xc0c0_c0c0) };
@@ -291,6 +308,49 @@ fn execd(a: &spawnargs::Args, fp: u64) -> ! {
     );
     check(getpid() != 0, 34, "no pid");
     exit(0)
+}
+
+/// Exit status of a link of the chain (not 0, which the kernel's self-test counts).
+const CHAIN_OK: u64 = 42;
+
+/// The spawn depth of this process.
+fn depth() -> u64 {
+    let (_, id) = syscall2(SYS_SANDBOX_INFO, 0, 0, 0);
+    id as u64 >> 32
+}
+
+fn chain(level: u64) -> ! {
+    const GENERATIONS: usize = 4;
+    for _ in 0..GENERATIONS {
+        check(depth() == level, 70, "a fork changed the spawn depth");
+        let pid = fork();
+        check(pid >= 0, 71, "a fork in the chain was refused");
+        if pid != 0 {
+            check(
+                wait() == (pid, CHAIN_OK as i64),
+                72,
+                "a later generation failed",
+            );
+            exit(CHAIN_OK)
+        }
+    }
+    check(depth() == level, 70, "a fork changed the spawn depth");
+    let mut buf = [0u8; 20];
+    let pid = spawn_args("forkcheck", &["chain", num(level + 1, &mut buf)], NO_CAP, 0);
+    if level == 4 {
+        check(pid == -11, 73, "a spawn at the depth limit is not EAGAIN");
+        // the job goes on
+        let pid = fork();
+        if pid == 0 {
+            exit(CHAIN_OK)
+        }
+        check(pid > 0, 74, "no fork at the depth limit");
+        check(wait() == (pid, CHAIN_OK as i64), 75, "the last fork failed");
+    } else {
+        check(pid > 0, 76, "a spawn below the depth limit was refused");
+        check(wait() == (pid, CHAIN_OK as i64), 77, "the next link failed");
+    }
+    exit(CHAIN_OK)
 }
 
 /// Forks until the kernel refuses. The children only wait to be killed.

@@ -34,6 +34,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - `KTEST_PROFILE=release` runs the boot test against the test kernel built in the release profile.
 
 ### Changed
+- A fork keeps the spawn depth of its parent (it was one more), so programs that start others with fork and exec are limited by their job and not by the depth of 4. The fork of a system process is still one level below it.
 - Release builds keep arithmetic overflow checks (kernel and userland); an overflow is a fail-stop panic, not a silent wrap.
 - The boot self-tests, the scripted scenarios and the programs they run are behind the `selftest` cargo feature. Without it the kernel boots straight to the desktop or the console login. `scripts/release.sh` refuses an image that contains self-tests or development accounts.
 - The public development accounts exist only with the `dev-accounts` feature (`cargo kbuild` and `cargo krun` enable it).

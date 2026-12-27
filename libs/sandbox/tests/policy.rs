@@ -173,6 +173,73 @@ fn reserve_boundaries() {
 }
 
 #[test]
+fn a_fork_is_what_its_parent_is() {
+    for class in [Class::Session, Class::App, Class::Helper] {
+        for depth in 1..=MAX_SPAWN_DEPTH {
+            let parent = Identity {
+                class,
+                uid: 7,
+                depth,
+            };
+            // however long the chain of forks is
+            let mut p = parent;
+            for _ in 0..300 {
+                p = fork_check(&p, "hello", &LOAD).unwrap();
+                assert_eq!(p, parent);
+            }
+            // and a spawn from its end counts from there
+            let spawned = spawn_check(&p, "hello", &LOAD);
+            if depth == MAX_SPAWN_DEPTH {
+                assert_eq!(spawned, Err(Deny::Depth), "{class:?}");
+            } else {
+                assert_eq!(spawned.unwrap().depth, depth + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_fork_has_the_limits_of_a_spawn() {
+    let p = session(MAX_SPAWN_DEPTH);
+    let job = |n| Load {
+        job_live: n,
+        ..LOAD
+    };
+    assert!(fork_check(&p, "hello", &job(MAX_JOB_PROCS - 1)).is_ok());
+    assert_eq!(
+        fork_check(&p, "hello", &job(MAX_JOB_PROCS)),
+        Err(Deny::JobFull)
+    );
+    let total = |n| Load { total: n, ..LOAD };
+    assert!(fork_check(&p, "hello", &total(128 - SYSTEM_RESERVE - 1)).is_ok());
+    assert_eq!(
+        fork_check(&p, "hello", &total(128 - SYSTEM_RESERVE)),
+        Err(Deny::Reserve)
+    );
+    // a depth no process can have is not made valid by a fork
+    assert_eq!(
+        fork_check(&session(MAX_SPAWN_DEPTH + 1), "hello", &LOAD),
+        Err(Deny::Depth)
+    );
+    for name in SYSTEM_PROGRAMS {
+        assert_eq!(fork_check(&p, name, &LOAD), Err(Deny::SystemProgram));
+    }
+}
+
+#[test]
+fn a_system_process_forks_what_it_would_spawn() {
+    // depth 0 would be one level more than any other session gets
+    let child = fork_check(&SYS, "hello", &LOAD).unwrap();
+    assert_eq!((child.class, child.depth), (Class::Session, 1));
+    for name in ["hello", "login"] {
+        assert_eq!(
+            fork_check(&SYS, name, &LOAD),
+            spawn_check(&SYS, name, &LOAD)
+        );
+    }
+}
+
+#[test]
 fn class_numbers_round_trip() {
     for n in 0..4 {
         assert_eq!(Class::from_u64(n).unwrap().as_u64(), n);

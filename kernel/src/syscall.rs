@@ -1795,7 +1795,7 @@ fn futex_call(f: &Frame) -> u64 {
 /// the job's limits, and its memory is charged to the job like a new image.
 fn fork_current(f: &Frame) -> u64 {
     let name = sched::with_current(|t| t.name.clone());
-    if let Err(why) = sched::spawn_precheck(&name, sched::Origin::Process) {
+    if let Err(why) = sched::spawn_precheck(&name, sched::Origin::Fork) {
         return spawn_fail_errno(&name, why);
     }
     let Some(space) = current_space() else {
@@ -1833,7 +1833,7 @@ fn fork_current(f: &Frame) -> u64 {
             ..Default::default()
         },
         alloc::vec::Vec::new(),
-        sched::Origin::Process,
+        sched::Origin::Fork,
     ) {
         Ok(id) => 500 + id as u64,
         Err(why) => spawn_fail_errno(&name, why),
