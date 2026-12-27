@@ -836,7 +836,7 @@ impl Service {
                 ));
                 Err(match why {
                     Unfinished::Fs(..) => Status::Failed,
-                    Unfinished::Changed(_) => Status::Conflict,
+                    Unfinished::Changed { .. } => Status::Conflict,
                 })
             }
         }
