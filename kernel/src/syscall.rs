@@ -993,8 +993,10 @@ fn dispatch(f: &mut Frame) {
             let (reply, buf, wait) = (f.x[5], f.x[6], f.x[7]);
             let len = ipc::MAX_MSG as u64;
             // what is wrong with the second half must be known before the request is out
-            if let Err(e) = receiver(reply, buf, len, wait) {
-                return f.x[0] = e;
+            match receiver(reply, buf, len, wait) {
+                Ok((ep, _)) if ipc::serve(&ep, current_id()) => {}
+                Ok(_) => return f.x[0] = ENOMEM,
+                Err(e) => return f.x[0] = e,
             }
             let sent = send_message(a0, a1, a2, a3, f.x[4]);
             if sent != 0 {
@@ -1500,16 +1502,23 @@ fn dispatch(f: &mut Frame) {
             if a0 > MAX_TIMEOUT_MS {
                 return f.x[0] = EINVAL;
             }
-            // a signal that arrives meanwhile ends the sleep: the handler runs on the way out
-            if sched::signal_pending() {
-                return f.x[0] = EINTR;
+            // A signal that arrives meanwhile ends the sleep: the handler runs on the way out. A process
+            // that is stopped before it has seen the signal sleeps on until it continues
+            let until = sched::deadline_after_ms(a0);
+            loop {
+                if sched::interrupted() {
+                    break EINTR;
+                }
+                if sched::deadline_passed(Some(until)) {
+                    break 0;
+                }
+                sched::sleep_until(until);
             }
-            sched::sleep_ms(a0);
-            if sched::signal_pending() { EINTR } else { 0 }
         }
         SYS_KILL => {
             // a0 = pid of a process this one spawned, a1 = the signal: 0 or 9 ends the process (it
-            // cannot refuse); another signal (1..31) is sent to it, and may be sent to the caller itself
+            // cannot refuse); another signal (1..31) is sent to it, and may be sent to the caller
+            // itself. SIGCONT may be sent to every process of the caller's session and job
             let Some(id) = id_of(a0) else {
                 return f.x[0] = ESRCH;
             };

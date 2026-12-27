@@ -32,6 +32,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     scenario("a stop signal that is handled or blocked", handled);
     scenario("a stop signal in an orphaned group", orphaned_group);
     scenario("a sleep across a stop", sleeper);
+    scenario("input for whoever is not stopped", shared_input);
     scenario("a stopped process with threads", threads);
     scenario("SIGCHLD for a stop", child_signal);
     scenario("signals to a group", group_signals);
@@ -41,6 +42,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     scenario("a client stopped during a request", stopped_client);
     scenario("a signal during a request", signals_during_a_request);
     scenario("a signal before a request", signals_before_a_request);
+    scenario("a request whose answer has no place", no_place);
     scenario("SIGCONT for a grandchild", grandchildren);
     scenario("a job full of stopped processes", stopped_processes_count);
     stopped_job_is_ended();
@@ -231,6 +233,23 @@ fn names() -> ! {
     }
     check(setpgid(c, me) == EPERM, "moved a child of another session");
     check(spawn_into(c) == EPERM, "joined a group of another session");
+    // a group is there until its last process was waited for, and no session starts under its name
+    let d = job(|| {
+        passes(word(1), 0, "the parent does not go on");
+        let c = child(|| exit(OK));
+        check(setpgid(0, getsid(0)) == 0, "cannot leave the group");
+        let t0 = uptime_ms();
+        while state_of(c) != '?' {
+            check(uptime_ms() < t0 + SOON, "the child does not end");
+            sleep_ms(5);
+        }
+        check(setsid() == EPERM, "a group is in two sessions");
+        expect(c, 0, ChildEvent::Ended(OK as i64), "the child");
+        check(setsid() == getpid() as i64, "the group is still there");
+        exit(OK)
+    });
+    word(1).store(1, SeqCst);
+    expect(d, 0, ChildEvent::Ended(OK as i64), "a new session");
     exit(OK)
 }
 
@@ -332,6 +351,19 @@ fn orphaned_group() -> ! {
             send_to(me, sig);
             word(0).fetch_add(1, SeqCst);
         }
+        // sent to a thread, such a signal does nothing either: its read goes on
+        let Ok((r, w)) = pipe() else {
+            check(false, "no pipe");
+            exit(1)
+        };
+        word(1).store(gettid(), SeqCst);
+        word(2).store(w, SeqCst);
+        start(signals_a_reader, 0);
+        let mut b = [0u8; 1];
+        check(
+            stream_read(r, &mut b, SOON) == 1,
+            "a signal without a handler ended a read",
+        );
         send_to(me, SIGSTOP);
         exit(OK)
     });
@@ -342,6 +374,49 @@ fn orphaned_group() -> ! {
     );
     send_to(pid, SIGCONT);
     expect(pid, 0, ChildEvent::Ended(OK as i64), "the end");
+    exit(OK)
+}
+
+extern "C" fn signals_a_reader(_: usize) -> ! {
+    for _ in 0..3 {
+        sleep_ms(30);
+        let sent = thread_kill(word(1).load(SeqCst), SIGTSTP);
+        check(sent == 0, "cannot signal a thread");
+    }
+    sleep_ms(30);
+    let n = stream_write(word(2).load(SeqCst), b"x", SOON);
+    check(n == 1, "cannot write");
+    naps()
+}
+
+/// Two readers of one pipe, as the shell and its utilities on a terminal: a stopped one takes nothing.
+fn shared_input() -> ! {
+    let Ok((r, w)) = pipe() else {
+        check(false, "no pipe");
+        exit(1)
+    };
+    word(1).store(r, SeqCst);
+    let pid = job(|| {
+        let mut b = [0u8; 8];
+        word(0).store(1, SeqCst);
+        let n = stream_read(word(1).load(SeqCst), &mut b, FOREVER);
+        check(n == 1 && b[0] == b'2', "not what came afterwards");
+        exit(OK)
+    });
+    passes(word(0), 0, "the reader does not run");
+    sleep_ms(50); // now it waits
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    check(stream_write(w, b"1", SOON) == 1, "cannot write");
+    sleep_ms(50); // time for the stopped one to take it
+    let mut b = [0u8; 8];
+    check(
+        stream_read(r, &mut b, 1000) == 1 && b[0] == b'1',
+        "a stopped process took the input",
+    );
+    send_to(pid, SIGCONT);
+    check(stream_write(w, b"2", SOON) == 1, "cannot write");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the reader");
     exit(OK)
 }
 
@@ -379,6 +454,34 @@ fn sleeper() -> ! {
     check(word(2).load(SeqCst) == 0, "a stopped process runs");
     send_to(pid, SIGCONT);
     expect(pid, 0, ChildEvent::Ended(OK as i64), "the sleeper");
+    // the same with the signal first. On another CPU the process can be done before it is stopped
+    for _ in 0..8 {
+        word(1).store(0, SeqCst);
+        let pid = job(|| {
+            on(SIGUSR1, note, 0);
+            word(1).store(1, SeqCst);
+            let r = syscall(SYS_SLEEP, 60_000, 0, 0);
+            check(r == EINTR, "a sleep ended early without a word");
+            exit(OK)
+        });
+        passes(word(1), 0, "the child does not run");
+        sleep_ms(20);
+        send_to(pid, SIGUSR1);
+        kill_signal(pid, SIGSTOP);
+        let ended = ChildEvent::Ended(OK as i64);
+        match wait_for(pid, WUNTRACED, SOON) {
+            Ok((_, e)) if e == ended => {}
+            Ok((_, ChildEvent::Stopped(SIGSTOP))) => {
+                sleep_ms(20);
+                send_to(pid, SIGCONT);
+                expect(pid, 0, ended, "the sleeper");
+            }
+            r => {
+                uprintln!("jobcheck: the sleeper: {r:?}");
+                exit(1);
+            }
+        }
+    }
     exit(OK)
 }
 
@@ -698,6 +801,42 @@ fn signals_during_a_request() -> ! {
         let ran = word(100 + SIGHUP as usize);
         check(ran.load(SeqCst) == 0, "a handler ran at the end");
     }
+    exit(OK)
+}
+
+/// A thread that receives on as many endpoints as it may learns that before its request is out.
+fn no_place() -> ! {
+    const ENOMEM: i64 = -12;
+    let mut b = [0u8; 256];
+    let mut full = false;
+    // more endpoints than handles: a child keeps each lot
+    for _ in 0..8 {
+        let lot = [(); 50].map(|_| ep_create());
+        check(lot.iter().all(|&h| h >= 0), "no endpoint");
+        full = lot
+            .iter()
+            .any(|&h| recv_timeout(h as u64, &mut b, 0).0 == ENOMEM);
+        child(naps);
+        for h in lot {
+            cap_close(h as u64);
+        }
+        if full {
+            break;
+        }
+    }
+    check(full, "there is no limit");
+    let (ep, reply) = server();
+    child(|| {
+        word(1).store(1, SeqCst);
+        check(question(EPS[0].load(SeqCst), SOON) > 0, "no request");
+        word(2).store(1, SeqCst);
+        naps()
+    });
+    passes(word(1), 0, "the server does not run");
+    let r = call(ep, b"question", NO_CAP, reply, &mut b, 1000).0;
+    check(r == ENOMEM, "a request without a place for its answer");
+    sleep_ms(50);
+    check(word(2).load(SeqCst) == 0, "the request was sent");
     exit(OK)
 }
 

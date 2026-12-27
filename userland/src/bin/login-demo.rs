@@ -539,12 +539,19 @@ fn authd_serves_the_next(authd: u64) {
     cap_close(tx);
     let (mine, tx) = reply_cap();
     let mut b = [0u8; authproto::MAX_MSG];
+    let t0 = uptime_ms();
     let (n, _) = call(authd, b"no request", tx, mine, &mut b, 10_000);
+    let waited = uptime_ms() - t0;
     cap_close(tx);
     let answered = n > 0
         && matches!(authproto::Reply::decode(&b[..n as usize]),
             Ok(r) if r.status == authproto::Status::BadRequest);
     check(answered, "authd serves nobody behind a silent client");
+    // twice the time would be 4 s
+    check(
+        waited < 3500,
+        "a silent client costs more than one answer's time",
+    );
     cap_close(silent);
     cap_close(mine);
 }

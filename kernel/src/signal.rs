@@ -235,12 +235,9 @@ fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, 
 /// killed, stays here while its process is stopped, and runs the handler of a signal that waits.
 /// `restart` is the first argument of a system call that failed with EINTR and may be made again.
 pub fn leave_kernel(f: &mut Frame, restart: Option<u64>) {
-    let mut held = false;
     loop {
-        match sched::hold_while_stopped() {
-            sched::Hold::Killed => sched::exit_current(sched::EXIT_KILLED),
-            sched::Hold::Continued => held = true,
-            sched::Hold::None => {}
+        if !sched::hold_while_stopped() {
+            sched::exit_current(sched::EXIT_KILLED);
         }
         match deliver(f, restart) {
             Delivered::Stop => {}
@@ -248,8 +245,9 @@ pub fn leave_kernel(f: &mut Frame, restart: Option<u64>) {
             Delivered::Nothing => break,
         }
     }
-    // a call that was cut short for the stop alone is made again: the program does not notice
-    if let Some(a0) = restart.filter(|_| held) {
+    // no handler ran: what cut the call short was a stop, or a signal that did nothing in the end. The call
+    // is made again and the program does not notice
+    if let Some(a0) = restart {
         make_again(f, a0);
     }
 }

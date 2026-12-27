@@ -1218,7 +1218,11 @@ pub fn yield_now() {
 
 /// Sleeps for at least ms milliseconds (rounded up to ticks).
 pub fn sleep_ms(ms: u64) {
-    let until = crate::irq::ticks() + ms.div_ceil(1000 / crate::irq::HZ) + 1;
+    sleep_until(deadline_after_ms(ms));
+}
+
+/// Sleeps until the tick `until`; a signal ends the sleep early.
+pub fn sleep_until(until: u64) {
     let d = irq_save();
     {
         let mut s = SCHED.lock();
@@ -1644,41 +1648,28 @@ pub fn ignore_signal(pid: u32, sig: u64) {
     without_irq(|| take_back(&mut SCHED.lock(), pid, jobctl::cancels(sig)));
 }
 
-/// How a thread comes out of [hold_while_stopped].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Hold {
-    /// The process was not stopped.
-    None,
-    /// It was, and has been continued.
-    Continued,
-    /// It has been killed.
-    Killed,
-}
-
 /// Keeps the calling thread here while its process is stopped. Called on the way back to user mode
-/// and nowhere else: the thread holds no lock and has nothing left to do in the kernel.
-pub fn hold_while_stopped() -> Hold {
+/// and nowhere else: the thread holds no lock and has nothing left to do in the kernel. False: it has been
+/// killed.
+pub fn hold_while_stopped() -> bool {
     let d = irq_save();
-    let mut hold = Hold::None;
-    loop {
+    let lives = loop {
         let mut s = SCHED.lock();
         let c = s.current();
         if s.threads[c].killed && s.threads[c].space.is_some() {
-            hold = Hold::Killed;
-            break;
+            break false;
         }
         if !s.threads[leader_of(&s, c)].control.stopped() {
-            break;
+            break true;
         }
-        hold = Hold::Continued;
         // a wake-up that is for something else (a signal, a child that ended) comes back here
         s.threads[c].state = State::Blocked;
         s.threads[c].deadline = None;
         drop(s);
         schedule();
-    }
+    };
     irq_restore(d);
-    hold
+    lives
 }
 
 /// Is the calling process stopped? For a read that would take what the next reader is meant to get.
@@ -1733,7 +1724,9 @@ pub fn start_session() -> Result<u32, jobctl::Refused> {
         let mut s = SCHED.lock();
         let l = leader_of(&s, s.current());
         let id = s.threads[l].id;
-        jobctl::may_start_session(processes(&s).any(|p| p.group == id))?;
+        // a child that nobody has waited for holds the name of its group too (see [group_exists])
+        let taken = processes(&s).any(|p| p.group == id) || s.exits.iter().any(|e| e.group == id);
+        jobctl::may_start_session(taken)?;
         let t = &mut s.threads[l];
         (t.group, t.session) = (id, id);
         t.child_group = jobctl::ChildGroup::Parents;
@@ -2219,7 +2212,7 @@ pub fn kill_child(caller: u32, child: u32) -> bool {
 }
 
 /// May `caller` send a signal to the process `target`: its own child, a sibling for a utility (as
-/// for [kill_child]), or itself.
+/// for [kill_child]), or itself. SIGCONT also every process of its session in its job.
 pub fn may_signal(caller: u32, target: u32, sig: u64) -> bool {
     without_irq(|| {
         let s = SCHED.lock();
