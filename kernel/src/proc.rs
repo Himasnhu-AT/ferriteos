@@ -206,6 +206,8 @@ pub enum SpawnError {
     Quota(sandbox::quota::Refused),
     /// The spawning process was killed during the call.
     Killed,
+    /// The group chosen for the child is gone.
+    NoGroup,
 }
 
 impl core::fmt::Display for SpawnError {
@@ -220,6 +222,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::Denied(d) => write!(f, "refused by the sandbox policy: {d}"),
             SpawnError::Quota(r) => write!(f, "refused by the job memory quota: {r:?}"),
             SpawnError::Killed => write!(f, "the spawning process was killed"),
+            SpawnError::NoGroup => write!(f, "the process group is gone"),
         }
     }
 }
@@ -260,6 +263,7 @@ fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
         sched::SpawnFail::Denied(d) => SpawnError::Denied(d),
         sched::SpawnFail::Quota(r) => SpawnError::Quota(r),
         sched::SpawnFail::Killed => SpawnError::Killed,
+        sched::SpawnFail::NoGroup => SpawnError::NoGroup,
     }
 }
 
