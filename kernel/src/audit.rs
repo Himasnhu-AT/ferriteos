@@ -53,6 +53,10 @@ pub fn record(kind: Kind, call: u64, detail: u64) {
 
 fn push(event: Event) {
     locked(|r| r.push(event));
+    wake_reader();
+}
+
+fn wake_reader() {
     match READER.load(Ordering::Acquire) {
         NOBODY => {}
         id => sched::wake(id),
@@ -62,7 +66,7 @@ fn push(event: Event) {
 /// The first record of every start of the machine: whether this image has the development accounts,
 /// whose passwords everybody knows.
 pub fn started() {
-    push(Event {
+    let event = Event {
         at_ms: crate::desktop::uptime_ms(),
         kind: Kind::Boot,
         class: sandbox::Class::System as u8,
@@ -73,7 +77,10 @@ pub fn started() {
         skipped: 0,
         detail: cfg!(feature = "dev-accounts") as u64,
         name: audit::name("kernel"),
-    });
+    };
+    // it waits for the reader however much is refused before that one runs
+    locked(|r| r.push_first(event));
+    wake_reader();
 }
 
 /// Takes at most `max` records, and how many were lost since the last call. Waits until there is one,
