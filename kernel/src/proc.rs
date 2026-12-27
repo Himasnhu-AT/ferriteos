@@ -173,7 +173,7 @@ pub extern "C" fn user_main(_arg: usize) {
         )
     });
     // a process may be stopped or killed before it has run at all
-    if sched::hold_while_stopped() == sched::Hold::Killed {
+    if !sched::hold_while_stopped() {
         drop(ctx);
         sched::exit_current(sched::EXIT_KILLED);
     }

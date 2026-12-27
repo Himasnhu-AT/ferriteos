@@ -33,6 +33,7 @@ pub const CLOCK: u64 = 51;
 pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
+pub const KILL_GROUP: u64 = 121;
 pub const CALL: u64 = 122;
 pub const TTY_CONTROL: u64 = 124;
 
@@ -66,9 +67,12 @@ const ALWAYS: u128 = mask(&[EXIT, FILTER]);
 /// name no call (see there), and the dispatcher answers them with ENOSYS.
 ///
 /// [CALL] is [SEND] and then [RECV_REPLY] in one, so a filter that takes one of them away takes it
-/// away too, besides its own bit.
+/// away too, besides its own bit. [KILL_GROUP] is [KILL] for several processes, and goes with it.
 pub const fn allows(filter: u128, n: u64) -> bool {
     if n == CALL && !(allows(filter, SEND) && allows(filter, RECV_REPLY)) {
+        return false;
+    }
+    if n == KILL_GROUP && !allows(filter, KILL) {
         return false;
     }
     n >= LIMIT || (filter | ALWAYS) & (1 << n) != 0
@@ -118,8 +122,8 @@ mod tests {
         for n in (0..LIMIT).filter(|&n| n != EXIT && n != FILTER) {
             assert!(!allows(0, n));
             assert!(allows(ALL, n));
-            // the one call that takes more than its own bit
-            assert_eq!(allows(1 << n, n), n != CALL);
+            // the calls that take more than their own bit
+            assert_eq!(allows(1 << n, n), n != CALL && n != KILL_GROUP);
         }
     }
 
@@ -128,7 +132,8 @@ mod tests {
         for n in 64..128 {
             assert!(!allows(0, n) && !allows(u64::MAX.into(), n), "{n}");
             assert!(allows(from_halves(u64::MAX, 1 << (n - 64)), n), "{n}");
-            assert_eq!(allows(from_halves(0, 1 << (n - 64)), n), n != CALL, "{n}");
+            let alone = allows(from_halves(0, 1 << (n - 64)), n);
+            assert_eq!(alone, n != CALL && n != KILL_GROUP, "{n}");
             assert!(!allows(!(1 << n), n), "{n}");
             assert!(!allows(from_halves(1 << (n - 64), 0), n), "{n}");
         }
@@ -141,6 +146,14 @@ mod tests {
         for one in [SEND, RECV_REPLY, CALL] {
             assert!(!allows(all_three & !(1 << one), CALL), "{one}");
             assert!(!allows(ALL & !(1 << one), CALL), "{one}");
+        }
+    }
+
+    #[test]
+    fn who_may_not_signal_a_process_may_not_signal_a_group() {
+        assert!(allows(1 << KILL | 1 << KILL_GROUP, KILL_GROUP));
+        for one in [KILL, KILL_GROUP] {
+            assert!(!allows(ALL & !(1 << one), KILL_GROUP), "{one}");
         }
     }
 
