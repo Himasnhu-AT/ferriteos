@@ -88,21 +88,9 @@ fn connect_control(cap: u64) -> Control {
 fn ask_registered_authd() {
     let authd = service_connect(REGISTRY, "authd");
     check(authd >= 0, "the login service is not found by its name");
-    let reply = ep_create();
-    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
-    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
-    let mut m = [0u8; authproto::MAX_MSG];
-    let n = authproto::Request::Setup
-        .encode(&mut m)
-        .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(authd as u64, &m[..n], tx as u64, 60_000);
-    cap_close(tx as u64);
-    let (n, _) = recv_reply(reply as u64, &mut m, 60_000);
-    check(
-        sent == 0 && n > 0 && authproto::Reply::decode(&m[..n as usize]).is_ok(),
-        "the login service found by its name does not answer",
-    );
-    cap_close(reply as u64);
+    // an answer that decodes is what counts
+    let (_, _, cap) = ask_login_service(authd as u64, &authproto::Request::Setup);
+    check(cap < 0, "the login service gave a capability away");
     cap_close(authd as u64);
 }
 
@@ -696,7 +684,7 @@ fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u
     let n = req
         .encode(&mut m)
         .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(to, &m[..n], tx as u64, 10_000);
+    let sent = send_timeout(to, &m[..n], tx as u64, 60_000);
     cap_close(tx as u64);
     let (n, cap) = recv_reply(reply as u64, &mut m, 60_000);
     cap_close(reply as u64);
