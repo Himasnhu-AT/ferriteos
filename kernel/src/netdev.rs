@@ -56,7 +56,8 @@ const _: () = assert!(UDP_QUEUE >= udp_sock::FULL_QUEUE);
 const REASSEMBLY: usize = 8;
 /// Hardware address used when there is no NIC: locally administered, never put on a wire.
 const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
-/// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
+/// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero,
+/// time server (4).
 pub const INFO_LEN: usize = 28;
 
 pub struct Ip(pub Ipv4);
