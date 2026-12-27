@@ -386,7 +386,9 @@ extern "C" fn signals_a_reader(_: usize) -> ! {
     sleep_ms(30);
     let n = stream_write(word(2).load(SeqCst), b"x", SOON);
     check(n == 1, "cannot write");
-    naps()
+    loop {
+        sleep_ms(1000);
+    }
 }
 
 /// Two readers of one pipe, as the shell and its utilities on a terminal: a stopped one takes nothing.
