@@ -50,26 +50,40 @@ impl Fs {
             shm: NO_CAP,
             buffer,
         };
-        // 1. give the server a send-only endpoint to answer on
-        let tx = cap_derive(fs.reply, R_SEND | R_GRANT);
-        if tx < 0 {
-            return Err(FsError(tx as i32));
+        match fs.attach() {
+            Ok(()) => Ok(fs),
+            Err(e) => {
+                // the next attempt needs the address, and handles
+                fs.close();
+                Err(e)
+            }
         }
-        let r = fs.call_with(Request::AttachReply, tx as u64);
-        cap_close(tx as u64);
-        r?;
-        // 2. share the transfer buffer
+    }
+
+    /// Gives the service an endpoint to answer on, then the transfer buffer.
+    fn attach(&mut self) -> Res<()> {
+        self.attach_reply()?;
         let shm = shm_create(BUF_PAGES as u64);
         if shm < 0 {
             return Err(FsError(shm as i32));
         }
-        let m = shm_map(shm as u64, buffer);
+        let m = shm_map(shm as u64, self.buffer);
         if m < 0 {
+            cap_close(shm as u64);
             return Err(FsError(m as i32));
         }
-        fs.shm = shm as u64;
-        fs.attach_buffer()?;
-        Ok(fs)
+        self.shm = shm as u64;
+        self.attach_buffer()
+    }
+
+    fn attach_reply(&self) -> Res<()> {
+        let tx = cap_derive(self.reply, R_SEND | R_GRANT);
+        if tx < 0 {
+            return Err(FsError(tx as i32));
+        }
+        let r = self.call_with(Request::AttachReply, tx as u64);
+        cap_close(tx as u64);
+        r.map(|_| ())
     }
 
     fn attach_buffer(&self) -> Res<()> {
@@ -102,13 +116,7 @@ impl Fs {
         }
         cap_close(self.reply);
         self.reply = reply as u64;
-        let tx = cap_derive(self.reply, R_SEND | R_GRANT);
-        if tx < 0 {
-            return Err(FsError(tx as i32));
-        }
-        let r = self.call_with(Request::AttachReply, tx as u64);
-        cap_close(tx as u64);
-        r?;
+        self.attach_reply()?;
         self.attach_buffer()
     }
 
@@ -116,8 +124,11 @@ impl Fs {
     /// can be opened in this process) and the reply endpoint is closed. The caller ends the identity
     /// at the service (unbind or revoke) and closes the capability it connected with.
     pub fn close(self) {
-        shm_unmap(self.buffer);
-        cap_close(self.shm);
+        // without a buffer of its own there may be another session's at that address
+        if self.shm != NO_CAP {
+            shm_unmap(self.buffer);
+            cap_close(self.shm);
+        }
         cap_close(self.reply);
     }
 
@@ -717,11 +728,16 @@ impl Control {
             reply: reply as u64,
         };
         let tx = cap_derive(c.reply, R_SEND | R_GRANT);
-        if tx < 0 {
-            return Err(FsError(tx as i32));
+        let r = if tx < 0 {
+            Err(FsError(tx as i32))
+        } else {
+            let r = c.call(Request::AttachReply, tx as u64);
+            cap_close(tx as u64);
+            r
+        };
+        if r.is_err() {
+            cap_close(c.reply);
         }
-        let r = c.call(Request::AttachReply, tx as u64);
-        cap_close(tx as u64);
         r.map(|_| c)
     }
 
