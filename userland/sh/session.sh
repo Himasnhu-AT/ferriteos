@@ -44,6 +44,10 @@ cat /big7 /big7 > /big8
 cat /big8 /big8 > /big9
 cat /big9 /big9 > /big10
 wc -c /big10
+echo $(cat /big9) | wc -c
+echo "$(cat /big10 /big1; echo no > /subst-no)"
+echo subst-status=$?
+ls /subst-no
 cp docs/a.txt /big11
 cp /big10 /big11
 wc -c /big11
@@ -83,6 +87,11 @@ cat /nonexistent4 >> /g/both.txt 2>&1
 cat /g/both.txt
 V=varvalue
 echo var=$V "quoted $V" 'single $V' esc\$V
+echo "${V}s: $(echo $V | wc -c; id) $(V=inner; cd /; pwd; exit 3)" $(pwd)
+X=$(false)
+echo assign-status=$?
+unset X
+echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo $(echo eight deep))))))))
 unset V
 echo $V
 rm -r /g

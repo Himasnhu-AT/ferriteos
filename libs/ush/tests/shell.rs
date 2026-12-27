@@ -3,12 +3,19 @@
 use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
-use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    rc::{Rc, Weak},
+};
 use ush::{ECHILD, ESRCH, Procs, Res, Shell, Streams, Sys};
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
 
 type Buf = Rc<RefCell<Vec<u8>>>;
+
+/// How much a kernel pipe holds.
+const PIPE: usize = 4096;
 
 struct TestSys {
     server: Server,
@@ -34,6 +41,10 @@ struct TestSys {
     started: Vec<(String, Vec<String>, Stage)>,
     /// utilities that cannot be started (start_util fails with this error)
     refuse: Option<(String, i32)>,
+    /// processes that printed more than a pipe holds, and the pipe: they end when it has been read
+    blocked: Vec<(u64, Weak<RefCell<Vec<u8>>>)>,
+    /// error of the next read from a pipe
+    fail_read_pipe: Option<i32>,
 }
 
 impl TestSys {
@@ -60,6 +71,8 @@ impl TestSys {
             images: Vec::new(),
             started: Vec::new(),
             refuse: None,
+            blocked: Vec::new(),
+            fail_read_pipe: None,
         }
     }
 
@@ -266,7 +279,15 @@ impl Procs for TestSys {
         Ok(pid)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
-        self.exited.pop_front().ok_or(ECHILD)
+        let (pid, code) = self.exited.pop_front().ok_or(ECHILD)?;
+        let full = |(p, pipe): &(u64, Weak<RefCell<Vec<u8>>>)| {
+            *p == pid && pipe.upgrade().is_some_and(|b| b.borrow().len() > PIPE)
+        };
+        assert!(
+            !self.blocked.iter().any(full),
+            "deadlock: {pid} waits for the shell to read its output, the shell for {pid}"
+        );
+        Ok((pid, code))
     }
     fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>> {
         Ok(self.exited.pop_front())
@@ -274,6 +295,21 @@ impl Procs for TestSys {
     fn pipe(&mut self) -> Res<(Buf, Buf)> {
         let p: Buf = Rc::new(RefCell::new(Vec::new()));
         Ok((p.clone(), p))
+    }
+    fn read_pipe(&mut self, r: &Buf, buf: &mut [u8]) -> Res<usize> {
+        if let Some(e) = self.fail_read_pipe.take() {
+            return Err(e);
+        }
+        let mut data = r.borrow_mut();
+        // the process that writes is done (see start_util), so only the shell can still hold the end
+        assert!(
+            !data.is_empty() || Rc::strong_count(r) == 1,
+            "deadlock: the shell reads a pipe that it can write to itself"
+        );
+        let n = buf.len().min(data.len()).min(PIPE);
+        buf[..n].copy_from_slice(&data[..n]);
+        data.drain(..n);
+        Ok(n)
     }
     fn close_rd(&mut self, _: Buf) {}
     fn close_wr(&mut self, _: Buf) {}
@@ -306,6 +342,9 @@ impl Procs for TestSys {
             console: self.console.clone(),
         };
         let st = ush::run_util(self, &mut streams, stage, name, args);
+        if let Some(p) = stdout {
+            self.blocked.push((pid, Rc::downgrade(p)));
+        }
         self.exited.push_back((pid, i64::from(st)));
         Ok(pid)
     }
@@ -419,9 +458,9 @@ fn quoting_and_status_expansion() {
     t.fails("echo $HOME", 2, "$HOME: variable is not set");
     t.fails("echo $", 2, "unsupported expansion '$'");
     t.fails("echo $1", 2, "unsupported expansion '$1'");
-    t.fails("echo ${HOME}", 2, "${...} are not supported");
+    t.fails("echo ${HOME}", 2, "$HOME: variable is not set");
     t.fails("echo $!", 2, "no background job");
-    t.fails("echo $(date)", 2, "syntax error");
+    t.fails("echo $(date", 2, "syntax error");
     // wildcards: a pattern that matches nothing is an error, never a literal
     t.fails("echo *", 2, "*: no match");
     t.fails("echo a?b", 2, "a?b: no match");
@@ -559,6 +598,174 @@ fn variables() {
     // escaping the dollar sign
     assert_eq!(t.out("echo \\$Y"), "$Y\n");
     assert_eq!(t.out("echo \"\\$Y\""), "$Y\n");
+}
+
+#[test]
+fn braces_around_a_name() {
+    let mut t = T::new();
+    t.out("X=one; X_y=two");
+    assert_eq!(
+        t.out("echo ${X}_y $X_y a${X}b${X_y}"),
+        "one_y two aonebtwo\n"
+    );
+    assert_eq!(t.out("echo \"<${X}>\" '${X}' \\${X}"), "<one> ${X} ${X}\n");
+    assert_eq!(t.out("Z=${X}${X}; echo ${Z}"), "oneone\n");
+    // like $NAME: one word whatever is in it, never matched against files
+    t.out("W='a  *'; echo ${W}");
+    assert_eq!(t.sys.started.last().unwrap().1, ["a  *"]);
+    t.fails("echo ${X:-other}", 2, "only ${NAME} is supported");
+}
+
+#[test]
+fn command_substitution() {
+    let mut t = T::new();
+    assert_eq!(t.out("echo \"today: $(uptime)\""), "today: up 1234 ms\n");
+    assert_eq!(t.out("echo $(echo a)$(echo b) c"), "ab c\n");
+    assert_eq!(t.out("echo '$(uptime)' \\$X"), "$(uptime) $X\n");
+    // the newlines at the end go, the others stay, and the whole is one word that matches no files
+    t.put("/f", b"one  two\n\n * \n\n\n");
+    t.out("echo $(cat /f)");
+    assert_eq!(t.sys.started.last().unwrap().1, ["one  two\n\n * "]);
+    t.out("echo $(true) $()");
+    assert_eq!(t.sys.started.last().unwrap().1, ["", ""]);
+    // pipelines, connectors, redirects, quotes and substitutions in it
+    let inner = "cat /f | grep -c one; false || echo ')' && cat < /f | tail -n 1";
+    assert_eq!(t.out(&format!("echo \"$({inner})\"")), "1\n)\n");
+    assert_eq!(t.out("echo $(echo \"$(echo $(echo deep))\")"), "deep\n");
+    t.out("echo $(echo saved > /g)end");
+    assert_eq!(t.file("/g"), b"saved\n");
+    // built-ins and scripts print into it too, in order
+    t.put("/s.sh", b"echo from\nid\necho a script\n");
+    assert_eq!(
+        t.out("echo \"$(sh /s.sh; id)\""),
+        "from\nuid=1000 gid=100\na script\nuid=1000 gid=100\n"
+    );
+    // it can be a command, an operand, a file to redirect to, a value
+    assert_eq!(t.out("$(echo echo) x"), "x\n");
+    assert_eq!(t.out("cat $(echo /g)"), "saved\n");
+    t.out("echo y > $(echo /h)");
+    assert_eq!(t.file("/h"), b"y\n");
+    assert_eq!(t.out("V=$(cat /g); echo ${V}"), "saved\n");
+}
+
+#[test]
+fn command_substitution_takes_more_than_a_pipe_holds() {
+    let mut t = T::new();
+    let text = "x".repeat(3 * PIPE);
+    t.put("/big", text.as_bytes());
+    assert_eq!(t.out("echo $(cat /big)"), format!("{text}\n"));
+    assert_eq!(
+        t.out("echo $(cat /big | cat; echo end)"),
+        format!("{text}end\n")
+    );
+    // the limit is exact
+    let max = ush::SUBST_MAX;
+    t.put("/max", "y".repeat(max).as_bytes());
+    t.fails("echo $(cat /max)", 2, "arguments too long");
+    assert_eq!(
+        t.run("X=$(cat /max)").1,
+        "sh: the value of X is longer than 4096 bytes\n"
+    );
+    t.put("/over", "y".repeat(max + 1).as_bytes());
+    // the rest of the commands and the command that wanted the output do not run
+    for line in [
+        "echo $(cat /over; echo no > /no)",
+        "echo $(cat /max; id; echo no > /no)",
+    ] {
+        t.fails(line, 2, "the output of $(...) is longer than 24576 bytes");
+    }
+    assert!(t.sys.stat("/no").is_err());
+    assert_eq!(t.sh.live_children(), 0);
+    assert_eq!(t.out("echo fine"), "fine\n");
+}
+
+#[test]
+fn command_substitution_status() {
+    let mut t = T::new();
+    // an assignment has the status of its last substitution, any other command its own
+    assert_eq!(t.run("X=$(false)"), (1, String::new()));
+    assert_eq!(t.run("X=$(false)$(true)").0, 0);
+    assert_eq!(t.run("X=$(exit 7)").0, 7);
+    assert_eq!(t.run("false; X=$()").0, 0);
+    assert_eq!(t.run("X=$(Y=$(false); true)").0, 0);
+    assert_eq!(t.run("X=$(false); X=plain").0, 0);
+    assert_eq!(t.out("echo $(false)"), "\n");
+    // $? in the command is that of the command before, and so it is at the start of the substitution
+    assert_eq!(
+        t.run("false; echo $(true)$? $(echo $?; true; echo $?)").1,
+        "1 1\n0\n"
+    );
+    // what goes wrong inside is reported on the console and is not part of the output
+    let (s, o) = t.run("X=$(cat /missing; nosuch)");
+    assert_eq!(s, 127);
+    assert!(o.contains("cat: /missing: no such file"), "{o}");
+    assert!(o.contains("nosuch: command not found"), "{o}");
+    assert_eq!(t.out("echo \"[$X]\""), "[]\n");
+}
+
+#[test]
+fn command_substitution_changes_nothing_outside() {
+    let mut t = T::new();
+    t.out("mkdir /d; X=out");
+    assert_eq!(
+        t.out("echo $(cd /d; X=in; Y=new; pwd; echo $X$Y)"),
+        "/d\ninnew\n"
+    );
+    assert_eq!(t.out("pwd; echo $X"), "/\nout\n");
+    t.fails("echo $Y", 2, "$Y: variable is not set");
+    assert_eq!(
+        t.out("echo $(unset X; echo a; exit 3; echo b) $X"),
+        "a out\n"
+    );
+    assert_eq!(t.sh.exit, None);
+    // nor does an error in it
+    t.fails(
+        "echo a $(cd /d; echo $NOPE) b",
+        0,
+        "$NOPE: variable is not set",
+    );
+    assert_eq!(t.out("pwd"), "/\n");
+}
+
+#[test]
+fn command_substitution_refuses_what_it_cannot_do() {
+    let mut t = T::new();
+    // such a program prints to the console itself
+    for (line, what) in [
+        ("X=$(run hello)", "'run'"),
+        ("X=$(bg spin)", "'bg'"),
+        ("X=$(echo a &)", "'&'"),
+    ] {
+        t.fails(line, 2, &format!("{what} is not supported inside $(...)"));
+    }
+    t.put("/bg.sh", b"echo a &\n");
+    t.fails("X=$(sh /bg.sh)", 2, "'&' is not supported inside $(...)");
+    assert!(t.sys.spawned.is_empty());
+    t.put("/zero", b"a\0b");
+    t.fails("echo $(cat /zero)", 2, "has a zero byte in it");
+    t.put("/latin", b"\xe9t\xe9");
+    t.fails("echo $(cat /latin)", 2, "is not valid UTF-8");
+    t.sys.fail_read_pipe = Some(EACCES_);
+    t.fails("echo $(uptime)", 2, "reading the output of $(...)");
+    t.fails("echo $((1 + 2))", 2, "arithmetic");
+    t.fails("echo $(", 2, "syntax error");
+    // a syntax error in it is found before anything runs
+    t.fails("echo a > /made; echo $(echo |)", 2, "syntax error");
+    assert!(t.sys.stat("/made").is_err());
+    // scripts cannot get around the limit on the nesting
+    let deep = |n: usize, s: &str| "echo $(".repeat(n) + s + &")".repeat(n);
+    let max = fsh::parse::SUBST_DEPTH_MAX;
+    assert_eq!(t.out(&deep(max, "echo x")), "x\n");
+    t.fails(&deep(max + 1, "echo x"), 2, "nested more than 8 deep");
+    t.put("/deep.sh", deep(max, "echo x").as_bytes());
+    let (_, o) = t.run("echo $(sh /deep.sh)");
+    assert!(o.contains("nested more than 8 deep"), "{o}");
+    // a stage that cannot start leaves nothing behind
+    t.sys.refuse = Some(("cat".into(), -24));
+    t.fails("X=$(echo a | cat)", 1, "cat: cannot start");
+    t.sys.refuse = None;
+    assert_eq!(t.sh.live_children(), 0);
+    assert_eq!(t.out("echo $(echo fine)"), "fine\n");
 }
 
 #[test]

@@ -12,7 +12,14 @@
 //!   through kernel pipes with backpressure. The status of a pipeline is the status of its last stage.
 //! - `<`, `>` and `>>` name files that the utility opens itself through a session of its own; the
 //!   shell opens them once first, so a redirect that cannot work stops the command before it starts.
-//!   `2>`, `2>&1`, `$(..)`, variables and backquotes are errors; the only expansions are `$?` and `$!`.
+//! - The expansions are `$?`, `$!`, `$NAME`, `${NAME}` and `$(COMMANDS)`; what they give is never split
+//!   into words nor matched against files. An unset variable is an error, and so are backquotes,
+//!   `$((..))` and `${NAME:-..}`.
+//! - `$(COMMANDS)` is what the commands print, without the newlines at its end. They run in this shell
+//!   as the word is expanded, so before the command that holds them is checked; the directory,
+//!   variables and `exit` they change are their own. At most [SUBST_MAX] bytes of UTF-8 without a
+//!   zero byte, or the command does not run. `run`, `bg` and `&` are refused in there: such a program
+//!   prints to the console, not to the shell.
 //! - Wildcards (`* ? [..]`) are expanded by the shell: sorted, never matching names that start with a
 //!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
 //!   Quote a word to use it literally.
@@ -42,6 +49,7 @@ pub use stdio::{Streams, run_util, run_util_id};
 
 use alloc::{
     format,
+    rc::Rc,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -155,6 +163,9 @@ pub trait Procs: Sys {
     /// Like [Procs::wait_any] but never blocks: None if no child has exited yet (or there is none).
     fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>>;
     fn pipe(&mut self) -> Res<(Self::Rd, Self::Wr)>;
+    /// Reads from a pipe, waiting until there is something in it; 0 bytes means that it is empty and
+    /// that nobody holds its write end any more.
+    fn read_pipe(&mut self, r: &Self::Rd, buf: &mut [u8]) -> Res<usize>;
     fn close_rd(&mut self, r: Self::Rd);
     fn close_wr(&mut self, w: Self::Wr);
     /// Starts the utility `name` as a process of its own with `stage` (see [utilspec]) and `args`.
@@ -177,6 +188,8 @@ pub(crate) const CHUNK: usize = 4096;
 pub(crate) const BULK: usize = fsproto::wire::BUF_SIZE;
 /// Largest script file `sh FILE` reads.
 pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
+/// Most bytes a `$(...)` can print: what the arguments of a command can hold.
+pub const SUBST_MAX: usize = spawnargs::MAX_BYTES;
 
 /// An expanded command: its words and its redirects (operator, target).
 struct StageCmd {
@@ -199,12 +212,20 @@ pub struct Shell {
     /// Deepest nesting of `sh FILE`.
     pub max_depth: u32,
     /// Shell variables (`NAME=value`, `$NAME`): never exported to programs, which have no environment.
-    pub(crate) vars: Vec<(String, String)>,
+    /// The values are shared with the copy that a `$(...)` works on.
+    pub(crate) vars: Vec<(String, Rc<str>)>,
     pub(crate) children: Vec<u64>,
     reaped: Vec<(u64, i64)>,
     /// Background jobs not yet announced as done: (pid of the last stage, command name).
     pub(crate) jobs: Vec<(u64, String)>,
     pub(crate) depth: u32,
+    /// What the commands of the `$(...)` being expanded have printed so far, or why that cannot be
+    /// used. None: output goes to the console.
+    capture: Option<Result<Vec<u8>, String>>,
+    /// How many `$(...)` are being expanded, each inside the one before.
+    substitutions: usize,
+    /// Status of the last `$(...)`: that of an assignment with one in it.
+    substituted: Option<i32>,
 }
 
 impl Default for Shell {
@@ -215,10 +236,6 @@ impl Default for Shell {
 
 pub(crate) fn status_of(code: i64) -> i32 {
     i32::try_from(code).unwrap_or(i32::MAX)
-}
-
-pub(crate) fn say<P: Procs>(sys: &mut P, text: &str) {
-    sys.console(text.as_bytes());
 }
 
 impl Shell {
@@ -234,15 +251,88 @@ impl Shell {
             reaped: Vec::new(),
             jobs: Vec::new(),
             depth: 0,
+            capture: None,
+            substitutions: 0,
+            substituted: None,
         }
+    }
+
+    /// Prints the output of a built-in.
+    pub(crate) fn say<P: Procs>(&mut self, sys: &mut P, text: &str) {
+        if self.capture.is_some() {
+            self.captured(text.as_bytes());
+        } else {
+            sys.console(text.as_bytes());
+        }
+    }
+
+    /// Adds to the output of the `$(...)` being expanded.
+    fn captured(&mut self, bytes: &[u8]) {
+        match &mut self.capture {
+            Some(Ok(out)) if out.len() + bytes.len() <= SUBST_MAX => out.extend_from_slice(bytes),
+            Some(Ok(_)) => self.capture_failed(format!(
+                "the output of $(...) is longer than {SUBST_MAX} bytes"
+            )),
+            Some(Err(_)) | None => {}
+        }
+    }
+
+    /// The output of the `$(...)` being expanded is of no use: its other commands do not run.
+    fn capture_failed(&mut self, why: String) {
+        self.capture = Some(Err(why));
+        self.exit = Some(1);
+    }
+
+    /// Takes everything a pipeline prints into `r`.
+    fn capture_pipe<P: Procs>(&mut self, sys: &mut P, r: &P::Rd) {
+        let mut buf = vec![0u8; CHUNK];
+        while let Some(Ok(_)) = self.capture {
+            match sys.read_pipe(r, &mut buf) {
+                Ok(0) => return,
+                Ok(n) => self.captured(&buf[..n]),
+                Err(e) => {
+                    self.capture_failed(format!("reading the output of $(...): {}", errmsg(e)))
+                }
+            }
+        }
+    }
+
+    /// Runs the commands of a `$(...)` and returns what they printed, without the newlines at its end.
+    fn substitute<P: Procs>(&mut self, sys: &mut P, commands: &[Item]) -> Result<String, String> {
+        const DEPTH: usize = parse::SUBST_DEPTH_MAX;
+        // a script that one of them runs can have more of them
+        if self.substitutions == DEPTH {
+            return Err(format!("$(...) is nested more than {DEPTH} deep"));
+        }
+        let (cwd, vars) = (self.cwd.clone(), self.vars.clone());
+        let (status, exit) = (self.status, self.exit.take());
+        let capture = self.capture.replace(Ok(Vec::new()));
+        self.substitutions += 1;
+        let inner = self.run_items(sys, commands);
+        self.substitutions -= 1;
+        (self.cwd, self.vars, self.status, self.exit) = (cwd, vars, status, exit);
+        self.substituted = Some(if commands.is_empty() { 0 } else { inner });
+        let out = core::mem::replace(&mut self.capture, capture).unwrap_or(Ok(Vec::new()))?;
+        let mut out =
+            String::from_utf8(out).map_err(|_| "the output of $(...) is not valid UTF-8")?;
+        if out.contains('\0') {
+            return Err("the output of $(...) has a zero byte in it".into());
+        }
+        out.truncate(out.trim_end_matches('\n').len());
+        Ok(out)
     }
 
     /// The value of a variable.
     pub fn var(&self, name: &str) -> Option<&str> {
-        self.vars
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
+        self.vars.iter().find(|(n, _)| n == name).map(|(_, v)| &**v)
+    }
+
+    /// The value of a variable, for an expansion.
+    fn value(&self, name: &str) -> Result<String, String> {
+        match self.var(name) {
+            Some(v) => Ok(String::from(v)),
+            None => Err(format!("${name}: variable is not set")),
+        }
     }
 
     /// Sets a variable. Names are `[A-Za-z_][A-Za-z0-9_]*` of at most [VAR_NAME_MAX] characters,
@@ -258,11 +348,11 @@ impl Shell {
             ));
         }
         if let Some(i) = self.vars.iter().position(|(n, _)| n == name) {
-            self.vars[i].1 = String::from(value);
+            self.vars[i].1 = Rc::from(value);
         } else if self.vars.len() >= VARS_MAX {
             return Err(format!("too many variables (at most {VARS_MAX})"));
         } else {
-            self.vars.push((String::from(name), String::from(value)));
+            self.vars.push((String::from(name), Rc::from(value)));
         }
         Ok(())
     }
@@ -334,13 +424,19 @@ impl Shell {
         self.status
     }
 
-    /// Expands one word: `$?` and `$!`, quotes. Each character is paired with whether it is an
-    /// active wildcard (unquoted `*`, `?` or `[`).
-    fn expand(&self, w: &Word) -> Result<Vec<(char, bool)>, String> {
+    /// Expands one word: the `$` expansions, which can run commands, and quotes. Each character is
+    /// paired with whether it is an active wildcard (unquoted `*`, `?` or `[`).
+    fn expand<P: Procs>(&mut self, sys: &mut P, w: &Word) -> Result<Vec<(char, bool)>, String> {
         let mut out: Vec<(char, bool)> = Vec::new();
         for seg in &w.0 {
-            if seg.kind == SegKind::Single {
-                out.extend(seg.text.chars().map(|c| (c, false)));
+            let literal = match seg.kind {
+                SegKind::Single => Some(seg.text.clone()),
+                SegKind::Param => Some(self.value(&seg.text)?),
+                SegKind::Subst => Some(self.substitute(sys, &seg.commands)?),
+                SegKind::Plain | SegKind::Double => None,
+            };
+            if let Some(text) = literal {
+                out.extend(text.chars().map(|c| (c, false)));
                 continue;
             }
             let plain = seg.kind == SegKind::Plain;
@@ -370,15 +466,12 @@ impl Shell {
                                 name.push(n);
                                 it.next();
                             }
-                            match self.var(&name) {
-                                Some(v) => out.extend(v.chars().map(|c| (c, false))),
-                                None => return Err(format!("${name}: variable is not set")),
-                            }
+                            out.extend(self.value(&name)?.chars().map(|c| (c, false)));
                         }
                         other => {
                             let what: String = other.into_iter().collect();
                             return Err(format!(
-                                "unsupported expansion '${what}' (only $?, $! and $NAME exist; quote a literal $ with single quotes)"
+                                "unsupported expansion '${what}' (only $?, $!, $NAME, ${{NAME}} and $(COMMANDS) exist; quote a literal $ with single quotes)"
                             ));
                         }
                     },
@@ -399,10 +492,10 @@ impl Shell {
         Ok(out)
     }
 
-    fn expand_cmd<P: Procs>(&self, sys: &mut P, c: &SimpleCmd) -> Result<StageCmd, String> {
+    fn expand_cmd<P: Procs>(&mut self, sys: &mut P, c: &SimpleCmd) -> Result<StageCmd, String> {
         let mut args: Vec<String> = Vec::new();
         for (i, w) in c.words.iter().enumerate() {
-            let e = self.expand(w)?;
+            let e = self.expand(sys, w)?;
             if !glob::has_wildcard(&e) {
                 args.push(e.into_iter().map(|(c, _)| c).collect());
                 continue;
@@ -423,7 +516,7 @@ impl Shell {
                 redirs.push((*r, String::new()));
                 continue;
             }
-            let e = self.expand(w.as_ref().ok_or("missing redirection target")?)?;
+            let e = self.expand(sys, w.as_ref().ok_or("missing redirection target")?)?;
             if glob::has_wildcard(&e) {
                 return Err(
                     "a wildcard in a redirection target is not supported (quote it to use it literally)"
@@ -446,7 +539,8 @@ impl Shell {
     }
 
     /// `NAME=value` as a command of its own: sets a variable. The value is expanded like any word
-    /// but never matched against files (an unquoted `*` stays a `*`).
+    /// but never matched against files (an unquoted `*` stays a `*`). The status is that of the last
+    /// `$(...)` in the value, if there is one.
     fn assign<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> Option<i32> {
         let mut found = None;
         for c in &p.cmds {
@@ -465,12 +559,13 @@ impl Shell {
             );
             return Some(2);
         }
-        let result = self.expand(&value).and_then(|e| {
+        self.substituted = None;
+        let result = self.expand(sys, &value).and_then(|e| {
             let v: String = e.into_iter().map(|(c, _)| c).collect();
             self.set_var(name, &v)
         });
         match result {
-            Ok(()) => Some(0),
+            Ok(()) => Some(self.substituted.unwrap_or(0)),
             Err(why) => {
                 Self::err(sys, "sh", &why);
                 Some(2)
@@ -482,7 +577,8 @@ impl Shell {
         if let Some(status) = self.assign(sys, p, bg) {
             return status;
         }
-        // expand everything first: a bad word stops the whole pipeline before anything runs
+        // expand everything first: a bad word stops the whole pipeline before anything runs but the
+        // commands of a `$(...)` in front of it
         let mut stages = Vec::new();
         for c in &p.cmds {
             match self.expand_cmd(sys, c) {
@@ -492,6 +588,16 @@ impl Shell {
                     return 2;
                 }
             }
+        }
+        let name = stages[0].args[0].as_str();
+        if self.capture.is_some() && (bg || matches!(name, "run" | "bg")) {
+            let what = if bg { "&" } else { name };
+            Self::err(
+                sys,
+                "sh",
+                &format!("'{what}' is not supported inside $(...)"),
+            );
+            return 2;
         }
         if stages.len() == 1 && builtins::is_builtin(&stages[0].args[0]) {
             let s = &stages[0];
@@ -653,7 +759,9 @@ impl Shell {
         let mut failed = false;
         for (i, plan) in plans.iter().enumerate() {
             let name = stages[i].args[0].as_str();
-            let (nrd, nwr) = if i + 1 == n {
+            // the output of the last stage goes to the console, or to the shell for a `$(...)`
+            let last = i + 1 == n;
+            let (nrd, nwr) = if last && (self.capture.is_none() || plan.stage.stdout != Out::Cap) {
                 (None, None)
             } else {
                 match sys.pipe() {
@@ -703,6 +811,10 @@ impl Shell {
             }
         }
         if let Some(r) = prev.take() {
+            // before waiting for the pipeline: it cannot end while the pipe is full
+            if !failed {
+                self.capture_pipe(sys, &r);
+            }
             sys.close_rd(r);
         }
         if failed {
@@ -720,7 +832,7 @@ impl Shell {
         if bg {
             self.last_bg = Some(last);
             let label = stages[n - 1].args[0].clone();
-            say(sys, &format!("[{last}] {label}\n"));
+            self.say(sys, &format!("[{last}] {label}\n"));
             self.jobs.push((last, label));
             return 0;
         }

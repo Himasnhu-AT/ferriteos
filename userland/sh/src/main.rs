@@ -289,6 +289,9 @@ impl<'a> Procs for UserSys<'a> {
     fn pipe(&mut self) -> Res<(u64, u64)> {
         userland::pipe().map_err(|e| e as E)
     }
+    fn read_pipe(&mut self, r: &u64, buf: &mut [u8]) -> Res<usize> {
+        status(stream_read(*r, buf, FOREVER)).map(|n| n as usize)
+    }
     fn close_rd(&mut self, r: u64) {
         cap_close(r);
     }
