@@ -17,6 +17,20 @@ pub const SYSTEM_PAGES: usize = 65536;
 /// Free frames that unprivileged jobs can never take: they stay for system services.
 pub const FRAME_RESERVE: usize = 512;
 
+/// TCP sockets one process may have, of any class. Below the 64 capability slots of a process, so a
+/// process that holds as many as it may can still open files and pipes. A socket counts until its
+/// connection is finished, not only while a capability for it exists.
+pub const PROCESS_SOCKETS: usize = 48;
+/// TCP sockets the processes of one job may have together.
+pub const JOB_SOCKETS: usize = 128;
+/// Sockets of the kernel's table that only system processes may take.
+pub const SOCKET_RESERVE: usize = 32;
+
+/// The same three limits for UDP sockets, which are in a table of their own.
+pub const PROCESS_UDP_SOCKETS: usize = 16;
+pub const JOB_UDP_SOCKETS: usize = 32;
+pub const UDP_SOCKET_RESERVE: usize = 8;
+
 /// The page limit of a job of this class.
 pub fn page_limit(class: Class) -> usize {
     match class {
