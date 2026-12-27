@@ -884,10 +884,7 @@ fn an_application_is_bound_to_its_own_directory_only() {
 #[test]
 fn applications_leave_bindings_for_the_system() {
     let mut t = world();
-    let before = (0..MAX_BINDINGS as u64)
-        .filter(|b| t.s.bound(*b).is_some())
-        .count();
-    assert_eq!(before, 3); // ROOT, APP and APP2, over the root channel
+    assert_eq!(t.s.bound_over(Channel::Root).len(), 3); // ROOT, APP and APP2
     // delegates count: the first application has one
     let first = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
         .1
