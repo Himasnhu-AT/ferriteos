@@ -23,6 +23,7 @@ pub mod stack;
 pub mod tcp;
 pub mod tcp_wire;
 pub mod udp;
+pub mod udp_sock;
 pub mod virtio_net;
 pub mod wget_opts;
 
@@ -122,13 +123,15 @@ pub enum Error {
     TooManySockets,
     /// The process, or its job, has as many sockets as it may.
     SocketQuota,
+    /// The datagram is longer than one that can be sent.
+    TooLong,
     /// The socket handle is stale or was never valid.
     BadSocket,
     /// The write side of the connection is closed.
     Closed,
     /// The operation is not allowed in the socket's current state.
     InvalidState,
-    /// No entropy source is available, so TCP cannot be used (initial sequence numbers and ports
+    /// No entropy source is available, so sockets cannot be used (initial sequence numbers and ports
     /// would be guessable).
     NoEntropy,
 }

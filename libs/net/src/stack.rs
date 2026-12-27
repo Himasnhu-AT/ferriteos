@@ -15,9 +15,10 @@
 //! - TCP is accepted only after [`Stack::enable_tcp`], to our own unicast address and from a source
 //!   that is neither ours, loopback nor the subnet broadcast; segments between local addresses
 //!   (127/8 and our own) never leave the engine;
-//! - UDP is accepted only for DHCP (port 68 from 67) and for the DNS queries in flight (each on its
-//!   random source port, from the configured server); everything else is counted and dropped, no ICMP
-//!   error is generated;
+//! - UDP is accepted for DHCP (port 68 from 67), for the DNS queries in flight (each on its random
+//!   source port, from the configured server) and, after [`Stack::enable_udp`], for UDP sockets (to our
+//!   own unicast address, with the same sources refused as for TCP); everything else is counted and
+//!   dropped, no ICMP error is generated;
 //! - names can be resolved only after [`Stack::seed_rng`]; DHCP works without it;
 //! - a packet that cannot be sent because the next hop is not resolved is not queued: the ARP
 //!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer;
@@ -31,6 +32,7 @@ use crate::dns::{self, Answer, Queries};
 use crate::eth::{self, MAX_FRAME};
 use crate::rng::{self, ChaCha20Rng};
 use crate::tcp::{self, Tcp};
+use crate::udp_sock::{self, Udp, UdpId};
 use crate::{
     Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, Owner, icmp, ipv4, tcp_wire, udp,
 };
@@ -147,6 +149,7 @@ pub struct Stack {
     ping_seq: u16,
     ping_done: Done<u16, Result<PingOk, Error>>,
     tcp: Option<Tcp>,
+    udp: Option<Udp>,
     ip_id: u16,
     buf: [u8; MAX_FRAME],
     events: [Option<Event>; EVENT_QUEUE],
@@ -186,6 +189,7 @@ impl Stack {
             ping_seq: 0,
             ping_done: Done::new(),
             tcp: None,
+            udp: None,
             ip_id: seed as u16,
             buf: [0; MAX_FRAME],
             events: [None; EVENT_QUEUE],
@@ -528,8 +532,19 @@ impl Stack {
         }
     }
 
-    /// TCP from the wire: only to our own unicast address, never from an address that is ours or
-    /// belongs to the loopback network or this subnet's broadcast (spoofed or martian sources).
+    /// What sockets accept from the wire: only packets to our own unicast address, never from an
+    /// address that is ours or belongs to the loopback network or this subnet's broadcast (spoofed or
+    /// martian sources).
+    fn check_for_sockets(&self, ih: &ipv4::Header) -> Result<(), Error> {
+        if !self.configured() || ih.dst != self.ip {
+            return Err(Error::NotForUs);
+        }
+        if ih.src == self.ip || ih.src[0] == 127 || ih.src == self.subnet_broadcast() {
+            return Err(Error::BadAddress);
+        }
+        Ok(())
+    }
+
     fn rx_tcp(
         &mut self,
         now: u64,
@@ -541,12 +556,7 @@ impl Stack {
         if self.tcp.is_none() {
             return Err(Error::Unsupported);
         }
-        if ih.dst != self.ip {
-            return Err(Error::NotForUs); // TCP is never broadcast
-        }
-        if ih.src == self.ip || ih.src[0] == 127 || ih.src == self.subnet_broadcast() {
-            return Err(Error::BadAddress);
-        }
+        self.check_for_sockets(ih)?;
         let mut tcp = self.tcp.take();
         let r = match tcp.as_mut() {
             Some(t) => t.rx_segment(now, ih.src, ih.dst, body, &mut |s, d, seg| {
@@ -654,9 +664,7 @@ impl Stack {
                     self.gateway = l.router;
                     self.dns = l.dns;
                     self.arp.pin([l.router, l.dns, Some(l.server)]);
-                    if let Some(t) = self.tcp.as_mut() {
-                        t.set_local_ip(l.ip);
-                    }
+                    self.tell_sockets(l.ip);
                     self.dhcp_failed_reported = false;
                     self.push_event(Event::Lease(l));
                 }
@@ -672,10 +680,22 @@ impl Stack {
         {
             if let Some(r) = q.handle(i, now, data, ours) {
                 self.push_event(Event::Dns(r));
+                return Ok(());
             }
-            return Ok(());
+            // not the answer: a program's socket may have the same port and ask the same server
         }
-        Err(Error::Unsupported)
+        if self.udp.is_none() {
+            return Err(Error::Unsupported);
+        }
+        self.check_for_sockets(ih)?;
+        if self
+            .udp()?
+            .deliver((ih.src, uh.src_port), (ih.dst, uh.dst_port), data)
+        {
+            Ok(())
+        } else {
+            Err(Error::Unsupported) // nobody has this port
+        }
     }
 
     fn unconfigure(&mut self, _was: dhcp::State) {
@@ -686,11 +706,18 @@ impl Stack {
         self.mask = IP_ANY;
         self.gateway = None;
         self.dns = None;
-        if let Some(t) = self.tcp.as_mut() {
-            t.set_local_ip(IP_ANY);
-        }
+        self.tell_sockets(IP_ANY);
         self.arp.clear();
         self.syn_ack_hops = [None; tcp::MAX_SOCKETS];
+    }
+
+    fn tell_sockets(&mut self, ip: Ipv4) {
+        if let Some(t) = self.tcp.as_mut() {
+            t.set_local_ip(ip);
+        }
+        if let Some(u) = self.udp.as_mut() {
+            u.set_local_ip(ip);
+        }
     }
 
     // ---- requests ----
@@ -883,6 +910,51 @@ impl Stack {
             self.ip
         };
         self.tcp()?.connect(id, now, local, remote)
+    }
+
+    // ---- UDP sockets ----
+
+    /// Turns UDP sockets on. `seed` must come from a real entropy source (see [`Udp::new`]).
+    pub fn enable_udp(
+        &mut self,
+        cfg: udp_sock::Config,
+        socks: &'static mut [udp_sock::Sock],
+        seed: [u8; 32],
+    ) -> Result<(), Error> {
+        let mut u = Udp::new(cfg, socks, seed)?;
+        u.set_local_ip(self.ip);
+        self.udp = Some(u);
+        Ok(())
+    }
+
+    /// The UDP sockets, or `NoEntropy` while they are not enabled.
+    pub fn udp(&mut self) -> Result<&mut Udp, Error> {
+        self.udp.as_mut().ok_or(Error::NoEntropy)
+    }
+
+    /// Sends one datagram to `to`, or to the socket's peer. One to this host goes straight into the
+    /// queue of the socket it is for. `NeedArp` and `CacheFull`: nothing was sent because the hardware
+    /// address of the next hop is still being looked up; try again after a [`Stack::poll`].
+    pub fn udp_send(
+        &mut self,
+        id: UdpId,
+        now: u64,
+        to: Option<(Ipv4, u16)>,
+        data: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let o = self.udp()?.outgoing(id, to, data.len())?;
+        if o.local {
+            self.udp()?.deliver(o.src, o.dst, data);
+            return Ok(());
+        }
+        if o.dst.0 == self.subnet_broadcast() {
+            return Err(Error::BadAddress);
+        }
+        let mac = self.route(now, o.dst.0)?;
+        self.buf[UDP_DATA..UDP_DATA + data.len()].copy_from_slice(data);
+        let ports = (o.src.1, o.dst.1);
+        self.send_udp_in_place(o.src.0, o.dst.0, mac, ports, data.len(), tx)
     }
 
     fn poll_dhcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {

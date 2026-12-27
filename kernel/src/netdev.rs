@@ -12,9 +12,13 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use net::tcp::{self, MAX_SOCKETS, Owner, SockId, State};
-use net::{Error, Ipv4, Stack, eth, stack::Completion};
-use sandbox::quota::{JOB_SOCKETS, PROCESS_SOCKETS, SOCKET_RESERVE};
+use net::tcp::{self, MAX_SOCKETS, SockId, State};
+use net::udp_sock::{self, UdpId};
+use net::{Error, Ipv4, Owner, Stack, eth, stack::Completion};
+use sandbox::quota::{
+    JOB_SOCKETS, JOB_UDP_SOCKETS, PROCESS_SOCKETS, PROCESS_UDP_SOCKETS, SOCKET_RESERVE,
+    UDP_SOCKET_RESERVE,
+};
 use spin::Mutex;
 
 pub const ENODEV: i64 = -19;
@@ -31,6 +35,7 @@ pub const EAGAIN: i64 = -11;
 pub const EMFILE: i64 = -24;
 pub const EPIPE: i64 = -32;
 pub const EBADFD: i64 = -77;
+pub const EMSGSIZE: i64 = -90;
 pub const EADDRINUSE: i64 = -98;
 pub const ENOTSUP: i64 = -95;
 pub const ECONNRESET: i64 = -104;
@@ -42,6 +47,8 @@ pub const ECONNREFUSED: i64 = -111;
 /// table (9 MiB) are taken from the heap once, at boot: opening a socket needs no memory but its
 /// handle, and nothing a program or a peer does can make them grow.
 const SOCK_BUF: usize = 16 * 1024;
+/// Queue of received datagrams of one UDP socket: 2 MiB for the whole table, taken in the same way.
+const UDP_QUEUE: usize = 32 * 1024;
 /// Hardware address used when there is no NIC: locally administered, never put on a wire.
 const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
 /// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
@@ -70,10 +77,19 @@ impl fmt::Display for Mac {
 /// socket; nothing here takes the network lock, because a drop can happen while the scheduler lock
 /// is held.
 pub struct SockHandle {
-    id: SockId,
+    id: Id,
 }
 
-static CLOSE_REQ: [AtomicU64; MAX_SOCKETS] = [const { AtomicU64::new(0) }; MAX_SOCKETS];
+/// Which table a socket is in, and where.
+#[derive(Clone, Copy)]
+enum Id {
+    Tcp(SockId),
+    Udp(UdpId),
+}
+
+/// One entry for each TCP socket, then one for each UDP socket.
+static CLOSE_REQ: [AtomicU64; MAX_SOCKETS + udp_sock::MAX_SOCKETS] =
+    [const { AtomicU64::new(0) }; MAX_SOCKETS + udp_sock::MAX_SOCKETS];
 /// Some entry of [CLOSE_REQ] is set, so that a pump with nothing to close does not look at them all.
 static CLOSE_ANY: AtomicBool = AtomicBool::new(false);
 static LIVE_SOCKETS: AtomicUsize = AtomicUsize::new(0);
@@ -85,16 +101,32 @@ pub fn live_sockets() -> usize {
 }
 
 impl SockHandle {
-    fn new(id: SockId) -> Arc<SockHandle> {
+    fn new(id: Id) -> Arc<SockHandle> {
         LIVE_SOCKETS.fetch_add(1, Ordering::Relaxed);
         Arc::new(SockHandle { id })
+    }
+
+    pub fn is_udp(&self) -> bool {
+        matches!(self.id, Id::Udp(_))
+    }
+
+    /// For the calls that only a TCP socket knows.
+    fn tcp(&self) -> Result<SockId, i64> {
+        match self.id {
+            Id::Tcp(id) => Ok(id),
+            Id::Udp(_) => Err(ENOTSUP),
+        }
     }
 }
 
 impl Drop for SockHandle {
     fn drop(&mut self) {
+        let (slot, gen_) = match self.id {
+            Id::Tcp(id) => (usize::from(id.slot), id.gen_),
+            Id::Udp(id) => (MAX_SOCKETS + usize::from(id.slot), id.gen_),
+        };
         // generation + 1, so that 0 means "no request"
-        CLOSE_REQ[usize::from(self.id.slot)].store(u64::from(self.id.gen_) + 1, Ordering::Release);
+        CLOSE_REQ[slot].store(u64::from(gen_) + 1, Ordering::Release);
         CLOSE_ANY.store(true, Ordering::Release);
         LIVE_SOCKETS.fetch_sub(1, Ordering::Relaxed);
     }
@@ -143,13 +175,16 @@ impl Net {
             if v == 0 {
                 continue;
             }
-            let id = SockId {
-                slot: slot as u16,
-                gen_: (v - 1) as u32,
-            };
-            if let Ok(t) = self.stack.tcp() {
-                // a stale identity (the engine already freed the slot) is the only expected error
-                let _ = t.close(id, now);
+            let gen_ = (v - 1) as u32;
+            // a stale identity (the engine already freed the slot) is the only expected error
+            if slot >= MAX_SOCKETS {
+                if let Ok(u) = self.stack.udp() {
+                    let slot = (slot - MAX_SOCKETS) as u16;
+                    let _ = u.close(UdpId { slot, gen_ });
+                }
+            } else if let Ok(t) = self.stack.tcp() {
+                let slot = slot as u16;
+                let _ = t.close(SockId { slot, gen_ }, now);
             }
         }
     }
@@ -272,6 +307,7 @@ fn start(nic: Option<Nic>) {
             "net: TCP disabled: no entropy source ({e:?}); attach -device virtio-rng-device"
         ),
     }
+    enable_udp(&mut stack);
     let n = Net {
         nic,
         stack,
@@ -285,6 +321,33 @@ fn start(nic: Option<Nic>) {
         crate::println!("net: virtio-net up, mac {}", Mac(mac));
     }
     with_net(|g| *g = Some(n));
+}
+
+/// Turns UDP sockets on, with ports from the CSPRNG; without that they stay off, like TCP.
+fn enable_udp(stack: &mut Stack) {
+    let mut s = [0u8; 32];
+    if let Err(e) = crate::entropy::fill(&mut s) {
+        crate::println!("net: UDP sockets disabled: no entropy source ({e:?})");
+        return;
+    }
+    let socks: Vec<udp_sock::Sock> = (0..udp_sock::MAX_SOCKETS)
+        .map(|_| udp_sock::Sock::new(leak(UDP_QUEUE)))
+        .collect();
+    let cfg = udp_sock::Config {
+        per_process: PROCESS_UDP_SOCKETS,
+        per_job: JOB_UDP_SOCKETS,
+        system_reserve: UDP_SOCKET_RESERVE,
+    };
+    match stack.enable_udp(cfg, Box::leak(socks.into_boxed_slice()), s) {
+        Ok(()) => crate::println!(
+            "net: UDP on ({} sockets, {PROCESS_UDP_SOCKETS} per process, {} KiB queues)",
+            udp_sock::MAX_SOCKETS,
+            UDP_QUEUE / 1024
+        ),
+        Err(e) => crate::println!("net: UDP sockets disabled: refused ({e:?})"),
+    }
+    s.fill(0);
+    core::hint::black_box(&s);
 }
 
 fn pump() -> bool {
@@ -354,6 +417,7 @@ fn errno(e: Error) -> i64 {
         Error::TooManySockets => ENOBUFS,
         Error::SocketQuota => EMFILE,
         Error::BadSocket => EBADF,
+        Error::TooLong => EMSGSIZE,
         Error::Closed => EPIPE,
         Error::InvalidState => EBADFD,
         Error::NoEntropy => ENOTSUP,
@@ -439,6 +503,13 @@ fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result
     })
 }
 
+fn with_udp<T>(f: impl FnOnce(&mut udp_sock::Udp) -> Result<T, Error>) -> Result<T, i64> {
+    with_net(|g| {
+        let n = g.as_mut().ok_or(ENODEV)?;
+        f(n.stack.udp().map_err(errno)?).map_err(errno)
+    })
+}
+
 /// Who the sockets of the calling process are charged to.
 fn owner() -> Owner {
     sched::with_process(|t| Owner {
@@ -452,7 +523,7 @@ fn owner() -> Owner {
 /// needs a few exchanges of segments before its slots are free.
 const CLOSE_ROUNDS: usize = 8;
 
-/// A new unconnected socket, charged to the calling process: EMFILE when it or its job has as many as
+/// A new unconnected TCP socket, charged to the calling process: EMFILE when it or its job has as many as
 /// it may, ENOBUFS when the table is full.
 pub fn sock_open() -> Result<Arc<SockHandle>, i64> {
     let owner = owner();
@@ -472,29 +543,47 @@ pub fn sock_open() -> Result<Arc<SockHandle>, i64> {
         }
         r.map_err(errno)
     })?;
-    Ok(SockHandle::new(id))
+    Ok(SockHandle::new(Id::Tcp(id)))
+}
+
+/// A new UDP socket, with the same errors.
+pub fn sock_open_udp() -> Result<Arc<SockHandle>, i64> {
+    let owner = owner();
+    let id = with_net(|g| {
+        let n = g.as_mut().ok_or(ENODEV)?;
+        n.pump(); // sockets the caller closed just now
+        n.stack.udp().map_err(errno)?.open(owner).map_err(errno)
+    })?;
+    Ok(SockHandle::new(Id::Udp(id)))
 }
 
 pub fn sock_bind(h: &SockHandle, ip: Ipv4, port: u16) -> Result<(), i64> {
-    with_tcp(|t, _| t.bind(h.id, ip, port))
+    match h.id {
+        Id::Tcp(id) => with_tcp(|t, _| t.bind(id, ip, port)),
+        Id::Udp(id) => with_udp(|u| u.bind(id, ip, port)),
+    }
 }
 
 pub fn sock_listen(h: &SockHandle, backlog: usize) -> Result<(), i64> {
-    with_tcp(|t, _| t.listen(h.id, backlog))
+    let id = h.tcp()?;
+    with_tcp(|t, _| t.listen(id, backlog))
 }
 
 /// Starts the handshake and waits for it to finish. On a timeout or a kill the connection attempt
-/// goes on in the background until the socket is closed (its capability dropped).
+/// goes on in the background until the socket is closed (its capability dropped). A UDP socket only
+/// notes its peer.
 pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) -> Result<(), i64> {
+    let id = match h.id {
+        Id::Tcp(id) => id,
+        Id::Udp(id) => return with_udp(|u| u.connect(id, remote)),
+    };
     with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
         n.dirty = true;
-        n.stack
-            .tcp_connect(h.id, uptime_ms(), remote)
-            .map_err(errno)
+        n.stack.tcp_connect(id, uptime_ms(), remote).map_err(errno)
     })?;
     wait_net(deadline, |n| {
-        let st = n.stack.tcp().map_err(errno)?.status(h.id).map_err(errno)?;
+        let st = n.stack.tcp().map_err(errno)?.status(id).map_err(errno)?;
         if let Some(e) = st.error {
             return Err(errno(e));
         }
@@ -512,20 +601,34 @@ pub fn sock_accept(
     h: &SockHandle,
     deadline: Option<u64>,
 ) -> Result<(Arc<SockHandle>, (Ipv4, u16)), i64> {
-    let owner = owner();
+    let (listener, owner) = (h.tcp()?, owner());
     wait_net(deadline, |n| {
-        match n.stack.tcp().map_err(errno)?.accept_for(h.id, owner) {
-            Ok((id, peer)) => Ok(Some((SockHandle::new(id), peer))),
+        match n.stack.tcp().map_err(errno)?.accept_for(listener, owner) {
+            Ok((id, peer)) => Ok(Some((SockHandle::new(Id::Tcp(id)), peer))),
             Err(Error::WouldBlock) => Ok(None),
             Err(e) => Err(errno(e)),
         }
     })
 }
 
-/// Queues at least one byte (a partial write is normal) and returns how many were taken.
-pub fn sock_send(h: &SockHandle, data: &[u8], deadline: Option<u64>) -> Result<usize, i64> {
+/// TCP: queues at least one byte (a partial write is normal) and returns how many were taken. UDP:
+/// sends `data` as one datagram to `to`, or to the peer; waits only for the hardware address of the
+/// next hop.
+pub fn sock_send(
+    h: &SockHandle,
+    data: &[u8],
+    to: Option<(Ipv4, u16)>,
+    deadline: Option<u64>,
+) -> Result<usize, i64> {
+    let id = match h.id {
+        Id::Tcp(id) => id,
+        Id::Udp(id) => return udp_send(id, data, to, deadline),
+    };
+    if to.is_some() {
+        return Err(EINVAL); // a connection has one destination
+    }
     wait_net(deadline, |n| {
-        match n.stack.tcp().map_err(errno)?.send(h.id, data) {
+        match n.stack.tcp().map_err(errno)?.send(id, data) {
             Ok(k) => Ok(Some(k)),
             Err(Error::WouldBlock) => Ok(None),
             Err(e) => Err(errno(e)),
@@ -533,11 +636,49 @@ pub fn sock_send(h: &SockHandle, data: &[u8], deadline: Option<u64>) -> Result<u
     })
 }
 
-/// Reads at least one byte, or returns 0 at the end of the stream.
-pub fn sock_recv(h: &SockHandle, out: &mut [u8], deadline: Option<u64>) -> Result<usize, i64> {
+fn udp_send(
+    id: UdpId,
+    data: &[u8],
+    to: Option<(Ipv4, u16)>,
+    deadline: Option<u64>,
+) -> Result<usize, i64> {
     wait_net(deadline, |n| {
-        match n.stack.tcp().map_err(errno)?.recv(h.id, out) {
-            Ok(k) => Ok(Some(k)),
+        let Net {
+            nic,
+            stack,
+            tx_errors,
+            ..
+        } = n;
+        match stack.udp_send(id, uptime_ms(), to, data, &mut |f| xmit(nic, tx_errors, f)) {
+            Ok(()) => Ok(Some(data.len())),
+            Err(Error::NeedArp | Error::CacheFull) => Ok(None),
+            Err(e) => Err(errno(e)),
+        }
+    })
+}
+
+/// TCP: reads at least one byte, or returns 0 at the end of the stream. UDP: takes one datagram and
+/// also says who sent it and how long it was.
+pub fn sock_recv(
+    h: &SockHandle,
+    out: &mut [u8],
+    deadline: Option<u64>,
+) -> Result<(usize, Option<udp_sock::Received>), i64> {
+    wait_net(deadline, |n| {
+        let r = match h.id {
+            Id::Tcp(id) => n
+                .stack
+                .tcp()
+                .map_err(errno)?
+                .recv(id, out)
+                .map(|k| (k, None)),
+            Id::Udp(id) => {
+                let r = n.stack.udp().map_err(errno)?.recv(id, out);
+                r.map(|r| (r.copied, Some(r)))
+            }
+        };
+        match r {
+            Ok(r) => Ok(Some(r)),
             Err(Error::WouldBlock) => Ok(None),
             Err(e) => Err(errno(e)),
         }
@@ -545,7 +686,8 @@ pub fn sock_recv(h: &SockHandle, out: &mut [u8], deadline: Option<u64>) -> Resul
 }
 
 pub fn sock_shutdown(h: &SockHandle) -> Result<(), i64> {
-    with_tcp(|t, _| t.shutdown_write(h.id))
+    let id = h.tcp()?;
+    with_tcp(|t, _| t.shutdown_write(id))
 }
 
 /// Resolves a host name through the DHCP-provided DNS server. Many lookups run at the same time; one
