@@ -17,8 +17,12 @@
 //! back to user mode. A thread in a system call is not woken for it. It finishes the call, takes the
 //! answer it waits for, lets go of what it holds, and stops then. SIGCONT continues the process,
 //! whatever it does about the signal; other signals wait until then and interrupt nothing. SIGKILL
-//! and the end of the job do not wait. The parent gets SIGCHLD for a stop and a continue unless it set [SA_NOCLDSTOP], and can
-//! wait for either. Which signals stop, what takes back what and who is told is decided in [jobctl].
+//! and the end of the job do not wait. The parent gets SIGCHLD for a stop and a continue unless it set
+//! [SA_NOCLDSTOP], and can wait for either. Which signals stop, what takes back what and who is told is
+//! decided in [jobctl].
+//!
+//! A handler does not run between a request to a service and the answer ([sched::owed_an_answer]): it
+//! runs when the call is done. A signal that ends the process does not wait for that.
 //!
 //! Delivery builds a [SigFrame] on the user stack: every register of the interrupted code, its stack
 //! pointer, its signal mask and its FP/SIMD registers. The handler is entered with the signal number
@@ -190,7 +194,7 @@ pub fn raise(pid: u32, sig: u64) {
     if drop_it {
         sched::ignore_signal(pid, sig);
     } else {
-        sched::post_signal(pid, sig);
+        sched::post_signal(pid, sig, default);
     }
     if sig == jobctl::SIGCONT {
         tell_parent(sched::continue_process(pid));
@@ -215,9 +219,11 @@ pub fn raise_thread(thread: u32, sig: u64) -> bool {
     let Some(space) = sched::with_current(|t| t.space.clone()) else {
         return false;
     };
+    let default = space.lock().sig[sig as usize].handler == SIG_DFL;
     let drop_it = ignored(&space, sig);
     drop(space);
-    sched::post_thread_signal(thread, if drop_it { 0 } else { sig })
+    let fatal = default && !jobctl::stops(sig);
+    sched::post_thread_signal(thread, if drop_it { 0 } else { sig }, fatal)
 }
 
 fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, sig: u64) -> bool {

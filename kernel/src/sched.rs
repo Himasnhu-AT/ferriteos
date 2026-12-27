@@ -216,6 +216,10 @@ pub struct Thread {
     pub sig_pending: u64,
     /// Signals sent to this very thread: unlike the ones above, no other thread runs them.
     sig_direct: u64,
+    /// Those of both that had no handler when they were sent and end the process.
+    sig_fatal: u64,
+    /// A service owes this thread the answer to its request (see [owed_an_answer]).
+    owed: bool,
     /// The signals this thread blocks.
     pub sig_blocked: u64,
     /// The alternate signal stack of this thread: (lowest address, size), (0, 0) = none.
@@ -313,6 +317,8 @@ impl Thread {
             clear_tid: 0,
             sig_pending: 0,
             sig_direct: 0,
+            sig_fatal: 0,
+            owed: false,
             sig_blocked: 0,
             sig_stack: (0, 0),
             group_code: None,
@@ -1249,7 +1255,8 @@ extern "C" fn thread_exit() -> ! {
             let l = leader_of(&s, c);
             let left = core::mem::take(&mut s.threads[c].sig_pending);
             if left != 0 && l != c {
-                group_cpus |= give_signals(&mut s, l, left);
+                let fatal = s.threads[c].sig_fatal;
+                group_cpus |= give_signals(&mut s, l, left, fatal);
             }
         }
         // children of a dead process can no longer be collected
@@ -1388,9 +1395,23 @@ fn ready_signals(s: &Sched, i: usize) -> u64 {
 }
 
 /// Is a signal waiting that the thread in slot `i` can run? Not while its process is stopped: signals
-/// are for when it continues, and cut no wait short before (a service may be about to answer it).
+/// are for when it continues, and cut no wait short before (a service may be about to answer it). While
+/// an answer is owed to the thread, only a signal that ends the process counts.
 fn signal_waiting(s: &Sched, i: usize) -> bool {
-    ready_signals(s, i) != 0 && !s.threads[leader_of(s, i)].control.stopped()
+    let (t, first) = (&s.threads[i], &s.threads[leader_of(s, i)]);
+    let counts = if t.owed {
+        t.sig_fatal | first.sig_fatal
+    } else {
+        !0
+    };
+    ready_signals(s, i) & counts != 0 && !first.control.stopped()
+}
+
+/// Between the request of a [crate::syscall::SYS_CALL] and its answer the thread runs no signal handler
+/// and is not told of one: a handler that asked the same service something would ask while an answer is
+/// owed, which services take for a client that has given up. The signal waits for the end of the call.
+pub fn owed_an_answer(yes: bool) {
+    with_current(|t| t.owed = yes);
 }
 
 /// The same for the calling thread.
@@ -1415,9 +1436,11 @@ pub fn take_signal() -> Option<(u64, Arc<Mutex<AddrSpace>>)> {
         if ready == 0 {
             return None;
         }
-        let sig = u64::from(ready.trailing_zeros());
-        let space = s.threads[c].space.clone()?;
+        // what ends the process goes first: no handler runs on the way there
         let l = leader_of(&s, c);
+        let fatal = ready & (s.threads[c].sig_fatal | s.threads[l].sig_fatal);
+        let sig = u64::from(if fatal != 0 { fatal } else { ready }.trailing_zeros());
+        let space = s.threads[c].space.clone()?;
         if s.threads[c].sig_direct >> sig & 1 != 0 {
             s.threads[c].sig_direct &= !(1 << sig);
         } else if s.threads[c].sig_pending >> sig & 1 != 0 {
@@ -1425,13 +1448,18 @@ pub fn take_signal() -> Option<(u64, Arc<Mutex<AddrSpace>>)> {
         } else {
             s.threads[l].sig_pending &= !(1 << sig);
         }
+        for i in [c, l] {
+            let t = &mut s.threads[i];
+            t.sig_fatal &= t.sig_pending | t.sig_direct;
+        }
         Some((sig, space))
     })
 }
 
 /// Gives the signals `sigs` of the process in slot `l` each to a thread that does not block it, the first
-/// thread if it can, and wakes that thread. Returns the CPUs to interrupt.
-fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
+/// thread if it can, and wakes that thread. `fatal`: those that end the process. Returns the CPUs to
+/// interrupt.
+fn give_signals(s: &mut Sched, l: usize, sigs: u64, fatal: u64) -> u64 {
     let tgid = s.threads[l].tgid;
     let stopped = s.threads[l].control.stopped();
     let now = crate::irq::ticks();
@@ -1448,10 +1476,12 @@ fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
         };
         let Some(i) = chosen else {
             s.threads[l].sig_pending |= 1 << sig;
+            s.threads[l].sig_fatal |= fatal & 1 << sig;
             continue;
         };
         let t = &mut s.threads[i];
         t.sig_pending |= 1 << sig;
+        t.sig_fatal |= fatal & 1 << sig;
         match t.state {
             _ if stopped => {} // [continue_process] wakes it
             State::Blocked | State::Sleeping(_) => t.wake_up(now),
@@ -1468,6 +1498,7 @@ fn take_back(s: &mut Sched, tgid: u32, sigs: u64) {
         for t in s.threads.iter_mut().filter(|t| t.tgid == tgid) {
             t.sig_pending &= !sigs;
             t.sig_direct &= !sigs;
+            t.sig_fatal &= !sigs;
         }
     }
 }
@@ -1685,8 +1716,8 @@ pub fn set_child_group(choice: jobctl::ChildGroup) -> bool {
     })
 }
 
-/// The live processes of `group` that `caller` may signal ([may_signal]), the caller itself last.
-pub fn signal_targets(caller: u32, group: u32) -> Vec<u32> {
+/// The live processes of `group` that `caller` may send `sig` ([may_signal]), the caller itself last.
+pub fn signal_targets(caller: u32, group: u32, sig: u64) -> Vec<u32> {
     without_irq(|| {
         let s = SCHED.lock();
         let Some(c) = s.threads.iter().find(|t| t.id == caller) else {
@@ -1695,7 +1726,7 @@ pub fn signal_targets(caller: u32, group: u32) -> Vec<u32> {
         let mut out: Vec<u32> = s
             .threads
             .iter()
-            .filter(|t| t.group == group && t.id != caller && signal_allowed(c, t))
+            .filter(|t| t.group == group && t.id != caller && signal_allowed(c, t, sig))
             .map(|t| t.id)
             .collect();
         if c.group == group {
@@ -1706,14 +1737,15 @@ pub fn signal_targets(caller: u32, group: u32) -> Vec<u32> {
 }
 
 /// Makes `sig` pending for the process `pid` and wakes a thread that can run it. Whether the
-/// signal does anything there is the caller's business (see [crate::signal::raise]).
-pub fn post_signal(pid: u32, sig: u64) {
+/// signal does anything there, and whether that is the end of it (`fatal`), is the caller's business
+/// (see [crate::signal::raise]).
+pub fn post_signal(pid: u32, sig: u64, fatal: bool) {
     let cpus = without_irq(|| {
         let mut s = SCHED.lock();
         let l = s.threads.iter().position(|t| {
             t.id == pid && !t.is_thread && t.space.is_some() && t.state != State::Dead
         })?;
-        Some(give_signals(&mut s, l, 1 << sig))
+        Some(give_signals(&mut s, l, 1 << sig, u64::from(fatal) << sig))
     });
     if let Some(cpus) = cpus {
         notify_cpus(cpus);
@@ -1722,8 +1754,8 @@ pub fn post_signal(pid: u32, sig: u64) {
 }
 
 /// Makes `sig` (0 = nothing) pending for the thread `id` of the calling process and wakes it if it can
-/// run it. False if there is no such live thread.
-pub fn post_thread_signal(id: u32, sig: u64) -> bool {
+/// run it; `fatal` as in [post_signal]. False if there is no such live thread.
+pub fn post_thread_signal(id: u32, sig: u64, fatal: bool) -> bool {
     let found = without_irq(|| {
         let mut s = SCHED.lock();
         let tgid = s.threads[s.current()].tgid;
@@ -1736,6 +1768,7 @@ pub fn post_thread_signal(id: u32, sig: u64) -> bool {
         take_back(&mut s, tgid, jobctl::cancels(sig));
         let t = &mut s.threads[i];
         t.sig_direct |= 1 << sig;
+        t.sig_fatal |= u64::from(fatal) << sig;
         if t.sig_blocked >> sig & 1 != 0 {
             return Some(0);
         }
@@ -1845,7 +1878,8 @@ fn take_over(s: &mut Sched, c: usize, l: usize) {
     let old = &s.threads[l];
     let (filter, child_filter, net_ok, confined) =
         (old.filter, old.child_filter, old.net_ok, old.confined);
-    let (acts, owner, pending) = (old.acts_for_parent, old.job_owner, old.sig_pending);
+    let (acts, owner) = (old.acts_for_parent, old.job_owner);
+    let (pending, fatal) = (old.sig_pending, old.sig_fatal);
     let (group, session, control) = (old.group, old.session, old.control);
     let (execed, child_group) = (old.execed, old.child_group);
     let mine_serving = core::mem::replace(&mut s.threads[c].serving, serving);
@@ -1863,6 +1897,7 @@ fn take_over(s: &mut Sched, c: usize, l: usize) {
     t.acts_for_parent = acts;
     t.job_owner = owner;
     t.sig_pending |= pending;
+    t.sig_fatal |= fatal;
     t.group = group;
     t.session = session;
     t.control = control;
@@ -2140,20 +2175,25 @@ pub fn kill_child(caller: u32, child: u32) -> bool {
 
 /// May `caller` send a signal to the process `target`: its own child, a sibling for a utility (as
 /// for [kill_child]), or itself.
-pub fn may_signal(caller: u32, target: u32) -> bool {
+pub fn may_signal(caller: u32, target: u32, sig: u64) -> bool {
     without_irq(|| {
         let s = SCHED.lock();
         let find = |id: u32| s.threads.iter().find(|t| t.id == id);
         let (Some(c), Some(t)) = (find(caller), find(target)) else {
             return false;
         };
-        signal_allowed(c, t)
+        signal_allowed(c, t, sig)
     })
 }
 
-fn signal_allowed(c: &Thread, t: &Thread) -> bool {
+fn signal_allowed(c: &Thread, t: &Thread, sig: u64) -> bool {
+    let continues = sig == jobctl::SIGCONT
+        && !c.confined
+        && c.job == t.job
+        && jobctl::may_continue(&place(c), &place(t));
     is_process(t)
         && (t.id == c.id
+            || continues
             || if c.acts_for_parent {
                 c.parent.is_some()
                     && t.parent == c.parent

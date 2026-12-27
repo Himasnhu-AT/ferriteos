@@ -163,13 +163,15 @@ pub const SYS_PEER_DEAD: u64 = 52;
 /// own already; EPERM: another session's process or group, or the first process of a session.
 pub const SYS_PROCESS_GROUP: u64 = 120;
 /// Sends the signal a1 (0 = none, only look) to every process of the group a0 that SYS_KILL would let
-/// the caller signal. ESRCH if there is none.
+/// the caller signal: itself, its children and, for SIGCONT alone, every process of its session that is
+/// in its job (unless the caller is confined). ESRCH if there is none.
 pub const SYS_KILL_GROUP: u64 = 121;
 /// SYS_SEND and then SYS_RECV_REPLY in one call: a0 to a3 and x4 as for SYS_SEND, x5 = the endpoint
 /// the answer comes to, x6 = a buffer of 256 bytes for it (apart from the message), x7 = how long to
-/// wait for it. Returns what SYS_RECV_REPLY does. A process that is stopped meanwhile stops after it
-/// has the answer: between the two calls it would leave the server waiting. An x0 of EINTR with
-/// x8 = SYS_RECV_REPLY says that the request was sent; the registers then hold that call.
+/// wait for it. Returns what SYS_RECV_REPLY does. Once the request is taken, the answer is taken too
+/// or the time is up before anything else happens to the process: it stops then, and its signal
+/// handlers run then. Between two calls it would leave the server waiting. Only what ends the process
+/// ends the wait. EINTR: a handler ran before the request was taken, which is withdrawn.
 pub const SYS_CALL: u64 = 122;
 
 // the numbers the filter rules are written in
@@ -829,7 +831,8 @@ fn kill_group(group: u64, sig: u64) -> u64 {
         return EINVAL;
     }
     let me = sched::current_pid();
-    let targets = id_of(group).map_or_else(alloc::vec::Vec::new, |g| sched::signal_targets(me, g));
+    let targets =
+        id_of(group).map_or_else(alloc::vec::Vec::new, |g| sched::signal_targets(me, g, sig));
     if targets.is_empty() {
         return ESRCH;
     }
@@ -967,14 +970,12 @@ fn dispatch(f: &mut Frame) {
             if sent != 0 {
                 return f.x[0] = sent;
             }
+            sched::owed_an_answer(true);
             let got = receive_message(f, reply, buf, len, wait, true);
-            if got == EINTR {
-                // the request is with the server: only the wait for the answer may be made again
-                // (see [lower_sync_handler])
-                (f.x[1], f.x[2], f.x[3]) = (buf, len, wait);
-                f.x[8] = SYS_RECV_REPLY;
-            }
-            got
+            sched::owed_an_answer(false);
+            // the process ends, unless another thread has just installed a handler for the signal that
+            // ended the wait: then the answer is missing as after a timeout, and nothing is made again
+            if got == EINTR { ETIMEDOUT } else { got }
         }
         SYS_SHM_CREATE => {
             if a0 == 0 || a0 > SHM_MAX_PAGES {
@@ -1499,7 +1500,7 @@ fn dispatch(f: &mut Frame) {
                     }
                 }
                 s if s < signal::NSIG as u64 => {
-                    if sched::may_signal(sched::current_pid(), id) {
+                    if sched::may_signal(sched::current_pid(), id, s) {
                         signal::raise(id, s);
                         0
                     } else {
@@ -2166,12 +2167,8 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)) };
     let ec = esr >> 26;
     if ec == 0x15 {
-        let (mut call, mut a0) = (f.x[8], f.x[0]);
+        let (call, a0) = (f.x[8], f.x[0]);
         dispatch(f);
-        if call == SYS_CALL && f.x[0] == EINTR && f.x[8] == SYS_RECV_REPLY {
-            // its second half was cut short, and is what may be made again
-            (call, a0) = (SYS_RECV_REPLY, f.x[5]);
-        }
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
         let restart = (f.x[0] == EINTR && again).then_some(a0);

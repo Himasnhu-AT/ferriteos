@@ -39,8 +39,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     scenario("exec from a thread", exec_from_a_thread);
     scenario("a stopped job whose shell ends", abandoned);
     scenario("a client stopped during a request", stopped_client);
-    scenario("a request that a signal interrupts", interrupted_request);
+    scenario("a signal during a request", signals_during_a_request);
+    scenario("a signal before a request", signals_before_a_request);
+    scenario("SIGCONT for a grandchild", grandchildren);
+    scenario("a job full of stopped processes", stopped_processes_count);
     stopped_job_is_ended();
+    other_job_is_not_continued();
     print("jobcheck: groups, sessions, stop, continue and wait OK\n");
     exit(0)
 }
@@ -49,6 +53,7 @@ const OK: u64 = 50;
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
 const EINTR: i64 = -4;
+const EAGAIN: i64 = -11;
 const EACCES: i64 = -13;
 const EINVAL: i64 = -22;
 /// Long enough for anything that is going to happen, on a slow machine too.
@@ -658,38 +663,178 @@ fn stopped_client() -> ! {
     exit(OK)
 }
 
-/// A handler runs while the client waits for the answer: the wait goes on, and the request is not
-/// sent again.
-fn interrupted_request() -> ! {
+/// A signal between the request and its answer: a handler runs when the client has the answer, and what
+/// ends the process ends it at once.
+fn signals_during_a_request() -> ! {
     let (ep, reply) = server();
+    let ran = word(100 + SIGUSR1 as usize);
     let pid = job(|| {
         on(SIGUSR1, note, SA_RESTART);
         asks()
     });
     check(question(ep, SOON) == 8, "no request");
-    sleep_ms(50); // now it waits for the answer
     send_to(pid, SIGUSR1);
-    passes(word(100 + SIGUSR1 as usize), 0, "the handler did not run");
+    sleep_ms(100);
+    check(ran.load(SeqCst) == 0, "a handler ran in between");
+    let sent = send_timeout(reply, b"answer", NO_CAP, SOON);
+    check(sent == 0, "the client does not wait for the answer");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
+    check(ran.load(SeqCst) == 1, "the handler did not run");
+    check(question(ep, 0) == ETIMEDOUT, "the request was sent twice");
+    // no handler runs on the way to the end either, though its signal has the lower number
+    for (sig, status) in [(SIGTERM, 128 + SIGTERM as i64), (SIGKILL, 137)] {
+        let pid = job(|| {
+            on(SIGHUP, note, 0);
+            asks()
+        });
+        check(question(ep, SOON) == 8, "no request");
+        send_to(pid, SIGHUP);
+        send_to(pid, sig);
+        expect(pid, 0, ChildEvent::Ended(status), "a client that is ended");
+        let ran = word(100 + SIGHUP as usize);
+        check(ran.load(SeqCst) == 0, "a handler ran at the end");
+    }
+    exit(OK)
+}
+
+/// A handler that runs before the server has taken the request takes the request back: the call is made
+/// again, or says so.
+fn signals_before_a_request() -> ! {
+    let (ep, reply) = server();
+    let ran = word(100 + SIGUSR1 as usize);
+    let pid = job(|| {
+        on(SIGUSR1, note, SA_RESTART);
+        asks()
+    });
+    passes(word(0), 0, "the client does not run");
+    sleep_ms(50); // now it waits in the call
+    send_to(pid, SIGUSR1);
+    passes(ran, 0, "the handler did not run");
+    check(question(ep, SOON) == 8, "the request was not made again");
     check(question(ep, 200) == ETIMEDOUT, "the request was sent twice");
     let sent = send_timeout(reply, b"answer", NO_CAP, SOON);
-    check(
-        sent == 0,
-        "the client does not wait for the answer any more",
-    );
+    check(sent == 0, "the client does not wait for the answer");
     expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
-    // without SA_RESTART the caller is told
     let pid = job(|| {
         on(SIGUSR2, note, 0);
         let mut b = [0u8; 256];
         let (ep, reply) = (EPS[0].load(SeqCst), EPS[1].load(SeqCst));
+        word(1).store(1, SeqCst);
         let r = call(ep, b"question", NO_CAP, reply, &mut b, FOREVER).0;
         check(r == EINTR, "the call was not interrupted");
         exit(OK)
     });
-    check(question(ep, SOON) == 8, "no request");
+    passes(word(1), 0, "the client does not run");
     sleep_ms(50);
     send_to(pid, SIGUSR2);
     expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
+    check(
+        question(ep, 0) == ETIMEDOUT,
+        "the request was not taken back",
+    );
+    exit(OK)
+}
+
+/// The pid that a process of the scenario left in word `i`.
+fn pid_in(i: usize) -> i64 {
+    passes(word(i), 0, "a process did not start");
+    word(i).load(SeqCst) as i64
+}
+
+fn is_stopped(pid: i64) {
+    let t0 = uptime_ms();
+    while state_of(pid) != 'T' {
+        check(uptime_ms() < t0 + SOON, "a process did not stop");
+        sleep_ms(5);
+    }
+}
+
+/// Stops, and counts when it is continued.
+fn stops_and_counts(name: usize) -> ! {
+    word(name).store(getpid(), SeqCst);
+    send_to(getpid() as i64, SIGSTOP);
+    counts()
+}
+
+/// SIGCONT, and nothing else, reaches every process of the session: what a job started itself, when the
+/// shell continues it.
+fn grandchildren() -> ! {
+    let pid = job(|| {
+        child(|| stops_and_counts(1));
+        child(|| {
+            check(setsid() > 0, "setsid failed");
+            stops_and_counts(2)
+        });
+        child(|| {
+            on(SIGCONT, note, 0);
+            word(3).store(getpid(), SeqCst);
+            naps()
+        });
+        loop {
+            sleep_ms(1000);
+        }
+    });
+    let (ours, foreign, _) = (pid_in(1), pid_in(2), pid_in(3));
+    is_stopped(ours);
+    is_stopped(foreign);
+    for sig in (0..32).filter(|&s| s != SIGCONT) {
+        check(
+            kill_signal(ours, sig) == ESRCH,
+            "a signal but SIGCONT reached a grandchild",
+        );
+    }
+    check(
+        kill_signal(foreign, SIGCONT) == ESRCH,
+        "continued a process of another session",
+    );
+    check(word(0).load(SeqCst) <= 1, "a stopped process ran");
+    send_to(ours, SIGCONT);
+    let at = word(0).load(SeqCst);
+    passes(word(0), at + 1, "the grandchild was not continued");
+    check(state_of(foreign) == 'T', "the other session was continued");
+    // as part of the group, too, and one that is not stopped runs its handler, as POSIX has it
+    let handled = word(100 + SIGCONT as usize);
+    check(handled.load(SeqCst) == 0, "a handler for SIGCONT ran");
+    check(kill_group(pid, SIGCONT) == 0, "cannot continue the group");
+    passes(handled, 0, "the group did not get SIGCONT");
+    exit(OK)
+}
+
+/// A stopped process of one job is out of reach for another job.
+fn other_job_is_not_continued() {
+    word(2).store(0, SeqCst);
+    let stopped = child(|| stops_and_counts(2));
+    expect(stopped, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "a job");
+    let other = child(|| {
+        let r = kill_signal(pid_in(2), SIGCONT);
+        exit(if r == ESRCH { OK } else { 1 })
+    });
+    expect(other, 0, ChildEvent::Ended(OK as i64), "another job");
+    check(state_of(stopped) == 'T', "another job continued it");
+    end_job(stopped);
+    expect(stopped, 0, ChildEvent::Ended(137), "the stopped job");
+}
+
+/// Stopped processes are processes of the job like any others: they count for its limit, and can be
+/// ended to make room.
+fn stopped_processes_count() -> ! {
+    // with this one the job is full
+    let mut pids = [0; 31];
+    for pid in &mut pids {
+        *pid = child(naps);
+        send_to(*pid, SIGSTOP);
+    }
+    let one_more = || {
+        let pid = fork();
+        if pid == 0 {
+            naps();
+        }
+        pid
+    };
+    check(one_more() == EAGAIN, "stopped processes do not count");
+    send_to(pids[7], SIGKILL);
+    expect(pids[7], 0, ChildEvent::Ended(137), "a stopped process");
+    check(one_more() > 0, "no room after a stopped process has ended");
     exit(OK)
 }
 

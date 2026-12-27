@@ -260,10 +260,10 @@ pub fn syscall6(n: u64, a: [u64; 6]) -> i64 {
 pub fn syscall8(n: u64, a: [u64; 8]) -> (i64, u64, u64) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: svc traps into the kernel, which validates every argument, buffers included. The
-    // registers a call may set are declared as outputs: x0 to x2, and for SYS_CALL x3 and x8.
+    // registers a call may set are declared as outputs: x0 to x2.
     unsafe {
-        asm!("svc #0", inlateout("x8") n => _, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
-             inlateout("x2") a[2] => r2, inlateout("x3") a[3] => _, in("x4") a[4], in("x5") a[5],
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
+             inlateout("x2") a[2] => r2, in("x3") a[3], in("x4") a[4], in("x5") a[5],
              in("x6") a[6], in("x7") a[7], options(nostack));
     }
     (r0 as i64, r1, r2)
@@ -331,7 +331,7 @@ pub fn recv_reply(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
 
 /// Sends a request and waits for its answer: [send_timeout] and then [recv_reply], each with
 /// `timeout_ms`, in one system call. If this process is stopped meanwhile, it stops with the answer in
-/// hand, and the server does not wait for it.
+/// hand, and the server does not wait for it; signal handlers wait for the answer too.
 pub fn call(
     ep: u64,
     msg: &[u8],

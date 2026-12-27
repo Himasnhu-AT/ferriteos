@@ -127,6 +127,13 @@ impl ChildGroup {
     }
 }
 
+/// May `caller` send SIGCONT to `target` though it is no child of it? Within a session, as POSIX has it:
+/// a shell continues the whole job it stopped, what the job itself started included. It holds for
+/// SIGCONT alone, which ends nothing and starts nothing that was not running before.
+pub fn may_continue(caller: &Process, target: &Process) -> bool {
+    caller.session == target.session
+}
+
 /// Something that happened to a child, for a parent that waits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Change {
@@ -302,6 +309,16 @@ mod tests {
             set(&SHELL, &SHELL, true, 11, true),
             Err(Refused::NotPermitted)
         );
+    }
+
+    #[test]
+    fn sigcont_stays_in_the_session() {
+        for q in JOB {
+            assert!(may_continue(&SHELL, &q) && may_continue(&q, &SHELL));
+        }
+        let other = p(14, 13, 14, 14); // called setsid
+        assert!(!may_continue(&SHELL, &other) && !may_continue(&other, &SHELL));
+        assert!(!may_continue(&LOGIN, &SHELL) && !may_continue(&SHELL, &LOGIN));
     }
 
     #[test]
