@@ -689,6 +689,14 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         "a program started from the desktop's shell cannot read the serial console",
     );
 
+    // nor write to it: what a desktop session prints could pass for the console's login prompt
+    command(link, "run sandbox-probe no-output");
+    let out = command(link, "echo status=$?");
+    checks.expect(
+        out.contains("status=42"),
+        "a program started from the desktop's shell cannot write to the serial console",
+    );
+
     // the file requests of the file manager and the editor, as alice
     let path = || String::from("/home/alice/desk-note.txt");
     let w = fs(

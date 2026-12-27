@@ -91,12 +91,14 @@ pub const SPAWN_DISCARD: u64 = 1 << 33;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
-/// Raw system call: number in x8, up to three arguments in x0..x2, result in x0.
+/// Raw system call: number in x8, up to three arguments in x0..x2, result in x0. A call may set x1
+/// and x2 too, so every wrapper declares them as changed.
 pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let r: u64;
     // SAFETY: svc traps into the kernel, which validates every argument; no memory is touched here.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r, inlateout("x1") a1 => _,
+             inlateout("x2") a2 => _, options(nostack));
     }
     r as i64
 }
@@ -105,6 +107,8 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     syscall(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64)
 }
 
+/// Prints on the console, if this process holds console output: it was started by the kernel, was
+/// handed it, or has it from a parent that did not choose its uid. Otherwise nothing is printed.
 pub fn print(s: &str) {
     write(1, s.as_bytes());
 }
@@ -119,26 +123,33 @@ impl core::fmt::Write for ConsoleWriter {
     }
 }
 
-/// Console output collected so that a line is one write: programs and the kernel share the console, and
-/// what is written in pieces can have somebody else's line in the middle. Longer output than the
-/// buffer goes out in pieces.
+/// Output collected so that a line is one write: programs and the kernel share the console, and what is
+/// written in pieces can have somebody else's line in the middle. Longer output than the buffer goes
+/// out in pieces.
 struct LineBuf {
     buf: [u8; 256],
     len: usize,
+    /// The stream it goes to, or [NO_CAP] for the console.
+    to: u64,
 }
 
 impl LineBuf {
-    const fn new() -> LineBuf {
+    const fn new(to: u64) -> LineBuf {
         LineBuf {
             buf: [0; 256],
             len: 0,
+            to,
         }
     }
     fn flush(&mut self) {
-        if self.len > 0 {
-            write(1, &self.buf[..self.len]);
-            self.len = 0;
+        let line = &self.buf[..self.len];
+        if self.to != NO_CAP {
+            // that nobody reads the stream any more is not the printing program's business
+            let _ = stream_write_all(self.to, line);
+        } else if !line.is_empty() {
+            write(1, line);
         }
+        self.len = 0;
     }
 }
 
@@ -157,14 +168,19 @@ impl core::fmt::Write for LineBuf {
 
 /// What [uprint!] calls.
 pub fn print_fmt(a: core::fmt::Arguments) {
-    let mut line = LineBuf::new();
+    stream_print_fmt(NO_CAP, a);
+}
+
+/// What [stream_println!] calls.
+pub fn stream_print_fmt(to: u64, a: core::fmt::Arguments) {
+    let mut line = LineBuf::new(to);
     let _ = core::fmt::Write::write_fmt(&mut line, a);
     line.flush();
 }
 
 /// Prints the parts one after the other, in one write if they fit in 256 bytes.
 pub fn print_parts(parts: &[&str]) {
-    let mut line = LineBuf::new();
+    let mut line = LineBuf::new(NO_CAP);
     for p in parts {
         let _ = core::fmt::Write::write_str(&mut line, p);
     }
@@ -182,6 +198,14 @@ macro_rules! uprint {
 macro_rules! uprintln {
     ($($a:tt)*) => {
         $crate::print_fmt(format_args!("{}\n", format_args!($($a)*)))
+    };
+}
+
+/// [uprintln!] to the stream capability given first, for a program that was not given the console.
+#[macro_export]
+macro_rules! stream_println {
+    ($to:expr, $($a:tt)*) => {
+        $crate::stream_print_fmt($to, format_args!("{}\n", format_args!($($a)*)))
     };
 }
 
@@ -222,7 +246,8 @@ pub fn syscall2(n: u64, a0: u64, a1: u64, a2: u64) -> (i64, i64) {
     let (r0, r1): (u64, u64);
     // SAFETY: as in syscall(); the kernel validates all arguments.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r0, inlateout("x1") a1 => r1, in("x2") a2, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r0, inlateout("x1") a1 => r1,
+             inlateout("x2") a2 => _, options(nostack));
     }
     (r0 as i64, r1 as i64)
 }
@@ -238,7 +263,7 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
     // SAFETY: as in syscall(); the kernel validates all arguments.
     unsafe {
         asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
-             in("x2") a[2], in("x3") a[3], in("x4") a[4], options(nostack));
+             inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], options(nostack));
     }
     (r0 as i64, r1 as i64)
 }
@@ -296,13 +321,20 @@ pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
 
 /// The two receive calls: same arguments, same three results.
 fn recv_call(n: u64, ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
+    let (at, len) = (buf.as_mut_ptr() as u64, buf.len() as u64);
+    let (r0, r1, r2) = syscall_ret3(n, [ep, at, len, timeout_ms]);
+    (r0, r1 as i64, r2)
+}
+
+/// Raw syscall for the calls that set x2 besides x0 and x1: up to four arguments, returning all three.
+pub fn syscall_ret3(n: u64, a: [u64; 4]) -> (i64, u64, u64) {
     let (r0, r1, r2): (u64, u64, u64);
-    // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
+    // SAFETY: as in syscall(); the kernel validates every argument, buffers included.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
-             inlateout("x2") buf.len() as u64 => r2, in("x3") timeout_ms, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
+             inlateout("x2") a[2] => r2, in("x3") a[3], options(nostack));
     }
-    (r0 as i64, r1 as i64, r2)
+    (r0 as i64, r1, r2)
 }
 
 /// Waits for the answer to a request: like [recv_timeout], but ends with EPIPE as soon as no other
@@ -625,10 +657,20 @@ pub const FILTER_CHILDREN: u64 = 1;
 /// Narrows the system calls this process or its future children may make: bit n of `mask` allows
 /// call number n, and a call that is not allowed fails with EPERM. The mask is intersected with the
 /// one in force, so nothing is ever given back; children inherit it. Exiting and this call itself
-/// stay allowed. Returns (0 or a negative error, the mask now in force for the scope).
-pub fn filter(mask: u64, scope: u64) -> (i64, u64) {
-    let (r, m) = syscall2(SYS_FILTER, mask, scope, 0);
-    (r, m as u64)
+/// stay allowed. The mask covers every call there is, 0 to 127: a mask that names only low numbers
+/// gives up all from 64 up. Returns (0 or a negative error, the mask now in force for the scope); the
+/// mask means nothing after an error.
+pub fn filter(mask: u128, scope: u64) -> (i64, u128) {
+    let (low, high) = sandbox::filter::halves(mask);
+    let (r, low, high) = syscall_ret3(SYS_FILTER, [low, scope, high, 0]);
+    (r, sandbox::filter::from_halves(low, high))
+}
+
+/// The syscall filter of the child `pid` of this process: (0 or a negative error, the mask, which
+/// means nothing after an error).
+pub fn filter_of_child(pid: u64) -> (i64, u128) {
+    let (r, low, high) = syscall_ret3(SYS_SANDBOX_INFO, [2, pid, 0, 0]);
+    (r, sandbox::filter::from_halves(low, high))
 }
 
 pub fn cap_close(h: u64) -> i64 {
@@ -873,11 +915,17 @@ pub fn pipe() -> Result<(u64, u64), i64> {
     }
 }
 
-/// A capability for the console's input or output. Not available to utilities. Output can be had by
-/// any other process; input is a copy of a capability for it that the caller holds with R_GRANT,
-/// and EPERM without one.
+/// A copy of the caller's capability for the console's input or output, with a handle, to give to a
+/// child. EPERM for a utility and for a caller that does not hold it with R_GRANT.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
+}
+
+/// Is this process confined, as a utility and what it starts are? Asks for a console there is none of:
+/// a confined caller is refused (EPERM) before the kernel looks at that, any other is told EINVAL,
+/// whether it holds the console or not. For tests; a syscall filter without the call says EPERM too.
+pub fn is_confined() -> bool {
+    syscall(SYS_CONSOLE_CAP, 2, 0, 0) == errno::EPERM
 }
 
 /// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
@@ -1071,6 +1119,17 @@ pub fn spawn_user(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i
     )
 }
 
+/// [spawn_user] for a child that may print: it gets the caller's console output, as handle 0.
+pub fn spawn_user_printing(name: &str, args: &[&str], uid: u32) -> i64 {
+    let out = console_cap(true);
+    if out < 0 {
+        return out;
+    }
+    let pid = spawn_user(name, args, out as u64, R_SEND | R_GRANT, uid);
+    cap_close(out as u64);
+    pid
+}
+
 /// [spawn_user] for a child that must have no network access (a sandboxed application).
 pub fn spawn_user_nonet(name: &str, args: &[&str], cap: u64, mask: u64, uid: u32) -> i64 {
     let mut blob = [0u8; spawnargs::MAX_BYTES];
@@ -1123,9 +1182,26 @@ pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
     )
 }
 
+/// Where a panic is reported: [NO_CAP] for the console.
+static ERROR_STREAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
+
+/// Has a panic of this program reported on the stream `h`. For a program that was not given the console
+/// (nothing it prints there arrives) and holds a stream for its messages.
+pub fn set_error_stream(h: u64) {
+    ERROR_STREAM.store(h, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long a panic waits for room in a full stream: a reader that has stopped reading does not keep
+/// the program from ending.
+const PANIC_WRITE_MS: u64 = 1000;
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    print("user panic\n");
+    let text = b"user panic\n";
+    match ERROR_STREAM.load(core::sync::atomic::Ordering::Relaxed) {
+        NO_CAP => write(1, text),
+        h => stream_write(h, text, PANIC_WRITE_MS),
+    };
     exit(101)
 }
 

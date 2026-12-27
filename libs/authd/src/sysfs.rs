@@ -7,6 +7,33 @@ use fsproto::wire;
 
 pub const SHADOW: &str = "/etc/shadow";
 
+/// The login service's own directory (0700, owned by it), made by the installer.
+pub const STATE_DIR: &str = "/var/lib/authd";
+/// The failed-login state (see [crate::lockout::Table::save]).
+pub const LOCKOUT: &str = "/var/lib/authd/lockout";
+
+/// Replaces the saved failed-login state, or makes the file. At any moment it holds the whole old
+/// text or the whole new one, or does not exist yet.
+pub fn store_lockout<F: SystemFs>(fs: &mut F, text: &str) -> Result<(), Errno> {
+    match fs.replace(LOCKOUT, text.as_bytes()) {
+        Err(wire::ENOENT) => put(fs, LOCKOUT, text, 0o600, None),
+        r => r,
+    }
+}
+
+/// Makes [STATE_DIR], or gives the one that is there its mode and owner (again, if a power cut came
+/// between the two).
+fn state_dir<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
+    for dir in ["/var", "/var/lib", STATE_DIR] {
+        let found = fs.size(dir).map_err(|e| InstallError::Fs(dir, e))?;
+        if found.is_none() {
+            fs.mkdir(dir).map_err(|e| InstallError::Fs(dir, e))?;
+        }
+    }
+    own(fs, STATE_DIR, 0o700, Some((AUTHD_UID, AUTHD_GID)))
+        .map_err(|e| InstallError::Fs(STATE_DIR, e))
+}
+
 /// Replaces the text of /etc/shadow. The strict parser reads this file at every boot, so there is
 /// no moment at which it may hold anything but the whole old text or the whole new one. (A
 /// temporary file and a rename is not open to the login service: /etc is root's.)
@@ -71,6 +98,48 @@ pub fn store_shadow_settled<F: SystemFs>(
     }
 }
 
+/// Runs `attempt`, and once more if the first time ends without saying what became of the request.
+///
+/// `in_doubt` belongs to the connection `fs` and is kept from one call to the next: a request has had
+/// no answer. The file service may have dropped the session since, and an answer that still comes
+/// would be taken for that of the next request, so nothing is asked before `reattach` has succeeded.
+/// `attempt` must be something that can be done twice.
+pub fn settled<F, T>(
+    fs: &mut F,
+    in_doubt: &mut bool,
+    reattach: impl Fn(&mut F) -> Result<(), Errno>,
+    mut attempt: impl FnMut(&mut F) -> Result<T, Errno>,
+) -> Result<T, Errno> {
+    let mut again = true;
+    loop {
+        if *in_doubt {
+            reattach(fs)?;
+        }
+        let r = attempt(fs);
+        *in_doubt = r.as_ref().is_err_and(|e| outcome_unknown(*e));
+        if !(*in_doubt && again) {
+            return r;
+        }
+        again = false;
+    }
+}
+
+/// Makes `new` the text of /etc/shadow if that is still `old` (or `new` already); false if it is
+/// something else, which stays. For [settled]: `read` tells what an earlier attempt came to.
+pub fn swap_shadow<F: SystemFs>(
+    fs: &mut F,
+    old: &str,
+    new: &str,
+    read: impl FnOnce(&mut F) -> Result<String, Errno>,
+) -> Result<bool, Errno> {
+    let now = read(fs)?;
+    if now == old && old != new {
+        store_shadow(fs, new)?;
+        return Ok(true);
+    }
+    Ok(now == new)
+}
+
 /// Created last: its presence says the install finished.
 pub const MARKER: &str = "/etc/installed";
 const PASSWD: &str = "/etc/passwd";
@@ -106,7 +175,11 @@ pub fn install<F: SystemFs>(
         for p in [PASSWD, GROUP, SHADOW] {
             size(fs, p)?.ok_or(InstallError::Missing(p))?;
         }
-        return Ok(false);
+        // a disk from before there was such a directory; one that cannot take it still signs people in
+        return match state_dir(fs) {
+            Ok(()) | Err(InstallError::Fs(_, wire::EROFS | wire::ENOSPC)) => Ok(false),
+            Err(e) => Err(e),
+        };
     }
     let have_accounts = size(fs, SHADOW)?.is_some_and(|n| n > 0);
     for dir in ["/etc", "/home", "/root"] {
@@ -141,6 +214,7 @@ pub fn install<F: SystemFs>(
         put(fs, GROUP, &files.group, 0o644, None).map_err(|e| InstallError::Fs(GROUP, e))?;
         put(fs, SHADOW, &files.shadow, 0o600, authd).map_err(|e| InstallError::Fs(SHADOW, e))?;
     }
+    state_dir(fs)?;
     put(fs, MARKER, "installed\n", 0o644, None).map_err(|e| InstallError::Fs(MARKER, e))?;
     Ok(true)
 }
@@ -185,20 +259,56 @@ fn put<F: SystemFs>(
 mod tests {
     use super::*;
 
-    /// A file service whose answer to a replace is `answer`, after it did or did not do it.
+    /// A file service with one file.
     struct Fake {
         text: &'static str,
-        applies: bool,
-        answer: Result<(), Errno>,
+        /// For each replace in turn: whether it is done, and what the answer is.
+        replaces: Vec<(bool, Result<(), Errno>)>,
+        /// An answer was not taken in time: nothing more is answered until the client reattaches.
+        dropped: bool,
+        reattached: usize,
+    }
+
+    impl Fake {
+        fn new(replaces: &[(bool, Result<(), Errno>)]) -> Fake {
+            Fake {
+                text: "old",
+                replaces: replaces.to_vec(),
+                dropped: false,
+                reattached: 0,
+            }
+        }
+        fn read(&mut self) -> Result<String, Errno> {
+            if self.dropped {
+                return Err(ETIMEDOUT);
+            }
+            Ok(self.text.into())
+        }
+        fn reattach(&mut self) -> Result<(), Errno> {
+            self.dropped = false;
+            self.reattached += 1;
+            Ok(())
+        }
+        /// What the login service does to store a stronger hash.
+        fn swap(&mut self, in_doubt: &mut bool) -> Result<bool, Errno> {
+            settled(self, in_doubt, Fake::reattach, |fs| {
+                swap_shadow(fs, "old", "new", Fake::read)
+            })
+        }
     }
 
     impl SystemFs for Fake {
         fn replace(&mut self, _: &str, data: &[u8]) -> Result<(), Errno> {
-            if self.applies {
+            if self.dropped {
+                return Err(ETIMEDOUT);
+            }
+            let (applies, answer) = self.replaces.remove(0);
+            if applies {
                 assert_eq!(data, b"new");
                 self.text = "new";
             }
-            self.answer
+            self.dropped = answer.is_err_and(outcome_unknown);
+            answer
         }
         fn size(&mut self, _: &str) -> Result<Option<u64>, Errno> {
             unreachable!()
@@ -227,11 +337,7 @@ mod tests {
     const EPIPE: Errno = -32;
 
     fn store(applies: bool, answer: Result<(), Errno>, readable: bool) -> Stored {
-        let mut fs = Fake {
-            text: "old",
-            applies,
-            answer,
-        };
+        let mut fs = Fake::new(&[(applies, answer)]);
         store_shadow_settled(&mut fs, "new", |fs| readable.then(|| fs.text.into()))
     }
 
@@ -248,14 +354,62 @@ mod tests {
     #[test]
     fn a_refusal_needs_no_second_look() {
         for e in [wire::EACCES, wire::ENOSPC, wire::EBADF] {
-            let mut fs = Fake {
-                text: "old",
-                applies: false,
-                answer: Err(e),
-            };
+            let mut fs = Fake::new(&[(false, Err(e))]);
             let got = store_shadow_settled(&mut fs, "new", |_| unreachable!());
             assert_eq!(got, Stored::No(e));
         }
         assert_eq!(store(true, Ok(()), false), Stored::Yes);
+    }
+
+    #[test]
+    fn a_store_without_an_answer_is_done_again_on_a_new_connection() {
+        for lost in [ETIMEDOUT, EPIPE, wire::EPROTO] {
+            // it was not done: once more
+            let mut fs = Fake::new(&[(false, Err(lost)), (true, Ok(()))]);
+            let mut in_doubt = false;
+            assert_eq!(fs.swap(&mut in_doubt), Ok(true));
+            assert_eq!((fs.text, fs.reattached, in_doubt), ("new", 1, false));
+            // it was done, and only the answer is missing: nothing is stored a second time
+            let mut fs = Fake::new(&[(true, Err(lost))]);
+            assert_eq!(fs.swap(&mut in_doubt), Ok(true));
+            assert_eq!((fs.text, fs.reattached, in_doubt), ("new", 1, false));
+        }
+    }
+
+    #[test]
+    fn a_session_the_service_dropped_earlier_does_not_fail_every_later_store() {
+        let mut fs = Fake::new(&[(true, Ok(()))]);
+        fs.dropped = true;
+        assert_eq!(fs.swap(&mut false), Ok(true));
+        assert_eq!((fs.text, fs.reattached), ("new", 1));
+    }
+
+    #[test]
+    fn a_connection_in_doubt_is_made_anew_before_anything_is_asked() {
+        let mut in_doubt = false;
+        let lost = (false, Err(ETIMEDOUT));
+        let mut fs = Fake::new(&[lost, lost, (true, Ok(()))]);
+        assert_eq!(fs.swap(&mut in_doubt), Err(ETIMEDOUT), "twice is enough");
+        assert_eq!((fs.text, fs.reattached, in_doubt), ("old", 1, true));
+        // the service is still not there
+        let r = settled(&mut fs, &mut in_doubt, |_| Err(EPIPE), |_| Ok(()));
+        assert_eq!((r, in_doubt), (Err(EPIPE), true));
+        // and now it is
+        assert_eq!(fs.swap(&mut in_doubt), Ok(true));
+        assert_eq!((fs.text, fs.reattached, in_doubt), ("new", 2, false));
+    }
+
+    #[test]
+    fn a_refusal_and_a_file_somebody_changed_are_final() {
+        let mut in_doubt = false;
+        for e in [wire::EROFS, wire::ENOSPC] {
+            let mut fs = Fake::new(&[(false, Err(e))]);
+            assert_eq!(fs.swap(&mut in_doubt), Err(e));
+            assert_eq!((fs.reattached, in_doubt), (0, false));
+        }
+        let mut fs = Fake::new(&[]);
+        fs.text = "root's";
+        assert_eq!(fs.swap(&mut in_doubt), Ok(false));
+        assert_eq!(fs.text, "root's");
     }
 }

@@ -1,13 +1,14 @@
 //! Syscall filters: which system calls a process may make.
 //!
-//! A filter is a 64-bit mask in which bit n allows call number n. Every process has one, checked in
-//! one place before the call is dispatched. It only ever narrows: a process can intersect its own
+//! A filter is a 128-bit mask in which bit n allows call number n. Every process has one, checked in
+//! one place before the call is dispatched. In registers a filter is two halves ([halves],
+//! [from_halves]); a caller that leaves the upper one zero has closed it. It only ever narrows: a process can intersect its own
 //! filter (or the one of its future children) with a mask, a child starts with its parent's, and
 //! the programs listed here are started with less. Exiting and narrowing stay allowed, whatever the
 //! mask says.
 
 /// The filter that allows everything: what a process starts with unless something narrowed it.
-pub const ALL: u64 = u64::MAX;
+pub const ALL: u128 = u128::MAX;
 
 /// System call numbers, as in the kernel's `syscall` module (which asserts that they agree).
 pub const EXIT: u64 = 2;
@@ -34,10 +35,21 @@ pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
 pub const CONNECT: u64 = 41;
 
-/// How many call numbers a filter covers. Numbers from here up name no system call.
-pub const LIMIT: u64 = 64;
+/// How many call numbers a filter covers. Numbers from here up name no system call: the index of
+/// [crate::authority::TABLE] has this many places, so an entry for a higher number does not compile.
+pub const LIMIT: u64 = u128::BITS as u64;
 
-const fn mask(calls: &[u64]) -> u64 {
+/// The filter whose calls 0 to 63 are the bits of `low` and 64 to 127 those of `high`.
+pub const fn from_halves(low: u64, high: u64) -> u128 {
+    (high as u128) << 64 | low as u128
+}
+
+/// The two halves of a filter, as [from_halves] takes them: (calls 0 to 63, calls 64 to 127).
+pub const fn halves(filter: u128) -> (u64, u64) {
+    (filter as u64, (filter >> 64) as u64)
+}
+
+const fn mask(calls: &[u64]) -> u128 {
     let (mut m, mut i) = (0, 0);
     while i < calls.len() {
         m |= 1 << calls[i];
@@ -47,17 +59,17 @@ const fn mask(calls: &[u64]) -> u64 {
 }
 
 /// Calls no filter takes away: a process must be able to end, and narrowing is always safe.
-const ALWAYS: u64 = mask(&[EXIT, FILTER]);
+const ALWAYS: u128 = mask(&[EXIT, FILTER]);
 
 /// May a process with `filter` make system call `n`? Numbers from [LIMIT] up are not filtered: they
-/// name no call, and the dispatcher answers them with ENOSYS.
-pub const fn allows(filter: u64, n: u64) -> bool {
+/// name no call (see there), and the dispatcher answers them with ENOSYS.
+pub const fn allows(filter: u128, n: u64) -> bool {
     n >= LIMIT || (filter | ALWAYS) & (1 << n) != 0
 }
 
 /// What every utility needs: its streams and a file-service session (messages and the shared
 /// transfer buffer), and the calls its runtime makes.
-const UTILITY: u64 = ALWAYS
+const UTILITY: u128 = ALWAYS
     | mask(&[
         YIELD,
         GETPID,
@@ -77,7 +89,7 @@ const UTILITY: u64 = ALWAYS
     ]);
 
 /// The filter the utility program `name` is started with.
-pub const fn for_utility(name: &str) -> u64 {
+pub const fn for_utility(name: &str) -> u128 {
     match name.as_bytes() {
         b"ps" => UTILITY | mask(&[PS]),
         b"kill" => UTILITY | mask(&[KILL]),
@@ -102,7 +114,38 @@ mod tests {
     }
 
     #[test]
+    fn the_upper_half_is_filtered_like_the_lower() {
+        for n in 64..128 {
+            assert!(!allows(0, n) && !allows(u64::MAX.into(), n), "{n}");
+            assert!(allows(from_halves(0, 1 << (n - 64)), n), "{n}");
+            assert!(!allows(!(1 << n), n), "{n}");
+            assert!(!allows(from_halves(1 << (n - 64), 0), n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_filter_goes_through_its_halves_unchanged() {
+        assert_eq!(halves(1 << 3 | 1 << 64), (8, 1));
+        assert_eq!(from_halves(8, 1), 1 << 3 | 1 << 64);
+        assert_eq!(halves(ALL), (u64::MAX, u64::MAX));
+        for n in 0..LIMIT {
+            for f in [1 << n, !(1 << n)] {
+                let (low, high) = halves(f);
+                assert_eq!(from_halves(low, high), f, "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_utility_makes_a_call_from_64_up() {
+        for name in ["cat", "ps", "kill", "sleep", "date"] {
+            assert_eq!(halves(for_utility(name)).1, 0, "{name}");
+        }
+    }
+
+    #[test]
     fn numbers_that_name_no_call_reach_the_dispatcher() {
+        assert_eq!(LIMIT, 128);
         assert!(allows(0, LIMIT));
         assert!(allows(0, 9999));
         assert!(allows(0, u64::MAX));

@@ -149,6 +149,14 @@ pub fn spawn_check_as(
     spawn_check_inner(parent, program, load, Some(uid))
 }
 
+/// Does a child get the console output of its parent, who may pass it on, without being handed it? Not
+/// when the parent chose a uid for it: that is where a user's session or an application starts, and
+/// what these print would be indistinguishable from what the login prints. The login hands it to the
+/// shell of a console session; an application is never given it.
+pub fn inherits_console(chosen_uid: bool) -> bool {
+    !chosen_uid
+}
+
 fn spawn_check_inner(
     parent: &Identity,
     program: &str,
@@ -201,6 +209,7 @@ pub mod authority;
 pub mod exits;
 pub mod filter;
 pub mod quota;
+pub mod report;
 
 #[cfg(test)]
 mod visibility {

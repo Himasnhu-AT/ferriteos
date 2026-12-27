@@ -76,7 +76,7 @@ use Gate::{FileService, Open};
 /// Every system call there is, by number. No checks and an open gate mean that the call grants no
 /// authority over anything but the caller itself (or creates something only the caller holds).
 pub const TABLE: &[Rule] = &[
-    rule(1, "WRITE", Open, &[Check::Unconfined]),
+    rule(1, "WRITE", Open, &[Held("console output, send")]),
     rule(2, "EXIT", Open, &[]),
     rule(3, "YIELD", Open, &[]),
     rule(4, "GETPID", Open, &[]),
@@ -150,7 +150,9 @@ pub const TABLE: &[Rule] = &[
         25,
         "CONSOLE_CAP",
         Gate::Unconfined,
-        &[Held("console input, receive and grant, to copy it")],
+        &[Held(
+            "console input or output, with every right, to copy it",
+        )],
     ),
     rule(26, "SPAWN_CAPS", Open, &[SpawnPolicy, Grant]),
     rule(27, "SHM_UNMAP", Open, &[]),

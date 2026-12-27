@@ -52,6 +52,11 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("kernel"), _) => kernel(),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("no-output"), _) => authority::no_output(),
+        (Some("no-output-child"), _) => authority::no_output_child(),
+        (Some("output-holder"), _) => authority::output_holder(),
+        (Some("output-child"), _) => authority::output_child(),
+        (Some("panic"), _) => authority::panics(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),
         (Some("filter-self"), _) => authority::filter_self(),
@@ -117,7 +122,7 @@ fn system_choose_uid() {
         fail(53, "an unknown program was not reported");
     }
     // a child as the user: it checks its own identity and what it cannot do
-    if spawn_user("sandbox-probe", &["asuser"], NO_CAP, 0, USER_UID) < 0 {
+    if spawn_user_printing("sandbox-probe", &["asuser"], USER_UID) < 0 {
         fail(54, "cannot start a child as a user");
     }
     if reap() != 0 {
@@ -156,10 +161,14 @@ fn asuser() -> ! {
     if reap() != 0 {
         fail(63, "the child did not keep the uid");
     }
-    // 3. nothing it holds reaches a service: every handle number is dead
+    // 3. nothing it holds reaches a service: the console output it was handed, to print with, is all
+    // there is, and no other handle number names anything (a handle of any kind could be closed)
+    if stream_write(0, b"", 0) != 0 || cap_close(0) != 0 {
+        fail(64, "handle 0 is not the console output it was given");
+    }
     for h in 0..64u64 {
-        if send(h, b"x", NO_CAP) != EBADF {
-            fail(64, "a handle exists in a process that was given none");
+        if cap_close(h) != EBADF {
+            fail(59, "a handle exists that it was not given");
         }
     }
     // 4. a memory bomb (create, map and close the handle, so only the mapping keeps the pages) ends
@@ -394,7 +403,12 @@ fn spawn_caps_as_user() {
     let Ok((r, w)) = pipe() else {
         fail(170, "no pipe")
     };
-    let caps = [(w, R_SEND)];
+    // the pipe it is to use, and the console to say on what went wrong
+    let out = console_cap(true);
+    if out < 0 {
+        fail(177, "a process the kernel started has no console output");
+    }
+    let caps = [(w, R_SEND), (out as u64, R_SEND)];
     if spawn_caps_user("sandbox-probe", &["caps-user"], &caps, u32::MAX) != EINVAL {
         fail(171, "uid u32::MAX was accepted");
     }
@@ -421,6 +435,7 @@ fn spawn_caps_as_user() {
         fail(174, "cannot start a child as a user with capabilities");
     }
     cap_close(w);
+    cap_close(out as u64);
     let mut b = [0u8; 1];
     if stream_read(r, &mut b, 5000) != 1 || b[0] != b'u' {
         fail(175, "the child did not use the capability it was given");
@@ -454,7 +469,7 @@ fn caps_user() -> ! {
 /// process cannot print), and then whether a confined child can kill what it should: its own
 /// child, and not its sibling.
 fn confined() -> ! {
-    let verdict = if console_cap(true) != EPERM {
+    let verdict = if !is_confined() {
         b'p' // not confined itself: the test is not testing anything
     } else if spawn_args("sandbox-probe", &["confined-child"], NO_CAP, 0) < 0 {
         b's'
@@ -530,7 +545,9 @@ fn confined_killer(sibling: &str) -> ! {
 
 fn confined_child() -> ! {
     let mut b = [0u8; 1];
-    let free = write(1, b"") != EPERM
+    // the last four are refused to any process that was not given the console, confined or not
+    let free = !is_confined()
+        || write(1, b"") != EPERM
         || console_cap(false) != EPERM
         || console_cap(true) != EPERM
         || console_read(&mut b, 0) != EPERM;

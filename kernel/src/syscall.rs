@@ -7,6 +7,7 @@ use alloc::sync::Arc;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use sandbox::authority;
+use sandbox::report::Shown;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -28,7 +29,9 @@ pub const SYS_PS: u64 = 17;
 pub const SYS_CONSOLE_READ: u64 = 18;
 pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
-/// Returns the caller's sandbox identity: x0 = class (sandbox::Class number), x1 = uid | spawn depth << 32.
+/// a0 = 0: the caller's sandbox identity, x0 = class (sandbox::Class number), x1 = uid | spawn depth
+/// << 32. a0 = 1: x0 = pages the caller's job holds, x1 = the job's limit. a0 = 2: the syscall filter
+/// of the caller's child with pid a1, x0 = 0, x1 = calls 0 to 63, x2 = calls 64 to 127.
 pub const SYS_SANDBOX_INFO: u64 = 21;
 pub const SYS_PIPE: u64 = 22;
 pub const SYS_STREAM_READ: u64 = 23;
@@ -67,10 +70,12 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 /// also ends, with EPIPE, as soon as no process but the caller holds a capability to send on the
 /// endpoint, because then no answer can come.
 pub const SYS_RECV_REPLY: u64 = 32;
-/// Narrows the system calls the caller may make (see [sandbox::filter]). a0 = mask (bit n allows
-/// call n), a1 = 0 for the caller and what it starts from now on, 1 for only what it starts. The
-/// mask is intersected with the one in force; returns 0, and the mask now in force for that scope
-/// in x1. Allowed whatever the filter says, like SYS_EXIT.
+/// Narrows the system calls the caller may make (see [sandbox::filter]). a0 = mask of
+/// calls 0 to 63 (bit n allows call n), a1 = 0 for the caller and what it starts from now on, 1 for
+/// only what it starts, a2 = mask of calls 64 to 127 (bit n allows call 64 + n; a caller that passes
+/// none, 0, gives all of them up). The mask is intersected with the one in force; returns 0, and the
+/// mask now in force for that scope in x1 (low half) and x2 (high half). Any other a1 is EINVAL and
+/// changes nothing. Allowed whatever the filter says, like SYS_EXIT.
 pub const SYS_FILTER: u64 = 33;
 /// Starts a program from an executable in the caller's memory (a file it has read). a0/a1 = the ELF
 /// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
@@ -160,7 +165,7 @@ pub const SYS_CLOCK: u64 = 51;
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
-// the numbers the filter rules are written in, and the range a filter mask can cover
+// the numbers the filter rules are written in
 const _: () = {
     use sandbox::filter as f;
     assert!(f::EXIT == SYS_EXIT && f::YIELD == SYS_YIELD && f::GETPID == SYS_GETPID);
@@ -174,16 +179,17 @@ const _: () = {
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK);
     assert!(f::CONNECT == SYS_CONNECT);
-    // the highest call number there is; a number past the mask would not be filtered
-    assert!(SYS_BLK_FLUSH < f::LIMIT);
 };
 
 // every call is declared in the authority table, under its name: an undeclared number is never
-// dispatched
+// dispatched. And every call is one a filter covers: a number past the mask would not be filtered
 const _: () = {
     macro_rules! declared {
         ($($call:ident),* $(,)?) => {
-            $(assert!(sandbox::authority::declares($call, stringify!($call)));)*
+            $(
+                assert!(sandbox::authority::declares($call, stringify!($call)));
+                assert!($call < sandbox::filter::LIMIT);
+            )*
         };
     }
     declared!(
@@ -339,6 +345,20 @@ const NONE: u64 = u64::MAX;
 /// Most capabilities one spawn can hand to the child.
 const MAX_SPAWN_CAPS: u64 = 8;
 
+/// Says on the console that the caller was refused something, or was ended for what it did. A program
+/// can bring that about as often as it likes, so a job gets only so many lines
+/// ([sandbox::report::Reports]); the next one that is printed says how many are missing. A name in
+/// `what` that came from a program goes through [Shown], and no colon follows it: on a terminal where the
+/// line wraps, the name `/xxxlogin` and a colon would make a row that begins with a prompt.
+pub(crate) fn report(what: core::fmt::Arguments) {
+    let meter = sched::with_current(|t| t.meter.clone());
+    match meter.reports().admit(crate::desktop::uptime_ms()) {
+        Some(0) => crate::println!("{what}"),
+        Some(n) => crate::println!("{what} ({n} earlier messages about this job not shown)"),
+        None => {}
+    }
+}
+
 /// Starts a program and records its parent. A table that cannot hold the capabilities, or too many
 /// processes, are errors.
 fn start_program(
@@ -353,8 +373,9 @@ fn start_program(
         Ok(id) => {
             if let sched::Origin::ProcessAs(uid) = origin {
                 crate::println!(
-                    "sandbox: pid {} started {name} as pid {id} with uid {uid}",
-                    current_id()
+                    "sandbox: pid {} started {} as pid {id} with uid {uid}",
+                    current_id(),
+                    Shown(name)
                 );
             }
             500 + id as u64
@@ -364,20 +385,21 @@ fn start_program(
 }
 
 /// The error number for a program that was not started. A refusal by the policy or the quota is
-/// also counted and reported on the console.
+/// also counted and reported on the console ([report]).
 fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     match e {
         crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
-            crate::println!(
-                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
+            report(format_args!(
+                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {} ({d})",
                 n.0,
                 n.1.class,
                 n.1.uid,
-                n.1.depth
-            );
+                n.1.depth,
+                Shown(name)
+            ));
             match d {
                 sandbox::Deny::SystemProgram | sandbox::Deny::SetUid => EPERM,
                 sandbox::Deny::BadUid => EINVAL,
@@ -388,7 +410,10 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
-            crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
+            report(format_args!(
+                "sandbox: pid {id} may not start {} (job memory quota: {r:?})",
+                Shown(name)
+            ));
             ENOMEM
         }
         crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
@@ -563,9 +588,9 @@ fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
         Ok(()) => 0,
         Err(MapError::Quota(r)) => {
             let id = current_id();
-            crate::println!(
+            report(format_args!(
                 "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
-            );
+            ));
             ENOMEM
         }
         Err(MapError::OutOfMemory) => ENOMEM,
@@ -662,6 +687,11 @@ const SHM_MAX_PAGES: u64 = 1024;
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
+    #[cfg(feature = "selftest")]
+    assert!(
+        !sched::with_process(|t| t.confined && t.caps.console_output(0).is_some()),
+        "a confined process holds console output"
+    );
     let (unfiltered, admitted) = sched::with_process(|t| {
         let caller = authority::Caller {
             confined: t.confined,
@@ -688,21 +718,22 @@ fn dispatch(f: &mut Frame) {
     }
     f.x[0] = match f.x[8] {
         SYS_FILTER => {
+            let given = sandbox::filter::from_halves(a0, a2);
             let mask = sched::with_process(|t| match a1 {
                 0 => {
-                    t.filter &= a0;
+                    t.filter &= given;
                     t.child_filter &= t.filter;
                     Some(t.filter)
                 }
                 1 => {
-                    t.child_filter &= a0;
+                    t.child_filter &= given;
                     Some(t.child_filter)
                 }
                 _ => None,
             });
             match mask {
                 Some(m) => {
-                    f.x[1] = m;
+                    (f.x[1], f.x[2]) = sandbox::filter::halves(m);
                     0
                 }
                 None => EINVAL,
@@ -713,8 +744,10 @@ fn dispatch(f: &mut Frame) {
             if fd != 1 && fd != 2 || len > 64 * 1024 {
                 return f.x[0] = EINVAL;
             }
-            if confined() {
-                return f.x[0] = EPERM; // a utility writes only to the capabilities it was given
+            // console output is never ambient: the caller must hold it. What is confined never does
+            // and writes only to the streams it was given
+            if sched::with_process(|t| t.caps.console_output(ipc::R_SEND).is_none()) {
+                return f.x[0] = EPERM;
             }
             let (len, _io) = crate::mm::heap::io_len(len);
             match user_read(ptr, len) {
@@ -868,10 +901,10 @@ fn dispatch(f: &mut Frame) {
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
                     #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
-                    crate::println!(
+                    report(format_args!(
                         "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
                         current_id()
-                    );
+                    ));
                     ENOMEM
                 }
                 Err(crate::mm::uspace::ShmError::NoMemory) => ENOMEM,
@@ -1174,30 +1207,22 @@ fn dispatch(f: &mut Frame) {
             rh
         }
         SYS_CONSOLE_CAP => {
-            // a0 = 0 for input, 1 for output. Output can be minted by any process that is not a
-            // confined utility. Input cannot be minted: the result is a copy of a capability for it
-            // that the caller already holds and may pass on (R_GRANT), and EPERM without one.
+            // a0 = 0 for input, 1 for output. Neither can be made from nothing: the result is a copy
+            // of a capability for it that the caller already holds and may pass on (R_GRANT), and
+            // EPERM without one. The copy has a handle, to be given to a child as a stream.
             if confined() {
                 return f.x[0] = EPERM;
             }
-            let cap = match a0 {
-                0 => {
-                    let held = sched::with_process(|t| {
-                        t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
-                    });
-                    match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
-                        Some(Ok(c)) => c,
-                        _ => return f.x[0] = EPERM,
-                    }
-                }
-                1 => Cap {
-                    obj: Obj::Console(ipc::Console::Out),
-                    rights: ipc::R_SEND | ipc::R_GRANT,
-                    badge: 0,
-                },
+            let (input, output) = (ipc::R_RECV | ipc::R_GRANT, ipc::R_SEND | ipc::R_GRANT);
+            let held = match a0 {
+                0 => sched::with_process(|t| t.caps.console_input(input).cloned()),
+                1 => sched::with_process(|t| t.caps.console_output(output).cloned()),
                 _ => return f.x[0] = EINVAL,
             };
-            add_cap_emfile(cap)
+            match held {
+                Some(c) => add_cap_emfile(c),
+                None => EPERM,
+            }
         }
         SYS_STREAM_WRITE => {
             // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout
@@ -1453,7 +1478,8 @@ fn dispatch(f: &mut Frame) {
                 f.x[1] = limit as u64;
                 used as u64
             }
-            // the syscall filter of a child of the caller: a1 = its pid, the mask comes back in x1
+            // the syscall filter of a child of the caller: a1 = its pid, the mask comes back in
+            // x1 (calls 0 to 63) and x2 (64 to 127)
             2 => {
                 let mask = a1
                     .checked_sub(500)
@@ -1461,7 +1487,7 @@ fn dispatch(f: &mut Frame) {
                     .and_then(|id| sched::filter_of_child(sched::current_pid(), id));
                 match mask {
                     Some(m) => {
-                        f.x[1] = m;
+                        (f.x[1], f.x[2]) = sandbox::filter::halves(m);
                         0
                     }
                     None => ESRCH,
@@ -2086,14 +2112,14 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     if matches!(ec, 0x20 | 0x24) && signal::deliver_fault(f, far) {
         return;
     }
-    crate::println!(
+    report(format_args!(
         "user fault in pid {}: EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} - process killed",
         500 + sched::current_pid(),
         ec,
         esr,
         f.elr,
         far
-    );
+    ));
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     sched::exit_process(sched::EXIT_FAULT)
