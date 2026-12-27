@@ -210,6 +210,15 @@ pub fn try_write(end: &End, data: &[u8]) -> Result<usize, PipeError> {
     out
 }
 
+/// Whether nobody can read any more what is written to `end`.
+pub fn reader_gone(end: &End) -> bool {
+    debug_assert!(end.write);
+    let d = sched::irq_save();
+    let gone = end.shared.state.lock().pipe.read_closed();
+    sched::irq_restore(d);
+    gone
+}
+
 /// Writes at least one byte of `data` (blocking while the pipe is full); returns how many were
 /// taken. `data` must not be empty.
 pub fn write(end: &End, me: u32, data: &[u8], deadline: Option<u64>) -> Result<usize, PipeError> {

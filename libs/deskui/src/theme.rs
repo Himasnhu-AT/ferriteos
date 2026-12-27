@@ -8,6 +8,8 @@ pub const PAD: i32 = 16;
 pub const ROW: i32 = 24;
 pub const MIN_WIN_W: i32 = 280;
 pub const MIN_WIN_H: i32 = 160;
+/// Side of the square in a window's corner that resizes it.
+pub const GRIP: i32 = 20;
 pub const DOCK_ICON: i32 = 56;
 pub const DOCK_GAP: i32 = 16;
 pub const DOCK_PAD: i32 = 16;

@@ -48,6 +48,8 @@ pub struct Shm {
 pub enum ShmError {
     Quota(Refused),
     NoMemory,
+    /// The caller's check between pages said to stop.
+    Interrupted,
 }
 
 static LIVE_SHM: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -59,19 +61,33 @@ pub fn live_shm() -> usize {
 
 impl Shm {
     /// Creates `pages` zeroed pages, charged to `meter`. Unprivileged jobs (`reserve`) can never take
-    /// the last frames of the machine.
-    pub fn new(pages: usize, meter: &Arc<Meter>, reserve: bool) -> Result<Shm, ShmError> {
+    /// the last frames of the machine. Every [PAGES_PER_CHECK] pages `go_on` is asked whether to go
+    /// on, because clearing the largest object takes a while; false gives everything back.
+    pub fn new(
+        pages: usize,
+        meter: &Arc<Meter>,
+        reserve: bool,
+        go_on: &mut dyn FnMut() -> bool,
+    ) -> Result<Shm, ShmError> {
         let charge = Charge::new(meter.clone(), pages, frame::free_count(), reserve)
             .map_err(ShmError::Quota)?;
         let mut frames = Vec::new();
-        for _ in 0..pages {
-            match zero_frame() {
-                Some(f) => frames.push(f),
-                None => {
+        if frames.try_reserve_exact(pages).is_err() {
+            return Err(ShmError::NoMemory);
+        }
+        for p in 0..pages {
+            let next = if p != 0 && p.is_multiple_of(PAGES_PER_CHECK) && !go_on() {
+                Err(ShmError::Interrupted)
+            } else {
+                zero_frame().ok_or(ShmError::NoMemory)
+            };
+            match next {
+                Ok(f) => frames.push(f),
+                Err(e) => {
                     for f in frames {
                         frame::free(f);
                     }
-                    return Err(ShmError::NoMemory);
+                    return Err(e);
                 }
             }
         }
@@ -492,7 +508,7 @@ impl Drop for AddrSpace {
 pub fn selftest() {
     let frames = frame::free_count();
     let meter = Arc::new(Meter::new(64));
-    let shm = Arc::new(Shm::new(16, &meter, false).expect("shm"));
+    let shm = Arc::new(Shm::new(16, &meter, false, &mut || true).expect("shm"));
     let held = meter.used();
     let mut space = AddrSpace::new().expect("address space");
     // eight pages on each side of a 2 MiB boundary: the mapping needs two level-3 tables

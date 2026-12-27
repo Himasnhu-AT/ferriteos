@@ -8,10 +8,12 @@ use crate::deskd::Supervisor;
 use crate::gfx::Canvas;
 use crate::input::{Event, key_char};
 use crate::mm::{self, frame};
+use crate::windows::Windows;
 use alloc::{string::String, vec::Vec};
 use deskproto::session::Gate;
 use deskproto::{AuthReply, FromDeskd, SetupReply, ToDeskd};
-use deskui::{Desk, Key, Kind, Mods, Net, Notice, Rect, Stats};
+use deskui::host::Order;
+use deskui::{Desk, Key, Kind, Launcher, Mods, Net, Notice, Rect, Stats};
 
 /// A request about signing in that the daemon has not answered yet.
 struct Asked {
@@ -33,7 +35,17 @@ pub struct Desktop {
     /// The session at the daemon, and which of the daemon's messages are about it.
     gate: Gate,
     mods: Mods,
+    /// Programs that draw their windows themselves.
+    windows: Windows,
+    /// What each key that is down was pressed as (the shift key may have changed since).
+    down: Vec<(u16, Key)>,
 }
+
+/// The programs the dock starts: the name of the program, and what the dock calls it.
+const LAUNCHERS: [(&str, &str); 1] = [("sketch", "Sketch")];
+
+/// More keys than this are not held down at once; the first ones are forgotten.
+const MAX_DOWN: usize = 16;
 
 /// A change of what the desktop is doing: to the kernel log, and to the serial console, which is
 /// what scripts/desktop-test.sh follows. Never anything that was typed into a password field.
@@ -92,6 +104,16 @@ impl Desktop {
         desk.set_remote_auth();
         desk.begin_login()
             .unwrap_or_else(|e| panic!("login screen: {e:?}"));
+        desk.set_launchers(
+            LAUNCHERS
+                .iter()
+                .map(|(app, label)| Launcher {
+                    app: String::from(*app),
+                    label: String::from(*label),
+                })
+                .collect(),
+        );
+        let windows = Windows::new(&desk);
         // with `ferrite.login=1` the console login has the disk, the file service and the accounts:
         // a second set of services here would be a second system, in memory and without a password
         let daemon = if crate::sys::login() {
@@ -101,7 +123,10 @@ impl Desktop {
         } else {
             // also for a disk the boot could not bring up: the daemon must know it is there
             let disk = crate::virtio_blk::attached();
-            Some(Supervisor::start(disk).unwrap_or_else(|e| panic!("session daemon: {e}")))
+            Some(
+                Supervisor::start(disk, windows.sender())
+                    .unwrap_or_else(|e| panic!("session daemon: {e}")),
+            )
         };
         Desktop {
             desk,
@@ -112,6 +137,8 @@ impl Desktop {
             persistent: false,
             gate: Gate::new(),
             mods: Mods::default(),
+            windows,
+            down: Vec::new(),
         }
     }
 
@@ -128,6 +155,33 @@ impl Desktop {
         self.react();
         self.pump_daemon();
         self.react();
+        self.pump_windows();
+    }
+
+    /// Serves the programs that have windows, and has programs started and ended.
+    fn pump_windows(&mut self) {
+        for order in self.windows.poll(&mut self.desk, uptime_ms()) {
+            match order {
+                Order::Start { client, app } => {
+                    say(&alloc::format!("starting {app}"));
+                    self.send_daemon(&ToDeskd::Open { client, app });
+                }
+                Order::Stop { client, app, why } => {
+                    say(&alloc::format!("{app} is gone: {why}"));
+                    self.send_daemon(&ToDeskd::EndApp { client });
+                }
+                Order::Opened { app } => say(&alloc::format!("{app} opened a window")),
+                Order::Full { app } => {
+                    say(&alloc::format!("{app} not started: too many programs"));
+                }
+            }
+        }
+    }
+
+    /// The repaint that began at `since` is on the screen.
+    pub fn painted(&mut self, since: u64) {
+        let now = uptime_ms();
+        self.windows.host.painted(now, now - since);
     }
 
     /// Takes what the session daemon sent: the shell's output, the end of the session, replies.
@@ -213,6 +267,10 @@ impl Desktop {
                     self.terminal_note(&alloc::format!("desktop: {why}\n"));
                 }
                 FromDeskd::Fs { id, rep } => self.desk.fs_reply(id, rep),
+                FromDeskd::AppEnded { client, code } => {
+                    crate::sys::klog(&alloc::format!("program {client} ended with status {code}"));
+                    self.windows.host.exited(client);
+                }
             }
         }
         if let Some(why) = lost {
@@ -329,7 +387,7 @@ impl Desktop {
 
     /// Repaints what changed into `c`; returns the rectangles (device pixels) to present.
     pub fn render(&mut self, c: &mut Canvas) -> Vec<Rect> {
-        self.desk.render(c)
+        self.desk.render_with(c, &self.windows.host)
     }
 
     pub fn handle(&mut self, e: Event) {
@@ -349,6 +407,12 @@ impl Desktop {
             (1, 29 | 97) => self.set_mods(|m, down| m.ctrl = down, e.value != 0),
             (1, 56 | 100) => self.set_mods(|m, down| m.alt = down, e.value != 0),
             (1, code) if e.value != 0 => self.key(code),
+            (1, code) => {
+                if let Some(i) = self.down.iter().position(|d| d.0 == code) {
+                    let (_, key) = self.down.remove(i);
+                    self.desk.key_up(key, self.mods);
+                }
+            }
             _ => {}
         }
         self.react();
@@ -383,6 +447,12 @@ impl Desktop {
         let Some(key) = self.map_key(code) else {
             return;
         };
+        if !self.down.iter().any(|d| d.0 == code) {
+            if self.down.len() == MAX_DOWN {
+                self.down.remove(0);
+            }
+            self.down.push((code, key));
+        }
         if self.desk.key(key, self.mods) {
             return; // the desktop used it (login and lock screens, Alt-Tab, popups)
         }
@@ -433,6 +503,12 @@ impl Desktop {
                     say("logged out");
                     self.end_session();
                 }
+                deskui::Event::Launch(app) => {
+                    // without a session there is nobody to run it as
+                    if self.gate.live() {
+                        self.windows.host.launch(&self.desk, &app, uptime_ms());
+                    }
+                }
                 deskui::Event::Locked => say("locked"),
                 deskui::Event::Unlocked => say("unlocked"),
                 deskui::Event::Shutdown => self.power(false),
@@ -470,6 +546,8 @@ impl Desktop {
         if self.gate.end() {
             self.send_daemon(&ToDeskd::Stop);
         }
+        // the daemon ends the programs of a session it stops
+        self.windows.host.end_all(&mut self.desk);
         crate::sys::klog("logout");
         self.desk.term.reset();
     }

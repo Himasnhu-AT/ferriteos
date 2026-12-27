@@ -320,9 +320,9 @@ echo "$out" | tr -d '\r' | grep -q 'argcheck: \[one\]$'
 # a child reads the variables its parent set (argcheck exits 1 otherwise, which args-demo reports)
 echo "$out" | tr -d '\r' | grep -q 'argcheck: env \[GREETING=hello\] \[EMPTY=\] \[A=b=c\]$'
 echo "$out" | tr -d '\r' | grep -q 'argcheck:$'
-# headless compositor scene rendered on aarch64 through wm + gfx; the checksum is the one the host tests pin
-echo "$out" | grep -q "wm-demo: compositor scene checksum 5d7959f4ab195aef OK"
-# the desktop (deskui: anti-aliased fonts, windows, dock, pointer) rendered on aarch64; same checksum as the host test
+# the desktop (deskui: anti-aliased fonts, windows, dock, pointer) rendered on aarch64, alone and with the windows of
+# programs on it; the checksums are the ones the host tests pin
+echo "$out" | grep -q "wm-demo: program windows scene checksum ff13453114a287a7 OK"
 echo "$out" | grep -q "wm-demo: desktop scene checksum 15a3f0163f0e4a31 OK"
 # scripted shell session (sh-demo stores userland/sh/session.sh as /test.sh, sh runs it): every line is an
 # exact, whole-line match; the pids and tick counts in the ps lines are matched as numbers
@@ -430,6 +430,12 @@ login_text "login-demo: login session OK"
 login_text "selftest: login OK"
 # the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on pipes as alice, file requests, identity
 echo "$out" | grep -q "selftest: desktop session OK"
+# programs with windows: sketch, started by deskd as alice, draws in shared memory what the user does; hostile
+# clients of the window server are ended while it goes on (with the leak checks at the end of the boot)
+echo "$out" | grep -q "winhostile: requests for too much are refused OK"
+echo "$out" | grep -q "selftest: windows: a pipe and memory shared with another process hold nothing up"
+echo "$out" | grep -q "selftest: windows OK (8 hostile programs dealt with"
+if echo "$out" | grep "winhostile: FAILED"; then echo "boot test FAILED: the window server did not refuse what it should"; exit 1; fi
 # unknown user and wrong password answer identically (5 refusals: ghost + four wrong passwords)
 [ "$(printf '%s\n' "$clean" | grep -c '^Login incorrect$')" -ge 5 ] || { echo "boot test FAILED: expected 5 refusals"; exit 1; }
 # the development passwords are never echoed or logged

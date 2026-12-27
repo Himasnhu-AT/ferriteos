@@ -135,6 +135,7 @@ dependencies = [
  "spin",
  "utilspec",
  "virtq",
+ "wm",
 ]
 
 [[package]]
@@ -274,6 +275,3 @@ version = "0.1.0"
 [[package]]
 name = "wm"
 version = "0.1.0"
-dependencies = [
- "gfx",
-]

@@ -156,6 +156,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sketch"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "userland",
+ "window",
+]
+
+[[package]]
 name = "spawnargs"
 version = "0.1.0"
 
@@ -243,11 +252,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "wm"
+name = "window"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "userland",
+ "wm",
 ]
+
+[[package]]
+name = "winhostile"
+version = "0.1.0"
+dependencies = [
+ "linked_list_allocator",
+ "userland",
+ "window",
+ "wm",
+]
+
+[[package]]
+name = "wm"
+version = "0.1.0"
 
 [[package]]
 name = "wmdemo"
@@ -256,5 +281,4 @@ dependencies = [
  "deskui",
  "linked_list_allocator",
  "userland",
- "wm",
 ]

@@ -488,6 +488,7 @@ pub static PROGRAMS: &[(&str, &[u8])] = programs!(
     "nc",
     "host",
     "wget",
+    "sketch",
 );
 
 /// The programs that only the boot self-tests run.
@@ -514,6 +515,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "timeouts",
     "sh-demo",
     "wmdemo",
+    "winhostile",
     "vfs-demo",
     "vfs-client",
     "vfs-client2",
