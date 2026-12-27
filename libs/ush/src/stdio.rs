@@ -200,6 +200,7 @@ pub fn run_util_id<S: Sys, const ID: usize>(
     name: &str,
     args: &[String],
 ) -> i32 {
+    let name = stage.stands_for.as_deref().unwrap_or(name);
     let io = match Stdio::open(sys, &mut *streams, stage, name) {
         Ok(io) => io,
         Err(msg) => {
