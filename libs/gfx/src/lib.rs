@@ -1,6 +1,6 @@
 //! Software 2D renderer on an xrgb8888 pixel buffer: rects, anti-aliased rounded rects, strokes and
 //! soft shadows, gradients, alpha blending, anti-aliased proportional and monospace fonts (`font`),
-//! the arrow pointer, and a legacy 8x8 bitmap font and cursor used by the compositor demo scene. Pure code with no hardware access, so it is
+//! the arrow pointer, and a small 8x8 bitmap font and cursor for programs that do without the proportional fonts. Pure code with no hardware access, so it is
 //! unit-tested on the host; the kernel only owns the framebuffer pointer and presents the result.
 //!
 //! Every drawing call clips against the canvas and the clip rectangle, so out-of-bounds,
@@ -220,6 +220,17 @@ impl<S: AsRef<[u32]> + AsMut<[u32]>> Canvas<S> {
             .as_ref()
             .get(y as usize * self.stride + x as usize)
             .copied()
+    }
+
+    /// The pixels `x0..x1` of row `y`, to be written directly; `None` unless they all lie inside the
+    /// clip and there is at least one.
+    pub fn row_mut(&mut self, y: i32, x0: i32, x1: i32) -> Option<&mut [u32]> {
+        let (cx0, cy0, cx1, cy1) = self.clip;
+        if y < cy0 || y >= cy1 || x0 < cx0 || x1 > cx1 || x0 >= x1 {
+            return None;
+        }
+        let base = y as usize * self.stride;
+        (self.px.as_mut()).get_mut(base + x0 as usize..base + x1 as usize)
     }
 
     /// Rows of `y..y+h` that can be visible (inside the clip), without overflowing for huge inputs.

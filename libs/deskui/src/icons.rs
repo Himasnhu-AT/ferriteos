@@ -1,7 +1,7 @@
 //! Vector dock icons drawn from anti-aliased primitives (no bitmaps).
 use crate::gx::Gx;
 use crate::theme::*;
-use gfx::{Corners, rgb};
+use gfx::{Corners, Font, rgb};
 
 /// Pixels to 1/16 pixel units.
 const fn f(v: i32) -> i32 {
@@ -32,6 +32,40 @@ fn tile<S: AsRef<[u32]> + AsMut<[u32]>>(
         rgb(255, 255, 255),
         a * 40 / 255,
         Corners::ALL,
+    );
+}
+
+/// The icon of a program: its initial on a tile whose colour follows from the name, so that two
+/// programs are told apart and one looks the same every time.
+pub fn app_icon<S: AsRef<[u32]> + AsMut<[u32]>>(
+    c: &mut Gx<'_, S>,
+    f: &Font<'_>,
+    label: &str,
+    x: i32,
+    y: i32,
+) {
+    const TILES: [(u32, u32); 6] = [
+        (rgb(86, 190, 212), rgb(36, 122, 150)),
+        (rgb(240, 132, 92), rgb(190, 78, 48)),
+        (rgb(138, 196, 84), rgb(82, 138, 40)),
+        (rgb(196, 118, 220), rgb(136, 66, 164)),
+        (rgb(98, 158, 240), rgb(46, 98, 188)),
+        (rgb(222, 164, 84), rgb(166, 108, 36)),
+    ];
+    let sum = label
+        .bytes()
+        .fold(0u32, |n, b| n.wrapping_mul(31).wrapping_add(b as u32));
+    let (top, bottom) = TILES[sum as usize % TILES.len()];
+    tile(c, x, y, top, bottom, 255);
+    let initial = label.chars().next().unwrap_or('?');
+    let mut b = [0u8; 4];
+    let ty = y + (DOCK_ICON - c.lh(f)) / 2;
+    c.text_centered(
+        f,
+        x + DOCK_ICON / 2,
+        ty,
+        initial.encode_utf8(&mut b),
+        rgb(255, 255, 255),
     );
 }
 

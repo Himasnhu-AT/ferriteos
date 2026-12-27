@@ -1,9 +1,10 @@
 //! A fixed desktop rendered into memory and reduced to a checksum. The host tests and the boot-tested
 //! EL0 program `wm-demo` run exactly this code and compare against the same constant, so the
 //! desktop's pixels are pinned on the host and on aarch64 (all drawing is integer arithmetic).
-use crate::desk::{Desk, Kind, Stats};
+use crate::desk::{Desk, Kind, Launcher, Pixels, Stats};
 use alloc::vec::Vec;
 use gfx::Canvas;
+use wm::server::WindowId;
 
 pub const DEMO_W: i32 = 1152;
 pub const DEMO_H: i32 = 720;
@@ -106,6 +107,58 @@ pub fn demo_checksum() -> u64 {
 pub fn demo_checksum_2x() -> u64 {
     fnv1a(&render_demo_at(2))
 }
+
+/// Contents for the two programs' windows of [`render_windows_at`]: a pattern in which every pixel
+/// tells where it belongs, with rubbish in the top byte, which must not reach the screen.
+struct Pattern {
+    scale: u32,
+}
+
+impl Pixels for Pattern {
+    fn size(&self, window: WindowId) -> Option<(u32, u32)> {
+        let s = self.scale;
+        match window {
+            1 => Some((360 * s, 240 * s)),
+            // smaller than its window, as after the user made it larger
+            2 => Some((420 * s, 300 * s)),
+            _ => None,
+        }
+    }
+    fn row(&self, window: WindowId, x: u32, y: u32, out: &mut [u32]) -> bool {
+        for (i, p) in out.iter_mut().enumerate() {
+            let (px, py) = ((x + i as u32) / self.scale, y / self.scale);
+            *p = 0xff00_0000 | (window * 90) << 16 | (px & 0xff) << 8 | (py & 0xff);
+        }
+        true
+    }
+}
+
+/// The demo desktop with the windows of two programs on it, painted from their buffers.
+pub fn render_windows_at(scale: i32) -> Canvas<Vec<u32>> {
+    let mut d = demo_desk_at(scale);
+    let size = |w: i32, h: i32| ((w * scale) as u32, (h * scale) as u32);
+    d.set_launchers(alloc::vec![Launcher {
+        app: "sketch".into(),
+        label: "Sketch".into(),
+    }]);
+    d.open_client(2, "chart", "Chart", size(480, 360), true);
+    d.open_client(1, "sketch", "Sketch", size(360, 240), true);
+    let mut fb = Canvas::new(DEMO_W * scale, DEMO_H * scale, 0);
+    let px = Pattern {
+        scale: scale as u32,
+    };
+    d.render_full_with(&mut fb, &px);
+    fb
+}
+
+/// Checksum of [`render_windows_at`] at scale 1.
+pub fn windows_checksum() -> u64 {
+    fnv1a(&render_windows_at(1))
+}
+
+/// The expected checksum of the desktop with programs' windows, pinned by
+/// `libs/deskui/tests/clients.rs` and checked at boot by `wm-demo`.
+pub const WINDOWS_CHECKSUM: u64 = 18380110581331036071;
 
 /// The expected checksum, pinned by `libs/deskui/tests/render.rs` and checked at boot by `wm-demo`.
 pub const DESK_CHECKSUM: u64 = 1559353874338171441;

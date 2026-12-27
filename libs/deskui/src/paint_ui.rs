@@ -28,7 +28,7 @@ impl Desk {
         c.rrect_grad_aa(PAD, 8, 16, 16, 5, ACCENT, ACCENT_DEEP, 255, Corners::ALL);
         let x = c.text_row(&f.ui_bold, PAD + 16 + 8, 0, TOP_BAR, "Ferrite", TEXT);
         if let Some(top) = self.wins.iter().rev().find(|w| !w.is_minimized()) {
-            c.text_row(&f.ui, x + 16, 0, TOP_BAR, top.title, TEXT_DIM);
+            c.text_row(&f.ui, x + 16, 0, TOP_BAR, &top.title, TEXT_DIM);
         }
         // date and time (or the uptime, labelled as such when there is no usable RTC)
         c.text_right(
@@ -435,7 +435,7 @@ impl Desk {
                 cell.0 + 10,
                 cell.1 + 10,
                 cell.2 - 20,
-                w.title,
+                &w.title,
                 tcol,
                 255,
             );

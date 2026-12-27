@@ -82,7 +82,7 @@ pub(crate) fn app_size(k: Kind) -> (i32, i32) {
             TITLE_H + PAD + DISPLAY_H + 12 + 5 * KEY_H + 4 * GAP + PAD,
         ),
         Kind::Settings => (440, 232),
-        Kind::Terminal | Kind::Monitor | Kind::About => (0, 0),
+        Kind::Terminal | Kind::Monitor | Kind::About | Kind::Client(_) => (0, 0),
     }
 }
 
@@ -236,7 +236,7 @@ impl Desk {
             Kind::Files => self.draw_files(c, w),
             Kind::Editor => self.draw_editor(c, w, focused),
             Kind::Settings => self.draw_settings(c, w),
-            Kind::Terminal | Kind::Monitor | Kind::About => {}
+            Kind::Terminal | Kind::Monitor | Kind::About | Kind::Client(_) => {}
         }
     }
 
@@ -521,7 +521,7 @@ impl Desk {
                     }
                 }
             }
-            Kind::Editor | Kind::Terminal | Kind::Monitor | Kind::About => {}
+            Kind::Editor | Kind::Terminal | Kind::Monitor | Kind::About | Kind::Client(_) => {}
         }
         self.damage_kind(k);
     }
@@ -552,6 +552,10 @@ impl Desk {
         let Some(k) = self.top_kind() else {
             return false;
         };
+        if let Kind::Client(window) = k {
+            self.key_client(window, key, m);
+            return true;
+        }
         let used = match k {
             Kind::Calculator => match key {
                 Key::Char(c) if !m.ctrl => self.apps.calc.type_char(c) || c == '=',
@@ -578,7 +582,7 @@ impl Desk {
                 }
                 _ => false,
             },
-            Kind::Terminal | Kind::Monitor | Kind::About => false,
+            Kind::Terminal | Kind::Monitor | Kind::About | Kind::Client(_) => false,
         };
         if used {
             // '=' typed as a key evaluates (the keypad has the same button)
