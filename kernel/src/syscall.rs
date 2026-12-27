@@ -616,6 +616,12 @@ fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
     sched::with_current(|t| t.space.clone())
 }
 
+/// Overwrites what went through a stream: it may have been a password on its way from a terminal.
+fn wipe(data: &mut [u8]) {
+    data.fill(0);
+    core::hint::black_box(&data);
+}
+
 pub fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
     current_space()?.lock().read(ptr as usize, len as usize)
 }
@@ -1429,10 +1435,10 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => return f.x[0] = e,
             };
             let (a2, _io) = crate::mm::heap::io_len(a2);
-            let Some(data) = user_read(a1, a2) else {
+            let Some(mut data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;
             };
-            match &cap.obj {
+            let r = match &cap.obj {
                 Obj::Pipe(end) if end.is_write() => {
                     if data.is_empty() {
                         return f.x[0] = 0;
@@ -1452,7 +1458,9 @@ fn dispatch(f: &mut Frame) {
                     a2
                 }
                 _ => EBADF,
-            }
+            };
+            wipe(&mut data);
+            r
         }
         SYS_STREAM_READ => {
             // a0 = stream capability (pipe read end, terminal or console input), a1/a2 = buffer, a3 =
@@ -1497,10 +1505,9 @@ fn dispatch(f: &mut Frame) {
                 },
                 _ => return f.x[0] = EBADF,
             };
-            if !user_write(a1, &data[..n]) {
-                return f.x[0] = EFAULT;
-            }
-            n as u64
+            let copied = user_write(a1, &data[..n]);
+            wipe(&mut data);
+            if copied { n as u64 } else { EFAULT }
         }
         SYS_SHM_MAP_EXACT => {
             let Some(Cap {

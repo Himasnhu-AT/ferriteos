@@ -38,6 +38,9 @@ pub const SIGTSTP: u64 = 20;
 const END: u16 = 1 << 8;
 /// The end of input (^D): ends what was typed, and is no byte itself.
 const EOF: u16 = 1 << 9;
+/// Above the marks a cell of the line that is being typed has the columns that its echo takes (0 to 8), so
+/// that a character is erased without a look at the ones before it.
+const COLUMNS: u32 = 10;
 
 /// What became of typed bytes.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -95,9 +98,10 @@ pub struct Tty {
     input: Ring<u16>,
     done: usize,
     output: Ring<u8>,
-    /// The column behind the last byte of output, and the one where the typed line began (for tabs).
+    /// The column behind the last byte of output, and the one behind the typed line if nothing else were
+    /// written (for tabs).
     column: usize,
-    line_column: usize,
+    line_end: usize,
     /// ^S was typed.
     stopped: bool,
     /// ^V was typed: the next byte is no key.
@@ -106,6 +110,10 @@ pub struct Tty {
     typed_at: u64,
     master_closed: bool,
     slave_closed: bool,
+}
+
+fn cell(b: u8, columns: usize) -> u16 {
+    u16::from(b) | (columns as u16) << COLUMNS
 }
 
 fn is_control(b: u8) -> bool {
@@ -121,7 +129,7 @@ impl Tty {
             done: 0,
             output: Ring::new(OUTPUT),
             column: 0,
-            line_column: 0,
+            line_end: 0,
             stopped: false,
             literal: false,
             typed_at: 0,
@@ -156,7 +164,7 @@ impl Tty {
                 self.input.retain(|c| c & EOF == 0);
             }
             self.done = self.input.len();
-            self.line_column = self.column;
+            self.line_end = self.column;
         }
     }
 
@@ -165,7 +173,7 @@ impl Tty {
             self.input.clear();
             self.done = 0;
             self.literal = false;
-            self.line_column = self.column;
+            self.line_end = self.column;
         }
         if what != Flush::Input {
             self.output.clear();
@@ -366,7 +374,7 @@ impl Tty {
             let k = self.store(b, END);
             if k == Key::Taken {
                 self.echo_typed(b);
-                self.line_column = self.column;
+                self.line_end = self.column;
             }
             return Some(k);
         } else {
@@ -389,58 +397,45 @@ impl Tty {
             return if self.done == 0 { Key::Bell } else { Key::Full };
         }
         if self.done == self.input.len() {
-            self.line_column = self.column;
+            self.line_end = self.column;
         }
-        self.input.push(u16::from(b) | mark);
+        let columns = self.width(b);
+        self.input.push(cell(b, columns) | mark);
+        self.line_end += columns;
         if ends {
             self.done = self.input.len();
         }
         Key::Taken
     }
 
-    /// The columns that the echo of `b` takes; None for a tab.
-    fn width(&self, b: u8) -> Option<usize> {
+    /// The columns that the echo of `b` takes behind the typed line.
+    fn width(&self, b: u8) -> usize {
         let utf8 = self.set.input & iflag::IUTF8 != 0;
         match b {
-            b'\t' => None,
-            _ if is_control(b) => Some(if self.local(lflag::ECHOCTL) { 2 } else { 0 }),
-            0x80..=0xbf if utf8 => Some(0),
-            _ => Some(1),
+            b'\t' => 8 - self.line_end % 8,
+            _ if is_control(b) => 2 * usize::from(self.local(lflag::ECHOCTL)),
+            0x80..=0xbf if utf8 => 0,
+            _ => 1,
         }
     }
 
-    /// Takes the last character off the line (all its bytes) and returns its first byte and its columns.
-    fn pop(&mut self) -> Option<(u8, usize)> {
+    /// Takes the last character off the line (all its bytes) and returns its columns.
+    fn pop(&mut self) -> Option<usize> {
         let utf8 = self.set.input & iflag::IUTF8 != 0;
-        let mut b;
+        let mut columns = 0;
         loop {
             if self.input.len() == self.done {
                 return None;
             }
-            b = self.input.pop_last()? as u8;
-            let more = utf8 && b & 0xc0 == 0x80 && self.input.len() > self.done;
+            let last = self.input.pop_last()?;
+            columns += usize::from(last >> COLUMNS);
+            let more = utf8 && last & 0xc0 == 0x80 && self.input.len() > self.done;
             if !more {
                 break;
             }
         }
-        let width = self.width(b).unwrap_or_else(|| {
-            // up to the next stop, from where the tab began: count back to the tab before it, which
-            // ended at a stop, or to the start of the line
-            let (mut before, mut i) = (0, self.input.len());
-            loop {
-                if i == self.done {
-                    before += self.line_column;
-                    break;
-                }
-                i -= 1;
-                match self.width(self.input.get(i) as u8) {
-                    Some(w) => before += w,
-                    None => break,
-                }
-            }
-            8 - before % 8
-        });
-        Some((b, width))
+        self.line_end = self.line_end.saturating_sub(columns);
+        Some(columns)
     }
 
     fn rub_out(&mut self, columns: usize) {
@@ -452,7 +447,7 @@ impl Tty {
     }
 
     fn erase_char(&mut self) {
-        let Some((_, columns)) = self.pop() else {
+        let Some(columns) = self.pop() else {
             return;
         };
         if self.local(lflag::ECHOE) {
@@ -473,7 +468,7 @@ impl Tty {
                 break;
             }
             in_word |= part;
-            let Some((_, columns)) = self.pop() else {
+            let Some(columns) = self.pop() else {
                 break;
             };
             self.rub_out(columns);
@@ -482,7 +477,7 @@ impl Tty {
 
     fn erase_line(&mut self, key: u8) {
         let mut columns = 0;
-        while let Some((_, w)) = self.pop() {
+        while let Some(w) = self.pop() {
             columns += w;
         }
         let rub = self.local(lflag::ECHOE) && self.local(lflag::ECHOKE);
@@ -503,9 +498,15 @@ impl Tty {
         }
         self.echo_typed(key);
         self.echo(b"\n");
-        self.line_column = self.column;
+        self.line_end = self.column;
         for i in self.done..len {
-            self.echo_typed(self.input.get(i) as u8);
+            // it begins in another column now, so its tabs are as wide as that makes them
+            let old = self.input.get(i);
+            let columns = self.width(old as u8);
+            self.input
+                .set(i, cell(old as u8, columns) | old & (END | EOF));
+            self.line_end += columns;
+            self.echo_typed(old as u8);
         }
     }
 
@@ -578,7 +579,7 @@ impl Tty {
             n += 1;
         }
         if n > 0 && self.input.len() == self.done {
-            self.line_column = self.column;
+            self.line_end = self.column;
         }
         Ok(n)
     }

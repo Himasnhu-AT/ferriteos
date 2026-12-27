@@ -24,6 +24,7 @@ pub extern "C" fn _start(_: usize, _: usize) -> ! {
     scenario("the background", background);
     scenario("a stopped reader and the next one", stopped_reader);
     scenario("waits that are cut short", waits);
+    scenario("two at the master", two_at_the_master);
     scenario("a read with a time", timed_read);
     scenario("the size of the window", window);
     scenario("the master is closed", hang_up);
@@ -591,6 +592,46 @@ fn waits() -> ! {
     exit(OK)
 }
 
+/// What one process does at the master side reaches another one that waits there.
+fn two_at_the_master() -> ! {
+    terminal();
+    let sees = || {
+        word(1).store(1, SeqCst);
+        let mut b = [0u8; 8];
+        let n = stream_read(MASTER, &mut b, SOON);
+        exit(if n == 1 && b[0] == b'x' { OK } else { 1 })
+    };
+    let waits_in = |f: fn() -> !| {
+        word(1).store(0, SeqCst);
+        let pid = child(f);
+        passes(word(1), 0, "a process does not run");
+        sleep_ms(50); // now it waits
+        pid
+    };
+    let pid = waits_in(sees);
+    types(b"x");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the echo");
+    // ^S holds the output back, ^Q lets it go on
+    types(b"\x13");
+    check(stream_write(SLAVE, b"x", SOON) == 1, "cannot write");
+    let pid = waits_in(sees);
+    check(wait_timeout(50).0 == ETIMEDOUT, "^S does not hold it back");
+    types(b"\x11");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the output after ^Q");
+    // input that is thrown away makes room
+    change(|s| s.local = 0);
+    while stream_write(MASTER, &[b'k'; 100], 0) > 0 {}
+    let pid = waits_in(|| {
+        word(1).store(1, SeqCst);
+        let n = stream_write(MASTER, b"x", SOON);
+        exit(if n == 1 { OK } else { 1 })
+    });
+    check(wait_timeout(50).0 == ETIMEDOUT, "there was room");
+    check(tty::flush(MASTER, 0) == 0, "TCFLSH failed");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the key after TCFLSH");
+    exit(OK)
+}
+
 fn timed_read() -> ! {
     terminal();
     change(|s| {
@@ -749,8 +790,13 @@ fn session_ends() -> ! {
         });
         passes(word(1), 0, "a job does not run");
         passes(word(2), 0, "a job does not run");
+        word(3).store(1, SeqCst);
+        passes(word(4), 0, "nobody types");
         exit(OK)
     });
+    passes(word(3), 0, "the jobs do not run");
+    types(b"typed for the shell\n");
+    word(4).store(1, SeqCst);
     expect(shell, 0, ChildEvent::Ended(OK as i64), "the shell");
     let told = word(100 + SIGHUP as usize);
     passes(told, 0, "the foreground was not told");
@@ -762,12 +808,41 @@ fn session_ends() -> ! {
         "still somebody's terminal",
     );
     check(tty::take_session(SLAVE) == 0, "cannot take the terminal");
+    let mut b = [0u8; 32];
+    check(
+        stream_read(SLAVE, &mut b, 0) == ETIMEDOUT,
+        "the next session reads what was typed for the last",
+    );
     check(tty::session(SLAVE) == getsid(0), "not our terminal");
     // who is in the foreground is told, and that is us
     check(sigaction(SIGHUP, SIG_IGN, 0) >= 0, "sigaction failed");
     check(tty::leave_session(SLAVE) == 0, "cannot leave the terminal");
     check(tty::session(SLAVE) == ENOTTY, "still our terminal");
+    // a thread that takes the terminal while the first process ends does not leave it to a dead session
+    for i in 0..40 {
+        word(5).store(i * 50, SeqCst);
+        let shell = child(|| {
+            check(setsid() > 0, "setsid failed");
+            start(takes_it, 0);
+            let mut turns = word(5).load(SeqCst);
+            while turns > 0 {
+                turns = core::hint::black_box(turns - 1);
+            }
+            exit(OK)
+        });
+        expect(shell, 0, ChildEvent::Ended(OK as i64), "the shell");
+        let t0 = uptime_ms();
+        while tty::session(MASTER) != ENOTTY {
+            check(uptime_ms() < t0 + SOON, "a dead session has the terminal");
+            sleep_ms(5);
+        }
+    }
     exit(OK)
+}
+
+extern "C" fn takes_it(_: usize) -> ! {
+    tty::take_session(SLAVE);
+    naps()
 }
 
 fn owners() -> ! {
@@ -788,25 +863,34 @@ fn owners() -> ! {
         exit(OK)
     });
     expect(pid, 0, ChildEvent::Ended(OK as i64), "another process");
-    // another session: it can use a handle it was given, but is nobody here
+    // another session: whatever handle it was given, it can write and look, and no more
     word(3).store(getpid(), SeqCst);
     let pid = child(|| {
         check(setsid() > 0, "setsid failed");
         check(tty::take_session(SLAVE) == EPERM, "took another's terminal");
+        let mut b = [0u8; 8];
+        check(stream_read(SLAVE, &mut b, 0) == EIO, "read the input");
+        check(stream_write(SLAVE, b"x", SOON) == 1, "cannot write");
+        let set = Termios::default();
+        check(tty::settings(SLAVE) == Ok(set), "cannot look");
+        for (r, what) in [
+            (tty::set(SLAVE, &set, When::Now), "changed the settings"),
+            (tty::flush(SLAVE, 2), "threw the output away"),
+            (tty::set_size(SLAVE, Winsize::default()), "changed the size"),
+        ] {
+            check(r == EIO, what);
+        }
         check(tty::foreground(SLAVE) == ENOTTY, "looked at the foreground");
         check(tty::session(SLAVE) == ENOTTY, "looked at the session");
         let me = getpid() as i64;
-        check(
-            tty::set_foreground(SLAVE, me) == ENOTTY,
-            "set the foreground",
-        );
+        check(tty::set_foreground(SLAVE, me) == EIO, "set the foreground");
         check(
             tty::leave_session(SLAVE) == ENOTTY,
             "left another's terminal",
         );
         let first = word(3).load(SeqCst) as i64;
         check(
-            tty::set_foreground(SLAVE, first) == ENOTTY,
+            tty::set_foreground(SLAVE, first) == EIO,
             "set the foreground",
         );
         word(1).store(1, SeqCst);

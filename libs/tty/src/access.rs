@@ -18,8 +18,12 @@ pub enum Use {
     Write {
         tostop: bool,
     },
-    /// Changing settings, the size or the foreground group, throwing input or output away.
+    /// Changing settings or the foreground group, throwing input or output away. As on Linux, a process in
+    /// the background that blocks or ignores SIGTTOU may do that too: that is how a shell takes the
+    /// terminal back.
     Change,
+    /// Changing the size. As on Linux, any process of the session may.
+    Resize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +31,7 @@ pub enum Access {
     Go,
     /// Its group gets this signal, and the call is made again when it continues.
     Stop(u64),
-    /// EIO: nobody could continue it, or it does not want the signal.
+    /// EIO: nobody could continue it, it does not want the signal, or the terminal is another session's.
     Refused,
 }
 
@@ -100,8 +104,11 @@ impl Owner {
     }
 
     /// May the caller do that now? `deaf` tells whether it blocks or ignores a signal, `orphaned` whether
-    /// its group is orphaned. A process of another session that was given the terminal is not asked to
-    /// wait: there is no job control between sessions.
+    /// its group is orphaned.
+    ///
+    /// Stricter than Linux: while a session has the terminal, a process of another one cannot read or
+    /// change it, whatever handle it was given. Otherwise a program in the background would only have to
+    /// start a session of its own to read the next password. It can write, as any job can.
     pub fn access(
         &self,
         c: &Caller,
@@ -109,17 +116,24 @@ impl Owner {
         deaf: impl Fn(u64) -> bool,
         orphaned: impl Fn() -> bool,
     ) -> Access {
-        let background = self
-            .0
-            .is_some_and(|h| h.session == c.session && h.foreground != c.group);
+        let Some(held) = self.0 else {
+            return Access::Go;
+        };
+        if held.session != c.session {
+            return match what {
+                Use::Write { .. } => Access::Go,
+                Use::Read | Use::Change | Use::Resize => Access::Refused,
+            };
+        }
+        if held.foreground == c.group {
+            return Access::Go;
+        }
         let sig = match what {
             Use::Read => jobctl::SIGTTIN,
-            Use::Write { tostop: false } => return Access::Go,
-            Use::Write { .. } | Use::Change => jobctl::SIGTTOU,
+            Use::Write { tostop: false } | Use::Resize => return Access::Go,
+            Use::Write { tostop: true } | Use::Change => jobctl::SIGTTOU,
         };
-        if !background {
-            Access::Go
-        } else if deaf(sig) {
+        if deaf(sig) {
             if what == Use::Read {
                 Access::Refused
             } else {
@@ -167,11 +181,12 @@ mod tests {
         o.access(c, what, |_| false, || false)
     }
 
-    const USES: [Use; 4] = [
+    const USES: [Use; 5] = [
         Use::Read,
         Use::Write { tostop: false },
         Use::Write { tostop: true },
         Use::Change,
+        Use::Resize,
     ];
 
     #[test]
@@ -231,9 +246,28 @@ mod tests {
         assert_eq!(o.set_foreground(&SHELL, 11, true), Ok(()));
         for what in USES {
             assert_eq!(ask(&o, &JOB, what), Access::Go);
-            assert_eq!(ask(&o, &OTHER, what), Access::Go);
             assert_eq!(ask(&Owner::default(), &JOB, what), Access::Go);
         }
+    }
+
+    #[test]
+    fn another_session_can_only_write() {
+        let mut o = owned();
+        let got = |o: &Owner, deaf: bool, orphaned: bool| {
+            USES.map(|what| o.access(&OTHER, what, |_| deaf, || orphaned))
+        };
+        use Access::*;
+        for foreground in [10, 11] {
+            assert_eq!(o.set_foreground(&SHELL, foreground, true), Ok(()));
+            for (deaf, orphaned) in [(false, false), (true, false), (false, true), (true, true)] {
+                assert_eq!(got(&o, deaf, orphaned), [Refused, Go, Go, Refused, Refused]);
+            }
+        }
+        // a group with the number of the one in the foreground is another one all the same
+        let twin = Caller { group: 11, ..OTHER };
+        assert_eq!(ask(&o, &twin, Use::Read), Refused);
+        assert_eq!(o.leave(10), Some(11));
+        assert_eq!(got(&o, false, false), [Go; 5]);
     }
 
     #[test]
@@ -245,10 +279,10 @@ mod tests {
         use Access::*;
         assert_eq!(
             got(false, false),
-            [Stop(SIGTTIN), Go, Stop(SIGTTOU), Stop(SIGTTOU)]
+            [Stop(SIGTTIN), Go, Stop(SIGTTOU), Stop(SIGTTOU), Go]
         );
-        assert_eq!(got(true, false), [Refused, Go, Go, Go]);
-        assert_eq!(got(false, true), [Refused, Go, Refused, Refused]);
-        assert_eq!(got(true, true), [Refused, Go, Go, Go]);
+        assert_eq!(got(true, false), [Refused, Go, Go, Go, Go]);
+        assert_eq!(got(false, true), [Refused, Go, Refused, Refused, Go]);
+        assert_eq!(got(true, true), [Refused, Go, Go, Go, Go]);
     }
 }

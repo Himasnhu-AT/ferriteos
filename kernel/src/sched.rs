@@ -1704,6 +1704,11 @@ pub fn has_group(group: u32) -> bool {
     })
 }
 
+/// Is there a process `id` that has not ended?
+pub fn is_alive(id: u32) -> bool {
+    without_irq(|| processes(&SCHED.lock()).any(|p| p.id == id))
+}
+
 /// Is `group` orphaned ([jobctl::orphaned])?
 pub fn is_orphaned(group: u32) -> bool {
     without_irq(|| {
