@@ -296,9 +296,9 @@ pub fn spawn_elf(
     net_ok: bool,
 ) -> Result<u32, SpawnError> {
     // the size of the image is the file's to say: a spawn the policy refuses must not build it first
-    let elf = parse_image(data)?;
+    let program = parse_image(data)?;
     sched::spawn_precheck(name, origin).map_err(spawn_fail)?;
-    let img = build_image(&elf, args, origin)?;
+    let img = build_image(&program, name, args, origin)?;
     let Image {
         space,
         entry,
@@ -327,28 +327,56 @@ pub fn spawn_elf(
     .map_err(spawn_fail)
 }
 
-/// Checks an ELF file against the layout every process has.
-pub fn parse_image(data: &[u8]) -> Result<elf::Elf<'_>, SpawnError> {
-    let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
-    elf::parse(data, USER_BASE as u64, stack_bottom as u64).map_err(SpawnError::Elf)
+/// A program file that was checked, and the system it is for.
+pub enum Program<'a> {
+    Ferrite(elf::Elf<'a>),
+    Linux(elf::LinuxElf<'a>),
 }
 
-/// Builds the address space of a program: its segments, the stack and the argument block.
+/// Checks an ELF file against the layout the processes of its system have (see [elf::abi]).
+pub fn parse_image(data: &[u8]) -> Result<Program<'_>, SpawnError> {
+    let (base, end) = (USER_BASE as u64, crate::mm::uspace::USER_END as u64);
+    let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
+    match elf::abi(data, base, end).map_err(SpawnError::Elf)? {
+        elf::Abi::Ferrite => elf::parse(data, base, stack_bottom as u64).map(Program::Ferrite),
+        elf::Abi::Linux => elf::parse_linux(data, &crate::linux::load::LAYOUT).map(Program::Linux),
+    }
+    .map_err(SpawnError::Elf)
+}
+
+/// Builds the address space a program starts in. `name` is what it was started by and `args` the
+/// argument block without it.
 pub fn build_image(
+    program: &Program<'_>,
+    name: &str,
+    args: &[u8],
+    origin: sched::Origin,
+) -> Result<Image, SpawnError> {
+    match program {
+        Program::Ferrite(elf) => build_ferrite(elf, args, origin),
+        Program::Linux(elf) => crate::linux::load::build(elf, name, args, origin),
+    }
+}
+
+/// Between two pieces of building an image: may it go on? Building the image of a process's child is a
+/// long system call: interrupts get in on the way, and a caller that is killed meanwhile stops,
+/// which frees what was built.
+pub fn go_on(origin: sched::Origin) -> bool {
+    if origin == sched::Origin::Kernel {
+        return true;
+    }
+    sched::preempt_point();
+    !sched::killed_user()
+}
+
+/// Builds the address space of a Ferrite program: its segments, the stack and the argument block.
+fn build_ferrite(
     elf: &elf::Elf<'_>,
     args: &[u8],
     origin: sched::Origin,
 ) -> Result<Image, SpawnError> {
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
-    // Building the image of a process's child is a long system call: interrupts get in on the way,
-    // and a caller that is killed meanwhile stops, which frees what was built.
-    let mut go_on = || {
-        if origin == sched::Origin::Kernel {
-            return true;
-        }
-        sched::preempt_point();
-        !sched::killed_user()
-    };
+    let mut go_on = || go_on(origin);
     let hold = hold_image(origin, elf.pages() as usize + STACK_PAGES)?;
     let mut space = Box::new(AddrSpace::new().ok_or(SpawnError::NoMemory)?);
     for seg in elf.segments() {
@@ -408,7 +436,7 @@ pub fn build_image(
 /// from the file, which an unprivileged caller may have written, so its frames must not be taken
 /// first and counted afterwards. A system process starts each child in a job of its own, which the
 /// scheduler charges when it creates the child.
-fn hold_image(
+pub fn hold_image(
     origin: sched::Origin,
     pages: usize,
 ) -> Result<Option<Charge<Arc<Meter>>>, SpawnError> {
@@ -530,6 +558,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "args-demo",
     "exec-probe",
     "heap-probe",
+    "linux-probe",
     "echo-server",
     "echo-client",
     "sandbox-probe",

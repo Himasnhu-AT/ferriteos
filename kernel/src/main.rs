@@ -23,6 +23,7 @@ mod gpu;
 mod input;
 mod ipc;
 mod irq;
+mod linux;
 mod mm;
 #[cfg(feature = "selftest")]
 mod negtest;

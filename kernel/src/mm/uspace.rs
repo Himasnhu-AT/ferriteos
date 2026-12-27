@@ -118,6 +118,9 @@ pub struct AddrSpace {
     /// What the process asked to happen on each signal (see [crate::signal]): kept here because
     /// its threads share it, a fork copies it and an exec leaves it behind.
     pub sig: [crate::signal::SigAction; crate::signal::NSIG],
+    /// Set for a process that runs a Linux program: what its system calls keep (see
+    /// [crate::linux]). It is here for the same reason.
+    pub linux: Option<crate::linux::Process>,
 }
 
 struct ShmTable {
@@ -175,6 +178,7 @@ impl AddrSpace {
             meter: None,
             lazy_pages: 0,
             sig: [crate::signal::SigAction::default(); crate::signal::NSIG],
+            linux: None,
         })
     }
 

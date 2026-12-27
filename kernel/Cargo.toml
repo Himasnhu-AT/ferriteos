@@ -31,6 +31,7 @@ deskui = { path = "../libs/deskui", version = "0.1.0" }
 fdt = { path = "../libs/fdt", version = "0.1.0" }
 blkdev = { path = "../libs/blkdev", version = "0.1.0" }
 elf = { path = "../libs/elf", version = "0.1.0" }
+linuxabi = { path = "../libs/linuxabi", version = "0.1.0" }
 psinfo = { path = "../libs/psinfo", version = "0.1.0" }
 kvm = { path = "../libs/kvm", version = "0.1.0" }
 net = { path = "../libs/net", version = "0.1.0" }

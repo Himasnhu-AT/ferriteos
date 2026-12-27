@@ -27,6 +27,17 @@ pub fn unix_time() -> u64 {
     v as u64
 }
 
+/// The time of day in nanoseconds. Its seconds are those of [unix_time]; the clock shows no more, so
+/// the rest comes from the counter (see [linuxabi::time::WallClock]).
+pub fn unix_time_ns() -> u64 {
+    static CLOCK: spin::Mutex<linuxabi::time::WallClock> =
+        spin::Mutex::new(linuxabi::time::WallClock::new());
+    crate::sched::without_irq(|| {
+        let mut clock = CLOCK.lock();
+        clock.now(unix_time(), crate::desktop::uptime_ns())
+    })
+}
+
 #[cfg(feature = "selftest")]
 static LOGIN_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
