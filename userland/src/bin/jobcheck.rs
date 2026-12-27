@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicU64, Ordering::*};
 use userland::*;
 
 #[path = "probe/scenes.rs"]
@@ -367,15 +367,6 @@ fn sleeper() -> ! {
         }
     }
     exit(OK)
-}
-
-fn start(entry: extern "C" fn(usize) -> !, arg: usize) {
-    const STACK: u64 = 64 * 1024;
-    static ENDED: AtomicU32 = AtomicU32::new(0);
-    let at = mmap_anon(STACK, PROT_READ | PROT_WRITE);
-    check(at > 0, "cannot map a stack");
-    let r = thread_create(entry, at as u64 + STACK, arg, ENDED.as_ptr());
-    check(r > 0, "cannot start a thread");
 }
 
 extern "C" fn counts_at(i: usize) -> ! {

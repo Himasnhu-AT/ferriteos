@@ -543,3 +543,55 @@ fn the_settings_as_linux_has_them() {
     assert!(t.set_size(w) && !t.set_size(w));
     assert_eq!(t.size(), w);
 }
+
+/// The kernel masks interrupts while it types a piece of 256 bytes.
+#[test]
+fn a_piece_is_little_work_however_long_the_line_is() {
+    const PIECE: usize = 256;
+    let mut seed = 7u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 16) as usize % n
+    };
+    let work = |t: &mut Tty, keys: &[u8]| {
+        let before = ring::WORK.get();
+        assert_eq!(t.type_in(keys, 0).unwrap().taken, keys.len());
+        ring::WORK.get() - before
+    };
+    let full = || {
+        let mut t = tty();
+        typed(&mut t, &[b'x'; INPUT - 6]);
+        t
+    };
+    // a tab is erased in the same time in a short line and in a long one
+    let tabs = b"\t\x7f".repeat(PIECE / 2);
+    let mut t = full();
+    for _ in 0..256 {
+        shown(&mut t); // so that there is room for the echo
+        assert!(work(&mut t, &tabs) <= 64 * PIECE);
+    }
+    // and nothing is more than going through both buffers a few times
+    let keys = b"x\t\x7f\x7f\x17\x15\x12\x12\x16\x03 \xc3\xa9\n";
+    for round in 0..500 {
+        let mut t = full();
+        if round % 2 == 0 {
+            t.set.local |= lflag::NOFLSH;
+        }
+        let some = &keys[..1 + next(keys.len())];
+        let piece: Vec<u8> = (0..PIECE).map(|_| some[next(some.len())]).collect();
+        let before = ring::WORK.get();
+        t.type_in(&piece, 0).unwrap();
+        let done = ring::WORK.get() - before;
+        assert!(done <= 8 * (INPUT + OUTPUT), "{done} for {piece:?}");
+    }
+}
+
+#[test]
+fn a_line_that_is_printed_again_is_erased_where_it_is_now() {
+    // behind the prompt the tab is 6 columns wide, in the new line 7
+    let mut t = with(|s| s.output |= oflag::ONLCR);
+    assert_eq!(t.write(b"$ "), Ok(2));
+    typed(&mut t, b"a\tb\x12\x7f\x7f\x7fc\n");
+    assert_eq!(read(&mut t).unwrap(), b"c\n");
+    assert_eq!(screen(&shown(&mut t), 0), ["$ a     b^R", "c", ""]);
+}
