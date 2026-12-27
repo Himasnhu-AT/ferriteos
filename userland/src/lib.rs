@@ -393,6 +393,7 @@ pub mod errno {
     pub const EAGAIN: i64 = -11;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
+    pub const EMFILE: i64 = -24;
     pub const ENOTSUP: i64 = -95;
     pub const ECONNRESET: i64 = -104;
     pub const ENOBUFS: i64 = -105;
@@ -414,7 +415,8 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i64> {
 
 /// Creates a TCP socket; returns its capability handle (rights send, recv, grant, connect), or
 /// -EPERM when this process gave up network access, -ENOTSUP when the kernel has no entropy source
-/// (TCP is then off), -ENOBUFS when the socket table is full.
+/// (TCP is then off), -EMFILE when this process or its job has as many sockets as it may, -ENOBUFS
+/// when the socket table is full.
 pub fn net_socket() -> i64 {
     syscall(SYS_SOCKET, 0, 0, 0)
 }
@@ -447,7 +449,9 @@ pub fn sock_listen(h: u64, backlog: u64) -> i64 {
     syscall(SYS_LISTEN, h, backlog, 0)
 }
 
-/// Waits for a connection: (new socket handle or negative error, peer address, peer port).
+/// Waits for a connection: (new socket handle or negative error, peer address, peer port). The new
+/// socket counts for the calling process: -EMFILE when it or its job has as many as it may, -ENOBUFS
+/// when only sockets reserved for system processes are left. The connection then goes on waiting.
 pub fn sock_accept(h: u64, timeout_ms: u64) -> (i64, [u8; 4], u16) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates every argument and writes only registers.

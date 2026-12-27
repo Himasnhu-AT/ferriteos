@@ -119,11 +119,36 @@ fn tcp_selftest() {
         crate::irq::wait();
     }
     assert_eq!(live_sockets(), 0, "socket capability leaked after kill");
+    // the parent and its six programs
+    run_programs(&[("netcheck", &["crowd"])], 7, 60_000);
+    let t2 = uptime_ms();
+    while uptime_ms() < t2 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 0, "socket capabilities leaked by the crowd");
+    // the parent, a user's four programs, one more of theirs and one of another user
+    run_programs(&[("netcheck", &["neighbours"])], 7, 60_000);
+    let t2 = uptime_ms();
+    while uptime_ms() < t2 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(
+        live_sockets(),
+        0,
+        "socket capabilities leaked by a user's programs"
+    );
+    // the parent, a program with three forks and one with a single fork
+    run_programs(&[("netcheck", &["shares"])], 7, 60_000);
+    let t3 = uptime_ms();
+    while uptime_ms() < t3 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 0, "socket capabilities leaked by the forks");
     let open = with_net(|g| g.as_ref().map_or(0, |n| n.in_use()));
     // connections of the earlier tests may still be in TIME-WAIT (4 s); a killed process must
     // leave nothing of its own: the listener was in Listen state, which frees at once
     crate::println!(
-        "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe; {open} slot(s) still lingering)"
+        "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once; {open} slot(s) still lingering)"
     );
 }
 

@@ -9,10 +9,12 @@ use crate::sched;
 use crate::virtio_net::{InitError, Nic, NicError};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use net::tcp::{self, MAX_SOCKETS, SockId, State};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use net::tcp::{self, MAX_SOCKETS, Owner, SockId, State};
 use net::{Error, Ipv4, Stack, eth, stack::Completion};
+use sandbox::quota::{JOB_SOCKETS, PROCESS_SOCKETS, SOCKET_RESERVE, USER_SOCKETS};
 use spin::Mutex;
 
 pub const ENODEV: i64 = -19;
@@ -26,6 +28,7 @@ pub const EINTR: i64 = -4;
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
+pub const EMFILE: i64 = -24;
 pub const EPIPE: i64 = -32;
 pub const EBADFD: i64 = -77;
 pub const EADDRINUSE: i64 = -98;
@@ -35,7 +38,9 @@ pub const ENOBUFS: i64 = -105;
 pub const ENOTCONN: i64 = -107;
 pub const ECONNREFUSED: i64 = -111;
 
-/// Per-socket buffer size (the advertised receive window and the send queue).
+/// Per-socket buffer size (the advertised receive window and the send queue). The buffers of the whole
+/// table (9 MiB) are taken from the heap once, at boot: opening a socket needs no memory but its
+/// handle, and nothing a program or a peer does can make them grow.
 const SOCK_BUF: usize = 16 * 1024;
 /// Hardware address used when there is no NIC: locally administered, never put on a wire.
 const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
@@ -69,6 +74,8 @@ pub struct SockHandle {
 }
 
 static CLOSE_REQ: [AtomicU64; MAX_SOCKETS] = [const { AtomicU64::new(0) }; MAX_SOCKETS];
+/// Some entry of [CLOSE_REQ] is set, so that a pump with nothing to close does not look at them all.
+static CLOSE_ANY: AtomicBool = AtomicBool::new(false);
 static LIVE_SOCKETS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(feature = "selftest")]
@@ -88,6 +95,7 @@ impl Drop for SockHandle {
     fn drop(&mut self) {
         // generation + 1, so that 0 means "no request"
         CLOSE_REQ[usize::from(self.id.slot)].store(u64::from(self.id.gen_) + 1, Ordering::Release);
+        CLOSE_ANY.store(true, Ordering::Release);
         LIVE_SOCKETS.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -98,6 +106,10 @@ struct Net {
     rx: Box<[u8; eth::MAX_FRAME]>,
     bad_rx: u32,
     tx_errors: u32,
+    /// When the timers and the output of the stack last ran.
+    polled_at: u64,
+    /// Something was queued, read or closed since then.
+    dirty: bool,
 }
 
 /// Sends a frame, or drops it when there is no NIC (loopback traffic never reaches here).
@@ -121,13 +133,18 @@ fn with_net<R>(f: impl FnOnce(&mut Option<Net>) -> R) -> R {
 impl Net {
     /// Closes the sockets whose last capability went away since the last pump.
     fn process_closes(&mut self, now: u64) {
+        // cleared before the requests are read: one that is made meanwhile sets it again
+        if !CLOSE_ANY.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        self.dirty = true;
         for (slot, req) in CLOSE_REQ.iter().enumerate() {
             let v = req.swap(0, Ordering::Acquire);
             if v == 0 {
                 continue;
             }
             let id = SockId {
-                slot: slot as u8,
+                slot: slot as u16,
                 gen_: (v - 1) as u32,
             };
             if let Ok(t) = self.stack.tcp() {
@@ -138,7 +155,8 @@ impl Net {
     }
 
     /// Moves every pending received frame into the stack, runs its timers, sends what it produced
-    /// and records the events.
+    /// and records the events. Every thread that waits for the network calls this over and over, so
+    /// it looks through the sockets only when something happened or a millisecond has passed.
     fn pump(&mut self) {
         let now = uptime_ms();
         self.process_closes(now);
@@ -155,19 +173,24 @@ impl Net {
                         ..
                     } = &mut *self;
                     stack.rx(now, &rx[..n], &mut |f| xmit(nic, tx_errors, f));
+                    self.dirty = true;
                 }
                 Ok(None) => break,
                 Err(NicError::BadFrame(_)) => self.bad_rx = self.bad_rx.wrapping_add(1),
                 Err(_) => break, // device broken: nothing more can be received
             }
         }
-        let Net {
-            nic,
-            stack,
-            tx_errors,
-            ..
-        } = &mut *self;
-        stack.poll(now, &mut |f| xmit(nic, tx_errors, f));
+        if self.dirty || now != self.polled_at {
+            let Net {
+                nic,
+                stack,
+                tx_errors,
+                ..
+            } = &mut *self;
+            stack.poll(now, &mut |f| xmit(nic, tx_errors, f));
+            self.polled_at = now;
+            self.dirty = self.stack.tcp().is_ok_and(|t| t.loopback_pending());
+        }
         while let Some(e) = self.stack.take_event() {
             match e {
                 net::Event::Lease(l) => crate::println!(
@@ -220,19 +243,25 @@ fn start(nic: Option<Nic>) {
     }
     match crate::virtio_rng::seed() {
         Ok(mut s) => {
+            let socks: Vec<tcp::Sock> = (0..MAX_SOCKETS)
+                .map(|_| tcp::Sock::new(leak(SOCK_BUF), leak(SOCK_BUF)))
+                .collect();
             let storage = tcp::Storage {
-                rx: core::array::from_fn(|_| leak(SOCK_BUF)),
-                tx: core::array::from_fn(|_| leak(SOCK_BUF)),
+                socks: Box::leak(socks.into_boxed_slice()),
                 lo: leak(tcp::LO_STORAGE),
             };
-            // 2 s segment lifetime: a closed connection frees its slot after 4 s (the table is 8)
+            // 2 s segment lifetime: a closed connection frees its slot after 4 s
             let cfg = tcp::Config {
                 msl_ms: 2000,
+                per_process: PROCESS_SOCKETS,
+                per_job: JOB_SOCKETS,
+                per_user: USER_SOCKETS,
+                system_reserve: SOCKET_RESERVE,
                 ..tcp::Config::default()
             };
             match stack.enable_tcp(cfg, storage, s) {
                 Ok(()) => crate::println!(
-                    "net: TCP on ({MAX_SOCKETS} sockets, {} KiB buffers each way, seed from virtio-rng)",
+                    "net: TCP on ({MAX_SOCKETS} sockets, {PROCESS_SOCKETS} per process, {} KiB buffers each way, seed from virtio-rng)",
                     SOCK_BUF / 1024
                 ),
                 Err(e) => crate::println!("net: TCP disabled: engine refused its seed ({e:?})"),
@@ -250,6 +279,8 @@ fn start(nic: Option<Nic>) {
         rx: Box::new([0; eth::MAX_FRAME]),
         bad_rx: 0,
         tx_errors: 0,
+        polled_at: 0,
+        dirty: true,
     };
     if n.nic.is_some() {
         crate::println!("net: virtio-net up, mac {}", Mac(mac));
@@ -322,6 +353,7 @@ fn errno(e: Error) -> i64 {
         Error::NotConnected => ENOTCONN,
         Error::AddrInUse => EADDRINUSE,
         Error::TooManySockets => ENOBUFS,
+        Error::SocketQuota => EMFILE,
         Error::BadSocket => EBADF,
         Error::Closed => EPIPE,
         Error::InvalidState => EBADFD,
@@ -370,7 +402,10 @@ fn wait_net<T>(
         let r = with_net(|g| {
             let n = g.as_mut().ok_or(ENODEV)?;
             n.pump();
-            f(n)
+            let r = f(n);
+            // an answer means that something was taken or queued, which may have to be sent
+            n.dirty |= !matches!(r, Ok(None));
+            r
         });
         match r {
             Ok(Some(v)) => return Ok(v),
@@ -399,29 +434,53 @@ fn wait_net<T>(
 fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result<T, i64> {
     with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
+        n.dirty = true;
         let t = n.stack.tcp().map_err(errno)?;
         f(t, uptime_ms()).map_err(errno)
     })
 }
 
-/// Pumps `sock_open` makes when the table is full: a connection closed at both ends over loopback
-/// needs a few exchanges of segments before its slots are free.
+/// Who the sockets of the calling process are charged to.
+fn owner() -> Owner {
+    sched::with_process(|t| Owner {
+        process: t.id,
+        job: t.job,
+        // like the limit on processes: root and the services are not held to it
+        user: (t.ident.class != sandbox::Class::System && t.ident.uid != 0).then_some(t.ident.uid),
+        system: t.ident.class == sandbox::Class::System,
+    })
+}
+
+/// Most extra pumps `sock_open` makes when there is no room: a connection closed at both ends over
+/// loopback needs a few exchanges of segments before its slots are free.
 const CLOSE_ROUNDS: usize = 8;
 
-/// A new unconnected socket.
+/// A new unconnected socket, charged to the calling process: EMFILE when it or its job has as many as
+/// it may, ENOBUFS when the table is full.
 pub fn sock_open() -> Result<Arc<SockHandle>, i64> {
+    let owner = owner();
     let id = with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
         // a closed capability only leaves a request for the pump, and the caller may have closed
         // sockets just now
         n.pump();
-        let mut r = n.stack.tcp().map_err(errno)?.open();
+        let mut r = n.stack.tcp().map_err(errno)?.open_for(owner);
         for _ in 0..CLOSE_ROUNDS {
-            if r != Err(Error::TooManySockets) {
+            // a pump looks through the whole table, so none is made that cannot help: an owner at
+            // its limit gains only from what its own job closed, and right after a pump the next
+            // one finds something to do only if segments are still on their way over loopback
+            let t = n.stack.tcp().map_err(errno)?;
+            let may_help = match r {
+                Err(Error::SocketQuota) => t.closing(owner),
+                Err(Error::TooManySockets) => true,
+                _ => false,
+            };
+            if !may_help || !t.loopback_pending() {
                 break;
             }
+            n.dirty = true;
             n.pump();
-            r = n.stack.tcp().map_err(errno)?.open();
+            r = n.stack.tcp().map_err(errno)?.open_for(owner);
         }
         r.map_err(errno)
     })?;
@@ -441,6 +500,7 @@ pub fn sock_listen(h: &SockHandle, backlog: usize) -> Result<(), i64> {
 pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) -> Result<(), i64> {
     with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
+        n.dirty = true;
         n.stack
             .tcp_connect(h.id, uptime_ms(), remote)
             .map_err(errno)
@@ -458,13 +518,16 @@ pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) 
     })
 }
 
-/// Waits for a finished connection on a listener.
+/// Waits for a finished connection on a listener. It is charged to the calling process, which may be
+/// another one than the listener's: EMFILE when that has as many sockets as it may, ENOBUFS when it is
+/// not a system process, the listener is one's, and the connection would come out of the reserve.
 pub fn sock_accept(
     h: &SockHandle,
     deadline: Option<u64>,
 ) -> Result<(Arc<SockHandle>, (Ipv4, u16)), i64> {
+    let owner = owner();
     wait_net(deadline, |n| {
-        match n.stack.tcp().map_err(errno)?.accept(h.id) {
+        match n.stack.tcp().map_err(errno)?.accept_for(h.id, owner) {
             Ok((id, peer)) => Ok(Some((SockHandle::new(id), peer))),
             Err(Error::WouldBlock) => Ok(None),
             Err(e) => Err(errno(e)),

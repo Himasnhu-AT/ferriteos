@@ -30,8 +30,11 @@ use crate::rng::{self, ChaCha20Rng};
 use crate::tcp_wire::{self as wire, ACK, FIN, Header, PSH, RST, SYN};
 use crate::{Error, IP_ANY, Ipv4, ipv4};
 
-/// Sockets in the table (listeners, connections, connections being closed, TIME-WAIT).
-pub const MAX_SOCKETS: usize = 8;
+/// Largest socket table (listeners, connections, connections being closed, TIME-WAIT). The caller
+/// decides the size through [`Storage::socks`].
+pub const MAX_SOCKETS: usize = 288;
+/// Largest backlog of a listener.
+pub const MAX_BACKLOG: usize = 16;
 /// Holes in the receive stream that are remembered at the same time.
 pub const MAX_OOO: usize = 4;
 /// Our maximum segment size: Ethernet MTU 1500 minus IP and TCP headers.
@@ -117,6 +120,29 @@ pub struct Config {
     pub rst_per_s: u32,
     /// How soon a segment that could not be sent (next hop unresolved) is tried again.
     pub retry_ms: u64,
+    /// Sockets one process may have in the table at once (see [`Owner`]).
+    pub per_process: usize,
+    /// Sockets the processes of one job may have in the table at once.
+    pub per_job: usize,
+    /// Sockets one user may have in the table at once, over all jobs.
+    pub per_user: usize,
+    /// Free sockets that only system processes may take.
+    pub system_reserve: usize,
+}
+
+/// Who a socket is charged to: the process that opened or accepted it, for as long as the socket is
+/// in the table. That includes the time after the process closed it, while the connection finishes,
+/// so that opening and closing in a loop does not get around the limits. A connection that waits to
+/// be accepted is charged to the owner of its listener. When an owner is at a limit, its own closed
+/// connections that only wait (TIME-WAIT, FIN-WAIT-2) make room first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub process: u32,
+    pub job: u32,
+    /// The user, unless there is no limit on this one's sockets.
+    pub user: Option<u32>,
+    /// May take the last [`Config::system_reserve`] sockets.
+    pub system: bool,
 }
 
 impl Default for Config {
@@ -134,6 +160,10 @@ impl Default for Config {
             challenge_per_s: 10,
             rst_per_s: 50,
             retry_ms: 10,
+            per_process: usize::MAX,
+            per_job: usize::MAX,
+            per_user: usize::MAX,
+            system_reserve: 0,
         }
     }
 }
@@ -141,7 +171,7 @@ impl Default for Config {
 /// Handle of a socket: slot and generation, so a stale handle never reaches a reused slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockId {
-    pub slot: u8,
+    pub slot: u16,
     pub gen_: u32,
 }
 
@@ -199,16 +229,18 @@ pub struct Stats {
     pub time_wait_evicted: u32,
 }
 
-/// Buffers for the socket table, supplied by the caller (the engine itself never allocates and
-/// has no large arrays, so it can be built on a small stack).
+/// The socket table and the loopback buffer, supplied by the caller (the engine itself never
+/// allocates and has no large arrays, so it can be built on a small stack).
 pub struct Storage {
-    pub rx: [&'static mut [u8]; MAX_SOCKETS],
-    pub tx: [&'static mut [u8]; MAX_SOCKETS],
+    /// 1 to [`MAX_SOCKETS`] sockets, made with [`Sock::new`].
+    pub socks: &'static mut [Sock],
     pub lo: &'static mut [u8],
 }
 
-struct Sock {
+/// One entry of the socket table, with its buffers.
+pub struct Sock {
     used: bool,
+    owner: Owner,
     gen_: u32,
     state: State,
     local_ip: Ipv4,
@@ -272,16 +304,22 @@ struct Sock {
     orphan: bool,
     orphan_until: u64,
     err: Option<Error>,
-    parent: Option<u8>,
+    parent: Option<u16>,
     accepted: bool,
     backlog: u8,
     seqno: u32,
 }
 
 impl Sock {
-    fn new(rx: &'static mut [u8], tx: &'static mut [u8], gen_: u32) -> Sock {
+    /// A free socket with its receive and send buffers.
+    pub fn new(rx: &'static mut [u8], tx: &'static mut [u8]) -> Sock {
+        Sock::with_generation(rx, tx, 0)
+    }
+
+    fn with_generation(rx: &'static mut [u8], tx: &'static mut [u8], gen_: u32) -> Sock {
         Sock {
             used: false,
+            owner: Owner::default(),
             gen_,
             state: State::Closed,
             local_ip: IP_ANY,
@@ -415,7 +453,7 @@ fn shift_for(cap: usize) -> u8 {
 
 pub struct Tcp {
     cfg: Config,
-    socks: [Sock; MAX_SOCKETS],
+    socks: &'static mut [Sock],
     rng: ChaCha20Rng,
     isn_key: [u8; 32],
     local_ip: Ipv4,
@@ -437,34 +475,28 @@ pub type Out<'a> = &'a mut dyn FnMut(Ipv4, Ipv4, &[u8]) -> Result<(), Error>;
 impl Tcp {
     /// Builds the engine. `seed` must come from a real entropy source: it keys the ISN hash and the
     /// port generator. A seed that fails [`rng::seed_looks_random`] is refused (`NoEntropy`), as are
-    /// buffers smaller than 1 KiB or larger than 1 GiB and a loopback area that is too small.
+    /// a table that is empty or larger than [`MAX_SOCKETS`], buffers smaller than 1 KiB or larger
+    /// than 1 GiB and a loopback area that is too small.
     pub fn new(cfg: Config, storage: Storage, seed: [u8; 32]) -> Result<Tcp, Error> {
         if !rng::seed_looks_random(&seed) {
             return Err(Error::NoEntropy);
         }
-        let Storage { rx, tx, lo } = storage;
+        let Storage { socks, lo } = storage;
         if lo.len() < LO_STORAGE {
             return Err(Error::NoSpace);
         }
-        if rx
-            .iter()
-            .chain(tx.iter())
-            .any(|b| b.len() < 1024 || b.len() > (1 << 30))
+        if socks.is_empty()
+            || socks.len() > MAX_SOCKETS
+            || socks
+                .iter()
+                .flat_map(|s| [s.rx.len(), s.tx.len()])
+                .any(|n| !(1024..=1 << 30).contains(&n))
         {
             return Err(Error::BadLength);
         }
         let mut rng = ChaCha20Rng::from_seed(seed);
         let mut isn_key = [0u8; 32];
         rng.fill(&mut isn_key);
-        let (mut rx_it, mut tx_it) = (rx.into_iter(), tx.into_iter());
-        let socks: [Sock; MAX_SOCKETS] = core::array::from_fn(|_| {
-            // both iterators hold exactly MAX_SOCKETS buffers
-            Sock::new(
-                rx_it.next().unwrap_or_default(),
-                tx_it.next().unwrap_or_default(),
-                0,
-            )
-        });
         Ok(Tcp {
             cfg,
             socks,
@@ -485,12 +517,33 @@ impl Tcp {
         })
     }
 
+    /// Ends every connection without a word to its peer and gives the storage back, with all sockets
+    /// free, for another engine.
+    pub fn into_storage(mut self) -> Storage {
+        for i in 0..self.socks.len() {
+            self.free(i);
+        }
+        Storage {
+            socks: self.socks,
+            lo: self.lo,
+        }
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// The job or the user of `owner` has a socket that was closed and is not finished: an owner at a
+    /// limit may have room when it is.
+    pub fn closing(&self, owner: Owner) -> bool {
+        self.socks.iter().any(|s| {
+            let same_user = owner.user.is_some() && s.owner.user == owner.user;
+            s.used && s.orphan && (s.owner.job == owner.job || same_user)
+        })
     }
 
     /// Sockets currently allocated (including connections that are closing).
@@ -504,7 +557,7 @@ impl Tcp {
         self.local_ip = ip;
         if old != IP_ANY && old != ip {
             // connections bound to the address that went away cannot continue
-            for i in 0..MAX_SOCKETS {
+            for i in 0..self.socks.len() {
                 let s = &self.socks[i];
                 if s.used && s.local_ip == old && s.state != State::Listen {
                     self.fail(i, Error::ConnReset);
@@ -530,7 +583,7 @@ impl Tcp {
         let gen_ = s.gen_.wrapping_add(1);
         let rx = core::mem::take(&mut s.rx);
         let tx = core::mem::take(&mut s.tx);
-        *s = Sock::new(rx, tx, gen_);
+        *s = Sock::with_generation(rx, tx, gen_);
     }
 
     /// Ends a connection with an error the owner will see; an orphan has no owner and is freed.
@@ -545,24 +598,93 @@ impl Tcp {
         }
     }
 
-    fn alloc_slot(&mut self) -> Option<usize> {
-        if let Some(i) = self.socks.iter().position(|s| !s.used) {
-            return Some(i);
-        }
-        // the table is full: the oldest TIME-WAIT connection makes room (its only purpose is to
-        // absorb stray segments of the old connection; losing it risks that, not correctness here),
-        // and failing that a closed connection in FIN-WAIT-2: everything it sent has been
-        // acknowledged, it only waits for a peer that may never close
-        let socks = &self.socks;
-        let orphans = |state: State| {
-            (0..MAX_SOCKETS).filter(move |&i| socks[i].state == state && socks[i].orphan)
+    /// A closed connection that can make room, among those `of` picks: the oldest in TIME-WAIT (its
+    /// only purpose is to absorb stray segments of the old connection; losing it risks that, not
+    /// correctness here), and failing that the oldest in FIN-WAIT-2: everything it sent has been
+    /// acknowledged, it only waits for a peer that may never close.
+    fn victim(&self, of: impl Fn(&Sock) -> bool) -> Option<usize> {
+        let oldest = |state: State, since: fn(&Sock) -> u64| {
+            self.socks
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.used && s.orphan && s.state == state && of(s))
+                .min_by_key(|(_, s)| since(s))
+                .map(|(i, _)| i)
         };
-        let victim = orphans(State::TimeWait)
-            .min_by_key(|&i| self.socks[i].tw_until.unwrap_or(0))
-            .or_else(|| orphans(State::FinWait2).min_by_key(|&i| self.socks[i].orphan_until))?;
+        oldest(State::TimeWait, |s| s.tw_until.unwrap_or(0))
+            .or_else(|| oldest(State::FinWait2, |s| s.orphan_until))
+    }
+
+    /// Gives up one closed connection that `of` picks; false if there is none.
+    fn evict(&mut self, of: impl Fn(&Sock) -> bool) -> bool {
+        let Some(i) = self.victim(of) else {
+            return false;
+        };
         self.stats.time_wait_evicted = self.stats.time_wait_evicted.wrapping_add(1);
-        self.free(victim);
-        Some(victim)
+        self.free(i);
+        true
+    }
+
+    /// Makes sure `owner` can be charged one more socket. `had` is who is charged for it now, if
+    /// the socket exists already.
+    fn check_quota(&mut self, owner: Owner, had: Option<Owner>) -> Result<(), Error> {
+        let of_process = |s: &Sock| s.used && s.owner.process == owner.process;
+        let of_job = |s: &Sock| s.used && s.owner.job == owner.job;
+        let of_user = |s: &Sock| s.used && s.owner.user == owner.user;
+        if had.is_none_or(|h| h.process != owner.process) {
+            while self.socks.iter().filter(|s| of_process(s)).count() >= self.cfg.per_process {
+                if !self.evict(of_process) {
+                    return Err(Error::SocketQuota);
+                }
+            }
+        }
+        if had.is_none_or(|h| h.job != owner.job) {
+            while self.socks.iter().filter(|s| of_job(s)).count() >= self.cfg.per_job {
+                if !self.evict(of_job) {
+                    return Err(Error::SocketQuota);
+                }
+            }
+        }
+        if owner.user.is_some() && had.is_none_or(|h| h.user != owner.user) {
+            while self.socks.iter().filter(|s| of_user(s)).count() >= self.cfg.per_user {
+                if !self.evict(of_user) {
+                    return Err(Error::SocketQuota);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes sure at least `free` sockets are free.
+    fn make_room(&mut self, free: usize) -> Result<(), Error> {
+        while self.socks.iter().filter(|s| !s.used).count() < free {
+            if !self.evict(|_| true) {
+                return Err(Error::TooManySockets);
+            }
+        }
+        Ok(())
+    }
+
+    /// A free slot, charged to `owner`.
+    fn alloc_slot(&mut self, owner: Owner) -> Result<usize, Error> {
+        self.check_quota(owner, None)?;
+        let reserve = if owner.system {
+            0
+        } else {
+            self.cfg.system_reserve
+        };
+        self.make_room(reserve.saturating_add(1))?;
+        let i = self
+            .socks
+            .iter()
+            .position(|s| !s.used)
+            .ok_or(Error::TooManySockets)?;
+        let s = &mut self.socks[i];
+        s.used = true;
+        s.owner = owner;
+        s.seqno = self.next_seqno;
+        self.next_seqno = self.next_seqno.wrapping_add(1);
+        Ok(i)
     }
 
     fn init_conn_params(&mut self, i: usize) {
@@ -578,17 +700,19 @@ impl Tcp {
 
     // ---- socket calls ----
 
-    /// A new unconnected socket.
+    /// A new unconnected socket of the caller of the engine itself (the default [`Owner`]).
     pub fn open(&mut self) -> Result<SockId, Error> {
-        let i = self.alloc_slot().ok_or(Error::TooManySockets)?;
-        let s = &mut self.socks[i];
-        s.used = true;
-        let seq = self.next_seqno;
-        self.next_seqno = self.next_seqno.wrapping_add(1);
-        s.seqno = seq;
+        self.open_for(Owner::default())
+    }
+
+    /// A new unconnected socket, charged to `owner`: `SocketQuota` when the owner has as many as it
+    /// may, `TooManySockets` when the table is full (less the reserve, for a process that is not a
+    /// system process).
+    pub fn open_for(&mut self, owner: Owner) -> Result<SockId, Error> {
+        let i = self.alloc_slot(owner)?;
         Ok(SockId {
-            slot: i as u8,
-            gen_: s.gen_,
+            slot: i as u16,
+            gen_: self.socks[i].gen_,
         })
     }
 
@@ -644,7 +768,7 @@ impl Tcp {
         Ok(())
     }
 
-    /// Makes a bound socket a listener; at most `backlog` (1..=8) connections are half-open or
+    /// Makes a bound socket a listener; at most `backlog` (1 to [`MAX_BACKLOG`]) connections are half-open or
     /// waiting to be accepted at any time, further SYNs are dropped.
     pub fn listen(&mut self, id: SockId, backlog: usize) -> Result<(), Error> {
         let i = self.idx(id)?;
@@ -652,7 +776,7 @@ impl Tcp {
         if !s.bound || s.spent || s.state != State::Closed || s.err.is_some() {
             return Err(Error::InvalidState);
         }
-        if backlog == 0 || backlog > MAX_SOCKETS {
+        if backlog == 0 || backlog > MAX_BACKLOG {
             return Err(Error::BadLength);
         }
         s.state = State::Listen;
@@ -730,25 +854,42 @@ impl Tcp {
         Ok(())
     }
 
-    /// Takes the oldest finished connection of a listener.
+    /// Takes the oldest finished connection of a listener; it stays charged to the listener's owner.
     pub fn accept(&mut self, id: SockId) -> Result<(SockId, (Ipv4, u16)), Error> {
+        let owner = self.socks[self.idx(id)?].owner;
+        self.accept_for(id, owner)
+    }
+
+    /// Like [`Tcp::accept`], but the connection is charged to `owner` from now on. An owner at its
+    /// limit gets `SocketQuota`, and one that is not a system process gets `TooManySockets` when it
+    /// would take over a system process's socket while less than the reserve is free. In both cases
+    /// the connection goes on waiting.
+    pub fn accept_for(&mut self, id: SockId, owner: Owner) -> Result<(SockId, (Ipv4, u16)), Error> {
         let l = self.idx(id)?;
         if self.socks[l].state != State::Listen {
             return Err(Error::InvalidState);
         }
-        let c = (0..MAX_SOCKETS)
+        let c = (0..self.socks.len())
             .filter(|&j| {
                 let s = &self.socks[j];
-                s.used && s.parent == Some(l as u8) && !s.accepted && s.state != State::SynRcvd
+                s.used && s.parent == Some(l as u16) && !s.accepted && s.state != State::SynRcvd
             })
             .min_by_key(|&j| self.socks[j].seqno)
             .ok_or(Error::WouldBlock)?;
+        // room is made only among closed connections, so `c` stays where it is
+        let had = self.socks[c].owner;
+        self.check_quota(owner, Some(had))?;
+        if had.system && !owner.system {
+            // the slot was taken without regard to the reserve, which must be whole without it
+            self.make_room(self.cfg.system_reserve)?;
+        }
         let s = &mut self.socks[c];
+        s.owner = owner;
         s.accepted = true;
         s.parent = None;
         Ok((
             SockId {
-                slot: c as u8,
+                slot: c as u16,
                 gen_: s.gen_,
             },
             (s.remote_ip, s.remote_port),
@@ -846,9 +987,9 @@ impl Tcp {
         match self.socks[i].state {
             State::Closed | State::SynSent => self.free(i),
             State::Listen => {
-                for j in 0..MAX_SOCKETS {
+                for j in 0..self.socks.len() {
                     let c = &mut self.socks[j];
-                    if c.used && c.parent == Some(i as u8) && !c.accepted {
+                    if c.used && c.parent == Some(i as u16) && !c.accepted {
                         c.parent = None;
                         c.orphan = true;
                         c.rst_due = true;
@@ -918,7 +1059,7 @@ impl Tcp {
         };
         let acceptable = s.state == State::Listen
             && self.socks.iter().any(|c| {
-                c.used && c.parent == Some(i as u8) && !c.accepted && c.state != State::SynRcvd
+                c.used && c.parent == Some(i as u16) && !c.accepted && c.state != State::SynRcvd
             });
         Ok(Status {
             state: s.state,
@@ -983,7 +1124,7 @@ impl Tcp {
     }
 
     fn find_conn(&self, lip: Ipv4, lport: u16, rip: Ipv4, rport: u16) -> Option<usize> {
-        (0..MAX_SOCKETS).find(|&i| {
+        (0..self.socks.len()).find(|&i| {
             let s = &self.socks[i];
             s.used
                 && !matches!(s.state, State::Closed | State::Listen)
@@ -995,7 +1136,7 @@ impl Tcp {
     }
 
     fn find_listener(&self, ip: Ipv4, port: u16) -> Option<usize> {
-        (0..MAX_SOCKETS).find(|&i| {
+        (0..self.socks.len()).find(|&i| {
             let s = &self.socks[i];
             s.used
                 && s.state == State::Listen
@@ -1008,7 +1149,10 @@ impl Tcp {
         self.stats.segs_in = self.stats.segs_in.wrapping_add(1);
         if let Some(i) = self.find_conn(dst, h.dst_port, src, h.src_port) {
             let s = &self.socks[i];
+            // not while somebody holds the socket (it was shut down, not closed): its slot is not
+            // ours to give away, and the SYN gets a challenge ACK like on any other connection
             let reopen = s.state == State::TimeWait
+                && s.orphan
                 && h.has(SYN)
                 && !h.has(ACK)
                 && gt(h.seq, s.rcv_nxt)
@@ -1048,31 +1192,25 @@ impl Tcp {
         let waiting = self
             .socks
             .iter()
-            .filter(|c| c.used && c.parent == Some(l as u8) && !c.accepted)
+            .filter(|c| c.used && c.parent == Some(l as u16) && !c.accepted)
             .count();
         if waiting >= usize::from(self.socks[l].backlog) {
             self.stats.syn_dropped = self.stats.syn_dropped.wrapping_add(1);
             return;
         }
-        let Some(c) = self.alloc_slot() else {
+        let Ok(c) = self.alloc_slot(self.socks[l].owner) else {
             self.stats.syn_dropped = self.stats.syn_dropped.wrapping_add(1);
             return;
         };
         let iss = self.isn(now, dst, h.dst_port, src, h.src_port);
-        let seq = self.next_seqno;
-        self.next_seqno = self.next_seqno.wrapping_add(1);
-        let l_gen = self.socks[l].gen_;
-        let _ = l_gen;
         let s = &mut self.socks[c];
-        s.used = true;
-        s.seqno = seq;
         s.local_ip = dst;
         s.local_port = h.dst_port;
         s.remote_ip = src;
         s.remote_port = h.src_port;
         s.bound = true;
         s.spent = true;
-        s.parent = Some(l as u8);
+        s.parent = Some(l as u16);
         s.state = State::SynRcvd;
         s.irs = h.seq;
         s.rcv_nxt = h.seq.wrapping_add(1);
@@ -1989,11 +2127,22 @@ impl Tcp {
     /// after socket calls that queue data or change state.
     pub fn poll(&mut self, now: u64, out: Out<'_>) {
         self.drain_lo(now, out);
-        for i in 0..MAX_SOCKETS {
+        for i in 0..self.socks.len() {
+            if !self.socks[i].used {
+                continue;
+            }
             self.timers(i, now, out);
             self.output(i, now, out);
+            // the loopback queue is short, and every socket may have something for it
+            if self.lo_len > 0 {
+                self.drain_lo(now, out);
+            }
         }
-        self.drain_lo(now, out);
+    }
+
+    /// Segments between local addresses are waiting: [`Tcp::poll`] has work right now.
+    pub fn loopback_pending(&self) -> bool {
+        self.lo_len > 0
     }
 
     /// Earliest time at which [`Tcp::poll`] has work; 0 when work is waiting already.
@@ -2038,13 +2187,17 @@ mod tests {
     extern crate std;
     use super::*;
 
+    const TABLE: usize = 8;
+
     fn engine() -> Tcp {
         fn leak(n: usize) -> &'static mut [u8] {
             std::boxed::Box::leak(std::vec![0u8; n].into_boxed_slice())
         }
+        let socks: std::vec::Vec<Sock> = (0..TABLE)
+            .map(|_| Sock::new(leak(1024), leak(1024)))
+            .collect();
         let storage = Storage {
-            rx: core::array::from_fn(|_| leak(1024)),
-            tx: core::array::from_fn(|_| leak(1024)),
+            socks: std::boxed::Box::leak(socks.into_boxed_slice()),
             lo: leak(LO_STORAGE),
         };
         let seed = core::array::from_fn(|i| (i * 7) as u8);
@@ -2141,7 +2294,7 @@ mod tests {
     #[test]
     fn a_full_table_gives_up_an_orphan_that_only_waits_for_the_peer_to_close() {
         let mut t = engine();
-        for _ in 0..MAX_SOCKETS {
+        for _ in 0..TABLE {
             t.open().unwrap();
         }
         assert_eq!(t.open().unwrap_err(), Error::TooManySockets);
