@@ -1,9 +1,9 @@
 //! `deskd`: the desktop's session daemon in EL0.
 //!
-//! Started by the kernel at boot with three capabilities: handle 0 is the pipe the desktop sends
-//! [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from, and handle 2 sends
-//! to the window server (and may be passed on). The daemon
-//! starts the file service, runs the installer (the system files and the accounts), starts the
+//! Started by the kernel at boot with these capabilities: handle 0 is the pipe the desktop sends
+//! [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from, handle 2 is kept for
+//! the registry of services and gives no rights yet, and handle 3 sends to the window server (and
+//! may be passed on). The daemon starts the file service, runs the installer (the system files and the accounts), starts the
 //! login service authd and says [`FromDeskd::Ready`].
 //!
 //! It checks no passwords itself: a sign-in at the desktop (`Auth`) is put to authd, the same
@@ -43,7 +43,7 @@ use userland::*;
 const HEAP_SIZE: usize = 1024 * 1024;
 const CMD_IN: u64 = 0;
 const EVENTS_OUT: u64 = 1;
-const WINDOWS: u64 = 2;
+const WINDOWS: u64 = 3;
 /// How long the daemon waits for the desktop between looks at the shell's output.
 const TICK_MS: u64 = 10;
 /// How long it waits between looks at its services while nobody is signed in.

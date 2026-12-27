@@ -44,6 +44,11 @@ pub fn spawn(disk: bool, windows: &Cap) -> Result<Link, String> {
             rights: ipc::R_SEND,
             badge: 0,
         },
+        // handle 2 is kept for the registry of services (#87); this stands in, and gives no rights
+        Cap {
+            rights: 0,
+            ..Cap::new_endpoint()
+        },
         windows.clone(),
     ];
     let image = crate::proc::find_program("deskd").ok_or("the deskd program is not embedded")?;
