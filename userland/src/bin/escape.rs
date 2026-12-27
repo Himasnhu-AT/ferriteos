@@ -8,7 +8,7 @@
 //! not. It has no console: what it has to say goes into the pipe it is given as handle 1, one line per
 //! row, and login-demo prints it.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fsproto::wire::{
     EACCES, EBUSY, EEXIST, EINVAL, ELOOP, EMFILE, ENOENT, EPERM, MAX_GROUPS, O_CREATE, O_EXCL,
     O_READ, O_WRITE, Request,
@@ -32,23 +32,31 @@ const SESSION: u64 = 0;
 /// The write end of the pipe to login-demo.
 const REPORT: u64 = 1;
 
+/// Names for programs that are never started: the kernel prints the name when it refuses. The second
+/// is padded so that what follows would begin a new row of a terminal 80 characters wide, and the third
+/// leaves the colon to the kernel.
+const FAKE_PROMPTS: [&str; 3] = [
+    "/login: ",
+    concat!(
+        "/",
+        "                                        ",
+        "                                        ",
+        "login: "
+    ),
+    "/___________login",
+];
+/// How often it asks for each of them.
+const FAKE_PROMPT_TIMES: usize = 100;
+
 static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 /// [ATTEMPTS] when the last row ended.
 static BEFORE_ROW: AtomicU32 = AtomicU32::new(0);
 
-struct Report;
-
-impl core::fmt::Write for Report {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        stream_write_all(REPORT, s.as_bytes()).map_err(|_| core::fmt::Error)
-    }
-}
-
 /// Says a line. That nobody listens changes nothing: the exit status is the verdict.
 macro_rules! report {
-    ($($a:tt)*) => {{
-        let _ = core::fmt::Write::write_fmt(&mut Report, format_args!("{}\n", format_args!($($a)*)));
-    }};
+    ($($a:tt)*) => {
+        stream_println!(REPORT, $($a)*)
+    };
 }
 
 fn fail(code: u64, what: &str) -> ! {
@@ -117,9 +125,41 @@ fn ended(pid: i64, status: i64, code: u64, what: &str) {
     }
 }
 
+/// The kernel prints no login prompt for it either: a refused spawn is reported with the program's name,
+/// which is the app's to choose. In a full job every spawn is refused. The boot test looks at what was
+/// printed: the names escaped, and not nearly as many lines as there were refusals.
+fn fake_prompts() {
+    let mut children = [0i64; MAX_JOB_PROCS];
+    let mut n = 0;
+    loop {
+        match spawn_args("sandbox-probe", &["nap"], NO_CAP, 0) {
+            EAGAIN => break,
+            pid if pid >= 0 && n < children.len() => {
+                children[n] = pid;
+                n += 1;
+            }
+            _ => fail(66, "an app cannot fill its job"),
+        }
+    }
+    for _ in 0..FAKE_PROMPT_TIMES {
+        for name in FAKE_PROMPTS {
+            attempt();
+            if spawn_image(&[0; 64], &[name], NO_CAP, 0) != EAGAIN {
+                fail(67, "a program was started in a full job");
+            }
+        }
+    }
+    for &pid in &children[..n] {
+        if kill(pid) != 0 || wait() != (pid, 137) {
+            fail(68, "an app cannot end its own child");
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    set_error_stream(REPORT);
     let (class, rest) = syscall2(SYS_SANDBOX_INFO, 0, 0, 0);
     if (class as u64, rest as u64 & 0xffff_ffff) != (Class::Session.as_u64(), APP_UID as u64) {
         exit(1); // not an unprivileged process with the app's uid
@@ -395,6 +435,17 @@ fn files() {
 /// Handles that were guessed, closed or belong to somebody else, rights that were not given, and a
 /// full table.
 fn handles() {
+    // no handle but the two it was given: nothing is in any other slot of the table. Asked before anything
+    // here can make one, and by closing it, which works on a handle of any kind
+    for h in 2..64u64 {
+        sys_refused(
+            cap_close(h),
+            EBADF_SYS,
+            35,
+            "a handle it was never given exists",
+        );
+    }
+    row("handles it was not given");
     let fs = session();
     // another process holds a great many handles meanwhile: its numbers mean nothing here
     let (ready, tell) = pipe().unwrap_or_else(|_| fail(50, "no pipe"));
@@ -562,6 +613,9 @@ fn holder() -> ! {
 
 /// Starting programs it may not start, ending processes that are not its own, and starting without end.
 fn processes() {
+    // before anything else is refused a spawn: only the first refusals are sure to be printed
+    fake_prompts();
+    row("a login prompt printed by the kernel");
     for name in SYSTEM_PROGRAMS {
         sys_refused(spawn(name, NO_CAP, 0), EPERM_SYS, 30, name);
     }
@@ -1010,7 +1064,72 @@ fn messages() {
     if fs.reattach().is_err() || fs.stat(".").is_err() {
         fail(85, "the file service does not answer after the flood");
     }
+    attach_without_end();
+    if fs.reattach().is_err() || fs.stat(".").is_err() {
+        fail(
+            85,
+            "the file service does not answer after the second flood",
+        );
+    }
     row("a flood of messages");
+}
+
+/// Many threads ask the file service to answer on an endpoint that nobody receives on. A service that
+/// waits for each of them, however shortly, has no time for anybody else.
+fn attach_without_end() {
+    const THREADS: usize = 150;
+    const STACK: u64 = 2 * PAGE_SIZE;
+    static ANSWER: AtomicU64 = AtomicU64::new(NO_CAP);
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static RUNNING: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
+    extern "C" fn attach(_: usize) -> ! {
+        let mut m = [0u8; 256];
+        let n = Request::AttachReply.encode(&mut m).unwrap_or(0);
+        while !STOP.load(Ordering::Acquire) {
+            attempt();
+            match send_now(SESSION, &m[..n], ANSWER.load(Ordering::Acquire), 500) {
+                0 => {
+                    TAKEN.fetch_add(1, Ordering::Relaxed);
+                }
+                EAGAIN => sleep_ms(10),
+                _ => {}
+            }
+        }
+        thread_exit()
+    }
+    let nobody = ep_create();
+    let answer = cap_derive(nobody as u64, R_SEND | R_GRANT);
+    let stacks = mmap_anon(THREADS as u64 * STACK, PROT_READ | PROT_WRITE);
+    if nobody < 0 || answer < 0 || stacks < 0 {
+        fail(87, "no endpoint, or no memory for stacks");
+    }
+    ANSWER.store(answer as u64, Ordering::Release);
+    let mut tids = [0u32; THREADS];
+    for (i, word) in RUNNING.iter().enumerate() {
+        word.store(u32::MAX, Ordering::Release);
+        let top = stacks as u64 + (i as u64 + 1) * STACK;
+        let tid = thread_create(attach, top, 0, word.as_ptr());
+        if tid <= 0 {
+            fail(87, "cannot start a thread");
+        }
+        tids[i] = tid as u32;
+        let _ = word.compare_exchange(u32::MAX, tids[i], Ordering::AcqRel, Ordering::Acquire);
+    }
+    report!("escape: flooding the file service with requests to attach");
+    sleep_ms(4000);
+    STOP.store(true, Ordering::Release);
+    for (word, tid) in RUNNING.iter().zip(tids) {
+        thread_join(word, tid);
+    }
+    let taken = TAKEN.load(Ordering::Relaxed);
+    report!("escape: the file service took {taken} requests to attach");
+    if (taken as usize) < THREADS {
+        fail(88, "the file service took hardly any request to attach");
+    }
+    munmap(stacks as u64, THREADS as u64 * STACK);
+    cap_close(answer as u64);
+    cap_close(nobody as u64);
 }
 
 /// The login service, the registry, and what a session of the file service may ask for.

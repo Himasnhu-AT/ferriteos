@@ -9,7 +9,7 @@
 //! [STATE] also remembers the highest id ever given out, so that a new account never gets the id, and
 //! with it the leftover files, of a deleted one.
 use crate::defaults::{AUTHD_GID, AUTHD_UID, Files};
-use crate::sysfs::{Errno, GROUP, PASSWD, SHADOW, SystemFs, own, put};
+use crate::sysfs::{Errno, GROUP, PASSWD, SHADOW, SystemFs, outcome_unknown, own, put};
 use crate::userdb::{PEOPLE, UserDb};
 use alloc::{format, string::String, vec};
 use fsproto::wire;
@@ -135,9 +135,15 @@ pub fn state<F: SystemFs>(fs: &mut F) -> Result<State, Trouble> {
 pub type Accounts = (Files, Result<State, Trouble>);
 
 /// The account files as they count now, and what [STATE] says. If that is of no use, nobody's sign-in
-/// depends on it: the three files count, and accounts cannot be changed.
+/// depends on it: the three files count, and accounts cannot be changed. But a request without an answer
+/// says nothing about the state, so that is an error like one about the files.
 pub fn read<F: SystemFs>(fs: &mut F) -> Result<Accounts, (&'static str, Errno)> {
     let state = state(fs);
+    if let Err(Trouble::Fs(e)) = &state
+        && outcome_unknown(*e)
+    {
+        return Err((STATE, *e));
+    }
     if let Ok(State {
         pending: Some(c), ..
     }) = &state

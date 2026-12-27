@@ -6,7 +6,7 @@
 use crate::ipc::{Cap, Obj, R_GRANT, R_SEND};
 use crate::sched;
 use sandbox::Class;
-use sandbox::services::{Name, Refused, Registry, Scope};
+use sandbox::services::{Name, Provider, Refused, Registry, Scope};
 use spin::Mutex;
 
 static REGISTRY: Mutex<Registry<Cap>> = Mutex::new(Registry::new());
@@ -21,11 +21,14 @@ fn locked<R>(f: impl FnOnce(&mut Registry<Cap>) -> R) -> R {
 /// Registers `name` for the calling process. Its clients get `offer`, a capability to send on an
 /// endpoint, with the badge it has.
 pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(), Refused> {
-    let owner = sched::current_pid();
+    let owner = Provider {
+        process: sched::current_pid(),
+        job: sched::with_process(|t| t.job),
+    };
     // before it can be found, and taken back by [owner_gone]
-    crate::ipc::offered(&offer, true);
+    crate::ipc::offered(&offer);
     locked(|r| r.register(scope, class, name, owner, offer)).map_err(|(why, offer)| {
-        crate::ipc::offered(&offer, false);
+        crate::ipc::offer_ends(&offer, false);
         drop(offer);
         why
     })
@@ -41,7 +44,7 @@ pub fn connect(scope: &Scope, name: &Name, grant: bool) -> Result<Cap, Refused> 
 /// The process `owner` has ended: its names are free, and its clients are told.
 pub fn owner_gone(owner: u32) {
     while let Some(offer) = locked(|r| r.take_from(owner)) {
-        crate::ipc::provider_gone(&offer);
+        crate::ipc::offer_ends(&offer, true);
         drop(offer);
     }
 }

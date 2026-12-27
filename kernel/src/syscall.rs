@@ -8,6 +8,7 @@ use audit::Kind;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use sandbox::authority;
+use sandbox::report::Shown;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -47,14 +48,14 @@ pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 /// The service registry. a0 = the operation, a1 = a capability for the registry, a2/a3 = a service name.
-/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send and
-/// grant rights, a copy of which clients get (needs R_RECV on a1; EEXIST if a live process has the
+/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send,
+/// receive and grant rights, a copy of which clients get, to send only (needs R_RECV on a1; EEXIST if a live process has the
 /// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
 /// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
 /// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
 /// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
 /// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
-/// name or the caller provides as many services as it may, EMFILE if the caller's table is full.
+/// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
 /// Lends a capability and takes it back. a0 = the operation. 0 lends: a1 = the capability, a2 = the
 /// rights of the copy, a3 = the badge to stamp or NONE, as for SYS_CAP_DERIVE; returns the copy in x0
@@ -178,7 +179,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_CLOCK: u64 = 51;
 
 /// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
-/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// endpoint has exited, or the provider that offered it as a service has and nobody else came to receive
+/// on it (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
@@ -367,6 +369,20 @@ const NONE: u64 = u64::MAX;
 /// Most capabilities one spawn can hand to the child.
 const MAX_SPAWN_CAPS: u64 = 8;
 
+/// Says on the console that the caller was refused something, or was ended for what it did. A program
+/// can bring that about as often as it likes, so a job gets only so many lines
+/// ([sandbox::report::Reports]); the next one that is printed says how many are missing. A name in
+/// `what` that came from a program goes through [Shown], and no colon follows it: on a terminal where the
+/// line wraps, the name `/xxxlogin` and a colon would make a row that begins with a prompt.
+pub(crate) fn report(what: core::fmt::Arguments) {
+    let meter = sched::with_current(|t| t.meter.clone());
+    match meter.reports().admit(crate::desktop::uptime_ms()) {
+        Some(0) => crate::println!("{what}"),
+        Some(n) => crate::println!("{what} ({n} earlier messages about this job not shown)"),
+        None => {}
+    }
+}
+
 /// Starts a program and records its parent. A table that cannot hold the capabilities, or too many
 /// processes, are errors.
 fn start_program(
@@ -381,8 +397,9 @@ fn start_program(
         Ok(id) => {
             if let sched::Origin::ProcessAs(uid) = origin {
                 crate::println!(
-                    "sandbox: pid {} started {name} as pid {id} with uid {uid}",
-                    current_id()
+                    "sandbox: pid {} started {} as pid {id} with uid {uid}",
+                    current_id(),
+                    Shown(name)
                 );
             }
             500 + id as u64
@@ -392,23 +409,22 @@ fn start_program(
 }
 
 /// The error number for a program that was not started. A refusal by the policy or the quota is
-/// also counted and reported on the console.
+/// also counted and reported on the console ([report]).
 fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     match e {
         crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
-            // a loop that is refused must not keep the console busy either
-            if crate::audit::record(Kind::Spawn, SYS_SPAWN, d as u64) {
-                crate::println!(
-                    "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
-                    n.0,
-                    n.1.class,
-                    n.1.uid,
-                    n.1.depth
-                );
-            }
+            crate::audit::record(Kind::Spawn, SYS_SPAWN, d as u64);
+            report(format_args!(
+                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {} ({d})",
+                n.0,
+                n.1.class,
+                n.1.uid,
+                n.1.depth,
+                Shown(name)
+            ));
             match d {
                 sandbox::Deny::SystemProgram | sandbox::Deny::SetUid => EPERM,
                 sandbox::Deny::BadUid => EINVAL,
@@ -418,10 +434,12 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
         crate::proc::SpawnError::Quota(r) => {
             #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
-            if crate::audit::record(Kind::Memory, SYS_SPAWN, 0) {
-                let id = current_id();
-                crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
-            }
+            crate::audit::record(Kind::Memory, SYS_SPAWN, 0);
+            let id = current_id();
+            report(format_args!(
+                "sandbox: pid {id} may not start {} (job memory quota: {r:?})",
+                Shown(name)
+            ));
             ENOMEM
         }
         crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
@@ -612,12 +630,11 @@ fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
     match r {
         Ok(()) => 0,
         Err(MapError::Quota(r)) => {
-            if crate::audit::record(Kind::Memory, SYS_SHM_MAP, 0) {
-                let id = current_id();
-                crate::println!(
-                    "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
-                );
-            }
+            crate::audit::record(Kind::Memory, SYS_SHM_MAP, 0);
+            let id = current_id();
+            report(format_args!(
+                "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
+            ));
             ENOMEM
         }
         Err(MapError::OutOfMemory) => ENOMEM,
@@ -665,14 +682,16 @@ fn lend(f: &mut Frame) -> u64 {
             };
             copy.loan = Some(loan.clone());
             let end = Cap::new(Obj::Loan(loan), ipc::R_GRANT);
-            match sched::with_process(|t| t.caps.insert_both(copy, end)) {
-                Ok((copy, end)) => {
+            // what is not stored stays in here and is dropped outside the scheduler lock
+            let mut pair = Some((copy, end));
+            match sched::with_process(|t| t.caps.insert_both(&mut pair)) {
+                Some((copy, end)) => {
                     f.x[1] = end;
                     copy
                 }
-                // dropped here, outside the scheduler lock
-                Err((copy, _)) if copy.is_dead() => EBADF, // what it was made from was taken back
-                Err(_) => EMFILE,
+                // what it was made from was taken back
+                None if pair.is_some_and(|(copy, _)| copy.is_dead()) => EBADF,
+                None => EMFILE,
             }
         }
         1 => {
@@ -720,8 +739,8 @@ fn store_cap(c: Cap, full: u64) -> u64 {
     // one that is not stored comes back and is dropped here, outside the scheduler lock
     match sched::with_process(|t| t.caps.insert(c)) {
         Ok(h) => h,
-        Err(ipc::NoPlace::Full(_)) => full,
-        Err(ipc::NoPlace::Dead(_)) => EBADF,
+        Err(c) if c.is_dead() => EBADF,
+        Err(_) => full,
     }
 }
 
@@ -778,7 +797,10 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
             if !matches!(cap.obj, Obj::Endpoint(_)) {
                 return EBADF;
             }
-            if cap.rights & (ipc::R_SEND | ipc::R_GRANT) != ipc::R_SEND | ipc::R_GRANT {
+            // who cannot receive on it serves nobody: a client could register what it connected to, and
+            // keep it from being dead when its provider ends
+            let provider = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT;
+            if cap.rights & provider != provider {
                 return EPERM;
             }
             // the registry keeps what is offered for as long as the provider lives, whoever wants it back
@@ -793,11 +815,11 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
                 Ok(()) => 0,
                 Err(why) => {
                     if why == Refused::Reserved {
-                        crate::println!(
+                        report(format_args!(
                             "sandbox: pid {} (class {class:?}) may not register the service {}",
                             current_id(),
                             core::str::from_utf8(name.as_bytes()).unwrap_or("?")
-                        );
+                        ));
                     }
                     refused(why)
                 }
@@ -844,6 +866,11 @@ const SHM_MAX_PAGES: u64 = 1024;
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
+    #[cfg(feature = "selftest")]
+    assert!(
+        !sched::with_process(|t| t.confined && t.caps.console_output(0).is_some()),
+        "a confined process holds console output"
+    );
     let (unfiltered, admitted) = sched::with_process(|t| {
         let caller = authority::Caller {
             confined: t.confined,
@@ -983,9 +1010,13 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            let deadline = match deadline_arg(f.x[4]) {
-                Ok(d) => d,
-                Err(e) => return f.x[0] = e,
+            let deadline = match f.x[4] {
+                // not even until the next tick: a service answers a client that may never receive
+                0 => Some(0),
+                ms => match deadline_arg(ms) {
+                    Ok(d) => d,
+                    Err(e) => return f.x[0] = e,
+                },
             };
             let msg = ipc::Msg {
                 data,
@@ -1063,12 +1094,11 @@ fn dispatch(f: &mut Frame) {
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
                     #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
-                    if crate::audit::record(Kind::Memory, SYS_SHM_CREATE, a0) {
-                        crate::println!(
-                            "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
-                            current_id()
-                        );
-                    }
+                    crate::audit::record(Kind::Memory, SYS_SHM_CREATE, a0);
+                    report(format_args!(
+                        "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
+                        current_id()
+                    ));
                     ENOMEM
                 }
                 Err(crate::mm::uspace::ShmError::NoMemory) => ENOMEM,
@@ -1368,15 +1398,15 @@ fn dispatch(f: &mut Frame) {
             };
             let r = Cap::new(Obj::Pipe(r), ipc::R_RECV | ipc::R_GRANT);
             let w = Cap::new(Obj::Pipe(w), ipc::R_SEND | ipc::R_GRANT);
-            match sched::with_process(|t| t.caps.insert_both(r, w)) {
-                Ok((r, w)) => {
+            // if another thread took the last place they stay in here and are dropped outside the
+            // scheduler lock
+            let mut pair = Some((r, w));
+            match sched::with_process(|t| t.caps.insert_both(&mut pair)) {
+                Some((r, w)) => {
                     f.x[1] = w;
                     r
                 }
-                Err(both) => {
-                    drop(both); // another thread took the last place; dropped outside the scheduler lock
-                    EMFILE
-                }
+                None => EMFILE,
             }
         }
         SYS_CONSOLE_CAP => {
@@ -2317,14 +2347,14 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     if matches!(ec, 0x20 | 0x24) && signal::deliver_fault(f, far) {
         return;
     }
-    crate::println!(
+    report(format_args!(
         "user fault in pid {}: EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} - process killed",
         500 + sched::current_pid(),
         ec,
         esr,
         f.elr,
         far
-    );
+    ));
     crate::audit::record(Kind::Fault, 0, far);
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);

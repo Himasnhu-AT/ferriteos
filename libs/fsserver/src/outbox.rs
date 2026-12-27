@@ -1,10 +1,14 @@
 //! Answers that their clients have not taken yet.
 //!
 //! A reply is delivered by rendezvous: it goes out only while the client is waiting in receive. The
-//! file service serves everybody from one thread, so it must not wait for a client. It tries once,
-//! and an answer that is not taken is parked here; between requests [Outbox::turn] retries one
-//! parked answer at a time and gives up on it at its deadline. However many clients do not read
-//! their answers, a request from another client is held up by one attempt at most.
+//! file service serves everybody from one thread, so it must not wait long for a client. It tries once
+//! ([Outbox::offer]), and an answer that is not taken is parked here; between requests [Outbox::turn]
+//! retries one parked answer at a time, without waiting, and gives up on it at its deadline.
+//!
+//! A client that asked a moment ago is on its way to its receive, so the first attempt may wait for it
+//! that moment. One that does not come could cost everybody else that moment with every request it
+//! sends, so nobody waits for it again for [IMPATIENT_MS]: a client can hold up the others for one moment
+//! in that time, however many requests it sends and from however many threads.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -20,6 +24,10 @@ pub enum Sent {
     Gone,
 }
 
+/// How long the first attempts for a client do not wait, after one waited in vain. It counts for the key
+/// and not for the client, so that starting a new session does not end it.
+pub const IMPATIENT_MS: u64 = 2000;
+
 struct Parked<T> {
     key: usize,
     deadline: u64,
@@ -32,6 +40,8 @@ pub struct Outbox<T> {
     parked: Vec<Parked<T>>,
     /// Whose turn it is.
     next: usize,
+    /// Keys whose client was waited for in vain, and until when it is not waited for.
+    impatient: Vec<(usize, u64)>,
 }
 
 impl<T> Outbox<T> {
@@ -39,11 +49,36 @@ impl<T> Outbox<T> {
         Outbox {
             parked: Vec::new(),
             next: 0,
+            impatient: Vec::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.parked.is_empty()
+    }
+
+    /// The first attempt to hand `item` to the client of `key`, which must not have an answer parked.
+    /// `try_send` is told whether it may wait a moment for the client. Returns the answer if that settled
+    /// it, and what the attempt came to; else it is parked until `deadline`.
+    pub fn offer(
+        &mut self,
+        key: usize,
+        (now, deadline): (u64, u64),
+        item: T,
+        try_send: impl FnOnce(&T, bool) -> Sent,
+    ) -> Option<(T, Sent)> {
+        self.impatient.retain(|(_, until)| now < *until);
+        let wait = !self.impatient.iter().any(|(k, _)| *k == key);
+        match try_send(&item, wait) {
+            Sent::Waiting => {
+                if wait {
+                    self.impatient.push((key, now + IMPATIENT_MS));
+                }
+                self.park(key, deadline, item);
+                None
+            }
+            sent => Some((item, sent)),
+        }
     }
 
     /// Keeps `item` for retrying until `deadline` (same clock as the `now` of [Outbox::turn]). The
@@ -114,6 +149,31 @@ mod tests {
             .is_none()
         );
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn a_client_that_does_not_come_is_waited_for_once_in_a_while() {
+        let mut o = Outbox::new();
+        let mut waited = 0;
+        for now in 0..2 * IMPATIENT_MS {
+            let r = o.offer(3, (now, now + 100), (), |_, wait| {
+                waited += u32::from(wait);
+                Sent::Waiting
+            });
+            assert!(r.is_none());
+            // it asks again without having taken the answer, or its slot goes to another session
+            assert!(o.take(3).is_some());
+        }
+        assert_eq!(waited, 2);
+        // the others are waited for as ever, and one that takes its answers always
+        for now in 0..10 {
+            let got = o.offer(4, (now, now + 100), 'x', |_, wait| {
+                assert!(wait);
+                Sent::Taken
+            });
+            assert_eq!(got, Some(('x', Sent::Taken)));
+        }
+        assert!(o.is_empty());
     }
 
     #[test]

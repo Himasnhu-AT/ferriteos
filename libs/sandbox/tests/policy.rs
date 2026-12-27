@@ -76,6 +76,7 @@ fn system_programs_are_denied_before_limits() {
         total: 128,
         max_total: 128,
         job_live: 99,
+        user_live: 99,
     };
     let deep = Identity {
         class: Class::Session,
@@ -286,12 +287,6 @@ fn the_chosen_uid_is_inherited_and_limits_still_apply() {
         ..LOAD
     };
     assert_eq!(spawn_check_as(&SYS, "sh", &full, 1000), Err(Deny::Reserve));
-}
-
-#[test]
-fn console_output_is_not_inherited_where_a_users_session_or_an_app_starts() {
-    assert!(inherits_console(false));
-    assert!(!inherits_console(true));
 }
 
 #[test]

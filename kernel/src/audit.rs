@@ -27,9 +27,9 @@ fn locked<R>(f: impl FnOnce(&mut Ring<WAITING>) -> R) -> R {
     r
 }
 
-/// Records that the calling process was refused something. False if its job has left enough records of
-/// this kind lately and this one was only counted: then nothing about it should go to the console either.
-pub fn record(kind: Kind, call: u64, detail: u64) -> bool {
+/// Records that the calling process was refused something. If its job has left enough records of this
+/// kind lately, this one is only counted.
+pub fn record(kind: Kind, call: u64, detail: u64) {
     let at_ms = crate::desktop::uptime_ms();
     let event = sched::with_process(|t| {
         let gate: &Gate = t.meter.audit(kind);
@@ -46,13 +46,17 @@ pub fn record(kind: Kind, call: u64, detail: u64) -> bool {
             name: audit::name(&t.name),
         })
     });
-    let Some(event) = event else { return false };
-    push(event);
-    true
+    if let Some(event) = event {
+        push(event);
+    }
 }
 
 fn push(event: Event) {
     locked(|r| r.push(event));
+    wake_reader();
+}
+
+fn wake_reader() {
     match READER.load(Ordering::Acquire) {
         NOBODY => {}
         id => sched::wake(id),
@@ -62,7 +66,7 @@ fn push(event: Event) {
 /// The first record of every start of the machine: whether this image has the development accounts,
 /// whose passwords everybody knows.
 pub fn started() {
-    push(Event {
+    let event = Event {
         at_ms: crate::desktop::uptime_ms(),
         kind: Kind::Boot,
         class: sandbox::Class::System as u8,
@@ -73,7 +77,10 @@ pub fn started() {
         skipped: 0,
         detail: cfg!(feature = "dev-accounts") as u64,
         name: audit::name("kernel"),
-    });
+    };
+    // it waits for the reader however much is refused before that one runs
+    locked(|r| r.push_first(event));
+    wake_reader();
 }
 
 /// Takes at most `max` records, and how many were lost since the last call. Waits until there is one,

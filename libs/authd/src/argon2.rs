@@ -178,7 +178,15 @@ fn compress(r: &Block) -> Block {
     z
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// KiB filled by the hashes this thread computed: the work a test sees being done.
+    pub static FILLED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 fn fill_block(mem: &mut [Block], prev: usize, refb: usize, cur: usize, xor: bool) {
+    #[cfg(test)]
+    FILLED.set(FILLED.get() + 1);
     let mut r = ZERO_BLOCK;
     for (i, w) in r.iter_mut().enumerate() {
         *w = mem[prev][i] ^ mem[refb][i];
@@ -331,6 +339,8 @@ pub fn argon2id(
     for lane in 0..params.p {
         for j in 0..2u32 {
             blake2b_long(&mut bytes, &[&h0, &j.to_le_bytes(), &lane.to_le_bytes()]);
+            #[cfg(test)]
+            FILLED.set(FILLED.get() + 1);
             let blk = &mut mem[lane as usize * q + j as usize];
             for (w, c) in blk.iter_mut().zip(bytes.chunks_exact(8)) {
                 let mut x = [0u8; 8];
