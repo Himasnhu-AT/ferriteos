@@ -7,6 +7,9 @@
 //!   initial/minimum RTO, 3 s after a retransmitted SYN, bounded retries then ETIMEDOUT);
 //! - congestion control per RFC 5681 and RFC 6582 (slow start, congestion avoidance, fast
 //!   retransmit and NewReno fast recovery with partial acknowledgements);
+//! - selective acknowledgements (RFC 2018) in both directions, when both sides offer them, and loss
+//!   recovery that uses them (RFC 6675, [`crate::sack`]) instead of NewReno's: several losses in one
+//!   window are repaired in one round trip. With them comes limited transmit (RFC 3042);
 //! - window scaling (RFC 7323, no timestamps), the MSS option, out-of-order reassembly into the
 //!   receive ring (at most [`MAX_OOO`] holes tracked), zero-window probes with back-off;
 //! - RFC 5961: a RST is accepted only at exactly the expected sequence number, an in-window RST
@@ -16,9 +19,15 @@
 //!   ephemeral ports from a ChaCha20 generator; without a seed ((`Tcp::new` needs one) nothing can
 //!   be opened.
 //!
-//! Not implemented (and refused or ignored explicitly): SACK, timestamps, ECN, urgent data,
+//! Not implemented (and refused or ignored explicitly): timestamps, ECN, urgent data,
 //! delayed ACKs (every data segment is acknowledged at once), Nagle (small writes are coalesced
 //! only by the poll interval), keep-alive, IP options and fragments (the IP layer rejects them).
+//!
+//! A socket is charged to the [`Owner`] that opened or accepted it, for as long as it is in the table.
+//! That includes the time after its owner closed it, while the connection finishes, so that opening
+//! and closing in a loop does not get around the limits. A connection that waits to be accepted is
+//! charged to the owner of its listener. When an owner is at a limit, its own closed connections that
+//! only wait (TIME-WAIT, FIN-WAIT-2) make room first.
 //!
 //! The engine does no I/O. Callers feed received segments to [`Tcp::rx_segment`] and call
 //! [`Tcp::poll`] at least when [`Tcp::next_deadline`] passes; both emit segments through a
@@ -26,12 +35,17 @@
 //! the engine leaves its state untouched and retries on the next poll. Segments between local
 //! addresses (127/8 and our own address) never leave the engine: they go through a bounded
 //! internal queue.
+pub use crate::Owner;
 use crate::rng::{self, ChaCha20Rng};
+use crate::sack::Scoreboard;
 use crate::tcp_wire::{self as wire, ACK, FIN, Header, PSH, RST, SYN};
 use crate::{Error, IP_ANY, Ipv4, ipv4};
 
-/// Sockets in the table (listeners, connections, connections being closed, TIME-WAIT).
-pub const MAX_SOCKETS: usize = 8;
+/// Largest socket table (listeners, connections, connections being closed, TIME-WAIT). The caller
+/// decides the size through [`Storage::socks`].
+pub const MAX_SOCKETS: usize = 288;
+/// Largest backlog of a listener.
+pub const MAX_BACKLOG: usize = 16;
 /// Holes in the receive stream that are remembered at the same time.
 pub const MAX_OOO: usize = 4;
 /// Our maximum segment size: Ethernet MTU 1500 minus IP and TCP headers.
@@ -48,16 +62,16 @@ const EPHEMERAL_LO: u16 = 49152;
 const MAX_CWND: u32 = 65535 << wire::MAX_WSCALE;
 
 /// Sequence-number arithmetic (RFC 9293 section 3.4.1).
-fn lt(a: u32, b: u32) -> bool {
+pub(crate) fn lt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
-fn le(a: u32, b: u32) -> bool {
+pub(crate) fn le(a: u32, b: u32) -> bool {
     a == b || lt(a, b)
 }
-fn gt(a: u32, b: u32) -> bool {
+pub(crate) fn gt(a: u32, b: u32) -> bool {
     lt(b, a)
 }
-fn ge(a: u32, b: u32) -> bool {
+pub(crate) fn ge(a: u32, b: u32) -> bool {
     a == b || gt(a, b)
 }
 
@@ -117,6 +131,14 @@ pub struct Config {
     pub rst_per_s: u32,
     /// How soon a segment that could not be sent (next hop unresolved) is tried again.
     pub retry_ms: u64,
+    /// Offer and use selective acknowledgements.
+    pub sack: bool,
+    /// Sockets one process may have in the table at once (see [`Owner`]).
+    pub per_process: usize,
+    /// Sockets the processes of one job may have in the table at once.
+    pub per_job: usize,
+    /// Free sockets that only system processes may take.
+    pub system_reserve: usize,
 }
 
 impl Default for Config {
@@ -134,6 +156,10 @@ impl Default for Config {
             challenge_per_s: 10,
             rst_per_s: 50,
             retry_ms: 10,
+            sack: true,
+            per_process: usize::MAX,
+            per_job: usize::MAX,
+            system_reserve: 0,
         }
     }
 }
@@ -141,7 +167,7 @@ impl Default for Config {
 /// Handle of a socket: slot and generation, so a stale handle never reaches a reused slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockId {
-    pub slot: u8,
+    pub slot: u16,
     pub gen_: u32,
 }
 
@@ -187,6 +213,9 @@ pub struct Stats {
     pub segs_out: u32,
     pub rto_retx: u32,
     pub fast_retx: u32,
+    /// Segments sent again because the peer reported what arrived around them, beyond the first one
+    /// of each recovery.
+    pub sack_retx: u32,
     pub ooo_stored: u32,
     pub ooo_dropped: u32,
     pub challenge_acks: u32,
@@ -199,16 +228,18 @@ pub struct Stats {
     pub time_wait_evicted: u32,
 }
 
-/// Buffers for the socket table, supplied by the caller (the engine itself never allocates and
-/// has no large arrays, so it can be built on a small stack).
+/// The socket table and the loopback buffer, supplied by the caller (the engine itself never
+/// allocates and has no large arrays, so it can be built on a small stack).
 pub struct Storage {
-    pub rx: [&'static mut [u8]; MAX_SOCKETS],
-    pub tx: [&'static mut [u8]; MAX_SOCKETS],
+    /// 1 to [`MAX_SOCKETS`] sockets, made with [`Sock::new`].
+    pub socks: &'static mut [Sock],
     pub lo: &'static mut [u8],
 }
 
-struct Sock {
+/// One entry of the socket table, with its buffers.
+pub struct Sock {
     used: bool,
+    owner: Owner,
     gen_: u32,
     state: State,
     local_ip: Ipv4,
@@ -229,6 +260,8 @@ struct Sock {
     /// disjoint and not adjacent.
     ooo: [(u32, u32); MAX_OOO],
     n_ooo: usize,
+    /// First sequence number of the segment that was last stored out of order.
+    ooo_recent: u32,
     tx_head: usize,
     /// Bytes from snd_una on: sent but not acknowledged, then not yet sent.
     tx_len: usize,
@@ -252,6 +285,16 @@ struct Sock {
     dup_acks: u32,
     recover: u32,
     in_recovery: bool,
+    /// Both sides offered selective acknowledgements.
+    sack_ok: bool,
+    /// What the peer holds above snd_una.
+    board: Scoreboard,
+    /// End of what was sent again in this recovery.
+    high_rxt: u32,
+    /// The one extra retransmission of the last data was made in this recovery.
+    rescued: bool,
+    /// The peer has everything that was sent again and nothing after it: the end of the window is lost.
+    tail_lost: bool,
     srtt: u64,
     rttvar: u64,
     have_rtt: bool,
@@ -272,16 +315,22 @@ struct Sock {
     orphan: bool,
     orphan_until: u64,
     err: Option<Error>,
-    parent: Option<u8>,
+    parent: Option<u16>,
     accepted: bool,
     backlog: u8,
     seqno: u32,
 }
 
 impl Sock {
-    fn new(rx: &'static mut [u8], tx: &'static mut [u8], gen_: u32) -> Sock {
+    /// A free socket with its receive and send buffers.
+    pub fn new(rx: &'static mut [u8], tx: &'static mut [u8]) -> Sock {
+        Sock::with_generation(rx, tx, 0)
+    }
+
+    fn with_generation(rx: &'static mut [u8], tx: &'static mut [u8], gen_: u32) -> Sock {
         Sock {
             used: false,
+            owner: Owner::default(),
             gen_,
             state: State::Closed,
             local_ip: IP_ANY,
@@ -297,6 +346,7 @@ impl Sock {
             rx_len: 0,
             ooo: [(0, 0); MAX_OOO],
             n_ooo: 0,
+            ooo_recent: 0,
             tx_head: 0,
             tx_len: 0,
             iss: 0,
@@ -318,6 +368,11 @@ impl Sock {
             dup_acks: 0,
             recover: 0,
             in_recovery: false,
+            sack_ok: false,
+            board: Scoreboard::new(),
+            high_rxt: 0,
+            rescued: false,
+            tail_lost: false,
             srtt: 0,
             rttvar: 0,
             have_rtt: false,
@@ -364,6 +419,61 @@ impl Sock {
     /// Data bytes (from snd_una on) already sent.
     fn sent_data(&self) -> usize {
         (self.flight() - u32::from(self.fin_in_flight())) as usize
+    }
+
+    /// What the congestion window has to cover: data that is on the way.
+    fn on_the_way(&self) -> u32 {
+        if !self.sack_ok || self.board.is_empty() {
+            self.flight()
+        } else if self.in_recovery {
+            let mss = u32::from(self.mss);
+            self.board
+                .pipe(self.snd_una, self.snd_nxt, self.high_rxt, mss)
+        } else {
+            self.flight() - self.board.arrived(self.snd_nxt)
+        }
+    }
+
+    /// Takes in the SACK blocks of a segment that acknowledges `ack`. True if they say something new.
+    /// A block that is not about data after the first missing byte and before the end of what was sent
+    /// is ignored.
+    fn note_sacks(&mut self, h: &Header) -> bool {
+        if !self.sack_ok {
+            return false;
+        }
+        let una = if gt(h.ack, self.snd_una) {
+            h.ack
+        } else {
+            self.snd_una
+        };
+        self.board.trim(una);
+        let mut news = false;
+        for &(first, end) in h.sacks.blocks() {
+            if gt(first, una) && lt(first, end) && le(end, self.snd_max) {
+                news |= self.board.add(first, end);
+            }
+        }
+        news
+    }
+
+    /// The ranges received out of order, the one that changed last first (RFC 2018 section 4).
+    fn sack_blocks(&self) -> wire::Sacks {
+        let mut out = wire::Sacks::default();
+        let recent = self.ooo_recent.wrapping_sub(self.rcv_nxt);
+        let is_recent = |r: &(u32, u32)| (r.0..r.0 + r.1).contains(&recent);
+        let all = &self.ooo[..self.n_ooo];
+        let first = all.iter().filter(|r| is_recent(r));
+        for r in first.chain(all.iter().filter(|r| !is_recent(r))) {
+            let at = self.rcv_nxt.wrapping_add(r.0);
+            out.push(at, at.wrapping_add(r.1));
+        }
+        out
+    }
+
+    /// A segment with data went out. It acknowledges what was received in order; what was received
+    /// beyond that is only in an acknowledgement of its own.
+    fn acked_with_data(&mut self) {
+        self.ack_pending &= self.sack_ok && self.n_ooo > 0;
     }
 
     fn free_rx(&self) -> usize {
@@ -415,7 +525,7 @@ fn shift_for(cap: usize) -> u8 {
 
 pub struct Tcp {
     cfg: Config,
-    socks: [Sock; MAX_SOCKETS],
+    socks: &'static mut [Sock],
     rng: ChaCha20Rng,
     isn_key: [u8; 32],
     local_ip: Ipv4,
@@ -437,34 +547,28 @@ pub type Out<'a> = &'a mut dyn FnMut(Ipv4, Ipv4, &[u8]) -> Result<(), Error>;
 impl Tcp {
     /// Builds the engine. `seed` must come from a real entropy source: it keys the ISN hash and the
     /// port generator. A seed that fails [`rng::seed_looks_random`] is refused (`NoEntropy`), as are
-    /// buffers smaller than 1 KiB or larger than 1 GiB and a loopback area that is too small.
+    /// a table that is empty or larger than [`MAX_SOCKETS`], buffers smaller than 1 KiB or larger
+    /// than 1 GiB and a loopback area that is too small.
     pub fn new(cfg: Config, storage: Storage, seed: [u8; 32]) -> Result<Tcp, Error> {
         if !rng::seed_looks_random(&seed) {
             return Err(Error::NoEntropy);
         }
-        let Storage { rx, tx, lo } = storage;
+        let Storage { socks, lo } = storage;
         if lo.len() < LO_STORAGE {
             return Err(Error::NoSpace);
         }
-        if rx
-            .iter()
-            .chain(tx.iter())
-            .any(|b| b.len() < 1024 || b.len() > (1 << 30))
+        if socks.is_empty()
+            || socks.len() > MAX_SOCKETS
+            || socks
+                .iter()
+                .flat_map(|s| [s.rx.len(), s.tx.len()])
+                .any(|n| !(1024..=1 << 30).contains(&n))
         {
             return Err(Error::BadLength);
         }
         let mut rng = ChaCha20Rng::from_seed(seed);
         let mut isn_key = [0u8; 32];
         rng.fill(&mut isn_key);
-        let (mut rx_it, mut tx_it) = (rx.into_iter(), tx.into_iter());
-        let socks: [Sock; MAX_SOCKETS] = core::array::from_fn(|_| {
-            // both iterators hold exactly MAX_SOCKETS buffers
-            Sock::new(
-                rx_it.next().unwrap_or_default(),
-                tx_it.next().unwrap_or_default(),
-                0,
-            )
-        });
         Ok(Tcp {
             cfg,
             socks,
@@ -485,12 +589,32 @@ impl Tcp {
         })
     }
 
+    /// Ends every connection without a word to its peer and gives the storage back, with all sockets
+    /// free, for another engine.
+    pub fn into_storage(mut self) -> Storage {
+        for i in 0..self.socks.len() {
+            self.free(i);
+        }
+        Storage {
+            socks: self.socks,
+            lo: self.lo,
+        }
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
 
     pub fn config(&self) -> &Config {
         &self.cfg
+    }
+
+    /// The job of `owner` has a socket that was closed and is not finished: an owner at a limit may
+    /// have room when it is.
+    pub fn closing(&self, owner: Owner) -> bool {
+        self.socks
+            .iter()
+            .any(|s| s.used && s.orphan && s.owner.job == owner.job)
     }
 
     /// Sockets currently allocated (including connections that are closing).
@@ -504,7 +628,7 @@ impl Tcp {
         self.local_ip = ip;
         if old != IP_ANY && old != ip {
             // connections bound to the address that went away cannot continue
-            for i in 0..MAX_SOCKETS {
+            for i in 0..self.socks.len() {
                 let s = &self.socks[i];
                 if s.used && s.local_ip == old && s.state != State::Listen {
                     self.fail(i, Error::ConnReset);
@@ -530,7 +654,7 @@ impl Tcp {
         let gen_ = s.gen_.wrapping_add(1);
         let rx = core::mem::take(&mut s.rx);
         let tx = core::mem::take(&mut s.tx);
-        *s = Sock::new(rx, tx, gen_);
+        *s = Sock::with_generation(rx, tx, gen_);
     }
 
     /// Ends a connection with an error the owner will see; an orphan has no owner and is freed.
@@ -545,24 +669,85 @@ impl Tcp {
         }
     }
 
-    fn alloc_slot(&mut self) -> Option<usize> {
-        if let Some(i) = self.socks.iter().position(|s| !s.used) {
-            return Some(i);
-        }
-        // the table is full: the oldest TIME-WAIT connection makes room (its only purpose is to
-        // absorb stray segments of the old connection; losing it risks that, not correctness here),
-        // and failing that a closed connection in FIN-WAIT-2: everything it sent has been
-        // acknowledged, it only waits for a peer that may never close
-        let socks = &self.socks;
-        let orphans = |state: State| {
-            (0..MAX_SOCKETS).filter(move |&i| socks[i].state == state && socks[i].orphan)
+    /// A closed connection that can make room, among those `of` picks: the oldest in TIME-WAIT (its
+    /// only purpose is to absorb stray segments of the old connection; losing it risks that, not
+    /// correctness here), and failing that the oldest in FIN-WAIT-2: everything it sent has been
+    /// acknowledged, it only waits for a peer that may never close.
+    fn victim(&self, of: impl Fn(&Sock) -> bool) -> Option<usize> {
+        let oldest = |state: State, since: fn(&Sock) -> u64| {
+            self.socks
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.used && s.orphan && s.state == state && of(s))
+                .min_by_key(|(_, s)| since(s))
+                .map(|(i, _)| i)
         };
-        let victim = orphans(State::TimeWait)
-            .min_by_key(|&i| self.socks[i].tw_until.unwrap_or(0))
-            .or_else(|| orphans(State::FinWait2).min_by_key(|&i| self.socks[i].orphan_until))?;
+        oldest(State::TimeWait, |s| s.tw_until.unwrap_or(0))
+            .or_else(|| oldest(State::FinWait2, |s| s.orphan_until))
+    }
+
+    /// Gives up one closed connection that `of` picks; false if there is none.
+    fn evict(&mut self, of: impl Fn(&Sock) -> bool) -> bool {
+        let Some(i) = self.victim(of) else {
+            return false;
+        };
         self.stats.time_wait_evicted = self.stats.time_wait_evicted.wrapping_add(1);
-        self.free(victim);
-        Some(victim)
+        self.free(i);
+        true
+    }
+
+    /// Makes sure `owner` can be charged one more socket. `had` is who is charged for it now, if
+    /// the socket exists already.
+    fn check_quota(&mut self, owner: Owner, had: Option<Owner>) -> Result<(), Error> {
+        let of_process = |s: &Sock| s.used && s.owner.process == owner.process;
+        let of_job = |s: &Sock| s.used && s.owner.job == owner.job;
+        if had.is_none_or(|h| h.process != owner.process) {
+            while self.socks.iter().filter(|s| of_process(s)).count() >= self.cfg.per_process {
+                if !self.evict(of_process) {
+                    return Err(Error::SocketQuota);
+                }
+            }
+        }
+        if had.is_none_or(|h| h.job != owner.job) {
+            while self.socks.iter().filter(|s| of_job(s)).count() >= self.cfg.per_job {
+                if !self.evict(of_job) {
+                    return Err(Error::SocketQuota);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes sure at least `free` sockets are free.
+    fn make_room(&mut self, free: usize) -> Result<(), Error> {
+        while self.socks.iter().filter(|s| !s.used).count() < free {
+            if !self.evict(|_| true) {
+                return Err(Error::TooManySockets);
+            }
+        }
+        Ok(())
+    }
+
+    /// A free slot, charged to `owner`.
+    fn alloc_slot(&mut self, owner: Owner) -> Result<usize, Error> {
+        self.check_quota(owner, None)?;
+        let reserve = if owner.system {
+            0
+        } else {
+            self.cfg.system_reserve
+        };
+        self.make_room(reserve.saturating_add(1))?;
+        let i = self
+            .socks
+            .iter()
+            .position(|s| !s.used)
+            .ok_or(Error::TooManySockets)?;
+        let s = &mut self.socks[i];
+        s.used = true;
+        s.owner = owner;
+        s.seqno = self.next_seqno;
+        self.next_seqno = self.next_seqno.wrapping_add(1);
+        Ok(i)
     }
 
     fn init_conn_params(&mut self, i: usize) {
@@ -578,17 +763,19 @@ impl Tcp {
 
     // ---- socket calls ----
 
-    /// A new unconnected socket.
+    /// A new unconnected socket of the caller of the engine itself (the default [`Owner`]).
     pub fn open(&mut self) -> Result<SockId, Error> {
-        let i = self.alloc_slot().ok_or(Error::TooManySockets)?;
-        let s = &mut self.socks[i];
-        s.used = true;
-        let seq = self.next_seqno;
-        self.next_seqno = self.next_seqno.wrapping_add(1);
-        s.seqno = seq;
+        self.open_for(Owner::default())
+    }
+
+    /// A new unconnected socket, charged to `owner`: `SocketQuota` when the owner has as many as it
+    /// may, `TooManySockets` when the table is full (less the reserve, for a process that is not a
+    /// system process).
+    pub fn open_for(&mut self, owner: Owner) -> Result<SockId, Error> {
+        let i = self.alloc_slot(owner)?;
         Ok(SockId {
-            slot: i as u8,
-            gen_: s.gen_,
+            slot: i as u16,
+            gen_: self.socks[i].gen_,
         })
     }
 
@@ -644,7 +831,7 @@ impl Tcp {
         Ok(())
     }
 
-    /// Makes a bound socket a listener; at most `backlog` (1..=8) connections are half-open or
+    /// Makes a bound socket a listener; at most `backlog` (1 to [`MAX_BACKLOG`]) connections are half-open or
     /// waiting to be accepted at any time, further SYNs are dropped.
     pub fn listen(&mut self, id: SockId, backlog: usize) -> Result<(), Error> {
         let i = self.idx(id)?;
@@ -652,7 +839,7 @@ impl Tcp {
         if !s.bound || s.spent || s.state != State::Closed || s.err.is_some() {
             return Err(Error::InvalidState);
         }
-        if backlog == 0 || backlog > MAX_SOCKETS {
+        if backlog == 0 || backlog > MAX_BACKLOG {
             return Err(Error::BadLength);
         }
         s.state = State::Listen;
@@ -730,25 +917,42 @@ impl Tcp {
         Ok(())
     }
 
-    /// Takes the oldest finished connection of a listener.
+    /// Takes the oldest finished connection of a listener; it stays charged to the listener's owner.
     pub fn accept(&mut self, id: SockId) -> Result<(SockId, (Ipv4, u16)), Error> {
+        let owner = self.socks[self.idx(id)?].owner;
+        self.accept_for(id, owner)
+    }
+
+    /// Like [`Tcp::accept`], but the connection is charged to `owner` from now on. An owner at its
+    /// limit gets `SocketQuota`, and one that is not a system process gets `TooManySockets` when it
+    /// would take over a system process's socket while less than the reserve is free. In both cases
+    /// the connection goes on waiting.
+    pub fn accept_for(&mut self, id: SockId, owner: Owner) -> Result<(SockId, (Ipv4, u16)), Error> {
         let l = self.idx(id)?;
         if self.socks[l].state != State::Listen {
             return Err(Error::InvalidState);
         }
-        let c = (0..MAX_SOCKETS)
+        let c = (0..self.socks.len())
             .filter(|&j| {
                 let s = &self.socks[j];
-                s.used && s.parent == Some(l as u8) && !s.accepted && s.state != State::SynRcvd
+                s.used && s.parent == Some(l as u16) && !s.accepted && s.state != State::SynRcvd
             })
             .min_by_key(|&j| self.socks[j].seqno)
             .ok_or(Error::WouldBlock)?;
+        // room is made only among closed connections, so `c` stays where it is
+        let had = self.socks[c].owner;
+        self.check_quota(owner, Some(had))?;
+        if had.system && !owner.system {
+            // the slot was taken without regard to the reserve, which must be whole without it
+            self.make_room(self.cfg.system_reserve)?;
+        }
         let s = &mut self.socks[c];
+        s.owner = owner;
         s.accepted = true;
         s.parent = None;
         Ok((
             SockId {
-                slot: c as u8,
+                slot: c as u16,
                 gen_: s.gen_,
             },
             (s.remote_ip, s.remote_port),
@@ -846,9 +1050,9 @@ impl Tcp {
         match self.socks[i].state {
             State::Closed | State::SynSent => self.free(i),
             State::Listen => {
-                for j in 0..MAX_SOCKETS {
+                for j in 0..self.socks.len() {
                     let c = &mut self.socks[j];
-                    if c.used && c.parent == Some(i as u8) && !c.accepted {
+                    if c.used && c.parent == Some(i as u16) && !c.accepted {
                         c.parent = None;
                         c.orphan = true;
                         c.rst_due = true;
@@ -918,7 +1122,7 @@ impl Tcp {
         };
         let acceptable = s.state == State::Listen
             && self.socks.iter().any(|c| {
-                c.used && c.parent == Some(i as u8) && !c.accepted && c.state != State::SynRcvd
+                c.used && c.parent == Some(i as u16) && !c.accepted && c.state != State::SynRcvd
             });
         Ok(Status {
             state: s.state,
@@ -983,7 +1187,7 @@ impl Tcp {
     }
 
     fn find_conn(&self, lip: Ipv4, lport: u16, rip: Ipv4, rport: u16) -> Option<usize> {
-        (0..MAX_SOCKETS).find(|&i| {
+        (0..self.socks.len()).find(|&i| {
             let s = &self.socks[i];
             s.used
                 && !matches!(s.state, State::Closed | State::Listen)
@@ -995,7 +1199,7 @@ impl Tcp {
     }
 
     fn find_listener(&self, ip: Ipv4, port: u16) -> Option<usize> {
-        (0..MAX_SOCKETS).find(|&i| {
+        (0..self.socks.len()).find(|&i| {
             let s = &self.socks[i];
             s.used
                 && s.state == State::Listen
@@ -1008,7 +1212,10 @@ impl Tcp {
         self.stats.segs_in = self.stats.segs_in.wrapping_add(1);
         if let Some(i) = self.find_conn(dst, h.dst_port, src, h.src_port) {
             let s = &self.socks[i];
+            // not while somebody holds the socket (it was shut down, not closed): its slot is not
+            // ours to give away, and the SYN gets a challenge ACK like on any other connection
             let reopen = s.state == State::TimeWait
+                && s.orphan
                 && h.has(SYN)
                 && !h.has(ACK)
                 && gt(h.seq, s.rcv_nxt)
@@ -1048,31 +1255,25 @@ impl Tcp {
         let waiting = self
             .socks
             .iter()
-            .filter(|c| c.used && c.parent == Some(l as u8) && !c.accepted)
+            .filter(|c| c.used && c.parent == Some(l as u16) && !c.accepted)
             .count();
         if waiting >= usize::from(self.socks[l].backlog) {
             self.stats.syn_dropped = self.stats.syn_dropped.wrapping_add(1);
             return;
         }
-        let Some(c) = self.alloc_slot() else {
+        let Ok(c) = self.alloc_slot(self.socks[l].owner) else {
             self.stats.syn_dropped = self.stats.syn_dropped.wrapping_add(1);
             return;
         };
         let iss = self.isn(now, dst, h.dst_port, src, h.src_port);
-        let seq = self.next_seqno;
-        self.next_seqno = self.next_seqno.wrapping_add(1);
-        let l_gen = self.socks[l].gen_;
-        let _ = l_gen;
         let s = &mut self.socks[c];
-        s.used = true;
-        s.seqno = seq;
         s.local_ip = dst;
         s.local_port = h.dst_port;
         s.remote_ip = src;
         s.remote_port = h.src_port;
         s.bound = true;
         s.spent = true;
-        s.parent = Some(l as u8);
+        s.parent = Some(l as u16);
         s.state = State::SynRcvd;
         s.irs = h.seq;
         s.rcv_nxt = h.seq.wrapping_add(1);
@@ -1087,9 +1288,12 @@ impl Tcp {
         self.output(c, now, out);
     }
 
-    /// Takes the peer's SYN options: MSS, and the window scale (ours is used only if it sent one).
+    /// Takes the peer's SYN options: MSS, the window scale (ours is used only if it sent one) and
+    /// whether it knows selective acknowledgements.
     fn apply_syn_options(&mut self, i: usize, h: &Header) {
+        let sack = self.cfg.sack;
         let s = &mut self.socks[i];
+        s.sack_ok = sack && h.sack_permitted;
         s.mss = h.mss.map_or(536, |m| m.min(MSS)).max(64);
         s.rcv_adv = s.rcv_nxt;
         s.ws_ok = h.wscale.is_some();
@@ -1279,6 +1483,7 @@ impl Tcp {
         s.persist_unanswered = 0;
         let mss = u32::from(s.mss);
         let wnd_new = u32::from(h.window) << s.snd_shift;
+        let news = s.note_sacks(h);
         if gt(ack, s.snd_una) {
             let acked = ack.wrapping_sub(s.snd_una);
             let data_end = s.tx_len as u32;
@@ -1303,6 +1508,13 @@ impl Tcp {
                     s.in_recovery = false;
                     s.dup_acks = 0;
                     s.cwnd = s.ssthresh.min(flight.max(mss) + mss);
+                } else if s.sack_ok {
+                    // what was sent again has arrived and the segment after it, which was sent
+                    // before, has not: it is lost even if the peer reports nothing beyond it
+                    if ge(ack, s.high_rxt) {
+                        s.retx_one = true;
+                        s.tail_lost |= s.board.is_empty();
+                    }
                 } else {
                     // partial acknowledgement: retransmit the next hole, deflate
                     s.retx_one = true;
@@ -1339,12 +1551,15 @@ impl Tcp {
             }
         } else if ack == s.snd_una {
             // a duplicate acknowledgement (RFC 5681 section 2) must not carry data or change the
-            // window, and something must be outstanding
-            let is_dup = data.is_empty()
-                && !h.has(FIN)
-                && wnd_new == s.snd_wnd
-                && s.flight() > 0
-                && s.rto_at.is_some();
+            // window, and something must be outstanding. With selective acknowledgements it is one that
+            // reports more data (RFC 6675 section 2).
+            let is_dup = s.flight() > 0
+                && s.rto_at.is_some()
+                && if s.sack_ok {
+                    news
+                } else {
+                    data.is_empty() && !h.has(FIN) && wnd_new == s.snd_wnd
+                };
             if lt(s.snd_wl1, h.seq) || (s.snd_wl1 == h.seq && le(s.snd_wl2, ack)) {
                 s.snd_wnd = wnd_new;
                 s.snd_wl1 = h.seq;
@@ -1353,7 +1568,9 @@ impl Tcp {
             }
             if is_dup {
                 s.dup_acks = s.dup_acks.saturating_add(1);
-                if s.in_recovery {
+                if s.sack_ok {
+                    // decided below, also for an acknowledgement that is no duplicate
+                } else if s.in_recovery {
                     s.cwnd = s.cwnd.saturating_add(mss).min(MAX_CWND); // window inflation
                 } else if s.dup_acks == 3 && gt(ack, s.recover) {
                     let flight = s.flight();
@@ -1368,6 +1585,24 @@ impl Tcp {
             }
         }
         let s = &mut self.socks[i];
+        if !s.in_recovery
+            && !s.board.is_empty()
+            && s.flight() > 0
+            && gt(s.snd_una, s.recover)
+            && (s.dup_acks >= 3 || s.board.first_lost(mss))
+        {
+            // RFC 6675 section 5 step 4; output sends the first segment again and then what fits
+            s.ssthresh = (s.flight().min(s.cwnd) / 2).max(2 * mss);
+            s.cwnd = s.ssthresh;
+            s.recover = s.snd_max.wrapping_sub(1);
+            s.in_recovery = true;
+            s.high_rxt = s.snd_una;
+            s.rescued = false;
+            s.tail_lost = false;
+            s.retx_one = true;
+            s.rtt_probe = None;
+            self.stats.fast_retx = self.stats.fast_retx.wrapping_add(1);
+        }
         if s.snd_wnd > 0 {
             s.persist_at = None;
             s.persist_shift = 0;
@@ -1474,6 +1709,7 @@ impl Tcp {
             } else if !Self::ooo_insert(s, off as u32, d.len() as u32) {
                 self.stats.ooo_dropped = self.stats.ooo_dropped.wrapping_add(1);
             } else {
+                s.ooo_recent = seq;
                 self.stats.ooo_stored = self.stats.ooo_stored.wrapping_add(1);
             }
         }
@@ -1565,9 +1801,7 @@ impl Tcp {
             seq,
             ack,
             flags,
-            window: 0,
-            mss: None,
-            wscale: None,
+            ..Header::default()
         };
         if let Ok(n) = wire::finish(&mut self.seg, local, remote, &rh, 0) {
             self.stats.rsts_sent = self.stats.rsts_sent.wrapping_add(1);
@@ -1616,7 +1850,9 @@ impl Tcp {
 
     fn send_seg(&mut self, i: usize, t: Tx, out: Out<'_>) -> Result<(), Error> {
         let (l, r, n) = {
-            let Tcp { socks, seg, .. } = self;
+            let Tcp {
+                socks, seg, cfg, ..
+            } = self;
             let s = &mut socks[i];
             let syn = t.flags & SYN != 0;
             let mut h = Header {
@@ -1625,18 +1861,20 @@ impl Tcp {
                 seq: t.seq,
                 ack: if t.flags & ACK != 0 { s.rcv_nxt } else { 0 },
                 flags: t.flags,
-                window: 0,
-                mss: None,
-                wscale: None,
+                ..Header::default()
             };
             if syn {
                 h.mss = Some(MSS);
                 if s.state == State::SynSent || s.ws_ok {
                     h.wscale = Some(s.rcv_shift);
                 }
+                h.sack_permitted = s.sack_ok || (s.state == State::SynSent && cfg.sack);
                 h.window = s.free_rx().min(65535) as u16;
             } else {
                 h.window = (s.window() >> s.rcv_shift) as u16;
+            }
+            if t.flags == ACK && t.len == 0 && s.sack_ok {
+                h.sacks = s.sack_blocks();
             }
             let hl = wire::header_len(&h);
             if t.len > 0 {
@@ -1752,13 +1990,73 @@ impl Tcp {
         }
     }
 
+    /// In a recovery with selective acknowledgements: sends again what is missing, as far as the
+    /// congestion window allows (NextSeg of RFC 6675). With `lost` only gaps that count as lost;
+    /// otherwise all gaps, and then, when the end of the window is known to be lost, once its last segment:
+    /// the report about that one shows what else is missing. (RFC 6675 sends it without knowing.)
+    /// False if a segment could not be sent yet.
+    fn fill_gaps(&mut self, i: usize, lost: bool, out: Out<'_>) -> bool {
+        loop {
+            let s = &self.socks[i];
+            let mss = u32::from(s.mss);
+            if !s.sack_ok || !s.in_recovery || s.cwnd.saturating_sub(s.on_the_way()) < mss {
+                return true;
+            }
+            let top = s.board.top(s.snd_una);
+            let (start, end, rescue) = match s.board.gap(s.snd_una, s.high_rxt, mss, lost) {
+                Some((a, b)) => (a, b, false),
+                None if !lost && s.tail_lost && !s.rescued => {
+                    // what was sent since the recovery began may well be on its way
+                    let end = s.recover.wrapping_add(1);
+                    let end = if lt(s.snd_nxt, end) { s.snd_nxt } else { end };
+                    let last = end.wrapping_sub(mss);
+                    let from = if gt(s.high_rxt, top) { s.high_rxt } else { top };
+                    if !lt(from, end) {
+                        return true;
+                    }
+                    (if gt(last, from) { last } else { from }, end, true)
+                }
+                None => return true,
+            };
+            let off = start.wrapping_sub(s.snd_una) as usize;
+            let want = end.wrapping_sub(start);
+            let len = s.tx_len.saturating_sub(off).min(want.min(mss) as usize);
+            let fin = s.fin_in_flight() && off + len == s.tx_len && want as usize > len;
+            if len == 0 && !fin {
+                return true;
+            }
+            let t = Tx {
+                seq: start,
+                flags: if fin { FIN | ACK } else { ACK },
+                off,
+                len,
+            };
+            let r = self.send_seg(i, t, out);
+            if self.classify(i, r, false) != Flow::Sent {
+                return false;
+            }
+            self.stats.sack_retx = self.stats.sack_retx.wrapping_add(1);
+            let s = &mut self.socks[i];
+            if rescue {
+                s.rescued = true;
+            } else {
+                s.high_rxt = start.wrapping_add(len as u32 + u32::from(fin));
+            }
+            s.rtt_probe = None; // Karn
+            s.acked_with_data();
+        }
+    }
+
     fn output_sync(&mut self, i: usize, now: u64, out: Out<'_>) {
         // a fast retransmit or a partial acknowledgement asks for the first unacknowledged segment
         if self.socks[i].retx_one {
             self.socks[i].retx_one = false;
             let s = &self.socks[i];
+            // not into what the peer has already
+            let gap = s.board.ranges().first();
+            let gap = gap.map_or(usize::MAX, |r| r.0.wrapping_sub(s.snd_una) as usize);
             let (flags, len) = if s.tx_len > 0 {
-                (ACK, s.tx_len.min(usize::from(s.mss)))
+                (ACK, s.tx_len.min(usize::from(s.mss)).min(gap))
             } else if s.fin_in_flight() {
                 (FIN | ACK, 0)
             } else {
@@ -1779,18 +2077,28 @@ impl Tcp {
                 let rto = self.socks[i].rto;
                 let s = &mut self.socks[i];
                 s.rtt_probe = None;
-                s.ack_pending = false;
+                s.high_rxt = s
+                    .snd_una
+                    .wrapping_add(len as u32 + u32::from(flags & FIN != 0));
+                s.acked_with_data();
                 if s.rto_at.is_none() {
                     s.rto_at = Some(now + rto);
                 }
             }
+        }
+        // what is lost goes before new data, and what may be lost after it
+        if !self.fill_gaps(i, true, out) {
+            return;
         }
         loop {
             let s = &self.socks[i];
             let flight = s.flight();
             let sent = s.sent_data();
             let unsent = s.tx_len - sent;
-            let usable = s.cwnd.min(s.snd_wnd).saturating_sub(flight);
+            let usable = s
+                .cwnd
+                .saturating_sub(s.on_the_way())
+                .min(s.snd_wnd.saturating_sub(flight));
             let mss = usize::from(s.mss);
             let (flags, len) = if unsent > 0 {
                 if s.snd_wnd == 0 || usable == 0 {
@@ -1833,7 +2141,10 @@ impl Tcp {
             if s.rto_at.is_none() {
                 s.rto_at = Some(now + rto);
             }
-            s.ack_pending = false;
+            s.acked_with_data();
+        }
+        if !self.fill_gaps(i, false, out) {
+            return;
         }
         // acknowledgements and window updates
         let s = &mut self.socks[i];
@@ -1935,6 +2246,7 @@ impl Tcp {
                 s.in_recovery = false;
                 s.dup_acks = 0;
                 s.recover = s.snd_max.wrapping_sub(1);
+                s.board.clear(); // RFC 2018: the peer may have thrown away what it reported
                 s.rto = (s.rto * 2).min(cfg.max_rto_ms);
                 s.snd_nxt = s.snd_una; // go back: everything unacknowledged is sent again
                 self.stats.rto_retx = self.stats.rto_retx.wrapping_add(1);
@@ -1989,11 +2301,22 @@ impl Tcp {
     /// after socket calls that queue data or change state.
     pub fn poll(&mut self, now: u64, out: Out<'_>) {
         self.drain_lo(now, out);
-        for i in 0..MAX_SOCKETS {
+        for i in 0..self.socks.len() {
+            if !self.socks[i].used {
+                continue;
+            }
             self.timers(i, now, out);
             self.output(i, now, out);
+            // the loopback queue is short, and every socket may have something for it
+            if self.lo_len > 0 {
+                self.drain_lo(now, out);
+            }
         }
-        self.drain_lo(now, out);
+    }
+
+    /// Segments between local addresses are waiting: [`Tcp::poll`] has work right now.
+    pub fn loopback_pending(&self) -> bool {
+        self.lo_len > 0
     }
 
     /// Earliest time at which [`Tcp::poll`] has work; 0 when work is waiting already.
@@ -2038,13 +2361,17 @@ mod tests {
     extern crate std;
     use super::*;
 
+    const TABLE: usize = 8;
+
     fn engine() -> Tcp {
         fn leak(n: usize) -> &'static mut [u8] {
             std::boxed::Box::leak(std::vec![0u8; n].into_boxed_slice())
         }
+        let socks: std::vec::Vec<Sock> = (0..TABLE)
+            .map(|_| Sock::new(leak(1024), leak(1024)))
+            .collect();
         let storage = Storage {
-            rx: core::array::from_fn(|_| leak(1024)),
-            tx: core::array::from_fn(|_| leak(1024)),
+            socks: std::boxed::Box::leak(socks.into_boxed_slice()),
             lo: leak(LO_STORAGE),
         };
         let seed = core::array::from_fn(|i| (i * 7) as u8);
@@ -2086,8 +2413,7 @@ mod tests {
             ack,
             flags: ACK,
             window: 4096,
-            mss: None,
-            wscale: None,
+            ..Header::default()
         };
         let mut seg = [0u8; 64];
         let n = wire::finish(&mut seg, REMOTE, LOCAL, &h, 0).unwrap();
@@ -2141,7 +2467,7 @@ mod tests {
     #[test]
     fn a_full_table_gives_up_an_orphan_that_only_waits_for_the_peer_to_close() {
         let mut t = engine();
-        for _ in 0..MAX_SOCKETS {
+        for _ in 0..TABLE {
             t.open().unwrap();
         }
         assert_eq!(t.open().unwrap_err(), Error::TooManySockets);
@@ -2173,6 +2499,7 @@ mod tests {
             segs_out: m,
             rto_retx: m,
             fast_retx: m,
+            sack_retx: m,
             ooo_stored: m,
             ooo_dropped: m,
             challenge_acks: m,

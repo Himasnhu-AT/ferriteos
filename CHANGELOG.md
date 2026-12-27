@@ -6,6 +6,11 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- Network: 256 TCP sockets at once for programs (it was 8 for the whole system), and 32 more that only system processes can take. A process may have 48 (`SYS_SOCKET` and `SYS_ACCEPT` then return EMFILE) and a job 128; a connection counts until it is finished, not only until it is closed. A listener's backlog can be 16 ([#86](https://github.com/Himasnhu-AT/ferriteos/issues/86)).
+- Network: TCP uses selective acknowledgements when the peer does, so several segments lost in one window are sent again in one round trip (it was one round trip for each, or a timeout).
+- Network: packets that arrive in fragments are put together, with fixed limits on memory, on time and per sender, and refused when parts overlap. Datagrams of more than 1472 bytes are sent in fragments.
+- Network: UDP sockets for programs. `SYS_SOCKET` with argument 1 makes one, and the calls for TCP sockets work on it: `SYS_SOCK_SEND` takes a destination in its fifth argument, `SYS_SOCK_RECV` a place for the sender's address (`net_udp`, `sock_send_to` and `sock_recv_from` in the userland library). 64 in the system, 16 per process.
+- Network: names are looked up at the same time, 32 in the system and 16 per job (it was one; a second lookup failed with EBUSY). One more waits for a place until its timeout; some places are kept for system processes and for jobs that have no lookup.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
   - **fork and exec** (`SYS_FORK` 53, `SYS_EXEC` 54): fork shares every private page copy-on-write; exec replaces the image (an embedded program or bytes in memory) and keeps pid, job and capabilities.
@@ -49,7 +54,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Data loss: a normal boot no longer writes test patterns to the disk; a failed `cp` keeps the existing destination; an Editor whose open failed no longer saves over the file; a first format or an installation interrupted by a power cut is finished on the next boot.
 - A slow virtio-blk request no longer marks the disk broken until reboot (the driver sleeps, times out after 10 s and waits for the outstanding request before the next one).
 - Kernel: a kill that raced with the victim going to sleep was lost; senders to a server that had exited waited forever; an interrupt during entry to a new thread could replace its user entry point; TPIDR_EL0 was not switched between threads.
-- Network: a 1518-byte VLAN frame panicked the kernel; a DNS or ping answer could be delivered to another process; a DHCP client that had given up never tried again.
+- Network: a 1518-byte VLAN frame panicked the kernel; a DNS or ping answer could be delivered to another process; a DHCP client that had given up never tried again; a new connection from the same address and port could take the place of a socket in TIME-WAIT that a program had shut down but not closed.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security

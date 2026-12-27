@@ -1,4 +1,5 @@
-//! DNS stub resolver: query builder, strict response parser and a one-query-at-a-time client.
+//! DNS stub resolver: query builder, strict response parser, a client for one query ([`Resolver`]) and
+//! a table of them ([`Queries`]).
 //!
 //! Only A records over UDP. A response is accepted only if its id matches, it is a response to a
 //! standard query, it echoes our single question, and every length and name pointer inside it is
@@ -7,7 +8,8 @@
 //! point at this host or at a special-purpose range (see [`usable_answer`]) are skipped, so a name
 //! cannot be rebound to services listening on loopback.
 use crate::rng::ChaCha20Rng;
-use crate::{Error, Ipv4};
+use crate::stack::Completion;
+use crate::{Error, Ipv4, Owner};
 
 pub const PORT: u16 = 53;
 pub const HEADER_LEN: usize = 12;
@@ -21,6 +23,16 @@ pub const CLASS_IN: u16 = 1;
 /// Query attempts (the first send plus retries) and the first timeout, doubled per attempt.
 pub const MAX_SENDS: u8 = 3;
 pub const BASE_TIMEOUT_MS: u64 = 1_000;
+/// Queries in flight, or answered and not yet collected, at the same time.
+pub const MAX_QUERIES: usize = 32;
+/// How many of them the processes of one job may have.
+pub const JOB_QUERIES: usize = 16;
+/// How many are left for system processes.
+pub const RESERVED_QUERIES: usize = 4;
+/// How many more are left for jobs that have none, so that jobs with many cannot keep the others out.
+pub const FIRST_QUERIES: usize = 4;
+/// How long an answer nobody collects keeps its place.
+pub const UNCLAIMED_MS: u64 = 10_000;
 
 /// Checks a host name: 1..=253 bytes, labels of 1..=63 bytes of ASCII letters, digits, '-' or '_';
 /// one trailing dot is allowed. Returns the length without the trailing dot.
@@ -301,5 +313,184 @@ impl Resolver {
 
     pub fn deadline(&self) -> Option<u64> {
         self.active.then_some(self.next_at)
+    }
+}
+
+struct Query {
+    resolver: Resolver,
+    ticket: u64,
+    owner: Owner,
+    /// The outcome and when it came, until its owner takes it.
+    outcome: Option<(u64, Result<Answer, Error>)>,
+}
+
+impl Query {
+    fn in_use(&self) -> bool {
+        self.resolver.is_active() || self.outcome.is_some()
+    }
+}
+
+/// The queries of all processes. Each has a transaction id, a source port and a random generator of
+/// its own, and its outcome is handed out only for its ticket, so one caller can neither see, supply
+/// nor cancel what another one asked for. Nothing is cached: a forged answer that got through would
+/// reach only the caller whose query it hit, and asking for the same name many times at once does
+/// not make it easier to forge an answer for somebody else.
+pub struct Queries {
+    table: [Query; MAX_QUERIES],
+    last_ticket: u64,
+}
+
+// it is built on the stack of the thread that starts the network
+const _: () = assert!(size_of::<Queries>() <= 16 * 1024);
+
+impl Queries {
+    /// `rng` must have been seeded from a real entropy source.
+    pub fn new(rng: &mut ChaCha20Rng) -> Self {
+        Queries {
+            table: core::array::from_fn(|_| {
+                let mut seed = [0u8; 32];
+                rng.fill(&mut seed);
+                Query {
+                    resolver: Resolver::seeded(seed),
+                    ticket: 0,
+                    owner: Owner::default(),
+                    outcome: None,
+                }
+            }),
+            last_ticket: 0,
+        }
+    }
+
+    /// Starts a query for `name` and returns its ticket. `Busy` when the job of `owner` has
+    /// [`JOB_QUERIES`] already, or only places are left that are kept for others: the last
+    /// [`RESERVED_QUERIES`] for system processes, and [`FIRST_QUERIES`] before them for jobs that
+    /// have no query.
+    pub fn start(&mut self, now: u64, name: &[u8], owner: Owner) -> Result<u64, Error> {
+        validate_name(name)?;
+        for q in &mut self.table {
+            if q.outcome
+                .is_some_and(|(at, _)| now.saturating_sub(at) >= UNCLAIMED_MS)
+            {
+                q.outcome = None; // whoever asked is gone
+            }
+        }
+        let used = self.table.iter().filter(|q| q.in_use());
+        let of_job = used.clone().filter(|q| q.owner.job == owner.job).count();
+        if of_job >= JOB_QUERIES {
+            return Err(Error::Busy);
+        }
+        let kept = match (owner.system, of_job) {
+            (true, _) => 0,
+            (false, 0) => RESERVED_QUERIES,
+            (false, _) => RESERVED_QUERIES + FIRST_QUERIES,
+        };
+        if used.count() + kept >= MAX_QUERIES {
+            return Err(Error::Busy);
+        }
+        let i = self
+            .table
+            .iter()
+            .position(|q| !q.in_use())
+            .ok_or(Error::Busy)?;
+        self.table[i].resolver.start(name, now)?;
+        // answers are told apart by the port they arrive on
+        while self.port_shared(i) {
+            self.table[i].resolver.cancel();
+            self.table[i].resolver.start(name, now)?;
+        }
+        self.last_ticket = self.last_ticket.wrapping_add(1);
+        self.table[i].ticket = self.last_ticket;
+        self.table[i].owner = owner;
+        Ok(self.last_ticket)
+    }
+
+    fn port_shared(&self, i: usize) -> bool {
+        let port = self.table[i].resolver.src_port();
+        self.table
+            .iter()
+            .enumerate()
+            .any(|(j, q)| j != i && q.resolver.is_active() && q.resolver.src_port() == port)
+    }
+
+    fn find(&mut self, ticket: u64) -> Option<&mut Query> {
+        self.table
+            .iter_mut()
+            .find(|q| q.in_use() && q.ticket == ticket)
+    }
+
+    /// The outcome of the query `ticket`, handed out once.
+    pub fn take(&mut self, ticket: u64) -> Completion<Result<Answer, Error>> {
+        match self.find(ticket) {
+            Some(q) => match q.outcome.take() {
+                Some((_, r)) => Completion::Done(r),
+                None => Completion::Pending,
+            },
+            None => Completion::Gone,
+        }
+    }
+
+    /// Abandons the query `ticket`, whether it is still running or has an unclaimed outcome.
+    pub fn cancel(&mut self, ticket: u64) {
+        if let Some(q) = self.find(ticket) {
+            q.resolver.cancel();
+            q.outcome = None;
+        }
+    }
+
+    pub fn any_active(&self) -> bool {
+        self.table.iter().any(|q| q.resolver.is_active())
+    }
+
+    pub fn deadline(&self) -> Option<u64> {
+        self.table
+            .iter()
+            .filter_map(|q| q.resolver.deadline())
+            .min()
+    }
+
+    /// The running query that expects its answer on `port`.
+    pub fn on_port(&self, port: u16) -> Option<usize> {
+        self.table
+            .iter()
+            .position(|q| q.resolver.is_active() && q.resolver.src_port() == port)
+    }
+
+    /// Hands the datagram `m` to query `i` (see [`Queries::on_port`]). False if it is no answer to it;
+    /// otherwise the query has ended. An answer that names `ours`, the address of this host, is not an
+    /// address: it would reach local listeners just like loopback does.
+    pub fn handle(&mut self, i: usize, now: u64, m: &[u8], ours: Ipv4) -> bool {
+        let q = &mut self.table[i];
+        let Some(r) = q.resolver.handle(m) else {
+            return false;
+        };
+        let r = match r {
+            Ok(a) if a.addr == ours => Err(Error::NoAddress),
+            r => r,
+        };
+        q.outcome = Some((now, r));
+        true
+    }
+
+    /// Ends query `i` with an error, if it is running.
+    pub fn fail(&mut self, i: usize, now: u64, e: Error) {
+        let q = &mut self.table[i];
+        if q.resolver.is_active() {
+            q.resolver.cancel();
+            q.outcome = Some((now, Err(e)));
+        }
+    }
+
+    /// What query `i` has to send now, written to `out`: the length and the source port. An error is
+    /// its outcome.
+    pub fn poll(&mut self, i: usize, now: u64, out: &mut [u8]) -> Option<(usize, u16)> {
+        let q = &mut self.table[i];
+        match q.resolver.poll(now, out) {
+            Ok(n) => n.map(|n| (n, q.resolver.src_port())),
+            Err(e) => {
+                q.resolver.cancel();
+                q.outcome = Some((now, Err(e)));
+                None
+            }
+        }
     }
 }

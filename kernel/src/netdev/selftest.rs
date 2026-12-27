@@ -119,11 +119,25 @@ fn tcp_selftest() {
         crate::irq::wait();
     }
     assert_eq!(live_sockets(), 0, "socket capability leaked after kill");
+    // the parent and its six programs
+    run_programs(&[("netcheck", &["crowd"])], 7, 60_000);
+    let t2 = uptime_ms();
+    while uptime_ms() < t2 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 0, "socket capabilities leaked by the crowd");
+    // the parent, a program with three forks and one with a single fork
+    run_programs(&[("netcheck", &["shares"])], 7, 60_000);
+    let t3 = uptime_ms();
+    while uptime_ms() < t3 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 0, "socket capabilities leaked by the forks");
     let open = with_net(|g| g.as_ref().map_or(0, |n| n.in_use()));
     // connections of the earlier tests may still be in TIME-WAIT (4 s); a killed process must
     // leave nothing of its own: the listener was in Listen state, which frees at once
     crate::println!(
-        "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe; {open} slot(s) still lingering)"
+        "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once; {open} slot(s) still lingering)"
     );
 }
 
@@ -134,8 +148,9 @@ impl Net {
 }
 
 /// Boot self-test: the loopback TCP tests (no NIC needed), then, with a NIC, DHCP, ARP, ICMP echo,
-/// a DNS query (informational), the EL0 `ping` tool and an HTTP fetch from the host. Prints SKIPPED,
-/// not OK, when no NIC is attached; ktest accepts that only with KTEST_NO_NET=1.
+/// a DNS query to the host's resolver (informational), the EL0 `ping` tool, and, from the servers of
+/// the test script, many name lookups at the same time and an HTTP fetch. Prints SKIPPED, not OK, when
+/// no NIC is attached; ktest accepts that only with KTEST_NO_NET=1.
 pub fn selftest() {
     let have_nic = init(
         "selftest: virtio-net SKIPPED: no virtio-net device attached (use -device virtio-net-device)",
@@ -184,24 +199,83 @@ pub fn selftest() {
     // the EL0 ping tool, through the syscalls
     run_programs(&[("ping", &[])], 1, 15_000);
     crate::println!("selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)");
+    udp_selftest();
+    dns_selftest(gw);
     http_selftest(gw);
+}
+
+/// The port of a server that the test script started on the host and announces in the fw_cfg file
+/// `file`; `None` without the file.
+fn announced_port(file: &str) -> Option<u16> {
+    let mut b = [0u8; 8];
+    let n = crate::fwcfg::read_file(file, &mut b)?;
+    let port = core::str::from_utf8(&b[..n])
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or_else(|| panic!("fw_cfg {file} is not a port number"));
+    Some(port)
+}
+
+/// A program exchanges datagrams with a server that the script runs on the host.
+fn udp_selftest() {
+    let Some(port) = announced_port("opt/ferrite/udp-port") else {
+        crate::println!(
+            "selftest: net udp SKIPPED: no host server announced (fw_cfg opt/ferrite/udp-port)"
+        );
+        return;
+    };
+    let port = alloc::format!("{port}");
+    run_programs(&[("netcheck", &["udp-echo", &port])], 1, 60_000);
+    crate::println!("selftest: net udp OK (datagrams through slirp)");
+}
+
+/// Ten programs look up a name each, all at the same time. They ask the script's own DNS server,
+/// not the host's resolver: it answers nobody until it has all ten questions, so lookups that waited
+/// for each other would time out. The script checks the addresses that `host` prints.
+///
+/// Then `netcheck lookups`: twenty processes of one job look up a name each, four more than a job may
+/// have lookups. The server answers only when it has the questions of sixteen of them and that of
+/// another job, and not at all if a seventeenth comes before that. So the four must have waited for a
+/// place (EBUSY would fail the program), and all must have been charged to their job.
+fn dns_selftest(gw: Ipv4) {
+    let Some(port) = announced_port("opt/ferrite/dns-port") else {
+        crate::println!(
+            "selftest: net dns SKIPPED: no host server announced (fw_cfg opt/ferrite/dns-port)"
+        );
+        return;
+    };
+    let ask = |server| {
+        with_net(|g| {
+            if let Some(n) = g {
+                n.stack.set_dns_server(server);
+            }
+        });
+    };
+    ask(Some((gw, port)));
+    let names: Vec<_> = (0..10)
+        .map(|i| alloc::format!("n{i}.ferrite.test"))
+        .collect();
+    let args: Vec<_> = names.iter().map(|n| [n.as_str()]).collect();
+    let progs: Vec<(&str, &[&str])> = args.iter().map(|a| ("host", &a[..])).collect();
+    run_programs(&progs, 10, 15_000);
+    // it, the first process of the job and the twenty
+    run_programs(&[("netcheck", &["lookups"])], 22, 30_000);
+    ask(None);
+    crate::println!(
+        "selftest: net dns OK (10 programs resolved names at the same time; 20 lookups of one job shared its 16 places)"
+    );
 }
 
 /// Fetches a file from a server the test script started on the host (reachable through slirp at the
 /// gateway address). The script passes the port through fw_cfg; without it the test says SKIPPED.
 fn http_selftest(gw: Ipv4) {
-    let mut port = [0u8; 8];
-    let Some(n) = crate::fwcfg::read_file("opt/ferrite/http-port", &mut port) else {
+    let Some(port) = announced_port("opt/ferrite/http-port") else {
         crate::println!(
             "selftest: net http SKIPPED: no host server announced (fw_cfg opt/ferrite/http-port)"
         );
         return;
     };
-    let port = core::str::from_utf8(&port[..n])
-        .ok()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
-        .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/http-port is not a port number"));
     let url = alloc::format!("http://{}:{port}/blob.bin", Ip(gw));
     run_programs(&[("wget", &[url.as_str()])], 1, 60_000);
     crate::println!("selftest: net http OK (wget through slirp)");

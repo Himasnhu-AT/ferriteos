@@ -1,6 +1,6 @@
 //! TCP header parsing and building: every strictness rule has its own test.
 use net::Error;
-use net::tcp_wire::{ACK, FIN, Header, PSH, RST, SYN, URG, finish, header_len, parse};
+use net::tcp_wire::{ACK, FIN, Header, MAX_SACKS, PSH, RST, SYN, URG, finish, header_len, parse};
 
 const A: net::Ipv4 = [10, 0, 0, 1];
 const B: net::Ipv4 = [10, 0, 0, 2];
@@ -15,6 +15,7 @@ fn hdr(flags: u8) -> Header {
         window: 4096,
         mss: None,
         wscale: None,
+        ..Header::default()
     }
 }
 
@@ -289,4 +290,50 @@ fn rng_is_deterministic_per_seed_erases_its_key_and_checks_seeds() {
         1, 2
     ]));
     assert!(seed_looks_random(&std::array::from_fn(|i| (i * 7) as u8)));
+}
+
+#[test]
+fn selective_acknowledgement_options_roundtrip_and_are_strict() {
+    let syn = Header {
+        mss: Some(1460),
+        wscale: Some(3),
+        sack_permitted: true,
+        ..hdr(SYN)
+    };
+    let seg = build(&syn, &[]);
+    assert_eq!(seg.len(), 32);
+    assert_eq!(parse(&seg, A, B).unwrap().0, syn);
+    let alone = Header {
+        sack_permitted: true,
+        ..hdr(SYN | ACK)
+    };
+    assert_eq!(parse(&build(&alone, &[]), A, B).unwrap().0, alone);
+    let mut h = hdr(ACK);
+    for n in 1..=5u32 {
+        h.sacks.push(n << 28, (n << 28) + 1000);
+        assert_eq!(h.sacks.blocks().len(), (n as usize).min(MAX_SACKS));
+        let seg = build(&h, b"data");
+        assert_eq!(parse(&seg, A, B), Ok((h, &b"data"[..])));
+    }
+    let bad = Err(Error::BadOption);
+    let block = [0, 0, 0, 1, 0, 0, 0, 9];
+    let one = [&[1, 1, 5, 10][..], &block].concat();
+    assert!(parse(&with_options(&one, ACK), A, B).is_ok());
+    assert_eq!(parse(&with_options(&one, SYN), A, B), bad); // not in a SYN
+    let twice = [&one[..], &one].concat();
+    assert_eq!(parse(&with_options(&twice, ACK), A, B), bad);
+    assert_eq!(parse(&with_options(&[1, 1, 5, 2], ACK), A, B), bad); // no block
+    let half = [1, 1, 5, 6, 0, 0, 0, 1];
+    assert_eq!(parse(&with_options(&half, ACK), A, B), bad);
+    assert_eq!(parse(&with_options(&[1, 1, 4, 2], ACK), A, B), bad); // only in a SYN
+    assert_eq!(parse(&with_options(&[4, 2, 4, 2], SYN), A, B), bad);
+    assert_eq!(parse(&with_options(&[1, 4, 3, 0], SYN), A, B), bad);
+    // and we do not send them where they do not belong
+    let mut b = vec![0u8; 100];
+    let r = finish(&mut b, A, B, &Header { flags: ACK, ..syn }, 0);
+    assert_eq!(r, Err(Error::BadOption));
+    assert_eq!(
+        finish(&mut b, A, B, &Header { flags: SYN, ..h }, 0),
+        Err(Error::BadOption)
+    );
 }

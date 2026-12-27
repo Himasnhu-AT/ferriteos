@@ -51,6 +51,25 @@ pub fn emit(buf: &mut [u8], src: Ipv4, dst: Ipv4, h: &Header, data: &[u8]) -> Re
     Ok(n)
 }
 
+/// The header, with its checksum, of a datagram whose data may be longer than one packet carries.
+pub fn header(src: Ipv4, dst: Ipv4, h: &Header, data: &[u8]) -> Result<[u8; HEADER_LEN], Error> {
+    let len = HEADER_LEN + data.len();
+    if len > ipv4::MAX_PAYLOAD {
+        return Err(Error::BadLength);
+    }
+    let mut b = [0u8; HEADER_LEN];
+    b[0..2].copy_from_slice(&h.src_port.to_be_bytes());
+    b[2..4].copy_from_slice(&h.dst_port.to_be_bytes());
+    b[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+    let acc = checksum::pseudo_header(src, dst, ipv4::PROTO_UDP, len as u16);
+    let mut c = checksum::finish(checksum::add(checksum::add(acc, &b), data));
+    if c == 0 {
+        c = 0xffff; // 0 would mean "no checksum"
+    }
+    b[6..8].copy_from_slice(&c.to_be_bytes());
+    Ok(b)
+}
+
 /// Fills in the UDP header of `seg` (header + payload already laid out) and its checksum.
 pub fn finish(seg: &mut [u8], src: Ipv4, dst: Ipv4, h: &Header) -> Result<(), Error> {
     if seg.len() < HEADER_LEN || seg.len() > ipv4::MTU - ipv4::HEADER_LEN {
