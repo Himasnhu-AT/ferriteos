@@ -264,7 +264,7 @@ pub enum Status {
     BadName = 35,
     /// There is something in the place of the new account's home directory.
     HomeTaken = 36,
-    /// The account has an open session.
+    /// The account has an open session, or programs that still run.
     SignedIn = 37,
     /// root, or the account of a service.
     SystemAccount = 38,
@@ -274,6 +274,8 @@ pub enum Status {
     Changed = 40,
     /// One account (see [Reply::account]).
     Account = 41,
+    /// As many accounts can sign in as there may be.
+    TooMany = 42,
 }
 
 impl Status {
@@ -300,6 +302,7 @@ impl Status {
             39 => Status::Full,
             40 => Status::Changed,
             41 => Status::Account,
+            42 => Status::TooMany,
             _ => return None,
         })
     }
@@ -527,9 +530,8 @@ mod tests {
         assert!(Reply::account("", 1, true).is_err());
         assert!(Reply::account("x", u32::MAX, true).is_err());
         assert!(Reply::new(Status::AccountDone, 0, "").is_err());
-        for s in 32..=40 {
-            let s = Status::from_u8(s).unwrap();
-            assert_eq!(Status::from_u8(s as u8), Some(s));
+        for s in 32..=42 {
+            assert_eq!(Status::from_u8(s).unwrap() as u8, s);
         }
     }
 

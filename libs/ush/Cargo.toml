@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+authproto = { path = "../authproto", version = "0.1.0" }
 ffs = { path = "../ffs", version = "0.1.0" }
 fsh = { path = "../fsh", version = "0.1.0" }
 fsproto = { path = "../fsproto", version = "0.1.0" }

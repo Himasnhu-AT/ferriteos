@@ -130,8 +130,8 @@ pub const TABLE: &[Rule] = &[
         "SANDBOX_INFO",
         Open,
         &[Relation(
-            "a child of the caller, for the query about a filter; a system process, for the machine's \
-             counters (test kernels only)",
+            "a child of the caller, for the query about a filter; a system process, for the number of \
+             processes of a uid and for the machine's counters (these in test kernels only)",
         )],
     ),
     rule(22, "PIPE", Open, &[]),

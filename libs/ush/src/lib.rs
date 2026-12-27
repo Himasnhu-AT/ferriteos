@@ -18,7 +18,8 @@
 //!   Quote a word to use it literally.
 //! - `cmd &` runs a pipeline in the background (its input is empty, its output goes to the console);
 //!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
-//! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
+//! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`, and
+//!   `useradd userdel` are built in because only the shell can reach the login service; everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
 //!   program of the kernel's built-in set (it talks to the console directly), and
 //!   `run PATH [ARG...]` (a name with a `/`) starts an executable file.
@@ -30,6 +31,7 @@
 
 extern crate alloc;
 
+mod accounts;
 mod builtins;
 mod cmds;
 pub mod complete;
@@ -143,6 +145,17 @@ pub trait Procs: Sys {
     fn console(&mut self, bytes: &[u8]);
     /// The (uid, gid) the file service says this shell acts as.
     fn whoami(&mut self) -> Res<(u32, u32)>;
+    /// Prints `prompt` and reads a line that is not shown while it is typed and not remembered. None
+    /// if it was given up (^C, ^D). ENOSYS where there is no terminal, EINVAL for a line with
+    /// characters that cannot be used.
+    fn hidden_line(&mut self, _prompt: &str) -> Res<Option<String>> {
+        Err(ENOSYS)
+    }
+    /// Puts a session's request to the login service and returns the status and value of its reply.
+    /// ENOSYS in a shell that was given no way to it.
+    fn change_account(&mut self, _request: &authproto::Request) -> Res<(authproto::Status, u64)> {
+        Err(ENOSYS)
+    }
     /// Starts a program of the kernel's built-in set with these arguments (already checked against
     /// the limits of [spawnargs]); returns its pid.
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;

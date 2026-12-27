@@ -468,7 +468,9 @@ impl Service {
         };
         match done {
             Ok(uid) => {
-                print(&alloc::format!("authd: {what} the account {user} (uid {uid})\n"));
+                print(&alloc::format!(
+                    "authd: {what} the account {user} (uid {uid})\n"
+                ));
                 reply(ep, Status::AccountDone, u64::from(uid), "", NO_CAP);
             }
             Err(status) => {
@@ -494,6 +496,7 @@ impl Service {
                 AddError::BadName => Status::BadName,
                 AddError::NameTaken => Status::NameTaken,
                 AddError::NoIdLeft => Status::Full,
+                AddError::TooMany => Status::TooMany,
             })?;
         // whatever is there belongs to somebody else, a deleted account of the same name for one
         let home = alloc::format!("/home/{name}");
@@ -519,7 +522,8 @@ impl Service {
             .user(name)
             .map(|u| u.uid)
             .ok_or(Status::NoSuchUser)?;
-        if self.live.iter().any(|l| l.cred.uid() == uid) {
+        // a session, or programs of one that has ended
+        if self.live.iter().any(|l| l.cred.uid() == uid) || processes_of(uid) != 0 {
             return Err(Status::SignedIn);
         }
         self.store_accounts(db, last_id.max(uid), None)?;

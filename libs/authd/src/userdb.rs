@@ -89,6 +89,9 @@ pub struct NoSuchUser;
 /// (`fsserver::BindPolicy`).
 pub const PEOPLE: core::ops::RangeInclusive<u32> = 1000..=9999;
 
+/// Accounts that can sign in there may be: the login screen has a place for each of them.
+pub const MAX_SIGN_INS: usize = 16;
+
 /// Why an account cannot be added.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddError {
@@ -97,6 +100,8 @@ pub enum AddError {
     NameTaken,
     /// Every id of [PEOPLE] has been given out.
     NoIdLeft,
+    /// There are [MAX_SIGN_INS] already.
+    TooMany,
 }
 
 /// Why an account cannot be deleted.
@@ -358,6 +363,9 @@ impl UserDb {
         if self.user(name).is_some() || self.group(name).is_some() {
             return Err(AddError::NameTaken);
         }
+        if self.users.iter().filter(|u| u.hash.is_some()).count() >= MAX_SIGN_INS {
+            return Err(AddError::TooMany);
+        }
         let used = self.users.iter().flat_map(|u| [u.uid, u.gid]);
         let id = used
             .chain(self.groups.iter().map(|g| g.gid))
@@ -490,6 +498,19 @@ mod tests {
         }
         assert_eq!(db.with_user("dave", 9998, new()).unwrap().1, 9999);
         assert_eq!(db.with_user("dave", 9999, new()), Err(AddError::NoIdLeft));
+        // as many as the login screen has places for; those without a password take none
+        let mut full = db.clone();
+        for n in 0..MAX_SIGN_INS {
+            match full.with_user(&alloc::format!("u{n}"), 0, new()) {
+                Ok((next, _)) => full = next,
+                Err(e) => assert_eq!(e, AddError::TooMany),
+            }
+        }
+        let can = |db: &UserDb| db.users().iter().filter(|u| u.hash.is_some()).count();
+        assert_eq!(can(&full), MAX_SIGN_INS);
+        assert_eq!(full.with_user("dave", 0, new()), Err(AddError::TooMany));
+        let room = full.without_user("u0").unwrap();
+        assert!(room.with_user("dave", 0, new()).is_ok());
         // the first person of a system without any
         let bare = parse("root:x:0:0::/root:/bin/sh\n", "root:x:0:\n", "root:!\n").unwrap();
         assert_eq!(bare.with_user("ann", 0, new()).unwrap().1, 1000);

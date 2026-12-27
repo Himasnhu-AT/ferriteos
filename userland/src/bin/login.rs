@@ -2,7 +2,8 @@
 //! `sh` as that user: the shell is given the file-service session capability authd made for this
 //! login (its identity is bound at the file service; the shell cannot claim another).
 //!
-//! Handle 0 is a send capability for authd's request endpoint and handle 1 the capability for
+//! Handle 0 is a send capability for authd's request endpoint (each session's shell gets one of its
+//! own made from it, with the session's badge) and handle 1 the capability for
 //! console input, which is passed on to the shell of each session and to nothing else. Options: `--sessions N` leaves
 //! after N completed sessions (used by the boot test); without it login runs forever.
 //!
@@ -104,6 +105,7 @@ fn ask(req: &Request) -> Answer {
             Status::SetupDone => Answer::SetupDone,
             Status::TooShort => Answer::TooShort,
             Status::NoEntropy => Answer::NoEntropy,
+            _ => Answer::Garbled, // an answer to a request this program does not make
         },
         Err(_) => Answer::Garbled,
     };
@@ -218,19 +220,27 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
     // (this one) can choose a uid, and the shell and everything it starts cannot change it
     // and it gets the console from here: a program started as a user has none of its own
     let console_out = console_cap(true);
+    // the shell's own way to the login service: its badge says which session asks, and it is not for
+    // passing on
+    let accounts = cap_derive_badged(0, R_SEND | R_GRANT, session);
     let caps = [
         (cap, R_SEND),
         (CONSOLE_IN, R_RECV | R_GRANT),
         (console_out as u64, R_SEND | R_GRANT),
+        (accounts as u64, R_SEND),
     ];
     let pid = if console_out < 0 {
         console_out
+    } else if accounts < 0 {
+        accounts
     } else {
         spawn_caps_user("sh", &["-i", home], &caps, uid)
     };
     cap_close(cap);
-    if console_out >= 0 {
-        cap_close(console_out as u64);
+    for c in [console_out, accounts] {
+        if c >= 0 {
+            cap_close(c as u64);
+        }
     }
     if pid < 0 {
         uprintln!("login: cannot start the shell (error {pid})");

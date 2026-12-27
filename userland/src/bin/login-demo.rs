@@ -902,7 +902,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let login = spawn_caps(
         "login",
         login_args,
-        &[(login_cap as u64, R_SEND), (CONSOLE_IN, R_RECV | R_GRANT)],
+        &[
+            (login_cap as u64, R_SEND | R_GRANT),
+            (CONSOLE_IN, R_RECV | R_GRANT),
+        ],
     );
     cap_close(login_cap as u64);
     cap_close(CONSOLE_IN);

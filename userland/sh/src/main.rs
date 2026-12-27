@@ -10,13 +10,17 @@
 //! leaves on `exit` or ^D. `sh -t HOME` is the same shell on a terminal: the capabilities are the
 //! file-service session (handle 0), the stream it reads (handle 1) and the stream it prints to
 //! (handle 2), which the utilities it starts get as their standard streams; nothing touches the
-//! serial console. Any other arguments are a usage error.
+//! serial console. Handle 3 of both is the session's way to the login service (see [accounts]). Any other arguments are a usage error.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod accounts;
+
+use accounts::{Ask, Terminal};
 use alloc::{string::String, vec::Vec};
+use core::cell::RefCell;
 use lineedit::{Completer, Done, IoError, LineReader, Matches, Reject};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
@@ -109,6 +113,8 @@ struct UserSys<'a> {
     con_out: u64,
     /// Delegated file-service sessions of running utilities: (pid, badge), revoked when the pid is collected.
     sessions: Vec<(u64, u64)>,
+    /// The terminal of an interactive shell, for questions of the built-ins.
+    terminal: Option<&'a dyn Ask>,
 }
 
 fn code(e: userland::fs::FsError) -> E {
@@ -136,6 +142,7 @@ impl<'a> UserSys<'a> {
             con_in: if i < 0 { NO_CAP } else { i as u64 },
             con_out: o as u64,
             sessions: Vec::new(),
+            terminal: None,
         }
     }
 
@@ -260,6 +267,19 @@ impl<'a> Procs for UserSys<'a> {
     }
     fn whoami(&mut self) -> Res<(u32, u32)> {
         self.fs.whoami().map_err(code)
+    }
+    fn hidden_line(&mut self, prompt: &str) -> Res<Option<String>> {
+        match self.terminal {
+            Some(t) => t.hidden_line(prompt),
+            None => Err(fsproto::wire::ENOSYS),
+        }
+    }
+    fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
+        // only the shell of a session has a way to the login service, and only that has a terminal
+        match self.terminal {
+            Some(_) => accounts::change(req),
+            None => Err(fsproto::wire::ENOSYS),
+        }
     }
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -399,7 +419,12 @@ fn interactive_on<C: lineedit::Console>(
     term: Option<(u64, u64)>,
     con: &mut C,
 ) -> ! {
+    let io = RefCell::new(Terminal {
+        con,
+        rd: LineReader::with_history(MAX_LINE),
+    });
     let mut sys = UserSys::new(fs, term);
+    sys.terminal = Some(&io);
     let mut shell = Shell::new();
     // start in the home directory; if it cannot be entered say so and stay in /
     let quoted = alloc::format!("cd '{home}'");
@@ -417,16 +442,19 @@ fn interactive_on<C: lineedit::Console>(
             exit(1)
         }
     };
-    let mut rd = LineReader::with_history(MAX_LINE);
     loop {
         say(prompt);
         let mut completer = FileCompleter {
             sys: &mut sys,
             cwd: &shell.cwd,
         };
-        match rd.read_line_with(con, true, FOREVER, prompt.as_bytes(), &mut completer) {
+        let (done, line) = {
+            let Terminal { con, rd } = &mut *io.borrow_mut();
+            let done = rd.read_line_with(*con, true, FOREVER, prompt.as_bytes(), &mut completer);
+            (done, String::from(rd.line()))
+        };
+        match done {
             Ok(Done::Line) => {
-                let line = String::from(rd.line());
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {
                     exit(code as u64)

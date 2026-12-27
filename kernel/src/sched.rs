@@ -1654,6 +1654,17 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
+/// Live user processes that run as `uid`.
+pub fn live_with_uid(uid: u32) -> usize {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let live = |t: &&Box<Thread>| {
+            t.space.is_some() && t.state != State::Dead && !t.is_thread && t.ident.uid == uid
+        };
+        s.threads.iter().filter(live).count()
+    })
+}
+
 #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
 /// (id, uid) of the live user processes named `name`, for the boot self-tests.
 pub fn live_named(name: &str) -> Vec<(u32, u32)> {

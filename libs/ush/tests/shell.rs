@@ -34,6 +34,11 @@ struct TestSys {
     started: Vec<(String, Vec<String>, Stage)>,
     /// utilities that cannot be started (start_util fails with this error)
     refuse: Option<(String, i32)>,
+    /// what is typed at the hidden prompts
+    typed: VecDeque<Res<Option<String>>>,
+    /// what the login service answers, and what it was asked
+    login: Option<(authproto::Status, u64)>,
+    asked: Vec<String>,
 }
 
 impl TestSys {
@@ -60,6 +65,9 @@ impl TestSys {
             images: Vec::new(),
             started: Vec::new(),
             refuse: None,
+            typed: Default::default(),
+            login: None,
+            asked: Vec::new(),
         }
     }
 
@@ -241,6 +249,15 @@ impl Procs for TestSys {
     }
     fn whoami(&mut self) -> Res<(u32, u32)> {
         self.ident.ok_or(EACCES_)
+    }
+    fn hidden_line(&mut self, prompt: &str) -> Res<Option<String>> {
+        self.console(prompt.as_bytes());
+        self.console(b"\n");
+        self.typed.pop_front().expect("nothing more was typed")
+    }
+    fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
+        self.asked.push(format!("{req:?}"));
+        self.login.ok_or(ENOSYS)
     }
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
         let pid = self.next_pid;
@@ -1713,4 +1730,81 @@ fn cksum_prints_the_crc32c_and_the_size() {
     );
     t.fails("cksum /nope", 1, "no such file");
     t.fails("cksum", 2, "usage");
+}
+
+#[test]
+fn useradd_asks_twice_and_puts_it_to_the_login_service() {
+    use authproto::Status;
+    let mut t = T::new();
+    t.sys.ident = Some((0, 0));
+    let typed = |t: &mut T, lines: [&str; 2]| {
+        t.sys.typed = lines.map(|l| Ok(Some(l.to_string()))).into();
+    };
+    t.sys.login = Some((Status::AccountDone, 1002));
+    typed(&mut t, ["correct horse", "correct horse"]);
+    let out = t.out("useradd carol");
+    assert!(out.contains("carol can sign in now (uid 1002, home /home/carol)"));
+    assert!(!out.contains("horse"), "{out}");
+    let want = authproto::Request::AddUser {
+        user: "carol",
+        password: b"correct horse",
+    };
+    assert_eq!(t.sys.asked, [format!("{want:?}")]);
+    // nothing is asked for a password that was typed differently, given up or too long
+    t.sys.asked.clear();
+    typed(&mut t, ["correct horse", "correct house"]);
+    t.fails("useradd carol", 1, "do not match");
+    t.sys.typed = [Ok(None)].into();
+    t.fails("useradd carol", 1, "nothing was changed");
+    t.sys.typed = [Ok(Some("p".into())), Ok(None)].into();
+    t.fails("useradd carol", 1, "nothing was changed");
+    t.sys.typed = [Ok(Some("p".repeat(129)))].into();
+    t.fails("useradd carol", 1, "at most 128 characters");
+    t.sys.typed = [Err(ENOSYS)].into();
+    t.fails("useradd carol", 1, "only be typed at a terminal");
+    assert_eq!(t.sys.asked, [""; 0]);
+    // every refusal has its own words
+    for (status, words) in [
+        (Status::Denied, "only root"),
+        (Status::TooShort, "at least 8"),
+        (Status::NoEntropy, "random number source"),
+        (Status::NameTaken, "of this name"),
+        (Status::BadName, "not a name"),
+        (Status::HomeTaken, "home directory exists"),
+        (Status::TooMany, "(16)"),
+        (Status::Full, "no room"),
+        (Status::Changed, "changed by hand"),
+        (Status::Failed, "could not do it"),
+    ] {
+        t.sys.login = Some((status, 0));
+        typed(&mut t, ["correct horse", "correct horse"]);
+        t.fails("useradd carol", 1, words);
+    }
+    t.fails("useradd", 2, "usage: useradd NAME");
+    t.fails("useradd carol secret", 2, "usage: useradd NAME");
+    t.fails(&format!("useradd {}", "x".repeat(33)), 1, "not a name");
+    // anybody else is told before being asked for a password
+    t.sys.ident = Some((1000, 100));
+    t.fails("useradd carol", 1, "only root");
+    assert!(t.sys.typed.is_empty());
+}
+
+#[test]
+fn userdel_leaves_the_decision_to_the_login_service() {
+    use authproto::Status;
+    let mut t = T::new();
+    t.sys.login = Some((Status::Denied, 0));
+    t.fails("userdel bob", 1, "only root");
+    assert_eq!(t.sys.asked, ["DeleteUser { user: \"bob\" }"]);
+    t.sys.login = Some((Status::SignedIn, 0));
+    t.fails("userdel bob", 1, "is signed in, or has programs running");
+    t.sys.login = Some((Status::SystemAccount, 0));
+    t.fails("userdel root", 1, "of the system");
+    t.sys.login = Some((Status::NoSuchUser, 0));
+    t.fails("userdel nobody", 1, "no such account");
+    t.sys.login = Some((Status::AccountDone, 1001));
+    assert!(t.out("userdel bob").contains("still belong to uid 1001"));
+    t.sys.login = None;
+    t.fails("userdel bob", 1, "no way to the login service");
+    t.fails("userdel", 2, "usage: userdel NAME");
 }

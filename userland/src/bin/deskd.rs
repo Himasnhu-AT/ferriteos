@@ -37,6 +37,8 @@ use userland::fs::{Control, Fs, FsError};
 use userland::*;
 
 const HEAP_SIZE: usize = 1024 * 1024;
+// every account that can sign in has its place in the list
+const _: () = assert!(authd::userdb::MAX_SIGN_INS <= MAX_USERS);
 const CMD_IN: u64 = 0;
 const EVENTS_OUT: u64 = 1;
 /// The service registry.
@@ -99,6 +101,11 @@ enum Answer {
         cap: u64,
     },
     Refused(Status, u64),
+    Account {
+        name: String,
+        gid: u32,
+        signs_in: bool,
+    },
     /// No answer, or one that does not make sense.
     Failed,
 }
@@ -141,7 +148,14 @@ fn ask(authd: u64, req: &Request) -> Answer {
                 cap: cap as u64,
             };
         }
-        Ok(r) if r.status != Status::Ok => Answer::Refused(r.status, r.value),
+        Ok(r) if r.status != Status::Ok => match r.as_account() {
+            Some((name, gid, signs_in)) => Answer::Account {
+                name: String::from(name),
+                gid,
+                signs_in,
+            },
+            None => Answer::Refused(r.status, r.value),
+        },
         _ => Answer::Failed,
     };
     if cap >= 0 {
@@ -262,38 +276,23 @@ fn read_accounts(ep: u64, control: &Control) -> UserDb {
     if cap < 0 {
         die("cannot derive the account reader capability")
     }
-    let Ok(fs) = Fs::connect(cap as u64) else {
+    let Ok(mut fs) = Fs::connect(cap as u64) else {
         die("cannot open the account reader session")
     };
-    let read = |path: &str| -> String {
-        let Ok(f) = fs.open(path, O_READ) else {
-            die("cannot open an account file")
-        };
-        let mut data = Vec::new();
-        let mut chunk = [0u8; 512];
-        loop {
-            match f.read(data.len() as u64, &mut chunk) {
-                Ok(0) => break,
-                Ok(n) if data.len() < 64 * 1024 => data.extend_from_slice(&chunk[..n]),
-                _ => die("cannot read an account file"),
-            }
-        }
-        if f.close().is_err() {
-            die("cannot close an account file")
-        }
-        String::from_utf8(data).unwrap_or_else(|_| die("an account file is not valid UTF-8"))
+    // with a change that counts already, also if the files do not show it yet
+    let Ok((files, _)) = authd::accounts::read(&mut fs) else {
+        die("cannot read the account files")
     };
-    let (passwd, group, shadow) = (read("/etc/passwd"), read("/etc/group"), read("/etc/shadow"));
     fs.close();
     cap_close(cap as u64);
     if control.unbind(READER_BADGE).is_err() {
         die("cannot retire the account reader session")
     }
     #[allow(unused_mut)]
-    let Ok(mut db) = UserDb::parse(&passwd, &group, &shadow) else {
+    let Ok(mut db) = UserDb::parse(&files.passwd, &files.group, &files.shadow) else {
         die("the account files do not parse")
     };
-    wipe(&mut shadow.into_bytes());
+    wipe(&mut files.shadow.into_bytes());
     #[cfg(not(feature = "dev-accounts"))]
     authd::firstboot::lock_development_hashes(&mut db);
     db
@@ -572,6 +571,38 @@ impl Daemon {
         }
     }
 
+    /// Tells the desktop about accounts that were added or deleted, if any were. Only root's session
+    /// can do that, so it is asked when a session has ended.
+    fn refresh_accounts(&mut self) {
+        let (mut users, mut groups) = (Vec::new(), Vec::new());
+        for index in 0.. {
+            match ask(self.authd, &Request::Account { index }) {
+                Answer::Account {
+                    name,
+                    gid,
+                    signs_in,
+                } => {
+                    if signs_in && users.len() < MAX_USERS {
+                        users.push(name.clone());
+                    }
+                    groups.push((name, gid));
+                }
+                Answer::Refused(Status::NoSuchUser, _) => break,
+                _ => {
+                    uprintln!(
+                        "deskd: cannot ask for the accounts; the sign-in list stays as it is"
+                    );
+                    return;
+                }
+            }
+        }
+        self.groups = groups;
+        if users != self.users {
+            self.users = users;
+            send(&self.accounts());
+        }
+    }
+
     fn start(&mut self, id: u32) {
         let fail = |why: &str| fail(id, why);
         // a session that was never stopped must not outlive the sign-in that replaces it, also
@@ -603,6 +634,9 @@ impl Daemon {
             undo();
             return fail("cannot create the terminal pipes");
         };
+        // the shell's own way to the login service: its badge says which session asks, and it is not
+        // for passing on
+        let accounts = cap_derive_badged(self.authd, R_SEND | R_GRANT, login);
         let shell = spawn_caps_user(
             "sh",
             &["-t", &home],
@@ -612,9 +646,14 @@ impl Daemon {
                 (theirs, R_SEND),
                 (in_r, R_RECV | R_GRANT),
                 (out_w, R_SEND | R_GRANT),
+                // an error is no handle, and then there is no shell either
+                (accounts as u64, R_SEND),
             ],
             uid,
         );
+        if accounts >= 0 {
+            cap_close(accounts as u64);
+        }
         // the shell has its own copies now: ours must go, or the pipes never report end of file
         for c in [in_r, out_w] {
             cap_close(c);
@@ -697,8 +736,12 @@ impl Daemon {
             }
             // the shell may have ended by itself while the request was on its way
             ToDeskd::Stop => {
+                let ended = self.session.is_some();
                 self.end();
                 self.drop_grant();
+                if ended {
+                    self.refresh_accounts();
+                }
             }
             ToDeskd::Fs { id, req } => {
                 let rep = match &mut self.session {
@@ -754,6 +797,7 @@ impl Daemon {
             );
             self.teardown(s);
             send(&FromDeskd::Exited { session: id, code });
+            self.refresh_accounts();
             return false;
         } else if p >= 0 {
             self.collected(p);
