@@ -7,7 +7,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 
 ### Added
 - Network: 256 TCP sockets at once for programs (it was 8 for the whole system), and 32 more that only system processes can take. A process may have 48 (`SYS_SOCKET` and `SYS_ACCEPT` then return EMFILE) and a job 128; a connection counts until it is finished, not only until it is closed. A listener's backlog can be 16 ([#86](https://github.com/Himasnhu-AT/ferriteos/issues/86)).
-- The clock is set from a time server (NTP) when the network is up, and every hour: from `ferrite.ntp=HOST[:PORT]`, the server the DHCP lease names, or `time.cloudflare.com`; `ferrite.ntp=off` turns it off. `SYS_CLOCK` with a0 = 1 sets the clock, for system processes only.
+- The clock is set from a time server (NTP) when the network is up, and every hour: from `ferrite.ntp=HOST[:PORT]` or the server the DHCP lease names; without either, nobody is asked. `ferrite.ntp=off` turns it off. Every change of the clock is logged with the old and the new time. `SYS_CLOCK` with a0 = 1 sets the clock, for system processes only.
 - `curl`: GET, POST and other methods with custom headers over http and https, with the trust options of `wget`.
 - Network: TCP uses selective acknowledgements when the peer does, so several segments lost in one window are sent again in one round trip (it was one round trip for each, or a timeout).
 - Network: packets that arrive in fragments are put together, with fixed limits on memory, on time and per sender, and refused when parts overlap. Datagrams of more than 1472 bytes are sent in fragments.

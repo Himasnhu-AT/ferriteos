@@ -752,7 +752,7 @@ fn dispatch(f: &mut Frame) {
                 EPERM
             }
             1 => {
-                crate::sys::set_unix_time_ms(a1);
+                crate::sys::set_unix_time_ms(a1, current_id());
                 0
             }
             _ => EINVAL,

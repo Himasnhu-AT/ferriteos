@@ -26,9 +26,28 @@ fn klog_locked(msg: &str) {
 /// time that was last set; 0 = none was, and the real-time clock counts.
 static BOOTED_AT_MS: AtomicU64 = AtomicU64::new(0);
 
-/// Sets the time. The caller has checked that it is a plausible one.
-pub fn set_unix_time_ms(now: u64) {
+/// Sets the time for process `pid`. The caller has checked that it is a plausible one. Every change is in
+/// the kernel log, also a small one, so that many of them do not add up unseen; one of more than a second
+/// is on the console too.
+pub fn set_unix_time_ms(now: u64, pid: u32) {
+    let old = unix_time_ms();
     BOOTED_AT_MS.store(now - crate::desktop::uptime_ms(), Ordering::Relaxed);
+    let line = alloc::format!("clock: set from {} to {} by pid {pid}", Utc(old), Utc(now));
+    klog(&line);
+    if old.abs_diff(now) > 1000 {
+        crate::println!("{line}");
+    }
+}
+
+/// A time in ms since the Unix epoch, written as a date.
+struct Utc(u64);
+impl core::fmt::Display for Utc {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let c = deskui::clock::Civil::from_unix(self.0 / 1000);
+        write!(f, "{:04}-{:02}-{:02} ", c.year, c.month, c.day)?;
+        write!(f, "{:02}:{:02}:{:02}", c.hour, c.minute, c.second)?;
+        write!(f, ".{:03} UTC", self.0 % 1000)
+    }
 }
 
 /// The time was set, so it does not come from the real-time clock.
@@ -38,9 +57,13 @@ pub fn time_was_set() -> bool {
 
 /// Seconds since the Unix epoch.
 pub fn unix_time() -> u64 {
+    unix_time_ms() / 1000
+}
+
+fn unix_time_ms() -> u64 {
     match BOOTED_AT_MS.load(Ordering::Relaxed) {
-        0 => rtc(),
-        booted_at => (booted_at + crate::desktop::uptime_ms()) / 1000,
+        0 => rtc() * 1000,
+        booted_at => booted_at + crate::desktop::uptime_ms(),
     }
 }
 
@@ -98,6 +121,7 @@ pub fn start_time_client() {
     let (name, len) = *NTP.lock();
     let server = core::str::from_utf8(&name[..len]).unwrap_or("");
     if server == "off" {
+        crate::println!("clock: ferrite.ntp=off: no time server is asked");
         return;
     }
     let args = [server];

@@ -9,7 +9,9 @@ use userland::*;
 /// timed: sets the clock from a time server (NTP) as soon as there is a network, and again every hour.
 /// The kernel starts it; only a system process can set the clock.
 ///   timed [HOST[:PORT]]
-/// Without an argument it asks the server the DHCP lease names, or else ntp::DEFAULT_SERVER.
+/// Without an argument it asks the server the DHCP lease names, or else ntp::DEFAULT_SERVER, if there is
+/// one. The kernel writes down each change of the clock. Without an answer the clock is left alone; that
+/// is said once, until there is an answer again.
 /// The server is not authenticated (see net::ntp).
 const TIMEOUT_MS: u64 = 5_000;
 /// How long an answer is waited for.
@@ -22,6 +24,8 @@ enum Failure {
     Never(&'static str),
     /// No lease yet.
     NoNetwork,
+    /// Nobody named a server.
+    NoServer,
     /// A system call failed.
     Net(&'static str, i64),
     Reply(ReplyError),
@@ -103,23 +107,15 @@ fn lease_server() -> Result<Option<[u8; 4]>, Failure> {
     }
 }
 
-fn sync(named: Option<(Host<'_>, u16)>) -> Result<(), Failure> {
+fn sync(named: Option<(Host<'_>, u16)>) -> Result<Reading, Failure> {
     let lease = lease_server()?;
-    let default = Host::Name(ntp::DEFAULT_SERVER);
-    let (host, port) = named.unwrap_or((lease.map_or(default, Host::Addr), ntp::PORT));
+    let (host, port) = ntp::choose(named, lease, ntp::DEFAULT_SERVER).ok_or(Failure::NoServer)?;
     let now = ask(host, port)?;
-    let before = clock_secs();
     let r = clock_set(now.unix_ms);
     if r < 0 {
         return Err(Failure::Net("set the clock", r));
     }
-    let after = now.unix_ms / 1000;
-    let (off, error) = (before.abs_diff(after), now.error_ms);
-    if off > 1 {
-        let way = if before < after { "behind" } else { "ahead" };
-        uprintln!("timed: the clock was {off} s {way} and is set now (error at most {error} ms)");
-    }
-    Ok(())
+    Ok(now)
 }
 
 #[unsafe(no_mangle)]
@@ -140,9 +136,19 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
     };
     let mut failures = 0;
+    // what the last line on the console said: the clock is right, or it is left alone
+    let mut said: Option<bool> = None;
     loop {
         match sync(named) {
-            Ok(()) => failures = 0,
+            Ok(now) => {
+                failures = 0;
+                if said.replace(true) != Some(true) {
+                    let error = now.error_ms;
+                    uprintln!(
+                        "timed: the clock follows the time server (error at most {error} ms)"
+                    );
+                }
+            }
             Err(Failure::Never(why)) => {
                 uprintln!("timed: {why}: the clock is not set");
                 exit(0)
@@ -159,14 +165,22 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 if [*b"DENY", *b"RSTR"].contains(&code) =>
             {
                 let code = core::str::from_utf8(&code).unwrap_or("?");
-                uprintln!("timed: the server refuses to answer ({code}): not asked again");
+                uprintln!(
+                    "timed: the server refuses to answer ({code}) and is not asked again: the clock is left alone"
+                );
                 exit(1)
             }
             Err(e) => {
-                match e {
-                    Failure::Net(what, e) => uprintln!("timed: {what} failed (error {e})"),
-                    Failure::Reply(e) => uprintln!("timed: unusable answer: {e:?}"),
-                    _ => {}
+                if said.replace(false) != Some(false) {
+                    match e {
+                        Failure::Net(what, e) => uprintln!(
+                            "timed: {what} failed (error {e}): the clock is left alone, trying again"
+                        ),
+                        Failure::Reply(e) => uprintln!(
+                            "timed: unusable answer ({e:?}): the clock is left alone, trying again"
+                        ),
+                        _ => uprintln!("timed: no time server is named: the clock is left alone"),
+                    }
                 }
                 failures += 1;
                 if matches!(e, Failure::Reply(ReplyError::Refused(_))) {

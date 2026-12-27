@@ -4,13 +4,16 @@
 //! Nothing here authenticates the server: who can read and change the packets can set the clock. What
 //! an outsider would have to guess is the 64-bit cookie of the request and the port it came from. The
 //! request says nothing about this machine, not even what time it thinks it is.
+use crate::Ipv4;
 use crate::http::{Host, parse_host};
 
 pub const PORT: u16 = 123;
 /// A message without extensions.
 pub const LEN: usize = 48;
-/// Asked when neither the boot options nor the DHCP lease name a server.
-pub const DEFAULT_SERVER: &str = "time.cloudflare.com";
+/// The server, as `HOST` or `HOST:PORT`, that is asked when neither the boot options nor the DHCP lease
+/// name one. `None`: nobody is asked then. A name here is an outside service that every machine contacts
+/// by itself; docs/ARCHITECTURE.md ("The clock") says what it is sent and when.
+pub const DEFAULT_SERVER: Option<&str> = None;
 /// Times outside this range are no times we believe: 2025-01-01 and 2100-01-01, in ms since 1970.
 pub const MIN_UNIX_MS: u64 = 1_735_689_600_000;
 pub const MAX_UNIX_MS: u64 = 4_102_444_800_000;
@@ -32,6 +35,17 @@ pub fn parse_server(s: &str) -> Option<(Host<'_>, u16)> {
         None => (s, PORT),
     };
     Some((parse_host(host)?, port))
+}
+
+/// The server to ask: the one the boot options name, else the one the DHCP lease names, else `default`.
+pub fn choose<'a>(
+    named: Option<(Host<'a>, u16)>,
+    lease: Option<Ipv4>,
+    default: Option<&'a str>,
+) -> Option<(Host<'a>, u16)> {
+    named
+        .or(lease.map(|ip| (Host::Addr(ip), PORT)))
+        .or_else(|| parse_server(default?))
 }
 
 /// The request. `cookie` must be random: the answer repeats it.

@@ -126,12 +126,27 @@ fn servers_are_named_with_or_without_a_port() {
     assert_eq!(parse_server("time.test:4123"), Some((name, 4123)));
     let ip = Host::Addr([10, 0, 2, 2]);
     assert_eq!(parse_server("10.0.2.2:1"), Some((ip, 1)));
-    assert!(parse_server(DEFAULT_SERVER).is_some());
+    assert!(DEFAULT_SERVER.is_none_or(|s| parse_server(s).is_some()));
     for bad in [
         "", ":1", "a:", "a:0", "a:65536", "a:+1", "a:1:2", "a b", "1.2.3", "-a", "a/b",
     ] {
         assert_eq!(parse_server(bad), None, "{bad:?}");
     }
+}
+
+#[test]
+fn a_named_server_comes_before_the_lease_and_the_default() {
+    let named = Some((Host::Name("boot.test"), 4123));
+    let lease = Some([10, 0, 2, 9]);
+    let default = Some("default.test");
+    assert_eq!(choose(named, lease, default), named);
+    assert_eq!(choose(named, None, None), named);
+    let of_lease = Some((Host::Addr([10, 0, 2, 9]), 123));
+    assert_eq!(choose(None, lease, default), of_lease);
+    assert_eq!(choose(None, lease, None), of_lease);
+    let of_default = Some((Host::Name("default.test"), 123));
+    assert_eq!(choose(None, None, default), of_default);
+    assert_eq!(choose(None, None, None), None);
 }
 
 #[test]

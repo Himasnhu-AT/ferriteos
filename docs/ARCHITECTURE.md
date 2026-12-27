@@ -19,11 +19,20 @@ Working and tested:
 
 Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules on all of them from one locked queue with three priority classes ([SMP.md](SMP.md)); the classes are weak by design (short aging) and have no host-independent test of their effect.
 
-### Signing in
+### The clock
 
-The clock starts with the real-time clock's time. With a network and an entropy source, `timed` then asks a time server (NTP) and sets it, and
-asks again every hour: the server of `ferrite.ntp=HOST[:PORT]` (QEMU `-append`), else the one the DHCP lease names, else `time.cloudflare.com`.
-`ferrite.ntp=off` turns it off.
+The clock starts with the real-time clock's time. With a network and an entropy source, `timed` then sets it from a time server (NTP).
+
+- **Who is asked**: the server of `ferrite.ntp=HOST[:PORT]` (QEMU `-append`), else the one the DHCP lease names, else `DEFAULT_SERVER` in
+  `libs/net/src/ntp.rs`. That constant is `None` now: without a named server nobody is asked. `ferrite.ntp=off` turns the time client off.
+- **What is sent**: one UDP datagram of 48 bytes with the protocol version and a random number, nothing about the machine, not even its time. The
+  server sees the address it comes from. A server that is given by name is looked up with the lease's DNS server first.
+- **When**: as soon as there is a lease, then every hour. Without a usable answer again after 4 s, 8 s and so on up to 17 minutes.
+- **What an answer can do**: set the clock to any time from 2025 to 2100, in one step. The server is not authenticated. Every change is in the kernel
+  log with the old and the new time, and one of more than a second on the console too. Without an answer the clock is left alone, and the console says
+  so once.
+
+### Signing in
 
 The desktop shows a login screen. `ferrite.login=1` (QEMU `-append`) starts the text login on the serial console instead. Both check the same
 `/etc/shadow` through `authd`. With a virtio-blk disk the file service keeps its tree there (a blank disk is formatted on first boot, the accounts are
