@@ -214,6 +214,7 @@ pub fn main<const ID: usize>(name: &'static str, ptr: usize, len: usize) -> ! {
     let stdin = take(stage.stdin == In::Cap);
     let stdout = take(stage.stdout == Out::Cap);
     let stderr = take(true).unwrap_or(0);
+    set_error_stream(stderr);
     let mut streams = CapStreams {
         stdin,
         stdout,

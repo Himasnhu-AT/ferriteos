@@ -18,7 +18,7 @@
 //! - A thread that blocked itself and is woken before it has switched away is still its CPU's
 //!   current thread; that CPU's next `schedule()` sees it ready and keeps running it.
 use crate::cpu::{self, MAX_CPUS};
-use crate::ipc::{Cap, CapTable};
+use crate::ipc::{Cap, CapTable, Console, Obj};
 use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
@@ -236,8 +236,8 @@ pub struct Thread {
     acts_for_parent: bool,
     /// The system calls the process may make (see [sandbox::filter]), and the ones what it starts
     /// from now on may make, which are never more. Both only narrow.
-    pub filter: u64,
-    pub child_filter: u64,
+    pub filter: u128,
+    pub child_filter: u128,
     /// Set by kill(): a user thread exits at its next kernel exit boundary (syscall return or IRQ
     /// return), after its kernel stack has unwound so every Arc and lock it held was released.
     pub killed: bool,
@@ -712,11 +712,20 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
 /// - **job**: a system process's child heads a new job, which that system process owns and may end
 ///   ([kill_job]). Any other child is in its parent's job, with the same owner. The job's page meter
 ///   goes with it, except that a system program always gets a meter of its own.
-/// - **capabilities**: none implicitly. The child's table holds exactly `caps`, in order: for a
+/// - **capabilities**: none implicitly but console output. The child's table holds exactly `caps`, in order: for a
 ///   process's child, the ones the parent named in the call, each of which needed the grant right
 ///   and was narrowed to the mask given.
 /// - **console input**: not a property of a process but a capability, so the previous rule covers
 ///   it. The kernel creates it only for a few programs it starts itself (`proc::kernel_caps`).
+/// - **console output**: a capability as well, which the kernel gives the programs it starts. A child
+///   has it if the parent named it in the call, or else if the parent holds it with the grant right
+///   and did not choose a uid for the child ([sandbox::inherits_console]). A confined process never
+///   has it in this sense: it can only be given it as a stream.
+///
+/// A forked child is a copy, not something its parent hands anything to: it starts with the whole table
+/// of its parent ([UserInit::table]), the capabilities without the grant right and console output
+/// included. It runs the same program under the same uid, limits and filter for children. A thread uses
+/// the table of its process, and exec keeps it ([replace_image]).
 ///
 /// What a process may do with what it got is checked per system call: [sandbox::authority].
 fn spawn_inner(
@@ -879,8 +888,28 @@ fn spawn_inner(
         t.ctx = ctx;
         t.clear_tid = clear_tid;
         t.kstack_top = top;
+        // what is confined writes to the streams it was given and nowhere else
+        let stdout = match origin {
+            _ if confined || parent_confined => None,
+            Origin::Kernel => Some(Cap::console_output()),
+            // looked up in the table of the process, like every other capability
+            Origin::Thread => None,
+            Origin::Process | Origin::ProcessAs(_) => caps
+                .iter()
+                .find(|c| matches!(c.obj, Obj::Console(Console::Out)))
+                .or_else(|| {
+                    let parent = &s.threads[leader_of(&s, s.current())];
+                    let held = parent
+                        .caps
+                        .console_output(crate::ipc::R_SEND | crate::ipc::R_GRANT);
+                    let chosen_uid = matches!(origin, Origin::ProcessAs(_));
+                    held.filter(|_| sandbox::inherits_console(chosen_uid))
+                })
+                .cloned(),
+        };
         t.caps = table.unwrap_or_else(|| {
             let mut c = CapTable::default();
+            c.set_console_output(stdout);
             for cap in caps {
                 // the callers check that they fit (at most 8, the table holds 64)
                 assert!(c.insert(cap).is_ok(), "spawn: capability table too small");
@@ -1516,12 +1545,12 @@ fn take_over(s: &mut Sched, c: usize, l: usize) {
 /// Puts a new program image in the place of the calling process's: the thread keeps its id, parent,
 /// job, capabilities and limits, and gets the new space, the name and a charge for it. Everything of
 /// the old image goes (the registers of the FP unit included). A utility (see [utilspec]) comes out
-/// confined with the filter of its kind. Returns the old space, to be dropped outside the lock.
+/// confined, without console output of its own and with the filter of its kind. Returns the old space, to be dropped outside the lock.
 pub fn replace_image(
     space: Box<AddrSpace>,
     name: &str,
     image: Option<Charge<Arc<Meter>>>,
-    utility_filter: Option<u64>,
+    utility_filter: Option<u128>,
 ) -> Option<Arc<Mutex<AddrSpace>>> {
     let root = space.root();
     let new = Arc::new(Mutex::new(*space));
@@ -1540,6 +1569,9 @@ pub fn replace_image(
         t.sig_stack = (0, 0);
         if let Some(m) = utility_filter {
             t.confined = true;
+            // as at a spawn: what is confined writes to the streams it was given and nowhere else.
+            // (what is dropped here is console output, which takes no lock)
+            t.caps.set_console_output(None);
             t.filter &= m;
             t.child_filter &= m;
         }
@@ -1801,7 +1833,7 @@ pub fn may_signal(caller: u32, target: u32) -> bool {
 }
 
 /// The syscall filter of the live process `child`, if `caller` started it.
-pub fn filter_of_child(caller: u32, child: u32) -> Option<u64> {
+pub fn filter_of_child(caller: u32, child: u32) -> Option<u128> {
     without_irq(|| {
         SCHED
             .lock()

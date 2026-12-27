@@ -9,12 +9,19 @@
 //!   unknown names and wrong passwords). On success it allocates a fresh session badge (never
 //!   reused), binds it at the file service to the user's credentials, and replies with a send
 //!   capability for that badge. The user's identity exists only in that binding: nothing the login
-//!   program or the shell says can change it.
+//!   program or the shell says can change it. A password whose stored hash is weaker than what new
+//!   ones get (it is from an older image) is then hashed again and stored.
 //! - Logout: unbinds a session this service created, and every session shared from it.
 //! - Share: a second badge with the identity of a live login session (the desktop's session daemon
 //!   reads and writes files for the user next to the user's shell).
 //! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
+//!
+//! The failed-login state is stored (`authd::sysfs::LOCKOUT`) before a failed attempt is answered, and
+//! read back at the start, so that restarting this service or the machine buys no guesses. When it
+//! cannot be stored (a full or read-only disk, a file service that does not answer) this is said on
+//! the console, the state in memory still counts, and every attempt tries to store it again; what is
+//! not stored by the time of a restart is forgotten.
 //!
 //! Anything unexpected on startup (bad bootstrap, unreadable or malformed database, scratch memory
 //! that does not fit) stops the service with a message instead of running with a guess.
@@ -24,12 +31,12 @@
 extern crate alloc;
 
 use alloc::{string::String, vec, vec::Vec};
-use authd::argon2::{Block, ZERO_BLOCK};
+use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
-use authd::defaults::{DEV_PARAMS, DEV_POLICY};
+use authd::defaults::{PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
 use authd::phc::NEW_SALT_LEN;
-use authd::sysfs::Stored;
+use authd::sysfs::{LOCKOUT, SHADOW, Stored, settled, swap_shadow};
 use authd::userdb::UserDb;
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
@@ -38,9 +45,12 @@ use linked_list_allocator::LockedHeap;
 use userland::fs::{Control, Fs};
 use userland::*;
 
-const HEAP_SIZE: usize = 6 * 1024 * 1024;
-/// Most Argon2 scratch memory this service will allocate (the rest of the heap is for the database).
-const SCRATCH_LIMIT_BLOCKS: usize = 5 * 1024;
+/// Most Argon2 scratch memory this service will allocate, in blocks of 1 KiB: enough for what a
+/// production build stores, also in a development build that is given such a disk.
+const SCRATCH_LIMIT_BLOCKS: usize = Params::DEFAULT.blocks();
+const _: () = assert!(PARAMS.blocks() <= SCRATCH_LIMIT_BLOCKS);
+/// The scratch memory, and 2 MiB for the database.
+const HEAP_SIZE: usize = SCRATCH_LIMIT_BLOCKS * size_of::<Block>() + 2 * 1024 * 1024;
 /// Sessions that can be open at once (the file service has fewer slots than this anyway).
 const MAX_LIVE: usize = 8;
 /// How long to wait for a client to take a reply before treating it as gone.
@@ -103,7 +113,7 @@ fn read_shadow_back(fs: &mut Fs) -> Option<String> {
     let t0 = uptime_ms();
     loop {
         if fs.reattach().is_ok()
-            && let Some(text) = try_read(fs, authd::sysfs::SHADOW)
+            && let Ok(text) = try_read(fs, SHADOW)
         {
             return Some(text);
         }
@@ -114,16 +124,47 @@ fn read_shadow_back(fs: &mut Fs) -> Option<String> {
     }
 }
 
-fn try_read(fs: &Fs, path: &str) -> Option<String> {
-    let f = fs.open(path, fsproto::wire::O_READ).ok()?;
+fn reattach(fs: &mut Fs) -> Result<(), i32> {
+    fs.reattach().map_err(|e| e.0)
+}
+
+fn try_read(fs: &Fs, path: &str) -> Result<String, i32> {
+    let f = fs.open(path, fsproto::wire::O_READ).map_err(|e| e.0)?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
-        match f.read(data.len() as u64, &mut chunk).ok()? {
-            0 => return String::from_utf8(data).ok(),
+        match f.read(data.len() as u64, &mut chunk).map_err(|e| e.0)? {
+            0 => return String::from_utf8(data).map_err(|_| fsproto::wire::EIO),
             n if data.len() + n <= 64 * 1024 => data.extend_from_slice(&chunk[..n]),
-            _ => return None,
+            _ => return Err(fsproto::wire::EIO),
         }
+    }
+}
+
+/// The failed-login state an earlier run of this service left, if there is one.
+fn read_lockout(fs: &Fs) -> Result<Option<String>, i32> {
+    match try_read(fs, LOCKOUT) {
+        Err(fsproto::wire::ENOENT) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// Milliseconds since the Unix epoch, for the failed-login state: a clock that goes on while the
+/// machine is off. It is read once, and runs with the uptime from then on.
+struct Clock {
+    at_boot_ms: u64,
+}
+
+impl Clock {
+    fn new() -> Clock {
+        Clock {
+            at_boot_ms: clock_secs()
+                .saturating_mul(1000)
+                .saturating_sub(uptime_ms()),
+        }
+    }
+    fn now(&self) -> u64 {
+        self.at_boot_ms.saturating_add(uptime_ms())
     }
 }
 
@@ -162,11 +203,18 @@ struct Live {
 
 struct Service {
     auth: Authenticator,
+    clock: Clock,
+    /// It has been said that the failed-login state cannot be stored.
+    unstored: bool,
     scratch: Vec<Block>,
     root: u64,
     /// The service's own file-service session (it owns /etc/shadow).
     fs: Fs,
+    /// A request on it had no answer (see [settled]).
+    in_doubt: bool,
     control: Control,
+    /// The text of /etc/shadow as this service last read or stored it.
+    shadow: String,
     next_badge: u64,
     live: Vec<Live>,
     /// It is not known what /etc/shadow holds: the service stops once it has said so.
@@ -175,12 +223,19 @@ struct Service {
 
 impl Service {
     fn login(&mut self, ep: u64, user: &str, password: &[u8]) {
-        let now = uptime_ms();
-        match self
+        let now = self.clock.now();
+        let result = self
             .auth
-            .authenticate(user, password, now, &mut self.scratch)
-        {
-            Ok(cred) => self.accept(ep, user, &cred),
+            .authenticate(user, password, now, &mut self.scratch);
+        if result.is_err() {
+            self.store_lockout(now);
+        }
+        match result {
+            Ok(cred) => {
+                self.accept(ep, user, &cred);
+                self.store_lockout(now);
+                self.strengthen(user, password);
+            }
             Err(AuthError::Denied) | Err(AuthError::PasswordTooLong) => {
                 reply(ep, Status::Denied, 0, "", NO_CAP);
             }
@@ -198,6 +253,72 @@ impl Service {
                 reply(ep, Status::Failed, 0, "", NO_CAP);
             }
         }
+    }
+
+    /// Stores the failed-login state if it is not what is stored. When that is not possible (a
+    /// read-only or full disk, a file service that does not answer) the service goes on with what it
+    /// has in memory, says so once, and tries again at the next attempt.
+    fn store_lockout(&mut self, now: u64) {
+        let Some(text) = self.auth.lockout_to_save(now) else {
+            return;
+        };
+        let stored = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            authd::sysfs::store_lockout(fs, &text)
+        });
+        match stored {
+            Ok(()) => {
+                self.auth.lockout_saved();
+                self.unstored = false;
+            }
+            Err(e) if !self.unstored => {
+                self.unstored = true;
+                print(&alloc::format!(
+                    "authd: failed sign-ins will be forgotten at a restart: cannot write {LOCKOUT}: {}\n",
+                    fsproto::wire::status_msg(e)
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Stores the password `user` just signed in with under today's parameters if its hash has weaker
+    /// ones. The client has its answer already, and the old hash is as valid as the new one: when
+    /// this fails it is said, and the next sign-in tries again.
+    fn strengthen(&mut self, user: &str, password: &[u8]) {
+        let Some(old) = self.auth.outdated(user) else {
+            return;
+        };
+        match self.store_new_hash(user, password) {
+            Ok(()) => print(&alloc::format!(
+                "authd: the password of {user} is now hashed with {PARAMS} (it was {old})\n"
+            )),
+            Err(why) => print(&alloc::format!(
+                "authd: the password of {user} stays hashed with {old}: {why}\n"
+            )),
+        }
+    }
+
+    fn store_new_hash(&mut self, user: &str, password: &[u8]) -> Result<(), String> {
+        let db = match self.auth.with_new_hash(user, password, &mut self.scratch) {
+            Ok(Some(db)) => db,
+            Ok(None) => return Err("the account has no password".into()),
+            Err(e) => return Err(alloc::format!("{e:?}")),
+        };
+        let text = db.to_shadow();
+        // the whole file is replaced: a change root made to it since it was read must not be undone.
+        // If it stays unknown what became of the store, either text lets the same people in, and the
+        // next sign-in finds the one there is (the same password gives the same text)
+        let stored = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            swap_shadow(fs, &self.shadow, &text, |fs| try_read(fs, SHADOW))
+        });
+        match stored {
+            Ok(true) => {}
+            Ok(false) => return Err("/etc/shadow was changed; restart to use it".into()),
+            Err(e) => return Err(fsproto::wire::status_msg(e).into()),
+        }
+        *self.auth.db_mut() = db;
+        self.shadow = text;
+        Ok(())
     }
 
     fn accept(&mut self, ep: u64, user: &str, cred: &perm::Cred) {
@@ -316,7 +437,9 @@ impl Service {
     fn set_first(&mut self, ep: u64, password: &[u8]) {
         let status = match self.store_first_password(password) {
             Ok(()) => {
-                print("authd: the first password is set\n");
+                print(&alloc::format!(
+                    "authd: the first password is set, hashed with {PARAMS}\n"
+                ));
                 Status::SetupDone
             }
             Err(s) => s,
@@ -342,14 +465,9 @@ impl Service {
             Err(e) if e == errno::ENOTSUP => return Err(Status::NoEntropy),
             Err(_) => return Err(Status::Failed),
         }
-        let db = firstboot::with_password(
-            self.auth.db(),
-            password,
-            DEV_PARAMS,
-            &salt,
-            &mut self.scratch,
-        )
-        .map_err(refused)?;
+        let db =
+            firstboot::with_password(self.auth.db(), password, PARAMS, &salt, &mut self.scratch)
+                .map_err(refused)?;
         let not_stored = |e| {
             print(&alloc::format!(
                 "authd: cannot store the password: {}\n",
@@ -358,6 +476,10 @@ impl Service {
             Status::Failed
         };
         let text = db.to_shadow();
+        if self.in_doubt {
+            reattach(&mut self.fs).map_err(not_stored)?;
+            self.in_doubt = false;
+        }
         match authd::sysfs::store_shadow_settled(&mut self.fs, &text, read_shadow_back) {
             Stored::Yes => {}
             Stored::No(e) => return Err(not_stored(e)),
@@ -368,6 +490,7 @@ impl Service {
         }
         // only what is stored becomes what is checked against
         *self.auth.db_mut() = db;
+        self.shadow = text;
         Ok(())
     }
 }
@@ -393,7 +516,7 @@ pub extern "C" fn _start() -> ! {
     if own < 0 {
         die(2, "cannot derive the service session capability");
     }
-    let fs = Fs::connect(own as u64).unwrap_or_else(|e| {
+    let mut fs = Fs::connect(own as u64).unwrap_or_else(|e| {
         die(
             2,
             &alloc::format!(
@@ -405,7 +528,7 @@ pub extern "C" fn _start() -> ! {
     let (passwd, group, shadow) = (
         read_text(&fs, "/etc/passwd"),
         read_text(&fs, "/etc/group"),
-        read_text(&fs, "/etc/shadow"),
+        read_text(&fs, SHADOW),
     );
     #[allow(unused_mut)]
     let mut db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
@@ -416,9 +539,28 @@ pub extern "C" fn _start() -> ! {
     });
     #[cfg(not(feature = "dev-accounts"))]
     firstboot::lock_development_hashes(&mut db);
-    drop((passwd, group, shadow));
-    let auth = Authenticator::new(db, DEV_POLICY, DEV_PARAMS)
+    drop((passwd, group));
+    let mut auth = Authenticator::new(db, POLICY, PARAMS)
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
+    let clock = Clock::new();
+    let now = clock.now();
+    let mut in_doubt = false;
+    let trouble = match settled(&mut fs, &mut in_doubt, reattach, |fs| read_lockout(fs)) {
+        Ok(None) => None,
+        Ok(Some(text)) => auth
+            .restore_lockout(&text, now)
+            .err()
+            .map(|e| alloc::format!("line {} is wrong", e.line)),
+        Err(e) => {
+            auth.distrust_everybody(now);
+            Some(fsproto::wire::status_msg(e).into())
+        }
+    };
+    if let Some(why) = trouble {
+        print(&alloc::format!(
+            "authd: {LOCKOUT} cannot be used ({why}): for now the first wrong password locks a name\n"
+        ));
+    }
     let blocks = auth.scratch_blocks();
     if blocks > SCRATCH_LIMIT_BLOCKS {
         die(
@@ -439,10 +581,14 @@ pub extern "C" fn _start() -> ! {
     });
     let mut svc = Service {
         auth,
+        clock,
+        unstored: false,
         scratch: vec![ZERO_BLOCK; blocks],
         root,
         fs,
+        in_doubt,
         control,
+        shadow,
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
         lost: false,
