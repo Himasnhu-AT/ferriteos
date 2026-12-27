@@ -8,7 +8,7 @@
 //! the daemon from its commands, what a session left running dies at sign-out and when the shell
 //! exits, and a new session replaces one that was never stopped. Without them (a release image) the
 //! check is that nobody can sign in until a first password is chosen, and that it then works.
-use crate::selftest::next_tick;
+use crate::selftest::{PATIENCE_MS, next_tick};
 use crate::{deskd, desktop, sched};
 use alloc::{format, string::String, vec::Vec};
 use deskproto::{AuthReply, FromDeskd, ToDeskd};
@@ -72,7 +72,7 @@ fn send(link: &mut deskd::Link, m: &ToDeskd) {
 fn fs(link: &mut deskd::Link, id: u32, req: FsReq) -> FsRep {
     send(link, &ToDeskd::Fs { id, req });
     let mut seen = Vec::new();
-    until(link, 20_000, "a file reply", &mut seen, |s| {
+    until(link, PATIENCE_MS, "a file reply", &mut seen, |s| {
         s.iter()
             .any(|m| matches!(m, FromDeskd::Fs { id: i, .. } if *i == id))
     });
@@ -115,7 +115,7 @@ fn at_prompt(text: &str) -> bool {
 fn start(link: &mut deskd::Link, session: u32) {
     send(link, &ToDeskd::Start { session });
     let mut seen = Vec::new();
-    until(link, 20_000, "the shell prompt", &mut seen, |s| {
+    until(link, PATIENCE_MS, "the shell prompt", &mut seen, |s| {
         s.contains(&FromDeskd::Started { session }) && at_prompt(&text(s))
     });
 }
@@ -136,7 +136,7 @@ fn command(link: &mut deskd::Link, line: &str) -> String {
 /// failure does not leave it running.
 fn all_gone(link: &mut deskd::Link, name: &str) -> bool {
     let mut seen = Vec::new();
-    let gone = arrives(link, 5_000, name, &mut seen, |_| {
+    let gone = arrives(link, PATIENCE_MS, name, &mut seen, |_| {
         sched::live_named(name).is_empty()
     });
     for (id, _) in sched::live_named(name) {
@@ -150,9 +150,13 @@ fn all_gone(link: &mut deskd::Link, name: &str) -> bool {
 fn leave_a_program_running(link: &mut deskd::Link) {
     command(link, "bg spin");
     let mut seen = Vec::new();
-    until(link, 10_000, "the background program", &mut seen, |_| {
-        !sched::live_named("spin").is_empty()
-    });
+    until(
+        link,
+        PATIENCE_MS,
+        "the background program",
+        &mut seen,
+        |_| !sched::live_named("spin").is_empty(),
+    );
 }
 
 #[cfg(feature = "dev-accounts")]
@@ -263,7 +267,7 @@ fn supervision() {
     let t0 = desktop::uptime_ms();
     while crate::virtio_blk::waiters() == 0 {
         assert!(
-            desktop::uptime_ms() < t0 + 10_000,
+            desktop::uptime_ms() < t0 + PATIENCE_MS,
             "service supervision: the file service never went to the disk"
         );
         sched::yield_now();
@@ -420,7 +424,7 @@ fn printing_does_not_block_commands(link: &mut deskd::Link, checks: &mut Checks)
         link.poll_at_most(1024, seen)
             .unwrap_or_else(|e| panic!("desktop session: {e}"));
     };
-    until(link, 20_000, "the first output", &mut seen, |s| {
+    until(link, PATIENCE_MS, "the first output", &mut seen, |s| {
         printed(s) > 4096
     });
     // by now the daemon waits for room in its pipe and the shell's pipe has filled up behind it
@@ -486,7 +490,7 @@ fn close(link: deskd::Link) {
     let t0 = desktop::uptime_ms();
     while sched::snapshot().iter().any(|t| t.0 == pid) {
         assert!(
-            desktop::uptime_ms() < t0 + 10_000,
+            desktop::uptime_ms() < t0 + PATIENCE_MS,
             "deskd did not exit when the link closed"
         );
         sched::yield_now();
@@ -665,7 +669,7 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     assert_eq!(sign_in(link, 101, true, "alice", "wonderland"), alice);
     send(link, &ToDeskd::Start { session: 101 });
     let mut seen = Vec::new();
-    until(link, 20_000, "the refusal to start", &mut seen, |s| {
+    until(link, PATIENCE_MS, "the refusal to start", &mut seen, |s| {
         s.iter()
             .any(|m| matches!(m, FromDeskd::Fail { session: 101, .. }))
     });
@@ -778,7 +782,7 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     leave_a_program_running(link);
     send(link, &ToDeskd::Input(b"exit\n".to_vec()));
     let mut seen = Vec::new();
-    until(link, 20_000, "the shell to exit", &mut seen, |s| {
+    until(link, PATIENCE_MS, "the shell to exit", &mut seen, |s| {
         s.contains(&FromDeskd::Exited {
             session: 1,
             code: 0,
@@ -822,7 +826,7 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     assert_eq!(sign_in(link, 4, false, "alice", "wonderland"), alice);
     send(link, &ToDeskd::Start { session: 4 });
     let mut seen = Vec::new();
-    let replaced = arrives(link, 20_000, "the replacing shell", &mut seen, |s| {
+    let replaced = arrives(link, PATIENCE_MS, "the replacing shell", &mut seen, |s| {
         s.contains(&FromDeskd::Started { session: 4 }) && text(s).ends_with("$ ")
     });
     checks.expect(replaced, "a new session replaces one that was not stopped");
