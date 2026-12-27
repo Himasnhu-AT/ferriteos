@@ -33,9 +33,20 @@ fn enable(s: &mut Stack) {
 fn world() -> World {
     let mut w = World::new();
     enable(&mut w.stack);
+    find_gateway(&mut w);
+    w
+}
+
+/// Waits for the lease and for the gateway's hardware address: the first datagram is refused until that
+/// is known.
+fn find_gateway(w: &mut World) {
     w.run(100);
     assert!(w.stack.configured());
-    w
+    let s = open(w);
+    assert_eq!(send(w, s, Some((GW, 9)), b"x"), Err(Error::NeedArp));
+    w.run(20);
+    assert_eq!(send(w, s, Some((GW, 9)), b"x").unwrap().len(), 1);
+    w.stack.udp().unwrap().close(s).unwrap();
 }
 
 fn open(w: &mut World) -> UdpId {
@@ -358,7 +369,7 @@ fn a_lost_address_is_not_used_any_more() {
     let mut w = World::new();
     enable(&mut w.stack);
     w.dhcp_lease_s = 20;
-    w.run(100);
+    find_gateway(&mut w);
     let s = bound(&mut w, IP, 700);
     send(&mut w, s, Some((GW, 5)), b"x").unwrap();
     w.dhcp_server = false;

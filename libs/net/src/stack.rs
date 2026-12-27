@@ -676,13 +676,12 @@ impl Stack {
         if from == self.dns_target()
             && let Some(q) = self.queries.as_mut()
             && let Some(i) = q.on_port(uh.dst_port)
+            && let Some(r) = q.handle(i, now, data, ours)
         {
-            if let Some(r) = q.handle(i, now, data, ours) {
-                self.push_event(Event::Dns(r));
-                return Ok(());
-            }
-            // not the answer: a program's socket may have the same port and ask the same server
+            self.push_event(Event::Dns(r));
+            return Ok(());
         }
+        // not an answer: a program's socket may have the same port and ask the same server
         if self.udp.is_none() {
             return Err(Error::Unsupported);
         }
