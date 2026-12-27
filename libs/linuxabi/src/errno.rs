@@ -27,6 +27,7 @@ pub const ENOENT: Errno = Errno(2);
 pub const ESRCH: Errno = Errno(3);
 pub const EINTR: Errno = Errno(4);
 pub const EIO: Errno = Errno(5);
+pub const ENXIO: Errno = Errno(6);
 pub const E2BIG: Errno = Errno(7);
 pub const EBADF: Errno = Errno(9);
 pub const EAGAIN: Errno = Errno(11);
@@ -36,8 +37,10 @@ pub const EFAULT: Errno = Errno(14);
 pub const EEXIST: Errno = Errno(17);
 pub const ENODEV: Errno = Errno(19);
 pub const EINVAL: Errno = Errno(22);
+pub const EMFILE: Errno = Errno(24);
 pub const ENOTTY: Errno = Errno(25);
 pub const ENOSYS: Errno = Errno(38);
+pub const EOVERFLOW: Errno = Errno(75);
 pub const EOPNOTSUPP: Errno = Errno(95);
 
 #[cfg(test)]
