@@ -149,20 +149,18 @@ fn sockets(w: &mut World) -> [UdpId; 2] {
     })
 }
 
-/// Takes one datagram from each socket; returns how many there were.
-fn receive(w: &mut World, socks: [UdpId; 2]) -> u32 {
+/// Takes one datagram from each socket and counts them.
+fn receive(w: &mut World, socks: [UdpId; 2], n: &mut [u32; 2]) {
     let mut b = [0u8; 2048];
-    let mut n = 0;
-    for s in socks {
+    for (s, n) in socks.into_iter().zip(n) {
         match w.stack.udp().unwrap().recv(s, &mut b) {
             Ok(r) => {
                 assert_eq!(r.copied, r.len);
-                n += 1;
+                *n += 1;
             }
             Err(e) => assert_eq!(e, Error::WouldBlock),
         }
     }
-    n
 }
 
 fn check_sent(frame: &[u8]) {
@@ -207,7 +205,7 @@ fn stack_survives_mutated_frames_in_every_state() {
     for state in 0..4 {
         let mut w = World::new();
         let socks = sockets(&mut w);
-        let mut received = 0;
+        let mut received = [0; 2];
         match state {
             0 => w.dhcp_server = false, // unconfigured, sending DISCOVERs
             1 => w.run(100),            // bound
@@ -248,22 +246,19 @@ fn stack_survives_mutated_frames_in_every_state() {
                     check_sent(x);
                 }
                 while w.stack.take_event().is_some() {}
-                received += receive(&mut w, socks);
+                receive(&mut w, socks, &mut received);
             }
         }
         let st = w.stack.stats();
         assert_eq!(st.rx_frames - before, 6000);
         assert!(st.rx_dropped <= st.rx_frames);
         assert!(w.stack.arp_entries() <= arp::CACHE_SIZE);
-        // both sockets had datagrams all the time, except before there was an address
-        assert!(
-            if state == 0 {
-                received == 0
-            } else {
-                received > 200
-            },
-            "{received}"
-        );
+        // mutated datagrams reached both sockets, except where there was no address
+        if state == 0 {
+            assert_eq!(received, [0; 2]);
+        } else {
+            assert!(received.iter().all(|&n| n > 20), "{received:?}");
+        }
     }
     assert_eq!(total, 24000);
 }

@@ -374,7 +374,7 @@ fn a_program_that_asks_the_dns_server_itself_does_not_disturb_a_lookup() {
 /// socket, the port and the answer.
 fn lookup(w: &mut World, name: &str, owner: Owner) -> (u64, UdpId, u16, Vec<u8>) {
     let t = w.stack.resolve_for(w.now, name, owner).unwrap();
-    w.run(10);
+    w.run(50); // the address of the server is asked for first
     let q = w.sent.last().unwrap().clone();
     let id = u16::from_be_bytes([q[42], q[43]]);
     let answer = dns_response(id, 0x8180, name, &[(PTR_Q, 1, vec![10, 0, 0, 1])]);
