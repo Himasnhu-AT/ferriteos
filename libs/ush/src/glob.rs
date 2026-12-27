@@ -7,8 +7,9 @@
 //!   component that starts with a literal dot;
 //! - a result that would begin with `-` is written with `./` in front, so a file name can never be
 //!   taken for an option (`rm *` next to a file called `-rf`);
-//! - the results are sorted, and bounded ([MAX_MATCHES] results, [DIR_MAX] entries per directory).
-use crate::{E, Sys, errmsg, path};
+//! - the results are sorted, and bounded ([MAX_MATCHES] results of [WORDS_MAX] bytes together,
+//!   [DIR_MAX] entries per directory).
+use crate::{E, Sys, WORDS_MAX, errmsg, path};
 use alloc::{format, string::String, vec::Vec};
 
 /// Most names one pattern may expand to.
@@ -23,6 +24,7 @@ pub enum GlobError {
     BadRange,
     NoMatch,
     TooMany,
+    TooLong,
     DirTooBig,
     Fs(E),
 }
@@ -40,6 +42,9 @@ impl GlobError {
                 format!("{pattern}: no match (quote the word to use it literally)")
             }
             GlobError::TooMany => format!("{pattern}: more than {MAX_MATCHES} matches"),
+            GlobError::TooLong => {
+                format!("{pattern}: the matches are longer than {WORDS_MAX} bytes")
+            }
             GlobError::DirTooBig => {
                 format!("{pattern}: a directory has more than {DIR_MAX} entries")
             }
@@ -48,10 +53,14 @@ impl GlobError {
     }
 }
 
+/// Whether a character is an active wildcard.
+pub fn is_wildcard((c, active): (char, bool)) -> bool {
+    active && matches!(c, '*' | '?' | '[')
+}
+
 /// Whether the word has an active wildcard.
 pub fn has_wildcard(p: &[(char, bool)]) -> bool {
-    p.iter()
-        .any(|&(c, active)| active && matches!(c, '*' | '?' | '['))
+    p.iter().copied().any(is_wildcard)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +200,15 @@ pub fn expand<S: Sys>(
     for (ci, comp) in comps.iter().enumerate() {
         let last = ci + 1 == comps.len();
         let mut next: Vec<String> = Vec::new();
+        let mut bytes = 0;
+        let mut add = |next: &mut Vec<String>, found: String| {
+            bytes += found.len();
+            if bytes > WORDS_MAX {
+                return Err(GlobError::TooLong);
+            }
+            next.push(found);
+            Ok(())
+        };
         if has_wildcard(comp) {
             let toks = compile(comp)?;
             for base in &cands {
@@ -198,14 +216,20 @@ pub fn expand<S: Sys>(
                     .map_err(GlobError::Fs)?;
                 let mut names: Vec<String> = Vec::new();
                 let mut i = 0u32;
+                // only the names that match are kept: a directory can have a MiB of names
                 loop {
                     match sys.read_dir(&dir, i) {
                         Ok(Some(n)) => {
-                            if names.len() >= DIR_MAX {
+                            if i as usize >= DIR_MAX {
                                 return Err(GlobError::DirTooBig);
                             }
-                            names.push(n);
                             i += 1;
+                            if matches(&toks, &n) {
+                                if next.len() + names.len() >= MAX_MATCHES {
+                                    return Err(GlobError::TooMany);
+                                }
+                                names.push(n);
+                            }
                         }
                         Ok(None) => break,
                         // a directory that is not there (or not one) simply has no matches
@@ -215,18 +239,13 @@ pub fn expand<S: Sys>(
                 }
                 names.sort();
                 for n in names {
-                    if matches(&toks, &n) {
-                        if next.len() >= MAX_MATCHES {
-                            return Err(GlobError::TooMany);
-                        }
-                        next.push(join(base, &n));
-                    }
+                    add(&mut next, join(base, &n))?;
                 }
             }
         } else {
             let lit: String = comp.iter().map(|&(c, _)| c).collect();
             for base in &cands {
-                next.push(join(base, &lit));
+                add(&mut next, join(base, &lit))?;
             }
             // a literal tail names something that may not exist: only existing paths are results
             if last {
