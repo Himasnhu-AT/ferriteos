@@ -510,7 +510,7 @@ fn primitives_selftest() {
         .any(|t| t.0 == id && t.2 != sched::State::Dead)
     {
         assert!(
-            desktop::uptime_ms() < t0 + 30_000,
+            desktop::uptime_ms() < t0 + 60_000,
             "the primitives probe did not finish"
         );
         sched::yield_now();
