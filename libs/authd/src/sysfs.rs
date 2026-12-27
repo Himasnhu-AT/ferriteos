@@ -35,8 +35,8 @@ fn state_dir<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
 }
 
 /// Makes the audit log: an empty file that only `auditd` (and root) can open, in a directory where
-/// only root can remove or rename it. One that has grown long becomes the old log, whose own
-/// predecessor goes.
+/// only root can remove or rename it. One that has used up half of what it may become (see
+/// [wire::append_limit]) becomes the old log, whose own predecessor goes.
 fn audit_log<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
     let err = |p: &'static str| move |e| InstallError::Fs(p, e);
     for dir in ["/var", "/var/log", audit::DIR] {
@@ -46,7 +46,8 @@ fn audit_log<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
     }
     let (log, old) = (audit::LOG, audit::OLD_LOG);
     let mut size = fs.size(log).map_err(err(log))?;
-    if size.is_some_and(|n| n > audit::LOG_MAX) {
+    let volume = fs.volume().map_err(err(log))?;
+    if size.is_some_and(|n| n > wire::append_limit(volume) / 2) {
         if fs.size(old).map_err(err(old))?.is_some() {
             fs.unlink(old).map_err(err(old))?;
         }
@@ -369,6 +370,9 @@ mod tests {
             unreachable!()
         }
         fn unlink(&mut self, _: &str) -> Result<(), Errno> {
+            unreachable!()
+        }
+        fn volume(&mut self) -> Result<Option<u64>, Errno> {
             unreachable!()
         }
     }

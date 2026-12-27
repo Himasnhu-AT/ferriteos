@@ -4,7 +4,9 @@
 //! Whoever records never waits and never allocates. Two things keep a program that provokes refusals
 //! in a loop from drowning the others: each job has a [Gate], which lets a burst through and then a
 //! trickle and counts the rest, and the ring drops its oldest record when it is full and counts that.
-//! Both counts end up in the log, so it shows that something is missing.
+//! Both counts end up in the log, so it shows that something is missing. A job cannot hide what it does
+//! behind a burst of its own: the first refusal of each call always gets a record, and what is still only
+//! counted when its last process ends gets one then ([Kind::Rest]).
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -20,8 +22,6 @@ pub const LOG: &str = "/var/log/audit/log";
 pub const OLD_LOG: &str = "/var/log/audit/log.1";
 /// The log's name in [DIR].
 pub const LOG_NAME: &str = "log";
-/// A log of more bytes than this becomes the old one when the machine starts.
-pub const LOG_MAX: u64 = 1024 * 1024;
 
 /// Bytes of a program's name that are kept.
 pub const NAME: usize = 20;
@@ -44,24 +44,29 @@ pub enum Kind {
     Rate = 6,
     /// A process it may not end or signal; `detail` is the pid.
     Kill = 7,
-    /// The process was ended for an access its memory does not allow; `detail` is the address.
+    /// The process was ended for what it did in user mode; `detail` is the address if that was an access
+    /// its memory does not allow, else 0.
     Fault = 8,
     /// The process or its job has all the kernel objects it may have; `detail` says which (the number of
     /// `sandbox::quota::Refused`).
     Objects = 9,
+    /// The last process of a job ended, and `skipped` of its refusals are in no record yet; `detail` is
+    /// the number of their kind.
+    Rest = 10,
 }
 
 impl Kind {
     /// They are numbered from 1 up.
-    pub const COUNT: usize = 9;
-
-    fn from_u8(n: u8) -> Option<Kind> {
+    pub const COUNT: usize = 10;
+    pub const ALL: [Kind; Kind::COUNT] = {
         use Kind::*;
         [
-            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Objects,
+            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Objects, Rest,
         ]
-        .into_iter()
-        .find(|k| *k as u8 == n)
+    };
+
+    fn from_u8(n: u8) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| *k as u8 == n)
     }
 
     fn word(self) -> &'static str {
@@ -75,6 +80,7 @@ impl Kind {
             Kind::Kill => "kill-denied",
             Kind::Fault => "fault",
             Kind::Objects => "object-quota",
+            Kind::Rest => "not-shown",
         }
     }
 }
@@ -103,6 +109,11 @@ pub struct Event {
 impl Event {
     /// Bytes of an encoded record.
     pub const SIZE: usize = 56;
+
+    /// How many refusals the record stands for.
+    pub fn refusals(&self) -> u64 {
+        u64::from(self.kind != Kind::Rest) + u64::from(self.skipped)
+    }
 
     pub fn encode(&self) -> [u8; Event::SIZE] {
         let mut b = [0; Event::SIZE];
@@ -181,7 +192,12 @@ impl fmt::Display for Line<'_> {
             let plain = c.is_ascii_alphanumeric() || b"._/-".contains(&c);
             fmt::Write::write_char(f, if plain { c as char } else { '?' })?;
         }
-        write!(f, " call={} detail={:#x}", e.call, e.detail)?;
+        if e.kind == Kind::Rest {
+            let of = u8::try_from(e.detail).ok().and_then(Kind::from_u8);
+            write!(f, " of={}", of.map_or("?", Kind::word))?;
+        } else {
+            write!(f, " call={} detail={:#x}", e.call, e.detail)?;
+        }
         if e.skipped != 0 {
             write!(f, " skipped={}", e.skipped)?;
         }
@@ -195,6 +211,8 @@ pub struct Gate {
     /// When the job may leave a full burst again, in milliseconds.
     full_at: AtomicU64,
     skipped: AtomicU32,
+    /// A bit for each call that has been refused before, and one for all numbers from 128 on.
+    seen: [AtomicU64; 3],
 }
 
 impl Gate {
@@ -207,25 +225,35 @@ impl Gate {
         Gate {
             full_at: AtomicU64::new(0),
             skipped: AtomicU32::new(0),
+            seen: [const { AtomicU64::new(0) }; 3],
         }
     }
 
-    /// Whether a refusal at `now_ms` is to be recorded, and then how many before it were not.
-    pub fn admit(&self, now_ms: u64) -> Option<u32> {
+    /// Whether a refusal of `what` (the number of the call) at `now_ms` is to be recorded, and then how
+    /// many before it were not. The first of each `what` always is.
+    pub fn admit(&self, now_ms: u64, what: u64) -> Option<u32> {
+        let i = what.min(128) as usize;
+        let bit = 1 << (i % 64);
+        let first = self.seen[i / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0;
         let took = self
             .full_at
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |full_at| {
                 let next = full_at.max(now_ms).checked_add(Gate::EVERY_MS)?;
                 (next - now_ms <= Gate::BURST * Gate::EVERY_MS).then_some(next)
             });
-        if took.is_ok() {
-            return Some(self.skipped.swap(0, Ordering::Relaxed));
+        if took.is_ok() || first {
+            return Some(self.take_skipped());
         }
         let more = |n: u32| Some(n.saturating_add(1));
         let _ = self
             .skipped
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, more);
         None
+    }
+
+    /// How many refusals have not been recorded and are in no record's count.
+    pub fn take_skipped(&self) -> u32 {
+        self.skipped.swap(0, Ordering::Relaxed)
     }
 }
 
@@ -288,12 +316,13 @@ impl<const N: usize> Ring<N> {
         self.kept = Some(e);
     }
 
-    /// Adds a record; in a full ring the oldest makes room and is counted as lost.
+    /// Adds a record; in a full ring the oldest makes room and is counted as lost, with all it counted.
     pub fn push(&mut self, e: Event) {
         if self.len == N {
+            let old = self.slots[self.first].take();
             self.first = (self.first + 1) % N;
             self.len -= 1;
-            self.lost = self.lost.saturating_add(1);
+            self.lost = self.lost.saturating_add(old.map_or(0, |e| e.refusals()));
         }
         self.slots[(self.first + self.len) % N] = Some(e);
         self.len += 1;
@@ -313,7 +342,7 @@ impl<const N: usize> Ring<N> {
         e
     }
 
-    /// How many records were lost since this was last asked.
+    /// How many refusals were lost with their records since this was last asked.
     pub fn take_lost(&mut self) -> u64 {
         core::mem::take(&mut self.lost)
     }
@@ -394,6 +423,12 @@ mod tests {
         );
         e.skipped = 12;
         assert!(line(&e).ends_with(" skipped=12"));
+        (e.kind, e.detail) = (Kind::Rest, Kind::Rate as u64);
+        assert!(line(&e).ends_with(
+            " not-shown pid=508 job=507 uid=10000 class=app program=escape of=send-rate skipped=12"
+        ));
+        e.detail = 300;
+        assert!(line(&e).contains(" of=? "));
     }
 
     /// The name is the one thing in a line that the program it is about can choose.
@@ -436,29 +471,50 @@ mod tests {
     #[test]
     fn a_job_that_floods_leaves_a_burst_then_a_trickle_and_a_count() {
         let g = Gate::new();
-        let left = (0..100_000).filter(|_| g.admit(0).is_some()).count();
+        let left = (0..100_000).filter(|_| g.admit(0, 25).is_some()).count();
         assert_eq!(left as u64, Gate::BURST);
-        assert_eq!(g.admit(Gate::EVERY_MS - 1), None);
+        assert_eq!(g.admit(Gate::EVERY_MS - 1, 25), None);
         // everything that was not recorded is counted, once
         assert_eq!(
-            g.admit(Gate::EVERY_MS),
+            g.admit(Gate::EVERY_MS, 25),
             Some(100_000 - Gate::BURST as u32 + 1)
         );
-        assert_eq!(g.admit(Gate::EVERY_MS), None);
+        assert_eq!(g.admit(Gate::EVERY_MS, 25), None);
         let hour = 3_600_000;
-        assert_eq!(g.admit(hour), Some(1));
+        assert_eq!(g.admit(hour, 25), Some(1));
         // a million a second for an hour
-        let kept = (hour..2 * hour).filter(|ms| g.admit(*ms).is_some()).count() as u64;
+        let kept = (hour..2 * hour)
+            .filter(|ms| g.admit(*ms, 25).is_some())
+            .count() as u64;
         assert_eq!(kept, Gate::BURST - 1 + hour / Gate::EVERY_MS - 1);
-        assert_eq!(g.admit(u64::MAX), None);
+        assert_eq!(g.admit(u64::MAX, 25), None);
+    }
+
+    /// A program that is refused harmless things first, and then what it is after, and ends.
+    #[test]
+    fn a_burst_hides_neither_another_call_nor_how_many_there_were() {
+        let g = Gate::new();
+        while g.admit(0, 25).is_some() {}
+        for what in (0..200).filter(|w| *w != 25) {
+            // a number that is no call's shares its first record with the others like it
+            assert_eq!(g.admit(0, what).is_some(), what <= 128, "{what}");
+            assert_eq!(g.admit(0, what), None, "{what}");
+        }
+        // every refusal is a record or in a count: 71 numbers from 129 on, 199 second ones, and the rest
+        // of what is counted went with the first record that followed
+        assert_eq!(g.take_skipped(), 71 * 2 + 1);
+        assert_eq!(g.take_skipped(), 0);
+        g.admit(0, 25);
+        g.admit(0, 25);
+        assert_eq!(g.take_skipped(), 2);
     }
 
     #[test]
     fn a_flood_of_one_kind_hides_nothing_of_another() {
         let g = Gates::new();
-        while g.of(Kind::Rate).admit(0).is_some() {}
+        while g.of(Kind::Rate).admit(0, 0).is_some() {}
         for kind in (0..=255).filter_map(Kind::from_u8) {
-            assert_eq!(g.of(kind).admit(0).is_some(), kind != Kind::Rate);
+            assert_eq!(g.of(kind).admit(0, 0).is_some(), kind != Kind::Rate);
         }
         assert_eq!((0..=255).filter_map(Kind::from_u8).count(), Kind::COUNT);
     }
@@ -479,6 +535,22 @@ mod tests {
             let got: Vec<u32> = core::iter::from_fn(|| r.pop()).map(|e| e.pid).collect();
             assert_eq!(got, want);
         }
+    }
+
+    #[test]
+    fn what_a_lost_record_counted_is_lost_too() {
+        let mut r = Ring::<2>::new();
+        let counted = |kind, skipped| Event {
+            kind,
+            skipped,
+            ..event(1)
+        };
+        r.push(counted(Kind::Denied, 7));
+        r.push(counted(Kind::Rest, 1_000));
+        r.push(event(2));
+        assert_eq!(r.take_lost(), 8);
+        r.push(event(3));
+        assert_eq!(r.take_lost(), 1_000);
     }
 
     #[test]

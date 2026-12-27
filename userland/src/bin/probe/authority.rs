@@ -1377,15 +1377,84 @@ pub fn output_child() -> ! {
     exit(if write(1, b"") == 0 { HELD } else { 1 })
 }
 
-/// Mode `audit-flood`: is refused the same thing [AUDIT_FLOOD] times without a pause, and once more
-/// when the audit log takes a line from this job again. Every refusal is as quick as the first.
+/// Mode `audit-flood`: is refused the same thing without a pause, [AUDIT_FLOOD] times and then until the
+/// writer of the pipe it holds as handle 0 is gone. What it is refused once after that is what it would
+/// like to hide, with some more of the same behind it. Exits with how often it was refused, or 1.
 pub fn audit_flood() -> ! {
-    let refused = || console_cap(true) == EPERM;
-    if !(0..AUDIT_FLOOD).all(|_| refused()) {
+    let refused = |times| (0..times).all(|_| console_cap(true) == EPERM);
+    let mut n = 0;
+    while n < AUDIT_FLOOD || stream_read(0, &mut [0u8; 1], 0) == ETIMEDOUT {
+        if !refused(1_000) {
+            exit(1)
+        }
+        n += 1_000;
+    }
+    let hidden = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM;
+    exit(if hidden && refused(100) { n + 101 } else { 1 })
+}
+
+/// Mode `audit-memory`: uses up its memory by letting the kernel write to one new page after the other,
+/// until that is refused, and then writes to that page itself, which ends it.
+pub fn audit_memory() -> ! {
+    let Ok((r, w)) = pipe() else { exit(1) };
+    // far more than a job of unprivileged processes may hold
+    let len = 256 * 1024 * 1024;
+    let a = mmap_anon(len, PROT_READ | PROT_WRITE);
+    if a < 0 {
         exit(1)
     }
-    sleep_ms(audit::Gate::EVERY_MS + 500);
-    exit(if refused() { HELD } else { 1 })
+    for page in (a as u64..a as u64 + len).step_by(4096) {
+        // SAFETY: a page of the mapping above, which nothing else in this program uses.
+        let to = unsafe { core::slice::from_raw_parts_mut(page as *mut u8, 1) };
+        if stream_write(w, b"x", 0) != 1 {
+            exit(1)
+        }
+        match stream_read(r, to, 0) {
+            1 => {}
+            -14 => {
+                // SAFETY: as above.
+                unsafe { (page as *mut u8).write_volatile(1) };
+                exit(1)
+            }
+            _ => exit(1),
+        }
+    }
+    exit(1)
+}
+
+/// Mode `audit-signal`: a signal handler interrupts it while its x0 holds what a refused call returns.
+/// Then it is refused something.
+pub fn audit_signal() -> ! {
+    extern "C" fn open_page(_: u64, _: u64, address: u64) {
+        if mprotect(address & !4095, 4096, PROT_READ | PROT_WRITE) != 0 {
+            exit(1)
+        }
+    }
+    let page = mmap_anon(4096, PROT_READ);
+    if page < 0 || sigaction(SIGSEGV, open_page as *const () as usize, 0) != 0 {
+        exit(1)
+    }
+    let x0: i64;
+    // SAFETY: the store is to the page mapped above, which nothing else uses. It is refused, the handler
+    // allows it, and it is done again with the same registers.
+    unsafe {
+        core::arch::asm!("str x0, [{page}]", page = in(reg) page, inout("x0") EPERM => x0, options(nostack))
+    };
+    let held = x0 == EPERM && syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM;
+    exit(if held { HELD } else { 1 })
+}
+
+/// Mode `audit-break`: touches a page that is there only from then on, and stops at a breakpoint.
+pub fn audit_break() -> ! {
+    let page = mmap_anon(4096, PROT_READ | PROT_WRITE);
+    if page > 0 {
+        // SAFETY: a store to the page mapped above, and an instruction that ends the process.
+        unsafe {
+            (page as *mut u8).write_volatile(1);
+            core::arch::asm!("brk #0")
+        }
+    }
+    exit(HELD)
 }
 
 /// Mode `audit-quiet`: is refused two things, once each. One of them is the audit records.

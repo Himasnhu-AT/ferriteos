@@ -316,16 +316,22 @@ The table has 32 places. As many as there are reserved names are kept for those,
 Done:
 - The kernel records every `EPERM` of a system call (kinds `denied` and, if the caller's filter does not have the call, `filtered`), a spawn that the policy refuses, a job at its memory limit or over
   its send rate, a process or job with all the kernel objects it may have, a `kill` of a live process that is not the caller's, and every fault that ends a process. A record has the time, pid, job, uid, class, the program's name, the call and one detail.
-- Recording takes no memory and waits for nobody: the ring holds 512 records and drops the oldest. Each job may leave 32 records of a kind at once and then one every 5 seconds; those left out are
-  counted in the next one (`skipped=`), and what the ring dropped or a full disk refused is a line of its own (`missing lost= unwritten=`). The console lines about refused spawns and memory have the
-  same limit.
+- Recording takes no memory and waits for nobody: the ring holds 1024 records and drops the oldest. Each job may leave 32 records of a kind at once and then one every 5 seconds, and besides those
+  the first refusal of each call always gets one (for a spawn, of each reason), so that a program cannot hide one behind many others. Those left out are counted in the next record (`skipped=`) or, when
+  the last process of the job ends, in one of their own (`not-shown of=`). What the ring dropped, with all it counted, and what the log had no room for is a line of its own
+  (`missing lost= unwritten=`). The console lines about refused spawns and memory have the same limit.
+- Memory is recorded where it is refused: a call that asks for some, or a page that is touched for the first time, by the program or by the kernel on its behalf (`detail=` is its address).
 - `SYS_AUDIT` (105) hands the records to the program `auditd` only. It writes them as uid 51 through a file-service session of a new kind (`Request::BindAppend`): all it can do is open a file that
-  exists in `/var/log/audit` and add to its end, so whoever takes `auditd` over cannot read, change or remove what is there. Only root reads the log. A log over 1 MiB becomes `log.1` at the next start.
+  exists in `/var/log/audit` and add to its end, so whoever takes `auditd` over cannot read, change or remove what is there. Only root reads the log. The file service ends the log at 1/64 of the
+  volume (at least 256 KiB, which is also what a file service in memory allows, and at most 4 MiB): `ENOSPC` beyond. A log that is over half of that becomes `log.1` at the next start.
+- Nobody's work depends on it. If `auditd` ends it is started again, up to four times. On a disk that has no `/var/log/audit` and cannot be given one (read-only, or full) there is no audit log; the
+  console says so and why, and people sign in.
 - The first record of every start says whether the image has the development accounts (`detail=0x1`), whose passwords are public. That is the only break-glass there is: 6.12 does not exist.
-- T: `libs/audit`, `an_append_session_only_adds_to_the_end` in `libs/fsserver`; boot: `login-demo` finds a line of every kind from the escape suite, then has a program refused 200 000 times in a
-  loop while the services answer and another program's refusals arrive, and checks that lines and counts add up.
+- T: `libs/audit`, `an_append_session_only_adds_to_the_end` in `libs/fsserver`, `a_long_audit_log_becomes_the_old_one_at_the_next_start` in `libs/authd`; boot: `login-demo` ends `auditd` while somebody
+  signs in, finds a line of every kind from the escape suite, then has a program refused at least 200 000 times in a loop while the services answer and another program's refusals arrive. That
+  program does one other thing that is refused and ends: this has its line, and lines and counts add up. `ktest` signs in on a read-only disk without the directory.
 
-Not done: refusals by the file service (`EACCES`), wrong passwords at `authd`, and starts and ends of programs are not recorded; the log is not rotated while the machine runs; no hash chain.
+Not done: refusals by the file service (`EACCES`), wrong passwords at `authd`, and starts and ends of programs are not recorded; the log is not rotated while the machine runs, so one that has reached its end takes no more lines until the next start (`auditd` says so once on the console); no hash chain.
 
 ### 6.12 Break-glass / development mode
 Not built: there is no signature requirement and no grant prompt yet that it could relax. The nearest thing is an image with the development accounts, which the audit log's first line of a start names.

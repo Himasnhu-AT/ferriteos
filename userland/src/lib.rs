@@ -5,6 +5,7 @@ pub mod console;
 pub mod fs;
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -813,7 +814,6 @@ pub fn thread_kill(tid: u64, sig: u64) -> i64 {
 
 /// Waits until the thread that was started with `tid_word` has ended.
 pub fn thread_join(tid_word: &core::sync::atomic::AtomicU32, tid: u32) {
-    use core::sync::atomic::Ordering;
     // the word holds the thread's id until the kernel clears it at the end of the thread
     while tid_word.load(Ordering::Acquire) == tid {
         futex_wait(tid_word, tid, FOREVER);
@@ -910,25 +910,101 @@ pub fn audit_take(buf: &mut [u8], ms: u64) -> (i64, u64) {
     (n, lost as u64)
 }
 
-/// How often the boot test's flood of the audit log is refused before it pauses.
+/// How often the boot test's flood of the audit log is refused at least.
 pub const AUDIT_FLOOD: u64 = 200_000;
 
 /// The badge of the session that auditd writes the log with.
 pub const AUDITD_BADGE: u64 = 3;
 
-/// Starts auditd with a session of its own. Returns its pid and the capability it was given, to start it
-/// again with, or what could not be done. `ep` is the file service's endpoint.
-pub fn start_auditd(control: &fs::Control, ep: u64) -> Result<(i64, u64), &'static str> {
-    control
-        .bind_append(AUDITD_BADGE, audit::UID, audit::GID, audit::DIR)
-        .map_err(|_| "cannot bind the audit log's session")?;
-    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, AUDITD_BADGE);
-    if cap < 0 {
-        return Err("cannot derive the audit log's capability");
+/// The audit service, for the program that starts the services. Nobody's work depends on it: what goes
+/// wrong with it is said on the console, and everything goes on without a log.
+pub struct Auditd {
+    pid: AtomicI64,
+    cap: AtomicU64,
+    starts: AtomicU32,
+}
+
+impl Default for Auditd {
+    fn default() -> Self {
+        Auditd::new()
     }
-    match spawn("auditd", cap as u64, R_SEND) {
-        pid if pid < 0 => Err("cannot start auditd"),
-        pid => Ok((pid, cap as u64)),
+}
+
+impl Auditd {
+    /// How often it is started before it is given up.
+    const MAX_STARTS: u32 = 5;
+    /// No process, and none that `wait` ever returns.
+    const NONE: i64 = i64::MIN;
+
+    pub const fn new() -> Auditd {
+        Auditd {
+            pid: AtomicI64::new(Auditd::NONE),
+            cap: AtomicU64::new(NO_CAP),
+            starts: AtomicU32::new(0),
+        }
+    }
+
+    /// Its pid, while it runs.
+    pub fn pid(&self) -> Option<i64> {
+        Some(self.pid.load(Ordering::Relaxed)).filter(|p| *p >= 0)
+    }
+
+    /// How often it has been started.
+    pub fn starts(&self) -> u32 {
+        self.starts.load(Ordering::Relaxed)
+    }
+
+    /// Starts it with a session of its own on the file service at `ep`. A volume that has no directory for
+    /// the log, and cannot be given one (it is full or read-only), is a reason to do without. `who` says so.
+    pub fn start(&self, who: &str, control: &fs::Control, ep: u64) {
+        let bound = control.bind_append(AUDITD_BADGE, audit::UID, audit::GID, audit::DIR);
+        if let Err(e) = bound {
+            let why = fsproto::wire::status_msg(e.0);
+            uprintln!(
+                "{who}: no audit log, {}: {why}; what is refused is not logged",
+                audit::DIR
+            );
+            return;
+        }
+        let cap = cap_derive_badged(ep, R_SEND | R_GRANT, AUDITD_BADGE);
+        if cap >= 0 {
+            self.cap.store(cap as u64, Ordering::Relaxed);
+        }
+        if cap < 0 || !self.spawn() {
+            uprintln!("{who}: cannot start the audit service; what is refused is not logged");
+        }
+    }
+
+    fn spawn(&self) -> bool {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        let pid = spawn("auditd", self.cap.load(Ordering::Relaxed), R_SEND);
+        self.pid.store(pid, Ordering::Relaxed);
+        pid >= 0
+    }
+
+    /// To be told of every child that has ended: whether `pid` was the audit service. It is started again,
+    /// a few times, and `who` says so.
+    pub fn ended(&self, who: &str, pid: i64) -> bool {
+        if self.pid() != Some(pid) {
+            return false;
+        }
+        self.pid.store(Auditd::NONE, Ordering::Relaxed);
+        let again = self.starts() < Auditd::MAX_STARTS && self.spawn();
+        uprintln!(
+            "{who}: the audit service stopped; {}",
+            if again {
+                "started it again"
+            } else {
+                "what is refused is not logged until a restart"
+            }
+        );
+        true
+    }
+
+    pub fn stop(&self) {
+        if let Some(pid) = self.pid() {
+            kill(pid);
+        }
     }
 }
 

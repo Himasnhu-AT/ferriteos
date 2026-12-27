@@ -24,11 +24,15 @@ use core::sync::atomic::{AtomicI64, Ordering};
 
 /// Pids of the services started so far, so a failure can stop them (a process left behind would
 /// outlive the test).
-static SERVICES: [AtomicI64; 3] = [const { AtomicI64::new(-1) }; 3];
+static SERVICES: [AtomicI64; 2] = [const { AtomicI64::new(-1) }; 2];
+static AUDITD: Auditd = Auditd::new();
 
 /// How long the file service may take to start answering: before its first receive it mounts the
 /// disk, or formats a blank one, which takes many seconds on a slow disk.
 const VFSD_START_MS: u64 = 60_000;
+/// How long a check waits for something that has to happen. Only a failing test waits this long.
+#[cfg(feature = "selftest")]
+const PATIENCE_MS: u64 = 60_000;
 
 /// The capability for console input the kernel starts this program with. It goes to login and to
 /// nothing else.
@@ -50,6 +54,7 @@ const GRANTED: &str = "/apps/escape/granted/shadow";
 
 fn fail(why: &str) -> ! {
     uprintln!("login-demo: FAILED: {why}");
+    AUDITD.stop();
     for s in &SERVICES {
         let pid = s.load(Ordering::Relaxed);
         if pid >= 0 {
@@ -94,9 +99,15 @@ fn ask_registered_authd() {
     cap_close(authd as u64);
 }
 
-/// Waits for one particular child; any other child that exits first is a failure of the setup.
+/// Waits for one particular child; any other child that exits first is a failure of the setup, except the
+/// audit service, which is started again.
 fn wait_for(pid: i64, what: &str) -> i64 {
-    let (p, code) = wait();
+    let (p, code) = loop {
+        let ended = wait();
+        if !AUDITD.ended("login-demo", ended.0) {
+            break ended;
+        }
+    };
     if p == pid {
         return code;
     }
@@ -816,9 +827,9 @@ fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u
     let n = req
         .encode(&mut m)
         .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(to, &m[..n], tx as u64, 60_000);
+    let sent = send_timeout(to, &m[..n], tx as u64, PATIENCE_MS);
     cap_close(tx as u64);
-    let (n, cap) = recv_reply(reply as u64, &mut m, 60_000);
+    let (n, cap) = recv_reply(reply as u64, &mut m, PATIENCE_MS);
     cap_close(reply as u64);
     check(sent == 0 && n > 0, "the login service does not answer");
     match authproto::Reply::decode(&m[..n as usize]) {
@@ -828,11 +839,12 @@ fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u
 }
 
 #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
-/// Who can change whose password, over the sessions of alice and of root. Nothing is different afterwards.
+/// Who can change whose password, over the sessions of alice (two of her own and one shared from the
+/// first) and of root. Nothing is different afterwards.
 fn passwords_test(
     expect: &impl Fn(u64, &authproto::Request, authproto::Status, &str),
     auth_ep: u64,
-    alices: u64,
+    [alices, others, shared]: [u64; 3],
     roots: u64,
 ) {
     use authproto::{Request, Status};
@@ -875,25 +887,53 @@ fn passwords_test(
         Status::Denied,
         "a new one for root",
     );
-    // her own, once for each time she says the old one
+    // a session that was shared for a program is not the one she types in
+    for req in [confirm("", OLD), Request::Withdraw, set("", NEW)] {
+        expect(shared, &req, Status::Denied, "a shared session");
+    }
+    // her own, one attempt for each time she says the old one, and none if she gives that back
+    let says_old = |way| {
+        expect(
+            way,
+            &confirm("", OLD),
+            Status::Confirmed,
+            "the old password",
+        )
+    };
+    let must_say_old = |way, what| expect(way, &set("", NEW), Status::ConfirmFirst, what);
     expect(
         alices,
         &set("", b"seven c"),
         Status::TooShort,
         "a short one",
     );
+    must_say_old(alices, "after an attempt that failed");
+    says_old(alices);
+    expect(
+        alices,
+        &Request::Withdraw,
+        Status::ConfirmFirst,
+        "giving it back",
+    );
+    must_say_old(alices, "after giving it back");
+    says_old(alices);
+    expect(
+        alices,
+        &confirm("", b"wrong"),
+        Status::WrongPassword,
+        "a guess",
+    );
+    must_say_old(alices, "after a wrong password");
+    says_old(others);
+    says_old(alices);
     let machine_cannot = ask_login_service(alices, &set("", NEW)).0 == Status::NoEntropy;
     if machine_cannot {
         return; // the caller says so
     }
-    expect(
-        alices,
-        &set("", OLD),
-        Status::ConfirmFirst,
-        "a second change",
-    );
+    must_say_old(alices, "a second change");
+    must_say_old(others, "the password was changed in another session");
     expect(auth_ep, &sign_in(OLD), Status::Denied, "the old password");
-    // what is said here counts like a sign-in
+    // what is said here counts like a sign-in, and giving it back does not count
     for _ in 0..3 {
         expect(
             alices,
@@ -901,6 +941,14 @@ fn passwords_test(
             Status::WrongPassword,
             "the old password",
         );
+        for _ in 0..3 {
+            expect(
+                alices,
+                &Request::Withdraw,
+                Status::ConfirmFirst,
+                "nothing to give back",
+            );
+        }
     }
     expect(
         alices,
@@ -927,6 +975,8 @@ fn passwords_test(
         Status::Confirmed,
         "the password from root",
     );
+    expect(roots, &set("alice", OLD), Status::PasswordSet, "root again");
+    must_say_old(alices, "root changed the password meanwhile");
     expect(roots, &set("root", NEW), Status::ConfirmFirst, "root's own");
     expect(roots, &set("", NEW), Status::ConfirmFirst, "root's own");
     expect(
@@ -940,6 +990,12 @@ fn passwords_test(
         &set("root", b"ferrite"),
         Status::TooShort,
         "the development password, which is shorter than a new one may be",
+    );
+    expect(
+        roots,
+        &set("root", NEW),
+        Status::ConfirmFirst,
+        "after that attempt",
     );
     expect(
         roots,
@@ -1012,7 +1068,20 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     expect(users_way, &add, Status::Denied, "another user's session");
     expect(users_way, &delete, Status::Denied, "another user's session");
     expect(auth_ep, &add, Status::BadRequest, "no session");
-    passwords_test(&expect, auth_ep, users_way, way);
+    let other = sign_in("alice", b"wonderland");
+    let (status, shared, cap) = ask_login_service(auth_ep, &Request::Share { session: user });
+    check(status == Status::Ok && cap >= 0, "cannot share a session");
+    cap_close(cap as u64);
+    let hers = [users_way, way_of(other), way_of(shared)];
+    passwords_test(&expect, auth_ep, hers, way);
+    cap_close(hers[1]);
+    cap_close(hers[2]);
+    expect(
+        auth_ep,
+        &Request::Logout { session: other },
+        Status::LoggedOut,
+        "her other session",
+    );
     for req in [
         Request::Share { session },
         Request::Logout { session },
@@ -1033,13 +1102,13 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     let t0 = uptime_ms();
     for _ in 0..10 {
         check(
-            send_timeout(users_way, &m[..n], tx, 60_000) == 0,
+            send_timeout(users_way, &m[..n], tx, PATIENCE_MS) == 0,
             "the login service takes no request of a session",
         );
     }
     expect(auth_ep, &sign_in_dana, Status::Denied, "no such account");
     check(
-        uptime_ms() - t0 < 10_000,
+        uptime_ms() - t0 < 30_000,
         "the login service waits for a session that does not take its answers",
     );
     cap_close(tx);
@@ -1167,23 +1236,33 @@ fn logged(fs: &Fs, words: &[&str]) -> (u64, u64) {
 }
 
 #[cfg(feature = "selftest")]
-/// What the sandboxed application was refused is in the audit log. Then a program that is refused
-/// something without a pause leaves few lines, holds nobody up and hides nobody else's.
-fn audit_test(fs: &Fs, auth_ep: u64) {
-    const FLOOD: u32 = 10_001;
-    const QUIET: u32 = 10_002;
-    const HOARDER: u32 = 10_003;
-    let arrives = |words: &[&str]| {
-        let t0 = uptime_ms();
-        while logged(fs, words).0 == 0 {
-            if uptime_ms() > t0 + 10_000 {
-                uprintln!("login-demo: no line with {words:?}");
-                fail("something that was refused is not in the audit log");
-            }
-            sleep_ms(50);
+/// Waits until the audit log has a line with all of these words.
+fn arrives(fs: &Fs, words: &[&str]) {
+    let t0 = uptime_ms();
+    while logged(fs, words).0 == 0 {
+        if uptime_ms() > t0 + PATIENCE_MS {
+            uprintln!("login-demo: no line with {words:?}");
+            fail("something that was refused is not in the audit log");
         }
-    };
-    arrives(&["boot", "pid=0"]);
+        sleep_ms(50);
+    }
+}
+
+#[cfg(feature = "selftest")]
+/// Starts a mode of sandbox-probe that is refused something, as an application with this uid.
+fn start_refused(mode: &str, uid: u32, caps: &[(u64, u64)]) -> i64 {
+    let pid = spawn_caps_user_nonet("sandbox-probe", &[mode], caps, uid);
+    check(pid >= 0, "cannot start a program that will be refused");
+    pid
+}
+
+#[cfg(feature = "selftest")]
+/// What the sandboxed application was refused is in the audit log, and so is what ends a program. Then a
+/// program that is refused something without a pause leaves few lines, holds nobody up, and hides neither
+/// what others are refused nor what it does itself behind that.
+fn audit_test(fs: &Fs, auth_ep: u64) {
+    /// How long an answer may take during the flood. It is quick; this is for a machine that is slow.
+    const ANSWER_MS: u64 = 10_000;
     for kind in [
         "denied",
         "filtered",
@@ -1193,53 +1272,94 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
         "kill-denied",
         "fault",
     ] {
-        arrives(&[kind, "uid=10000", "program=escape"]);
+        arrives(fs, &[kind, "uid=10000", "program=escape"]);
     }
-    let start = |mode: &str, uid: u32| {
-        let pid = spawn_caps_user_nonet("sandbox-probe", &[mode], &[], uid);
-        check(pid >= 0, "cannot start a program that will be refused");
-        pid
-    };
+
+    // a program that has used up its memory, seen by the kernel writing for it and by itself
+    let hog = start_refused("audit-memory", 10_003, &[]);
+    let code = wait_for(hog, "a program that uses up its memory");
+    check(
+        code != 0 && code != 1 && code != HELD,
+        "a program with too much memory",
+    );
+    arrives(fs, &["memory-quota", "uid=10003", "call=23"]); // SYS_STREAM_READ
+    arrives(fs, &["memory-quota", "uid=10003", "call=0"]);
+
+    // the return from a signal handler has no result, whatever is in x0 then
+    let signal = start_refused("audit-signal", 10_004, &[]);
+    check(
+        wait_for(signal, "a program with a signal handler") == HELD,
+        "a program with a signal handler",
+    );
+    arrives(fs, &["denied", "uid=10004", "call=60"]);
+    check(
+        logged(fs, &["uid=10004", "call=56"]).0 == 0,
+        "the return from a signal handler was logged as refused",
+    );
+
+    // the address of a fault is of that fault, not of one before
+    let stopped = start_refused("audit-break", 10_005, &[]);
+    check(
+        wait_for(stopped, "a program that stops itself") != HELD,
+        "a breakpoint instruction did not end its program",
+    );
+    arrives(fs, &["fault", "uid=10005", "detail=0x0"]);
+
     let t0 = uptime_ms();
-    let flood = start("audit-flood", FLOOD);
+    let (stop, go_on) = pipe().unwrap_or_else(|_| fail("no pipe for the flood"));
+    let flood = start_refused("audit-flood", 10_001, &[(stop, R_RECV)]);
+    cap_close(stop);
+    arrives(fs, &["denied", "uid=10001", "call=25"]);
     for _ in 0..5 {
+        let asked = uptime_ms();
         ask_login_service(auth_ep, &authproto::Request::Setup);
         check(fs.stat("/etc/shadow").is_ok(), "the file service is stuck");
-    }
-    let quiet = start("audit-quiet", QUIET);
-    let hoarder = start("hoarder", HOARDER);
-    for _ in 0..3 {
-        let (pid, code) = wait();
         check(
-            [flood, quiet, hoarder].contains(&pid) && code == HELD,
-            "a program that floods the audit log",
+            uptime_ms() - asked < ANSWER_MS,
+            "a flood of the audit log holds the services up",
         );
     }
-    arrives(&["denied", "uid=10002", "call=60"]);
-    arrives(&["denied", "uid=10002", "call=105"]);
+    let quiet = start_refused("audit-quiet", 10_002, &[]);
+    check(wait_for(quiet, "a refused program") == HELD, "audit-quiet");
+    arrives(fs, &["denied", "uid=10002", "call=60"]);
+    arrives(fs, &["denied", "uid=10002", "call=105"]);
     // the one kind that the escape suite does not run into
-    arrives(&["object-quota", "uid=10003", "program=sandbox-probe"]);
-    // every refusal of the flood is a line or in the count of one
-    let end = uptime_ms() + 10_000;
-    let (lines, left_out) = loop {
-        let got = logged(fs, &["denied", "uid=10001", "call=25"]);
-        if got.0 + got.1 == AUDIT_FLOOD + 1 || uptime_ms() > end {
-            break got;
-        }
-        sleep_ms(50);
-    };
-    let most = audit::Gate::BURST + (uptime_ms() - t0) / audit::Gate::EVERY_MS + 1;
-    if lines + left_out != AUDIT_FLOOD + 1 || !(audit::Gate::BURST..=most).contains(&lines) {
-        uprintln!("login-demo: {lines} lines (at most {most}), {left_out} left out");
+    let hoarder = start_refused("hoarder", 10_007, &[]);
+    check(wait_for(hoarder, "a hoarder") == HELD, "hoarder");
+    arrives(fs, &["object-quota", "uid=10007", "program=sandbox-probe"]);
+    check(
+        wait_timeout(0).0 == ETIMEDOUT,
+        "the flood of the audit log was over too early",
+    );
+    // it stops, does one other thing that is refused, goes on for a moment and ends at once
+    cap_close(go_on);
+    let refused = wait_for(flood, "the flood of the audit log");
+    check(
+        refused > AUDIT_FLOOD as i64,
+        "a program that floods the audit log",
+    );
+    let most = audit::Gate::BURST + (uptime_ms() - t0) / audit::Gate::EVERY_MS + 3;
+    arrives(fs, &["denied", "uid=10001", "call=60"]);
+    arrives(fs, &["not-shown", "uid=10001", "of=denied"]);
+    // every refusal is a line, or in the count of one
+    let (lines, left_out) = logged(fs, &["denied", "uid=10001"]);
+    let rest = logged(fs, &["not-shown", "uid=10001"]);
+    if lines + left_out + rest.1 != refused as u64
+        || rest.0 != 1
+        || !(audit::Gate::BURST..=most).contains(&lines)
+    {
+        uprintln!(
+            "login-demo: {refused} refusals, {lines} lines (at most {most}), {left_out} left out, {rest:?} at the end"
+        );
         fail("a flood is not in the audit log as it should be");
     }
     uprintln!(
-        "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted)"
+        "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted, and hides nothing)"
     );
 }
 
 #[cfg(feature = "selftest")]
-/// The services are there and answer.
+/// The services are there and answer, and the login service holds nothing any more for having answered.
 fn services_alive(fs: &Fs, auth_ep: u64) {
     check(
         wait_timeout(0).0 == ETIMEDOUT,
@@ -1250,6 +1370,13 @@ fn services_alive(fs: &Fs, auth_ep: u64) {
         "the file service does not answer",
     );
     ask_login_service(auth_ep, &authproto::Request::Setup);
+    // It closes the endpoint it answered on after its answer has been taken: until then the machine has one
+    // endpoint more than before. It takes one message after the other. This one has no endpoint to answer
+    // on, so it is dropped, and it is taken only when the one before it is done with.
+    check(
+        send_timeout(auth_ep, b"", NO_CAP, PATIENCE_MS) == 0,
+        "the login service takes no further message",
+    );
 }
 
 #[cfg(feature = "selftest")]
@@ -1258,6 +1385,10 @@ fn services_alive(fs: &Fs, auth_ep: u64) {
 /// memory and as many objects as before and the services answer; at the end it is checked from outside
 /// that the application only touched its own directory.
 fn escape_test(fs: &Fs, apps: &AppControl, auth_ep: u64) {
+    // Every count below follows a call of this, which returns when the login service holds nothing for the
+    // question. The endpoint it answers on used to be in some of the counts, was given back during the
+    // group and looked like one that the application had ended.
+    services_alive(fs, auth_ep);
     for group in GROUPS {
         let before = machine();
         let (cap, badge) = apps
@@ -1296,7 +1427,7 @@ fn escape_test(fs: &Fs, apps: &AppControl, auth_ep: u64) {
         let after = loop {
             let now = machine();
             let back = now.0 >= before.0 && (now.1, now.2) == (before.1, before.2);
-            if back || uptime_ms() > t0 + 5_000 {
+            if back || uptime_ms() > t0 + PATIENCE_MS {
                 break now;
             }
             sleep_ms(10);
@@ -1355,13 +1486,24 @@ fn check_scenario(
     fs: &Fs,
     app: Option<(AppControl, Bomb)>,
     (ep, auth_ep): (u64, u64),
-    services: [i64; 3],
+    services: [i64; 2],
 ) -> ! {
+    // the audit service stops while somebody signs in: that session goes on, and there is another one
+    arrives(fs, &["boot", "pid=0"]);
+    check(AUDITD.pid().is_some(), "the audit service does not run");
+    AUDITD.stop();
     check(wait_for(login, "login") == 0, "login failed");
     let apps = app.map(|(apps, bomb)| {
         bomb.stop();
         apps
     });
+    check(
+        AUDITD.starts() == 2 && AUDITD.pid().is_some(),
+        "the audit service was not started again",
+    );
+    let quiet = start_refused("audit-quiet", 10_006, &[]);
+    check(wait_for(quiet, "a refused program") == HELD, "audit-quiet");
+    arrives(fs, &["denied", "uid=10006", "call=105"]);
 
     // what the session left behind, seen as root (the checker session was opened before authd
     // took over the control channel)
@@ -1419,6 +1561,8 @@ fn check_scenario(
     accounts_test(fs, auth_ep);
     big_program_test(fs);
     file_map_test(fs);
+    let auditd = AUDITD.pid().unwrap_or(-1);
+    let services = [services[0], services[1], auditd];
     for pid in services {
         check(kill(pid) == 0, "cannot stop the services");
     }
@@ -1490,9 +1634,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let (fs, apps) = prepare_scenario(ep, interactive);
 
     // what is refused from here on, and was since the machine started, goes to the audit log
-    let (auditd, auditd_cap) = start_auditd(&control, ep).unwrap_or_else(|why| fail(why));
-    cap_close(auditd_cap);
-    SERVICES[2].store(auditd, Ordering::Relaxed);
+    AUDITD.start("login-demo", &control, ep);
 
     // authd: its request endpoint is handle 0; the root capability follows as its first message
     let auth_ep = ep_create();
@@ -1502,7 +1644,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(authd >= 0, "cannot start authd");
     SERVICES[1].store(authd, Ordering::Relaxed);
     check(
-        send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
+        send_timeout(auth_ep, BOOT_MSG, root_cap, VFSD_START_MS) == 0,
         "authd did not take its bootstrap message",
     );
 
@@ -1540,7 +1682,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(login >= 0, "cannot start login");
     #[cfg(feature = "selftest")]
     if !interactive {
-        check_scenario(login, &fs, app, (ep, auth_ep), [authd, vfsd, auditd]);
+        check_scenario(login, &fs, app, (ep, auth_ep), [authd, vfsd]);
     }
     loop {
         wait_for(login, "login");

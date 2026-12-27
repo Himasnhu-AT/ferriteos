@@ -2504,20 +2504,66 @@ fn passwd_asks_for_the_old_password_and_root_only_for_its_own() {
     typed(&mut t, &["correct horse", "correct horse"]);
     assert!(t.out("passwd bob").ends_with(changed));
     assert_eq!(t.sys.asked, [set("bob", b"correct horse")]);
+    let new = set("root", b"correct horse");
+    let old = confirm("root", b"the old one");
+    t.sys.asked.clear();
+    t.sys.answers = [(Status::Confirmed, 0), (Status::PasswordSet, 0)].into();
+    typed(&mut t, &all);
+    assert!(t.out("passwd root").ends_with(changed));
+    assert_eq!(t.sys.asked, [old.clone(), new.clone()]);
+    // too long over the new one: the old one is asked for again
     t.sys.asked.clear();
     t.sys.answers = [
+        (Status::Confirmed, 0),
         (Status::ConfirmFirst, 0),
         (Status::Confirmed, 0),
         (Status::PasswordSet, 0),
     ]
     .into();
-    typed(&mut t, &["correct horse", "correct horse", "the old one"]);
-    assert!(t.out("passwd root").ends_with(changed));
-    let new = set("root", b"correct horse");
-    assert_eq!(
-        t.sys.asked,
-        [new.clone(), confirm("root", b"the old one"), new]
+    typed(
+        &mut t,
+        &[
+            "the old one",
+            "correct horse",
+            "correct horse",
+            "the old one",
+        ],
     );
+    assert!(t.out("passwd root").ends_with(changed));
+    assert_eq!(t.sys.asked, [old.clone(), new.clone(), old, new]);
+    // no new one after all, by ^C, a mismatch or one that is too long: what the old one allowed is given
+    // back, and whoever types here next has to say it
+    let given_up: [(&[Option<&str>], &str); 4] = [
+        (&[None], "nothing was changed"),
+        (&[Some("correct horse"), None], "nothing was changed"),
+        (
+            &[Some("correct horse"), Some("correct house")],
+            "do not match",
+        ),
+        (&[Some(&"x".repeat(200))], "a password has at most"),
+    ];
+    for uid in [0, 1001] {
+        t.sys.ident = Some((uid, 100));
+        let (line, user) = [("passwd", ""), ("passwd root", "root")][usize::from(uid == 0)];
+        for (lines, words) in given_up {
+            t.sys.asked.clear();
+            t.sys.answers = [(Status::Confirmed, 0), (Status::ConfirmFirst, 0)].into();
+            t.sys.typed = [Some("the old one")]
+                .iter()
+                .chain(lines)
+                .map(|l| Ok(l.map(String::from)))
+                .collect();
+            t.fails(line, 1, words);
+            assert_eq!(
+                t.sys.asked,
+                [
+                    confirm(user, b"the old one"),
+                    format!("{:?}", Request::Withdraw)
+                ]
+            );
+        }
+    }
+    t.sys.ident = Some((0, 0));
     for (status, words) in [
         (Status::TooShort, "at least 8"),
         (Status::NoSuchUser, "no such account"),

@@ -1185,18 +1185,27 @@ pub fn killed_user() -> bool {
 }
 
 #[cfg(feature = "selftest")]
-/// Number of user processes that were killed (or are dead) and still hold their address space.
+/// Threads whose record says Dead while their CPU still gives back what they held: that happens after
+/// the scheduler lock is released, so another CPU sees the record before it sees the memory.
+static RELEASING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "selftest")]
+/// Number of user processes that were killed (or are dead) and still hold their address space, or are
+/// giving it back on another CPU right now.
 /// A process releases its memory and capabilities itself when it exits (see thread_exit), so zero
 /// means every kill and exit so far has returned its frames, endpoints and shared memory; only the
 /// bookkeeping record of a dead thread may remain until the scheduler reaps it.
 pub fn pending_teardown() -> usize {
     without_irq(|| {
-        SCHED
-            .lock()
+        let s = SCHED.lock();
+        let holding = s
             .threads
             .iter()
             .filter(|t| t.space.is_some() && (t.killed || t.state == State::Dead))
-            .count()
+            .count();
+        // a thread is added to this under the lock, with its space taken out of its record: it is always
+        // seen in one of the two. Acquire: who reads 0 also sees the frames that were given back
+        holding + RELEASING.load(core::sync::atomic::Ordering::Acquire)
     })
 }
 
@@ -1274,14 +1283,17 @@ extern "C" fn thread_exit() -> ! {
     // moment it is Dead, whenever the next schedule() call happens.
     let mut group_cpus = 0u64;
     let mut ended_child = None;
-    let (space, caps) = {
+    let (space, caps, over) = {
         let mut s = SCHED.lock();
         let c = s.current();
         s.threads[c].state = State::Dead;
         s.threads[c].ttbr = mmu::empty_root();
+        #[cfg(feature = "selftest")]
+        RELEASING.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let released = (
             s.threads[c].space.take(),
             core::mem::take(&mut s.threads[c].caps),
+            job_over(&s, c),
         );
         let t = &s.threads[c];
         let (me, parent) = (t.id, t.parent);
@@ -1328,6 +1340,11 @@ extern "C" fn thread_exit() -> ! {
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    if let Some((meter, who)) = over {
+        crate::audit::job_ended(&meter, who);
+    }
+    #[cfg(feature = "selftest")]
+    RELEASING.fetch_sub(1, core::sync::atomic::Ordering::Release);
     // a thread of a process that is ending can have registered a service after the first one let go of
     // them above: whoever leaves when the process is over looks once more
     if me == pid || !is_live(pid) {
@@ -1342,6 +1359,14 @@ extern "C" fn thread_exit() -> ! {
     loop {
         crate::irq::wait();
     }
+}
+
+/// For the audit log, if nobody is left who shares the meter of the thread in slot `c`, which is Dead: a job
+/// is over, and only a member could have added one.
+fn job_over(s: &Sched, c: usize) -> Option<(Arc<Meter>, audit::Event)> {
+    let t = &s.threads[c];
+    let left = |o: &Thread| o.state != State::Dead && Arc::ptr_eq(&o.meter, &t.meter);
+    (!s.threads.iter().any(left)).then(|| (t.meter.clone(), crate::audit::of(t)))
 }
 
 /// Index of the record of the first thread of the process that the thread in slot `i` belongs to.

@@ -11,6 +11,7 @@ pub mod accounts;
 pub mod argon2;
 pub mod auth;
 pub mod blake2b;
+pub mod confirm;
 pub mod defaults;
 pub mod firstboot;
 pub mod lockout;

@@ -455,8 +455,7 @@ impl Server {
 
     /// EPERM for what a session that may only append does not get to do.
     fn check_append(&self, slot: usize, req: &Request<'_>) -> Result<(), Reply> {
-        let badge = self.badge_of(slot).unwrap_or(0);
-        if !self.binding(badge).is_some_and(|b| b.append) {
+        if !self.appends(self.badge_of(slot).unwrap_or(0)) {
             return Ok(());
         }
         match req {
@@ -464,6 +463,10 @@ impl Server {
             Request::Write { .. } | Request::Close { .. } | Request::Whoami => Ok(()),
             _ => Err(Reply::err(EPERM)),
         }
+    }
+
+    fn appends(&self, badge: u64) -> bool {
+        self.binding(badge).is_some_and(|b| b.append)
     }
 
     fn binding(&self, badge: u64) -> Option<&Binding> {
@@ -1006,6 +1009,13 @@ impl Server {
                 } else {
                     usize::try_from(offset).map_err(|_| Reply::err(EINVAL))?
                 };
+                if self.badge_of(slot).is_some_and(|b| self.appends(b)) {
+                    let volume = self.vfs.fs_stats();
+                    let volume = volume.map(|s| s.block_size.saturating_mul(s.total_blocks));
+                    if (off as u64).saturating_add(len as u64) > append_limit(volume) {
+                        return Err(Reply::err(ENOSPC));
+                    }
+                }
                 let n = self.vfs.write_at(h.ino, off, &tmp).map_err(fail)?;
                 Ok(Reply::new(OK, n as u64, 0))
             }
