@@ -53,7 +53,10 @@ fn no_root_is_there_twice() {
 #[test]
 fn the_date_of_the_list_is_plausible() {
     const YEAR: u64 = 365 * 86400;
-    assert!(roots::MADE > 56 * YEAR, "{}", roots::MADE);
+    let day: u64 = include_str!("../roots.day").trim().parse().unwrap();
+    let made = day * 86400;
+    assert_eq!(roots::MADE, made);
+    assert!(made > 56 * YEAR, "{made}");
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    assert!(roots::MADE <= now.unwrap().as_secs(), "made in the future");
+    assert!(made <= now.unwrap().as_secs(), "made in the future");
 }

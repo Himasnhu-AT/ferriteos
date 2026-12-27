@@ -164,7 +164,11 @@ fn every_kind_of_key_and_hash() {
                 flags,
             );
             let (leaf, anchor) = (pki.der("leaf"), [pki.der("root")]);
-            assert_eq!(ours(&[leaf.clone()], &anchor, time), Ok(()), "{what}");
+            assert_eq!(
+                ours(std::slice::from_ref(&leaf), &anchor, time),
+                Ok(()),
+                "{what}"
+            );
             assert!(pki.verdict("leaf.crt", &[], &["root"], time), "{what}");
             // Changed bytes: what we accept, OpenSSL accepts. Half of them are aimed at the few bytes
             // between the signed part and the signature, where a lax parser could be fooled.
@@ -532,8 +536,12 @@ fn chains_to_a_root_store() {
         // the root expires before the certificate it signed
         assert!(verify(&[&leaf], &store, time + 31 * DAY).is_err(), "{k}");
         // nobody in the shipped store knows our test roots
-        let got = verify(&[&leaf, k], shipped, time);
-        assert_eq!(got, Err(Error::UntrustedIssuer), "{k}");
+        match verify(&[&leaf, k], shipped, time) {
+            Err(Error::UntrustedIssuer) => assert_ne!(k, "p521"),
+            // the one that was sent is of no use to us, which is the first thing that is wrong
+            Err(Error::UnsupportedCertificateAlgorithm(_)) => assert_eq!(k, "p521"),
+            got => panic!("{k}: {got:?}"),
+        }
     }
     // The path length of a root counts.
     let got = verify(&["by-mid", "mid"], &store, time);

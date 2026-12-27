@@ -1127,7 +1127,7 @@ fn configurations_that_are_refused() {
             &[&leaf[1..]],
             &LEAF_SEED,
             suites,
-            Error::BadCertificate("Certificate is not a SEQUENCE"),
+            Error::BadCertificate("length too long or truncated"),
         ),
     ];
     for (chain, key, suites, error) in cases {
