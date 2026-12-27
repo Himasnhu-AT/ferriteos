@@ -74,8 +74,20 @@ impl<T, const MAX: usize> Handles<T, MAX> {
 
     /// Takes an item out; its handle never names anything again.
     pub fn remove(&mut self, handle: u64) -> Option<T> {
-        let i = self.slot(handle)?;
-        let s = &mut self.slots[i];
+        self.empty(self.slot(handle)?)
+    }
+
+    /// Takes out the first item that `which` holds for, as [Handles::remove] does.
+    pub fn remove_first(&mut self, which: impl Fn(&T) -> bool) -> Option<T> {
+        self.empty(
+            self.slots
+                .iter()
+                .position(|s| s.item.as_ref().is_some_and(&which))?,
+        )
+    }
+
+    fn empty(&mut self, slot: usize) -> Option<T> {
+        let s = &mut self.slots[slot];
         let item = s.item.take()?;
         match s.used.checked_add(1) {
             Some(n) => s.used = n,
@@ -167,6 +179,18 @@ mod tests {
         assert_eq!((t.get(last), t.free()), (None, 1));
         assert_eq!(t.insert(1), Ok(1));
         assert_eq!(t.insert(2), Err(2));
+    }
+
+    #[test]
+    fn items_taken_out_by_what_they_are_leave_dead_handles() {
+        let mut t = Handles::<_, 4>::default();
+        let h: Vec<u64> = (0..4).map(|n| t.insert(n).unwrap()).collect();
+        assert_eq!(t.remove_first(|n| n % 2 == 1), Some(1));
+        assert_eq!(t.remove_first(|n| n % 2 == 1), Some(3));
+        assert_eq!(t.remove_first(|n| n % 2 == 1), None);
+        let again = t.insert(9).unwrap();
+        assert!(!h.contains(&again));
+        assert_eq!(h.iter().map(|h| t.get(*h)).collect::<Vec<_>>(), [Some(&0), None, Some(&2), None]);
     }
 
     #[test]
