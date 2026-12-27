@@ -100,8 +100,8 @@ pub fn store_shadow_settled<F: SystemFs>(
 
 /// Created last: its presence says the install finished.
 pub const MARKER: &str = "/etc/installed";
-const PASSWD: &str = "/etc/passwd";
-const GROUP: &str = "/etc/group";
+pub const PASSWD: &str = "/etc/passwd";
+pub const GROUP: &str = "/etc/group";
 
 /// A home directory the installer makes: its path, owner and group.
 pub type Home = (&'static str, u32, u32);
@@ -177,7 +177,7 @@ pub fn install<F: SystemFs>(
     Ok(true)
 }
 
-fn own<F: SystemFs>(
+pub(crate) fn own<F: SystemFs>(
     fs: &mut F,
     path: &str,
     mode: u16,
@@ -193,7 +193,7 @@ fn own<F: SystemFs>(
 /// Makes `path` a file with this text, mode and owner. A name that is free is given to a finished
 /// temporary file; one that is taken (by an older installer that was cut short: the account files
 /// cannot be renamed over) gets its contents in one step, after its mode and owner.
-fn put<F: SystemFs>(
+pub(crate) fn put<F: SystemFs>(
     fs: &mut F,
     path: &str,
     text: &str,
@@ -233,6 +233,9 @@ mod tests {
             self.answer
         }
         fn size(&mut self, _: &str) -> Result<Option<u64>, Errno> {
+            unreachable!()
+        }
+        fn read_all(&mut self, _: &str, _: &mut [u8]) -> Result<Option<usize>, Errno> {
             unreachable!()
         }
         fn mkdir(&mut self, _: &str) -> Result<(), Errno> {

@@ -103,6 +103,11 @@ impl Authenticator {
         &mut self.db
     }
 
+    /// Forgets the failed sign-ins of an account that is gone.
+    pub fn forget(&mut self, name: &str) {
+        self.table.record_success(name);
+    }
+
     /// Blocks needed by authenticate() for the current database: the largest of every stored
     /// hash's parameters and the stand-in's.
     pub fn scratch_blocks(&self) -> usize {

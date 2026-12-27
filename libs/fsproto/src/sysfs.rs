@@ -5,11 +5,14 @@
 /// An error number of the file service.
 pub type Errno = i32;
 
-/// Every method is one change that a power cut leaves done or not done, except
-/// [SystemFs::write_new].
+/// Every method that changes something makes one change, which a power cut leaves done or not done,
+/// except [SystemFs::write_new].
 pub trait SystemFs {
     /// The size of what `path` names, or None when there is nothing.
     fn size(&mut self, path: &str) -> Result<Option<u64>, Errno>;
+    /// Reads the file `path` whole into `buf` and returns its length, or None when there is nothing.
+    /// EINVAL if it does not fit.
+    fn read_all(&mut self, path: &str, buf: &mut [u8]) -> Result<Option<usize>, Errno>;
     fn mkdir(&mut self, path: &str) -> Result<(), Errno>;
     fn chmod(&mut self, path: &str, mode: u16) -> Result<(), Errno>;
     fn chown(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), Errno>;

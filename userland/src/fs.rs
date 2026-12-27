@@ -19,6 +19,8 @@ pub struct Fs {
     reply: u64,
     /// The transfer buffer, kept to attach it again should the service drop the session.
     shm: u64,
+    /// Where the transfer buffer is mapped.
+    buffer: u64,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -32,6 +34,12 @@ fn wire(e: WireError) -> FsError {
 impl Fs {
     /// Connects through `ep`, a send capability whose badge identifies this client to the server.
     pub fn connect(ep: u64) -> Res<Fs> {
+        Fs::connect_at(ep, SHM_BASE)
+    }
+
+    /// [Fs::connect] for a session next to the one that has its transfer buffer at the usual address:
+    /// this one has it at `buffer`, which must be free for [BUF_SIZE] bytes of shared memory.
+    pub fn connect_at(ep: u64, buffer: u64) -> Res<Fs> {
         let reply = ep_create();
         if reply < 0 {
             return Err(FsError(reply as i32));
@@ -40,6 +48,7 @@ impl Fs {
             ep,
             reply: reply as u64,
             shm: NO_CAP,
+            buffer,
         };
         // 1. give the server a send-only endpoint to answer on
         let tx = cap_derive(fs.reply, R_SEND | R_GRANT);
@@ -54,7 +63,7 @@ impl Fs {
         if shm < 0 {
             return Err(FsError(shm as i32));
         }
-        let m = shm_map(shm as u64, SHM_BASE);
+        let m = shm_map(shm as u64, buffer);
         if m < 0 {
             return Err(FsError(m as i32));
         }
@@ -110,7 +119,7 @@ impl Fs {
     /// can be opened in this process) and the reply endpoint is closed. The caller ends the identity
     /// at the service (unbind or revoke) and closes the capability it connected with.
     pub fn close(self) {
-        shm_unmap(SHM_BASE);
+        shm_unmap(self.buffer);
         cap_close(self.shm);
         cap_close(self.reply);
     }
@@ -143,7 +152,7 @@ impl Fs {
             if self.shm == NO_CAP {
                 return Err(FsError(EPROTO));
             }
-            fill_buffer(&spill[..spilled]);
+            self.fill_buffer(&spill[..spilled]);
         }
         exchange(self.ep, self.reply, &m[..n], xfer)
     }
@@ -236,7 +245,7 @@ impl Fs {
             0 => Ok(None),
             FsStat::BYTES => {
                 let mut b = [0u8; FsStat::BYTES];
-                take_buffer(&mut b);
+                self.take_buffer(&mut b);
                 Ok(Some((FsStat::from_bytes(&b), r.b == 1)))
             }
             _ => Err(FsError(EPROTO)),
@@ -266,7 +275,7 @@ impl Fs {
             buf: [0u8; MAX_NAME],
             len,
         };
-        take_buffer(&mut name.buf[..len]);
+        self.take_buffer(&mut name.buf[..len]);
         check_string(&name.buf[..len])?;
         Ok(Some(name))
     }
@@ -314,7 +323,7 @@ impl Fs {
         };
         match r.buffered() {
             Some(len) if len > INLINE_MAX && len <= MAX_PATH => {
-                take_buffer(&mut t.buf[..len]);
+                self.take_buffer(&mut t.buf[..len]);
                 t.len = len;
             }
             Some(_) => return Err(FsError(EPROTO)),
@@ -329,12 +338,25 @@ impl Fs {
     }
 }
 
-/// Copies the answer to the last request out of the buffer shared with the file service.
-fn take_buffer(out: &mut [u8]) {
-    assert!(out.len() <= BUF_SIZE);
-    // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect, out fits
-    // it, and the server is idle until the next request.
-    unsafe { core::ptr::copy_nonoverlapping(shm_slice(), out.as_mut_ptr(), out.len()) };
+impl Fs {
+    /// Copies the answer to the last request out of the buffer shared with the file service.
+    fn take_buffer(&self, out: &mut [u8]) {
+        assert!(self.shm != NO_CAP && out.len() <= BUF_SIZE);
+        // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at this address since `shm` was set
+        // and until the session is closed, out fits it, and the server is idle until the next request.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.buffer as *const u8, out.as_mut_ptr(), out.len())
+        };
+    }
+
+    /// Puts the data of the next request into the buffer shared with the file service.
+    fn fill_buffer(&self, data: &[u8]) {
+        assert!(self.shm != NO_CAP && data.len() <= BUF_SIZE);
+        // SAFETY: as in take_buffer: the buffer is mapped, and the data fits it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.buffer as *mut u8, data.len())
+        };
+    }
 }
 
 /// A string the service answered with: anything but UTF-8 without NUL is a protocol error.
@@ -345,13 +367,6 @@ fn check_string(b: &[u8]) -> Res<&str> {
     }
 }
 
-/// Puts the data of the next request into the buffer shared with the file service.
-fn fill_buffer(data: &[u8]) {
-    assert!(data.len() <= BUF_SIZE);
-    // SAFETY: as in read: the buffer is mapped, and the data fits it.
-    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), shm_slice(), data.len()) };
-}
-
 impl fsproto::sysfs::SystemFs for Fs {
     fn size(&mut self, path: &str) -> Result<Option<u64>, i32> {
         match self.stat(path) {
@@ -359,6 +374,20 @@ impl fsproto::sysfs::SystemFs for Fs {
             Err(FsError(ENOENT)) => Ok(None),
             Err(e) => Err(e.0),
         }
+    }
+    fn read_all(&mut self, path: &str, buf: &mut [u8]) -> Result<Option<usize>, i32> {
+        let f = match self.open(path, O_READ) {
+            Ok(f) => f,
+            Err(FsError(ENOENT)) => return Ok(None),
+            Err(e) => return Err(e.0),
+        };
+        let n = f.read(0, buf).map_err(|e| e.0)?;
+        // a full buffer may be all of the file or not
+        if n == buf.len() && f.read(n as u64, &mut [0]).map_err(|e| e.0)? != 0 {
+            return Err(EINVAL);
+        }
+        f.close().map_err(|e| e.0)?;
+        Ok(Some(n))
     }
     fn mkdir(&mut self, path: &str) -> Result<(), i32> {
         Fs::mkdir(self, path).map_err(|e| e.0)
@@ -540,10 +569,6 @@ pub struct File<'a> {
     h: u32,
 }
 
-fn shm_slice() -> *mut u8 {
-    SHM_BASE as *mut u8
-}
-
 impl File<'_> {
     pub fn handle(&self) -> u32 {
         self.h
@@ -607,7 +632,7 @@ impl File<'_> {
             if n > want {
                 return Err(FsError(EPROTO));
             }
-            take_buffer(&mut buf[done..done + n]);
+            self.fs.take_buffer(&mut buf[done..done + n]);
             done += n;
             if n < want {
                 break; // end of file
@@ -621,7 +646,7 @@ impl File<'_> {
         let mut done = 0;
         while done < data.len() {
             let n = (data.len() - done).min(BUF_SIZE);
-            fill_buffer(&data[done..done + n]);
+            self.fs.fill_buffer(&data[done..done + n]);
             let r = self.fs.call(Request::Write {
                 handle: self.h,
                 offset: offset + done as u64,
@@ -641,7 +666,7 @@ impl File<'_> {
         if data.len() > BUF_SIZE {
             return Err(FsError(EINVAL));
         }
-        fill_buffer(data);
+        self.fs.fill_buffer(data);
         self.fs
             .call(Request::Replace {
                 handle: self.h,

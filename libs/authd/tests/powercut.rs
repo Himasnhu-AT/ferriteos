@@ -1,5 +1,6 @@
 //! The power going out while the system files are being written: the real request handler on the
 //! real disk format, stopped after every request in turn and then booted again from the disk.
+use authd::accounts;
 use authd::argon2::{Params, ZERO_BLOCK};
 use authd::firstboot;
 use authd::lockout::{Policy, Table};
@@ -105,6 +106,23 @@ impl Machine {
 }
 
 impl SystemFs for Machine {
+    fn read_all(&mut self, path: &str, buf: &mut [u8]) -> Result<Option<usize>, Errno> {
+        let handle = match self.open(path, O_READ) {
+            Ok(h) => h,
+            Err(ENOENT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let len = buf.len() as u32;
+        let offset = 0;
+        let n = self.call(Request::Read {
+            handle,
+            offset,
+            len,
+        })? as usize;
+        buf[..n].copy_from_slice(&self.buf[..n]);
+        self.call(Request::Close { handle })?;
+        Ok(Some(n))
+    }
     fn size(&mut self, path: &str) -> Result<Option<u64>, Errno> {
         if self.requests == self.budget {
             return Err(POWER_OFF);
@@ -411,6 +429,106 @@ fn a_power_cut_while_the_failed_logins_are_stored_leaves_the_old_state_or_the_ne
             }
         }
     }
+}
+
+fn db_of(f: &authd::defaults::Files) -> UserDb {
+    UserDb::parse(&f.passwd, &f.group, &f.shadow).expect("the account files parse")
+}
+
+fn files_of(db: &UserDb) -> authd::defaults::Files {
+    authd::defaults::Files {
+        passwd: db.to_passwd(),
+        group: db.to_group(),
+        shadow: db.to_shadow(),
+    }
+}
+
+/// Adds or deletes an account with the power going out behind every request, and once more behind
+/// every request of the boot that finishes the change. What counts is all of the old accounts or all
+/// of the new ones, at any moment; once the change has been accepted it is the new ones.
+#[test]
+fn a_power_cut_while_accounts_change_leaves_the_old_accounts_or_the_new_ones() {
+    let old = db_of(&files());
+    let mut mem = vec![ZERO_BLOCK; TINY.blocks()];
+    let hash = PasswordHash::create(TINY, b"carols", &[3; 16], &mut mem).unwrap();
+    let (added, id) = old.with_user("carol", 0, hash).unwrap();
+    let deleted = old.without_user("alice").unwrap();
+    let home = Some((String::from("/home/carol"), id));
+    for (new, home, last_id) in [(added, home, id), (deleted, None, 1001)] {
+        let change = accounts::State {
+            last_id,
+            pending: Some(accounts::Change {
+                files: files_of(&new),
+                home: home.clone(),
+            }),
+        };
+        for cut in 0.. {
+            let disk = Disk::blank();
+            let mut m = Machine::boot(&disk);
+            install(&mut m).unwrap();
+            m.requests = 0;
+            m.budget = cut;
+            let accepted = accounts::store(&mut m, &change).is_ok();
+            let finished = accepted && accounts::finish(&mut m, &change).is_ok();
+            drop(m);
+            let mut second = 0;
+            loop {
+                let when = format!("cuts behind requests {cut} and {second}");
+                let mut m = Machine::boot(&disk);
+                let (files, state) = accounts::read(&mut m).expect(&when);
+                let now = db_of(&files);
+                let state = state.expect(&when);
+                assert!(now == old || now == new, "{when}");
+                assert!(
+                    !accepted || now == new,
+                    "{when}: an accepted change is lost"
+                );
+                m.requests = 0;
+                m.budget = second;
+                let done = accounts::finish(&mut m, &state).is_ok();
+                drop(m);
+                second += 1;
+                if !done {
+                    continue;
+                }
+                let mut m = Machine::boot(&disk);
+                let now_in_files = authd::defaults::Files {
+                    passwd: m.read("/etc/passwd").unwrap(),
+                    group: m.read("/etc/group").unwrap(),
+                    shadow: m.read("/etc/shadow").unwrap(),
+                };
+                assert_eq!(db_of(&now_in_files), now, "{when}");
+                assert_eq!(accounts::state(&mut m).unwrap().pending, None, "{when}");
+                let made = m.server.vfs().stat("/", "/home/carol", false).ok();
+                if now == new && home.is_some() {
+                    let st = made.expect(&when);
+                    assert_eq!((st.mode, st.uid, st.gid), (0o700, id, id), "{when}");
+                    assert_eq!(accounts::state(&mut m).unwrap().last_id, id);
+                } else {
+                    assert!(made.is_none(), "{when}: a home for nobody");
+                }
+                let st = m.server.vfs().stat("/", "/etc/shadow", false).unwrap();
+                assert_eq!((st.mode, st.uid), (0o600, 50), "{when}");
+                break;
+            }
+            if finished {
+                assert!(cut > 10, "the change took {cut} requests");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_state_file_that_is_damaged_does_not_keep_anybody_out() {
+    let disk = Disk::blank();
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    m.write_new(accounts::STATE, b"ferrite accounts 1\nlast-id x\n")
+        .unwrap();
+    let (found, state) = accounts::read(&mut m).unwrap();
+    assert_eq!(found, files());
+    assert_eq!(state, Err(accounts::Trouble::Malformed));
 }
 
 #[test]
