@@ -840,6 +840,13 @@ pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
 }
 
+/// Is this process confined, as a utility and what it starts are? Asks for a console there is none of:
+/// a confined caller is refused (EPERM) before the kernel looks at that, any other is told EINVAL,
+/// whether it holds the console or not. For tests; a syscall filter without the call says EPERM too.
+pub fn is_confined() -> bool {
+    syscall(SYS_CONSOLE_CAP, 2, 0, 0) == errno::EPERM
+}
+
 /// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
 /// of file, or a negative error (ETIMEDOUT when timeout_ms passes; 0 only looks).
 pub fn stream_read(h: u64, buf: &mut [u8], timeout_ms: u64) -> i64 {

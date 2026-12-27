@@ -715,9 +715,10 @@ fn console_output() {
 }
 
 /// Mode `no-output`, also run from the desktop's shell: this process and a program it starts must
-/// both be refused console output.
+/// both be refused console output, and not because they are confined.
 pub fn no_output() -> ! {
     let ok = without_output()
+        && !is_confined()
         && spawn_args("sandbox-probe", &["no-output-child"], NO_CAP, 0) >= 0
         && reap() == HELD as i64;
     exit(if ok { HELD } else { 1 })

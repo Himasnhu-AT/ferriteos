@@ -458,7 +458,7 @@ fn caps_user() -> ! {
 /// process cannot print), and then whether a confined child can kill what it should: its own
 /// child, and not its sibling.
 fn confined() -> ! {
-    let verdict = if console_cap(true) != EPERM {
+    let verdict = if !is_confined() {
         b'p' // not confined itself: the test is not testing anything
     } else if spawn_args("sandbox-probe", &["confined-child"], NO_CAP, 0) < 0 {
         b's'
@@ -534,7 +534,9 @@ fn confined_killer(sibling: &str) -> ! {
 
 fn confined_child() -> ! {
     let mut b = [0u8; 1];
-    let free = write(1, b"") != EPERM
+    // the last four are refused to any process that was not given the console, confined or not
+    let free = !is_confined()
+        || write(1, b"") != EPERM
         || console_cap(false) != EPERM
         || console_cap(true) != EPERM
         || console_read(&mut b, 0) != EPERM;
