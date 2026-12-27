@@ -196,6 +196,8 @@ class Screen:
     USER_BUTTON = (1248, 16)
     LOCK = (1224, 110)
     LOG_OUT = (1224, 142)
+    # the last of the eight places in the dock
+    SKETCH = (892, 740)
 
     def __init__(self, m):
         self.m = m
@@ -209,17 +211,47 @@ class Screen:
             self.key(ch)
         self.key("ret")
 
-    def click(self, at):
+    def move(self, at):
         x, y = at
         self.m.command("input-send-event", events=[
             {"type": "abs", "data": {"axis": "x", "value": x * 32767 // self.W}},
             {"type": "abs", "data": {"axis": "y", "value": y * 32767 // self.H}},
         ])
         time.sleep(0.4)
-        for down in (True, False):
-            self.m.command("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
-            time.sleep(0.2)
+
+    def button(self, down):
+        self.m.command("input-send-event", events=[{"type": "btn", "data": {"down": down, "button": "left"}}])
+        time.sleep(0.2)
+
+    def click(self, at):
+        self.move(at)
+        self.button(True)
+        self.button(False)
         time.sleep(0.6)
+
+    def shot(self):
+        """What the display shows: rows of (red, green, blue)."""
+        path = os.path.join(self.m.dir, "screen.ppm")
+        self.m.command("screendump", filename=path)
+        with open(path, "rb") as f:
+            data = f.read()
+        w, h = self.W, self.H
+        head = b"P6\n%d %d\n255\n" % (w, h)
+        pixels = data[len(head):]
+        if not data.startswith(head) or len(pixels) != w * h * 3:
+            raise Failed("the screendump is not a %dx%d picture: %r" % (w, h, data[:20]))
+        return [[tuple(pixels[i:i + 3]) for i in range(y * w * 3, (y + 1) * w * 3, 3)] for y in range(h)]
+
+    def until(self, what, seen, secs=30):
+        """Takes pictures until `seen` returns something for one, and returns that."""
+        end = time.monotonic() + secs
+        while True:
+            r = seen(self.shot())
+            if r:
+                return r
+            if time.monotonic() > end:
+                raise Failed("the screen never showed " + what)
+            time.sleep(0.3)
 
 
 def sign_in_lock_unlock(dev, release):
@@ -273,11 +305,91 @@ def sign_in_lock_unlock(dev, release):
         m.close()
 
 
+def program_window(dev, release):
+    """A program started from the dock has a window on the real display, draws in it what the user does, gets
+    nothing while the screen is locked, and can be closed; the desktop goes on."""
+    paper, ink = (0xfa, 0xf7, 0xef), (0x23, 0x3a, 0x5e)
+    m = Machine(dev)
+    s = Screen(m)
+
+    def page(shot):
+        """The rectangle of the sketch's page, from its first and last row and column of paper."""
+        rows = [y for y, row in enumerate(shot) if row.count(paper) > 200]
+        if not rows:
+            return None
+        middle = shot[rows[len(rows) // 2]]
+        columns = [x for x, p in enumerate(middle) if p == paper]
+        return columns[0], rows[0], columns[-1], rows[-1]
+
+    try:
+        m.expect("desktop: ready for sign-in", BOOT_SECS)
+        time.sleep(2)
+        s.key("down")
+        s.enter("wonderland")
+        m.expect("desktop: session started")
+        time.sleep(2)
+
+        s.click(s.SKETCH)
+        m.expect("desktop: starting sketch")
+        m.expect("desktop: sketch opened a window")
+        left, top, right, bottom = s.until("the window of sketch", page)
+        if (right - left + 1, bottom - top + 1) != (480, 320):
+            raise Failed("the page is not 480 x 320: %s" % [left, top, right, bottom])
+
+        def drag():
+            s.move((left + 60, top + 100))
+            s.button(True)
+            s.move((left + 260, top + 100))
+            s.button(False)
+            s.move((left + 60, top + 250))  # off the line, which the pointer would cover
+        line = (left + 160, top + 100)
+
+        def colour(want):
+            return lambda shot: shot[line[1]][line[0]] == want
+        drag()
+        s.until("the line that was drawn", colour(ink))
+        s.key("c")
+        s.until("the page cleared by a key", colour(paper))
+
+        # what is typed and clicked at the lock screen is not for the program
+        drag()
+        s.until("the second line", colour(ink))
+        s.click(s.USER_BUTTON)
+        s.click(s.LOCK)
+        m.expect("desktop: locked")
+        s.until("the lock screen instead of the window", lambda shot: page(shot) is None)
+        s.key("c")
+        s.key("backspace")
+        s.enter("wonderland")
+        m.expect("desktop: unlocked")
+        s.until("the window again, with the line", colour(ink))
+
+        s.key("esc")
+        m.expect("desktop: sketch is gone: it ended")
+        s.until("the desktop without the window", lambda shot: page(shot) is None)
+
+        # and one that is open when the user logs out does not stay
+        s.click(s.SKETCH)
+        m.expect("desktop: sketch opened a window")
+        s.until("the second window", page)
+        s.click(s.USER_BUTTON)
+        s.click(s.LOG_OUT)
+        m.expect("desktop: logged out")
+        m.expect("desktop: sketch is gone: it ended")
+        s.until("the login screen without the window", lambda shot: page(shot) is None)
+        m.never("sketch: ")
+    except Failed:
+        print(m.text()[-4000:])
+        raise
+    finally:
+        m.close()
+
+
 def no_test_code(dev, release):
     """Neither image contains the self-tests or the programs and files that only they use."""
     markers = [
         "selftest:", "crasher", "sandbox-probe", "escape:", "diskprog", "stress-worker", "blocker-recv",
-        "heap-probe", "exec-probe", "netcheck", "svc-orphan", "argcheck", "wm-demo", "sh-demo",
+        "heap-probe", "exec-probe", "netcheck", "svc-orphan", "argcheck", "wm-demo", "winhostile", "sh-demo",
         "hello from EL0", "/etc/canary", "/bin/garbage",
     ]
     for kernel in (dev, release):
@@ -334,7 +446,7 @@ def console_session(dev, release):
         m.close()
 
 
-SCENARIOS = [no_test_code, sign_in_lock_unlock, disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev,
+SCENARIOS = [no_test_code, sign_in_lock_unlock, program_window, disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev,
              console_login, console_session]
 
 
