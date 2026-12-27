@@ -12,7 +12,8 @@
 //! Peer death: an endpoint remembers the processes that have received on it. Once somebody has, and
 //! all of them have exited, senders (waiting or new) get [IpcError::PeerDead] instead of blocking
 //! forever. An endpoint nobody has received on yet is not dead (its server may still be starting),
-//! and a new receiver (a restarted server) brings a dead one back. This does not depend on who still
+//! unless it was offered as a service and its provider has ended (see [offer_ends]), and a new receiver
+//! (a restarted server) brings a dead one back. This does not depend on who still
 //! holds a receive capability, because the creator of a service endpoint usually keeps one. A process
 //! that only looked for a message (its receive timed out) before anybody was served does not count.
 //!
@@ -24,6 +25,7 @@ use crate::mm::uspace::Shm;
 use crate::sched;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use handles::Handles;
 use spin::Mutex;
 
 pub const R_SEND: u8 = 1;
@@ -126,6 +128,12 @@ pub struct Endpoint {
     last_looker: Option<u32>,
     /// Some thread has taken a message from this endpoint, or died while serving it.
     served: bool,
+    /// Names the endpoint is registered under in the service registry, or may be in a moment.
+    offers: usize,
+    /// A process that had registered it has ended (see [offer_ends]).
+    orphaned: bool,
+    /// The thread whose last send without a wait found nobody receiving: it is told when somebody is.
+    missed: Option<u32>,
 }
 
 /// Gives back the memory of a queue that has emptied to less than a quarter: endpoints are many, and
@@ -145,7 +153,11 @@ fn trim_list(v: &mut Vec<u32>) {
 
 impl Endpoint {
     fn peer_dead(&self) -> bool {
-        self.served && self.servers.is_empty()
+        // nobody will come to serve what a provider that is gone offered, unless somebody else offers it
+        // too or has come to receive already. A child of the provider that has not come yet cannot be
+        // told from one that never will: a send is refused until it does.
+        let abandoned = self.orphaned && self.offers == 0 && self.lookers.is_empty();
+        self.servers.is_empty() && (self.served || abandoned)
     }
     /// Takes the i-th waiting sender out of the queue.
     fn take_sender(&mut self, i: usize) -> Option<Sender> {
@@ -158,6 +170,39 @@ impl Endpoint {
         self.receivers.retain(|&r| r != id);
         trim(&mut self.receivers);
     }
+}
+
+/// The endpoint behind `offer` is about to be registered as a service. Every call is taken back by one of
+/// [offer_ends].
+pub fn offered(offer: &Cap) {
+    let Obj::Endpoint(r) = &offer.obj else { return };
+    let d = sched::irq_save();
+    r.ep.lock().offers += 1;
+    sched::irq_restore(d);
+}
+
+/// The endpoint behind `offer` is not registered under some name any more, because the process that had
+/// registered it has ended (`provider_ended`) or because the registry refused it. If that was the last
+/// name, a provider has ended and nobody else serves the endpoint, whoever waits to send is told, and so
+/// is everybody who tries later: a provider can end before its first receive, and its clients would wait
+/// for ever. That holds for a refusal too: the provider may have ended while the registry decided.
+pub fn offer_ends(offer: &Cap, provider_ended: bool) {
+    let Obj::Endpoint(r) = &offer.obj else { return };
+    let d = sched::irq_save();
+    let waiting: Vec<u32> = {
+        let mut e = r.ep.lock();
+        e.offers -= 1;
+        e.orphaned |= provider_ended;
+        if e.peer_dead() {
+            e.senders.iter().map(|s| s.id).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for sender in waiting {
+        sched::wake(sender);
+    }
+    sched::irq_restore(d);
 }
 
 /// Called by an exiting thread for every endpoint it received on.
@@ -200,6 +245,9 @@ impl Endpoint {
             lookers: Vec::new(),
             last_looker: None,
             served: false,
+            offers: 0,
+            orphaned: false,
+            missed: None,
         }
     }
 }
@@ -218,6 +266,9 @@ pub enum Obj {
     Pipe(Arc<crate::pipe::End>),
     /// Standard input or output of the console, as a capability (see [Console]).
     Console(Console),
+    /// The service registry, for the names in the scope: R_RECV to register, R_SEND to connect (see
+    /// [crate::service]).
+    Registry(sandbox::services::Scope),
     /// A TCP socket: dropping the last reference schedules its close (see netdev).
     Socket(Arc<crate::netdev::SockHandle>),
 }
@@ -298,7 +349,7 @@ pub struct Msg {
 
 #[derive(Default)]
 pub struct CapTable {
-    slots: Vec<Option<Cap>>,
+    slots: Handles<Cap, MAX_CAPS>,
     /// The console output that SYS_WRITE goes to, if the process holds any. It has a place of its own
     /// and no handle, because it is what a child gets without being handed it
     /// ([sandbox::inherits_console]) and the handles of a child are those its parent named.
@@ -323,31 +374,22 @@ impl CapTable {
         self.stdout = cap.filter(|c| matches!(c.obj, Obj::Console(Console::Out)));
     }
     pub fn has_free(&self) -> bool {
-        self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
+        self.slots.free() > 0
     }
     /// Stores a capability; a full table hands it back (it must not be dropped under the
     /// scheduler lock, see [crate::pipe]).
-    pub fn insert(&mut self, cap: Cap) -> Result<usize, Cap> {
-        if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
-            self.slots[i] = Some(cap);
-            return Ok(i);
-        }
-        if self.slots.len() >= MAX_CAPS {
-            return Err(cap);
-        }
-        self.slots.push(Some(cap));
-        Ok(self.slots.len() - 1)
+    pub fn insert(&mut self, cap: Cap) -> Result<u64, Cap> {
+        self.slots.insert(cap)
     }
     /// A capability in the table for console input that carries all of the rights `need`.
     pub fn console_input(&self, need: u8) -> Option<&Cap> {
         self.slots
             .iter()
-            .flatten()
             .find(|c| matches!(c.obj, Obj::Console(Console::In)) && c.rights & need == need)
     }
     /// Removes `rights` from every socket capability in the table.
     pub fn strip_socket_rights(&mut self, rights: u8) {
-        for c in self.slots.iter_mut().flatten() {
+        for c in self.slots.iter_mut() {
             if matches!(c.obj, Obj::Socket(_)) {
                 c.rights &= !rights;
             }
@@ -357,28 +399,25 @@ impl CapTable {
     fn send_caps_to(&self, ep: &Arc<Ep>) -> usize {
         self.slots
             .iter()
-            .flatten()
             .filter(|c| matches!(&c.obj, Obj::Endpoint(r) if r.is_sending_to(ep)))
             .count()
     }
     /// Free slots left.
     pub fn free_slots(&self) -> usize {
-        MAX_CAPS - self.slots.iter().filter(|s| s.is_some()).count()
+        self.slots.free()
     }
     pub fn get(&self, h: u64) -> Option<&Cap> {
-        self.slots.get(usize::try_from(h).ok()?)?.as_ref()
+        self.slots.get(h)
     }
     /// Takes a capability out of the table and gives it to the caller, who drops it outside any lock.
     pub fn remove(&mut self, h: u64) -> Option<Cap> {
-        usize::try_from(h)
-            .ok()
-            .and_then(|i| self.slots.get_mut(i))
-            .and_then(Option::take)
+        self.slots.remove(h)
     }
 }
 
-/// Whether every process that served the endpoint has exited, which is when a send to it fails
-/// with [IpcError::PeerDead]. False while nobody has served it yet.
+/// Whether every process that served the endpoint has exited, or the provider that offered it as a service
+/// has and nobody else came to serve it, which is when a send to it fails with [IpcError::PeerDead].
+/// Otherwise false while nobody has served it yet.
 pub fn peer_is_dead(ep: &EpRef) -> bool {
     let d = sched::irq_save();
     let dead = ep.ep.lock().peer_dead();
@@ -401,6 +440,8 @@ pub enum IpcError {
 }
 
 /// Blocks until a receiver has taken the message (rendezvous).
+/// A deadline that has passed already means not to wait at all: the message goes to a receiver that is
+/// waiting for one, or not.
 pub fn send(ep: &EpRef, me: u32, msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let d = sched::irq_save();
     let r = send_masked(&ep.ep, me, msg, deadline);
@@ -425,6 +466,12 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         drop(e);
         drop(msg); // the transferred capability is dropped outside the endpoint lock
         return Err(IpcError::PeerDead);
+    }
+    if sched::deadline_passed(deadline) {
+        e.missed = Some(me);
+        drop(e);
+        drop(msg);
+        return Err(IpcError::Timeout);
     }
     e.senders.push_back(Sender { id: me, msg });
     loop {
@@ -457,37 +504,59 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
     }
 }
 
-/// Registers the thread `me` as a receiver, as a receive does. False if it receives on too many endpoints
-/// already: the receive would fail.
-pub fn serve(ep: &EpRef, me: u32) -> bool {
+/// Registers the thread `me` as a receiver, as a receive does. None if it receives on too many endpoints
+/// already: the receive would fail. True if it was not registered before.
+pub fn serve(ep: &EpRef, me: u32) -> Option<bool> {
     let d = sched::irq_save();
     let r = serve_locked(&ep.ep, &mut ep.ep.lock(), me);
     sched::irq_restore(d);
     r
 }
 
-fn serve_locked(ep: &Arc<Ep>, e: &mut Endpoint, me: u32) -> bool {
-    if !e.servers.contains(&me) {
-        if !sched::note_serving(ep) {
-            return false;
-        }
-        e.servers.push(me);
+fn serve_locked(ep: &Arc<Ep>, e: &mut Endpoint, me: u32) -> Option<bool> {
+    if e.servers.contains(&me) {
+        return Some(false);
     }
-    true
+    if !sched::note_serving(ep) {
+        return None;
+    }
+    e.servers.push(me);
+    Some(true)
+}
+
+/// Takes back what [serve] has just done, for a thread that does not come to receive after all. Its end
+/// would otherwise count as the end of a server, and an answer to another thread at this endpoint would
+/// be refused.
+pub fn serves_no_more(ep: &EpRef, me: u32) {
+    let d = sched::irq_save();
+    let mut e = ep.ep.lock();
+    if !e.served {
+        e.servers.retain(|&s| s != me);
+        sched::forget_serving(&ep.ep);
+    }
+    drop(e);
+    sched::irq_restore(d);
 }
 
 /// Blocks until a message arrives. The caller must have checked that a capability slot is free. With
 /// `reply` the caller waits for an answer to a request of its own, and the wait also ends (PeerDead)
-/// once every capability that can send on the endpoint is in the caller's own table.
-pub fn recv(ep: &EpRef, me: u32, deadline: Option<u64>, reply: bool) -> Result<Msg, IpcError> {
+/// once every capability that can send on the endpoint is in the caller's own table. A `glance` also ends
+/// (Timeout) when somebody comes to receive whom a send of the caller without a wait has missed.
+pub fn recv(
+    ep: &EpRef,
+    me: u32,
+    deadline: Option<u64>,
+    reply: bool,
+    glance: bool,
+) -> Result<Msg, IpcError> {
     let d = sched::irq_save();
     let r = if reply {
         ep.ep.reply_waiters.fetch_add(1, Ordering::SeqCst);
-        let r = recv_masked(&ep.ep, me, deadline, Some(ep.sends));
+        let r = recv_masked(&ep.ep, me, deadline, Some(ep.sends), glance);
         ep.ep.reply_waiters.fetch_sub(1, Ordering::SeqCst);
         r
     } else {
-        recv_masked(&ep.ep, me, deadline, None)
+        recv_masked(&ep.ep, me, deadline, None, glance)
     };
     sched::irq_restore(d);
     r
@@ -499,9 +568,10 @@ fn recv_masked(
     deadline: Option<u64>,
     // waiting for an answer: whether the handle waited on can itself send
     reply_to: Option<bool>,
+    glance: bool,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
-    if !serve_locked(ep, &mut e, me) {
+    if serve_locked(ep, &mut e, me).is_none() {
         return Err(IpcError::TooMany);
     }
     e.last_looker = Some(me);
@@ -525,12 +595,22 @@ fn recv_masked(
             give_up(&mut e, me);
             return Err(IpcError::PeerDead);
         }
+        if glance && sched::take_nudge() {
+            give_up(&mut e, me);
+            return Err(IpcError::Timeout);
+        }
         // (Re-)register: a sender that found this thread awake because of an unrelated wake-up
         // (a child exiting, say) skipped it and removed it from the queue, then queued itself.
         if !e.receivers.contains(&me) {
             e.receivers.push_back(me);
         }
+        if let Some(id) = e.missed.take().filter(|id| *id != me) {
+            sched::nudge(id);
+        }
         sched::set_blocked(deadline);
+        if glance {
+            sched::stay_awake_if_nudged(); // the nudge may have come since the check above
+        }
         drop(e);
         sched::block();
         e = ep.lock();

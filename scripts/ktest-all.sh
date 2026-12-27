@@ -22,10 +22,13 @@ if [ "${1:-}" = --one ]; then
   esac
   log=$logs/$profile-$name.log
   start=$(date +%s)
+  # how many times a kernel started, and what this configuration leaves to another one
+  boots() { echo "$(grep -a -c '^Ferrite OS v.* booting' "$log" || true) boots"; }
   if env "$@" KTEST_NO_BUILD=1 KTEST_PROFILE="$profile" sh scripts/ktest.sh >"$log" 2>&1; then
-    echo "pass  $profile $name  ($(($(date +%s) - start))s)"
+    echo "pass  $profile $name  ($(($(date +%s) - start))s, $(boots))"
+    grep -a '^fourth and later boots SKIPPED' "$log" | sed "s/^/      $name: /" || true
   else
-    echo "FAIL  $profile $name  ($(($(date +%s) - start))s)  log: $log"
+    echo "FAIL  $profile $name  ($(($(date +%s) - start))s, $(boots))  log: $log"
     touch "$logs/$profile-$name.failed"
   fi
   exit 0

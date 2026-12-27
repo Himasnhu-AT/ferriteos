@@ -41,6 +41,7 @@ apps = { path = "../libs/apps", version = "0.1.0" }
 deskproto = { path = "../libs/deskproto", version = "0.1.0" }
 perm = { path = "../libs/perm", version = "0.1.0" }
 sandbox = { path = "../libs/sandbox", version = "0.1.0" }
+handles = { path = "../libs/handles", version = "0.1.0" }
 pipe = { path = "../libs/pipe", version = "0.1.0" }
 utilspec = { path = "../libs/utilspec", version = "0.1.0" }
 smp = { path = "../libs/smp", version = "0.1.0" }

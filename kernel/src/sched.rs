@@ -263,6 +263,8 @@ pub struct Thread {
     child_group: jobctl::ChildGroup,
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
+    /// A client that a send of this thread without a wait had missed has come to receive since.
+    pub nudged: bool,
     /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
     pub serving: Vec<alloc::sync::Weak<crate::ipc::Ep>>,
     /// Class, uid and spawn depth, fixed when the process is created (see the sandbox crate).
@@ -292,6 +294,8 @@ pub struct Thread {
     preemptible: bool,
     /// The job's page meter: shared by every process of an unprivileged job, one per system process.
     pub meter: Arc<Meter>,
+    /// This process's own share of the messages its job may send (see [may_send]).
+    sends: sandbox::rate::Bucket,
     /// This process's image and stack, charged to the meter until the thread is reaped.
     pub _image: Option<Charge<Arc<Meter>>>,
 }
@@ -341,12 +345,14 @@ impl Thread {
             child_group: jobctl::ChildGroup::Parents,
             exit_code: 0,
             mailbox: None,
+            nudged: false,
             serving: Vec::new(),
             ident,
             job,
             job_owner: None,
             net_ok: false,
             meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+            sends: sandbox::quota::process_sends(),
             _image: None,
             on_cpu: AtomicBool::new(false),
             cpu: 0,
@@ -1211,6 +1217,17 @@ pub fn pending_teardown() -> usize {
     })
 }
 
+/// Whether the process with this id has not ended yet.
+fn is_live(pid: u32) -> bool {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .any(|t| t.id == pid && t.state != State::Dead)
+    })
+}
+
 /// Gives up the rest of the time slice.
 pub fn yield_now() {
     without_irq(schedule);
@@ -1250,15 +1267,19 @@ extern "C" fn thread_exit() -> ! {
     LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
     // Capabilities and an undelivered message are released here, outside the scheduler lock: dropping
     // the last reference to a pipe end wakes its peer, which takes that lock.
-    let (caps, mail, serving, me) = with_current(|t| {
+    let (caps, mail, serving, me, pid) = with_current(|t| {
         (
             core::mem::take(&mut t.caps),
             t.mailbox.take(),
             core::mem::take(&mut t.serving),
             t.id,
+            t.tgid,
         )
     });
     drop((caps, mail));
+    if me == pid {
+        crate::service::owner_gone(pid);
+    }
     // a thread that is joined: its word is cleared and whoever waits on it is woken
     let (clear, space) = with_current(|t| (core::mem::take(&mut t.clear_tid), t.space.clone()));
     if let (true, Some(space)) = (clear != 0, space) {
@@ -1334,6 +1355,11 @@ extern "C" fn thread_exit() -> ! {
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    // a thread of a process that is ending can have registered a service after the first one let go of
+    // them above: whoever leaves when the process is over looks once more
+    if me == pid || !is_live(pid) {
+        crate::service::owner_gone(pid);
+    }
     // after the memory is back: the parent's handler need not find it still held
     if let Some(p) = ended_child {
         crate::signal::raise(p, crate::signal::SIGCHLD);
@@ -1421,6 +1447,13 @@ pub fn with_process<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
         let l = leader_of(&s, s.current());
         f(&mut s.threads[l])
     })
+}
+
+/// Counts a message the calling process wants to send now: false if it and its job have sent too many
+/// lately. Every call that sends for a process asks here.
+pub fn may_send() -> bool {
+    with_current(|t| t.ident.class == sandbox::Class::System)
+        || with_process(|t| t.meter.may_send(&t.sends, crate::desktop::uptime_ms()))
 }
 
 /// The id of the calling thread's process.
@@ -2380,6 +2413,14 @@ pub fn note_serving(ep: &Arc<crate::ipc::Ep>) -> bool {
     })
 }
 
+/// Undoes [note_serving].
+pub fn forget_serving(ep: &Arc<crate::ipc::Ep>) {
+    with_current(|t| {
+        t.serving
+            .retain(|w| !core::ptr::eq(w.as_ptr(), Arc::as_ptr(ep)))
+    });
+}
+
 /// Gives up the CPU after set_blocked(). Returns when woken, killed, or spuriously: callers must
 /// re-check their condition in a loop.
 pub fn block() {
@@ -2435,6 +2476,30 @@ pub fn deliver(id: u32, msg: crate::ipc::Msg) -> Result<(), crate::ipc::Msg> {
         kick_idle();
     }
     r
+}
+
+/// Tells a thread that somebody whom it could not send to is receiving now. It is remembered until its
+/// next glance (see [crate::ipc::recv]).
+pub fn nudge(id: u32) {
+    without_irq(|| {
+        if let Some(t) = SCHED.lock().threads.iter_mut().find(|t| t.id == id) {
+            t.nudged = true;
+        }
+    });
+    wake(id);
+}
+
+/// Was the current thread nudged since it last asked?
+pub fn take_nudge() -> bool {
+    with_current(|t| core::mem::take(&mut t.nudged))
+}
+
+/// Between [set_blocked] and [block]: a nudge that came before the thread counted as blocked did not wake
+/// it, so it does not go to sleep now.
+pub fn stay_awake_if_nudged() {
+    if let Some(id) = with_current(|t| t.nudged.then_some(t.id)) {
+        wake(id);
+    }
 }
 
 /// Takes the message delivered to the current thread, if any.

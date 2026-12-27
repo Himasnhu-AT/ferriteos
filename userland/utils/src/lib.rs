@@ -79,6 +79,9 @@ impl<'a> Sys for UserSys<'a> {
     fn write(&mut self, f: &File<'a>, off: u64, data: &[u8]) -> Res<usize> {
         f.write(off, data).map_err(code)
     }
+    fn rewrite(&mut self, f: &File<'a>, data: &[u8]) -> Res<()> {
+        f.replace(data).map_err(code)
+    }
     fn close(&mut self, f: File<'a>) -> Res<()> {
         f.close().map_err(code)
     }
