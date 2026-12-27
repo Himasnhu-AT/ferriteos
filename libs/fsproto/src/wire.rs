@@ -153,7 +153,9 @@ pub enum WireError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Request<'a> {
-    /// The capability sent with this message is the client's reply endpoint (send-only).
+    /// The capability sent with this message is the client's reply endpoint (send-only). reply.a is
+    /// the number of the session, another one each time the service opens a session for this client:
+    /// a client that attaches again learns from it whether its files are still open.
     AttachReply,
     /// The capability sent with this message is a shared-memory object of `pages` pages.
     AttachShm {
