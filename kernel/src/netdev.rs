@@ -12,6 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use net::reassembly::Slot;
 use net::tcp::{self, MAX_SOCKETS, SockId, State};
 use net::udp_sock::{self, UdpId};
 use net::{Error, Ipv4, Owner, Stack, eth, stack::Completion};
@@ -47,8 +48,12 @@ pub const ECONNREFUSED: i64 = -111;
 /// table (9 MiB) are taken from the heap once, at boot: opening a socket needs no memory but its
 /// handle, and nothing a program or a peer does can make them grow.
 const SOCK_BUF: usize = 16 * 1024;
-/// Queue of received datagrams of one UDP socket: 2 MiB for the whole table, taken in the same way.
-const UDP_QUEUE: usize = 32 * 1024;
+/// Queue of received datagrams of one UDP socket: 4 MiB for the whole table, taken in the same way. It
+/// has room for the longest datagram there is.
+const UDP_QUEUE: usize = 64 * 1024;
+const _: () = assert!(UDP_QUEUE >= udp_sock::FULL_QUEUE);
+/// Packets that can be put together from fragments at the same time, with 64 KiB each.
+const REASSEMBLY: usize = 8;
 /// Hardware address used when there is no NIC: locally administered, never put on a wire.
 const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
 /// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
@@ -308,6 +313,12 @@ fn start(nic: Option<Nic>) {
         ),
     }
     enable_udp(&mut stack);
+    let slots: Vec<Slot> = (0..REASSEMBLY)
+        .map(|_| Slot::new(leak(net::ipv4::MAX_PAYLOAD)))
+        .collect();
+    stack
+        .enable_reassembly(Box::leak(slots.into_boxed_slice()))
+        .expect("room for fragments");
     let n = Net {
         nic,
         stack,
@@ -414,7 +425,7 @@ fn errno(e: Error) -> i64 {
         Error::ConnRefused => ECONNREFUSED,
         Error::NotConnected => ENOTCONN,
         Error::AddrInUse => EADDRINUSE,
-        Error::TooManySockets => ENOBUFS,
+        Error::TooManySockets | Error::NoSpace => ENOBUFS,
         Error::SocketQuota => EMFILE,
         Error::BadSocket => EBADF,
         Error::TooLong => EMSGSIZE,
@@ -658,10 +669,12 @@ fn udp_send(
 }
 
 /// TCP: reads at least one byte, or returns 0 at the end of the stream. UDP: takes one datagram and
-/// also says who sent it and how long it was.
+/// also says who sent it and how long it was. `room` is the size of the caller's buffer, when `out` is
+/// smaller because memory is short: ENOBUFS, and the datagram stays, if that makes a difference to it.
 pub fn sock_recv(
     h: &SockHandle,
     out: &mut [u8],
+    room: usize,
     deadline: Option<u64>,
 ) -> Result<(usize, Option<udp_sock::Received>), i64> {
     wait_net(deadline, |n| {
@@ -673,7 +686,7 @@ pub fn sock_recv(
                 .recv(id, out)
                 .map(|k| (k, None)),
             Id::Udp(id) => {
-                let r = n.stack.udp().map_err(errno)?.recv(id, out);
+                let r = n.stack.udp().map_err(errno)?.recv(id, out, room);
                 r.map(|r| (r.copied, Some(r)))
             }
         };

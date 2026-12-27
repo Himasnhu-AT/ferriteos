@@ -452,12 +452,14 @@ fn udp() {
     );
 
     // errors
-    let much = [0u8; 1473];
-    expect(
-        "send too much",
-        sock_send_to(b, LO, PORT, &much, 1000),
-        EMSGSIZE,
-    );
+    let p = long.as_ptr() as u64;
+    for much in [65_508, 1 << 20] {
+        expect(
+            "send too much",
+            syscall5(SYS_SOCK_SEND, [b, p, much, 1000, 0]).0,
+            EMSGSIZE,
+        );
+    }
     expect("send without a peer", sock_send(b, b"x", 1000), ENOTCONN);
     expect("port 0", sock_send_to(b, LO, 0, b"x", 1000), EINVAL);
     expect(
@@ -520,21 +522,23 @@ fn udp() {
 /// The kernel's limit of UDP sockets for a process (sandbox::quota).
 const PROCESS_UDP_SOCKETS: usize = 16;
 
-/// A server on the other side of the network card answers each datagram with its bytes reversed.
+/// A server on the other side of the network card answers each datagram with its bytes reversed. The
+/// long ones cannot cross the network but in fragments, there and back.
 fn udp_echo(port: u16) {
+    const MOST: usize = 8000;
     let mut info = [0u8; NET_INFO_LEN];
     expect("net_info", net_info(&mut info), 0);
     let host = [info[8], info[9], info[10], info[11]];
     let s = udp_socket();
-    for len in [1usize, 700, 1472] {
-        let mut data = [0u8; 1472];
+    for len in [1usize, 700, 1472, 1473, MOST] {
+        let mut data = [0u8; MOST];
         for (i, b) in data.iter_mut().enumerate() {
             *b = pat(i + len);
         }
         let data = &mut data[..len];
         // the network may lose a datagram: ask again, and take only the answer to this one
         let mut tries = 0;
-        let mut back = [0u8; 2048];
+        let mut back = [0u8; MOST + 1];
         let sent = sock_send_to(s, host, port, data, 5000);
         expect("send to the host", sent, len as i64);
         data.reverse();
@@ -552,7 +556,7 @@ fn udp_echo(port: u16) {
             }
         }
     }
-    uprintln!("netcheck: datagrams of up to 1472 bytes went to the host and came back");
+    uprintln!("netcheck: datagrams of up to {MOST} bytes went to the host and came back");
 }
 
 struct Saved(core::cell::Cell<(u64, u64, u64)>);

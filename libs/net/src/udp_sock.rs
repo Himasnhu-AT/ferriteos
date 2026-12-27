@@ -15,8 +15,12 @@ use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Owner, dhcp, ipv4, udp};
 
 /// Entries of the largest table.
 pub const MAX_SOCKETS: usize = 64;
-/// The most data one datagram carries: what fits in an Ethernet frame.
-pub const MAX_DATA: usize = ipv4::MTU - ipv4::HEADER_LEN - udp::HEADER_LEN;
+/// The most data one datagram carries.
+pub const MAX_DATA: usize = ipv4::MAX_PAYLOAD - udp::HEADER_LEN;
+/// The most that is sent in one packet; a longer datagram is sent in fragments.
+pub const MAX_UNFRAGMENTED: usize = ipv4::MTU - ipv4::HEADER_LEN - udp::HEADER_LEN;
+/// The size of a queue that can hold a datagram of any length.
+pub const FULL_QUEUE: usize = RECORD + MAX_DATA;
 /// Queued in front of each datagram: the sender's address and port, and the length.
 const RECORD: usize = 8;
 const EPHEMERAL_LO: u16 = 49152;
@@ -126,15 +130,17 @@ pub struct Udp {
 }
 
 impl Udp {
-    /// `socks` are 1 to [`MAX_SOCKETS`] entries whose queues hold at least one datagram of the
-    /// largest size; `seed` must come from a real entropy source.
+    /// `socks` are 1 to [`MAX_SOCKETS`] entries whose queues hold at least one datagram that came in
+    /// one packet; `seed` must come from a real entropy source.
     pub fn new(cfg: Config, socks: &'static mut [Sock], seed: [u8; 32]) -> Result<Udp, Error> {
         if seed == [0; 32] {
             return Err(Error::NoEntropy);
         }
         if socks.is_empty()
             || socks.len() > MAX_SOCKETS
-            || socks.iter().any(|s| s.queue.len() < RECORD + MAX_DATA)
+            || socks
+                .iter()
+                .any(|s| s.queue.len() < RECORD + MAX_UNFRAGMENTED)
         {
             return Err(Error::NoSpace);
         }
@@ -334,8 +340,9 @@ impl Udp {
     }
 
     /// Takes the oldest datagram off the queue (`WouldBlock`: there is none). A socket that is not
-    /// bound cannot receive (`InvalidState`).
-    pub fn recv(&mut self, id: UdpId, out: &mut [u8]) -> Result<Received, Error> {
+    /// bound cannot receive (`InvalidState`). `room` is the size of the buffer the caller really has:
+    /// a datagram that would fit there but not in `out` stays in the queue (`NoSpace`).
+    pub fn recv(&mut self, id: UdpId, out: &mut [u8], room: usize) -> Result<Received, Error> {
         let s = self.sock(id)?;
         if s.port == 0 {
             return Err(Error::InvalidState);
@@ -344,8 +351,12 @@ impl Udp {
             return Err(Error::WouldBlock);
         }
         let mut h = [0u8; RECORD];
-        s.take(&mut h, RECORD);
+        s.take(&mut h, 0);
         let len = usize::from(u16::from_be_bytes([h[6], h[7]]));
+        if out.len() < len.min(room) {
+            return Err(Error::NoSpace);
+        }
+        s.take(&mut [], RECORD);
         let copied = len.min(out.len());
         s.take(&mut out[..copied], len);
         Ok(Received {

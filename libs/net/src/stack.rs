@@ -19,6 +19,10 @@
 //!   source port, from the configured server) and, after [`Stack::enable_udp`], for UDP sockets (to our
 //!   own unicast address, with the same sources refused as for TCP); everything else is counted and
 //!   dropped, no ICMP error is generated;
+//! - fragments are put together only after [`Stack::enable_reassembly`], for UDP and TCP to our own
+//!   address (see [`crate::reassembly`]). The DHCP client and the resolver never believe a datagram
+//!   that came in fragments: answers to them are short, and a forged fragment is easier to slip in
+//!   than a whole answer, whose port and transaction id must be guessed;
 //! - names can be resolved only after [`Stack::seed_rng`]; DHCP works without it;
 //! - a packet that cannot be sent because the next hop is not resolved is not queued: the ARP
 //!   request goes out and the owner of the packet (ping, DNS, DHCP) sends again on its own timer;
@@ -30,6 +34,7 @@ use crate::arp::{self, Cache, Due, Lookup};
 use crate::dhcp::{self, Client, Dest, Lease};
 use crate::dns::{self, Answer, Queries};
 use crate::eth::{self, MAX_FRAME};
+use crate::reassembly::{self, Reassembler};
 use crate::rng::{self, ChaCha20Rng};
 use crate::tcp::{self, Tcp};
 use crate::udp_sock::{self, Udp, UdpId};
@@ -150,6 +155,7 @@ pub struct Stack {
     ping_done: Done<u16, Result<PingOk, Error>>,
     tcp: Option<Tcp>,
     udp: Option<Udp>,
+    parts: Option<Reassembler>,
     ip_id: u16,
     buf: [u8; MAX_FRAME],
     events: [Option<Event>; EVENT_QUEUE],
@@ -190,6 +196,7 @@ impl Stack {
             ping_done: Done::new(),
             tcp: None,
             udp: None,
+            parts: None,
             ip_id: seed as u16,
             buf: [0; MAX_FRAME],
             events: [None; EVENT_QUEUE],
@@ -516,7 +523,10 @@ impl Stack {
         payload: &[u8],
         tx: &mut dyn FnMut(&[u8]),
     ) -> Result<(), Error> {
-        let (ih, body) = ipv4::parse(payload)?;
+        let (ih, part, body) = ipv4::parse_part(payload)?;
+        if !part.is_whole() {
+            return self.rx_part(now, from, &ih, part, body, tx);
+        }
         if self.configured() {
             if ih.dst != self.ip && ih.dst != IP_BROADCAST && ih.dst != self.subnet_broadcast() {
                 return Err(Error::NotForUs);
@@ -526,10 +536,34 @@ impl Stack {
         }
         match ih.proto {
             ipv4::PROTO_ICMP => self.rx_icmp(now, from, &ih, body, tx),
-            ipv4::PROTO_UDP => self.rx_udp(now, &ih, body),
+            ipv4::PROTO_UDP => self.rx_udp(now, &ih, body, true),
             ipv4::PROTO_TCP => self.rx_tcp(now, from, &ih, body, tx),
             _ => Err(Error::Unsupported),
         }
+    }
+
+    fn rx_part(
+        &mut self,
+        now: u64,
+        from: Mac,
+        ih: &ipv4::Header,
+        part: ipv4::Part,
+        body: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        if !matches!(ih.proto, ipv4::PROTO_UDP | ipv4::PROTO_TCP) {
+            return Err(Error::Fragmented);
+        }
+        let mut parts = self.parts.take().ok_or(Error::Fragmented)?;
+        let r = self.check_for_sockets(ih).and_then(|()| {
+            match parts.add(now, ih, part, body)? {
+                None => Ok(()), // some are missing yet
+                Some(whole) if ih.proto == ipv4::PROTO_UDP => self.rx_udp(now, ih, whole, false),
+                Some(whole) => self.rx_tcp(now, from, ih, whole, tx),
+            }
+        });
+        self.parts = Some(parts);
+        r
     }
 
     /// What sockets accept from the wire: only packets to our own unicast address, never from an
@@ -649,9 +683,16 @@ impl Stack {
         Ok(())
     }
 
-    fn rx_udp(&mut self, now: u64, ih: &ipv4::Header, body: &[u8]) -> Result<(), Error> {
+    /// `whole`: the datagram did not come in fragments.
+    fn rx_udp(
+        &mut self,
+        now: u64,
+        ih: &ipv4::Header,
+        body: &[u8],
+        whole: bool,
+    ) -> Result<(), Error> {
         let (uh, data) = udp::parse(body, ih.src, ih.dst)?;
-        if uh.dst_port == dhcp::CLIENT_PORT && uh.src_port == dhcp::SERVER_PORT {
+        if whole && uh.dst_port == dhcp::CLIENT_PORT && uh.src_port == dhcp::SERVER_PORT {
             let before = self.dhcp.state();
             let ev = self.dhcp.handle(now, data)?;
             match ev {
@@ -674,7 +715,8 @@ impl Stack {
             return Ok(());
         }
         let (ours, from) = (self.ip, Some((ih.src, uh.src_port)));
-        if from == self.dns_target()
+        if whole
+            && from == self.dns_target()
             && let Some(q) = self.queries.as_mut()
             && let Some(i) = q.on_port(uh.dst_port)
         {
@@ -707,6 +749,9 @@ impl Stack {
         self.gateway = None;
         self.dns = None;
         self.tell_sockets(IP_ANY);
+        if let Some(p) = self.parts.as_mut() {
+            p.clear();
+        }
         self.arp.clear();
         self.syn_ack_hops = [None; tcp::MAX_SOCKETS];
     }
@@ -927,6 +972,15 @@ impl Stack {
         Ok(())
     }
 
+    /// Accepts UDP and TCP packets that arrive in fragments, as many at a time as there are `slots`.
+    pub fn enable_reassembly(
+        &mut self,
+        slots: &'static mut [reassembly::Slot],
+    ) -> Result<(), Error> {
+        self.parts = Some(Reassembler::new(slots)?);
+        Ok(())
+    }
+
     /// The UDP sockets, or `NoEntropy` while they are not enabled.
     pub fn udp(&mut self) -> Result<&mut Udp, Error> {
         self.udp.as_mut().ok_or(Error::NoEntropy)
@@ -952,9 +1006,63 @@ impl Stack {
             return Err(Error::BadAddress);
         }
         let mac = self.route(now, o.dst.0)?;
+        if data.len() > udp_sock::MAX_UNFRAGMENTED {
+            return self.send_udp_in_parts(o, mac, data, tx);
+        }
         self.buf[UDP_DATA..UDP_DATA + data.len()].copy_from_slice(data);
         let ports = (o.src.1, o.dst.1);
         self.send_udp_in_place(o.src.0, o.dst.0, mac, ports, data.len(), tx)
+    }
+
+    fn send_udp_in_parts(
+        &mut self,
+        o: udp_sock::Outgoing,
+        mac: Mac,
+        data: &[u8],
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let uh = udp::Header {
+            src_port: o.src.1,
+            dst_port: o.dst.1,
+        };
+        let head = udp::header(o.src.0, o.dst.0, &uh, data)?;
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let h = ipv4::Header {
+            src: o.src.0,
+            dst: o.dst.0,
+            proto: ipv4::PROTO_UDP,
+            ttl: ipv4::DEFAULT_TTL,
+            id: self.ip_id,
+        };
+        eth::emit(
+            &mut self.buf,
+            &eth::Header {
+                dst: mac,
+                src: self.mac,
+                ethertype: eth::ETHERTYPE_IPV4,
+            },
+        )?;
+        // the first part has the UDP header; what fits after an IP header is a multiple of 8
+        let (first, rest) = data.split_at(udp_sock::MAX_UNFRAGMENTED);
+        self.buf[IP_UDP..UDP_DATA].copy_from_slice(&head);
+        self.buf[UDP_DATA..UDP_DATA + first.len()].copy_from_slice(first);
+        let mut part = ipv4::Part {
+            offset: 0,
+            more: true,
+        };
+        let mut len = udp::HEADER_LEN + first.len();
+        ipv4::emit_part(&mut self.buf[ETH_IP..], &h, part, len)?;
+        self.transmit(IP_UDP + len, tx);
+        let mut chunks = rest.chunks(ipv4::MTU - ipv4::HEADER_LEN).peekable();
+        while let Some(c) = chunks.next() {
+            part.offset += len;
+            part.more = chunks.peek().is_some();
+            len = c.len();
+            self.buf[IP_UDP..IP_UDP + len].copy_from_slice(c);
+            ipv4::emit_part(&mut self.buf[ETH_IP..], &h, part, len)?;
+            self.transmit(IP_UDP + len, tx);
+        }
+        Ok(())
     }
 
     fn poll_dhcp(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {

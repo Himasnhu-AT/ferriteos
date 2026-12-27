@@ -31,7 +31,7 @@
 //! saved state (one box of under 1 KiB).
 //!
 //! The socket tables are not in that sum: 288 TCP sockets with their buffers (9 MiB) and 64 UDP
-//! sockets with their queues (2 MiB) are allocated once, at boot, and neither programs nor peers can make them grow (see netdev). What a socket adds is one
+//! sockets with their queues (4 MiB), and the room for 8 packets that arrive in fragments (512 KiB), are allocated once, at boot, and neither programs nor peers can make them grow (see netdev). What a socket adds is one
 //! handle, which is an object behind a capability slot like the others. Who may have how many sockets
 //! is limited by process and by job (sandbox::quota).
 //!

@@ -388,7 +388,8 @@ pub fn net_udp() -> i64 {
 }
 
 /// Sends one datagram from a UDP socket to ip:port (with sock_send: to its peer). Needs the connect
-/// right, like sock_connect. Returns its length; -EMSGSIZE: longer than fits in one packet.
+/// right, like sock_connect. Returns its length; -EMSGSIZE: more than 65507 bytes. More than 1472
+/// bytes go out in fragments.
 pub fn sock_send_to(h: u64, ip: [u8; 4], port: u16, data: &[u8], timeout_ms: u64) -> i64 {
     let to = u64::from(u32::from_be_bytes(ip)) << 16 | u64::from(port);
     syscall5(

@@ -312,6 +312,7 @@ const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
 const EMFILE: u64 = (-24i64) as u64;
 const EMSGSIZE: u64 = (-90i64) as u64;
+const ENOBUFS: u64 = (-105i64) as u64;
 /// Writing to a pipe nobody reads.
 const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.
@@ -1611,12 +1612,11 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
-            if (a2 == 0 && !s.is_udp()) || a2 > SOCK_IO_MAX {
-                return f.x[0] = EINVAL;
-            }
-            // a datagram is not sent in parts
             if s.is_udp() && a2 > net::udp_sock::MAX_DATA as u64 {
                 return f.x[0] = EMSGSIZE;
+            }
+            if (a2 == 0 && !s.is_udp()) || a2 > SOCK_IO_MAX {
+                return f.x[0] = EINVAL;
             }
             let to = match f.x[4] {
                 0 => None,
@@ -1627,8 +1627,11 @@ fn dispatch(f: &mut Frame) {
             if to.is_some() && (sock_cap(a0, ipc::R_CONNECT).is_err() || !net_allowed()) {
                 return f.x[0] = EPERM;
             }
-            let (a2, _io) = crate::mm::heap::io_len(a2);
-            let Some(data) = user_read(a1, a2) else {
+            let (len, _io) = crate::mm::heap::io_len(a2);
+            if s.is_udp() && len < a2 {
+                return f.x[0] = ENOBUFS; // a part of a datagram is not sent
+            }
+            let Some(data) = user_read(a1, len) else {
                 return f.x[0] = EFAULT;
             };
             let deadline = match net_deadline(a3) {
@@ -1654,6 +1657,7 @@ fn dispatch(f: &mut Frame) {
             } else {
                 a2
             };
+            let room = a2 as usize;
             let (a2, _io) = crate::mm::heap::io_len(a2);
             // the buffers must be writable before anything is consumed
             let about = f.x[4];
@@ -1667,7 +1671,7 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => return f.x[0] = e,
             };
             let mut buf = alloc::vec![0u8; a2 as usize];
-            match crate::netdev::sock_recv(&s, &mut buf, deadline) {
+            match crate::netdev::sock_recv(&s, &mut buf, room, deadline) {
                 Ok((n, r)) => {
                     let mut b = [0u8; 12];
                     if let Some(r) = r {
