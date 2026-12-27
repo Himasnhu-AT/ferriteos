@@ -9,7 +9,8 @@ pub enum SegKind {
     Double,
     /// `${NAME}` (strict mode only): the text is the name.
     Param,
-    /// `$(...)` (strict mode only): the text is what stands between the parentheses.
+    /// `$(...)` (strict mode only): the text is empty, [Seg::commands] has what stands between the
+    /// parentheses.
     Subst,
 }
 
@@ -33,6 +34,21 @@ impl Seg {
 
 /// How deep `$(...)` can be nested.
 pub const SUBST_DEPTH_MAX: usize = 8;
+
+/// Most words, operators and quoted or expanded parts of words that are parsed at a time, those in
+/// `$(...)` included. Each can take some 350 bytes, whatever it says: 64 KiB of `a;` would be 18 MiB.
+/// No line has more of them than characters.
+pub const TOKENS_MAX: usize = 2000;
+
+/// Counts `n` more of what [TOKENS_MAX] limits, before they are kept.
+fn count(left: &mut usize, n: usize) -> Result<(), String> {
+    *left = left.checked_sub(n).ok_or_else(|| {
+        format!(
+            "more than {TOKENS_MAX} words and operators (with those of the lines that run this one)"
+        )
+    })?;
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Word(pub Vec<Seg>);
@@ -146,7 +162,12 @@ fn subst_end(chars: &[char], mut i: usize, depth: usize) -> Result<usize, String
 }
 
 /// The `$(...)` or `${NAME}` that starts at `i` (strict mode), and the index after it.
-fn expansion(chars: &[char], i: usize, depth: usize) -> Result<(Seg, usize), String> {
+fn expansion(
+    chars: &[char],
+    i: usize,
+    depth: usize,
+    left: &mut usize,
+) -> Result<(Seg, usize), String> {
     let from = i + 2;
     if chars[i + 1] == '{' {
         let len = chars[from..].iter().position(|&c| c == '}');
@@ -166,12 +187,10 @@ fn expansion(chars: &[char], i: usize, depth: usize) -> Result<(Seg, usize), Str
         return Err("arithmetic with $((...)) is not supported".into());
     }
     let end = subst_end(chars, from, depth + 1)?;
-    let text: String = chars[from..end].iter().collect();
-    let commands = parse_mode(&text, true, depth + 1)?;
     let seg = Seg {
         kind: SegKind::Subst,
-        text,
-        commands,
+        text: String::new(),
+        commands: parse_mode(&chars[from..end], true, depth + 1, left)?,
     };
     Ok((seg, end + 1))
 }
@@ -204,9 +223,13 @@ fn take_group(chars: &[char], mut i: usize, out: &mut String) -> Result<usize, S
 
 /// strict: constructs a host cannot honour are errors instead of being approximated (a lone `&`
 /// becomes `;` and `>&2` becomes plain stdout in the lenient mode).
-/// `depth` counts the `$(...)` around `src`.
-fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
-    let chars: Vec<char> = src.chars().collect();
+/// `depth` counts the `$(...)` around `chars`, and `left` is how many tokens there may be.
+fn tokenize(
+    chars: &[char],
+    strict: bool,
+    depth: usize,
+    left: &mut usize,
+) -> Result<Vec<Tok>, String> {
     let mut toks = Vec::new();
     let mut word = Word::default();
     let mut text = String::new();
@@ -233,6 +256,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
             }
             '\n' => {
                 flush!();
+                count(left, 1)?;
                 toks.push(Tok::Semi);
                 i += 1;
             }
@@ -243,6 +267,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
             }
             '\'' => {
                 in_word = true;
+                count(left, 1)?;
                 push_seg(&mut word, SegKind::Plain, &mut text);
                 i += 1;
                 let mut lit = String::new();
@@ -258,6 +283,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
             }
             '"' => {
                 in_word = true;
+                count(left, 1)?;
                 push_seg(&mut word, SegKind::Plain, &mut text);
                 i += 1;
                 let mut lit = String::new();
@@ -274,6 +300,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
                             if chars[i + 1] == '$' && strict {
                                 // a literal '$' becomes its own single-quoted segment, so a later
                                 // expander never has to tell `\$` from an escaped backslash plus `$`
+                                count(left, 2)?;
                                 word.0
                                     .push(Seg::new(SegKind::Double, core::mem::take(&mut lit)));
                                 word.0.push(Seg::new(SegKind::Single, "$".into()));
@@ -289,14 +316,15 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
                         }
                         '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
                             if strict {
+                                count(left, 2)?;
                                 word.0
                                     .push(Seg::new(SegKind::Double, core::mem::take(&mut lit)));
-                                let (seg, next) = expansion(&chars, i, depth)?;
+                                let (seg, next) = expansion(chars, i, depth, left)?;
                                 word.0.push(seg);
                                 i = next;
                                 continue;
                             }
-                            i = take_group(&chars, i, &mut lit)?
+                            i = take_group(chars, i, &mut lit)?
                         }
                         _ => {
                             lit.push(d);
@@ -308,6 +336,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
             }
             '\\' => {
                 in_word = true;
+                count(left, 1)?;
                 push_seg(&mut word, SegKind::Plain, &mut text);
                 match chars.get(i + 1) {
                     Some('\n') => {}
@@ -322,17 +351,19 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
             }
             '$' if matches!(chars.get(i + 1), Some('(' | '{')) => {
                 in_word = true;
+                count(left, 1)?;
                 if strict {
                     push_seg(&mut word, SegKind::Plain, &mut text);
-                    let (seg, next) = expansion(&chars, i, depth)?;
+                    let (seg, next) = expansion(chars, i, depth, left)?;
                     word.0.push(seg);
                     i = next;
                     continue;
                 }
-                i = take_group(&chars, i, &mut text)?;
+                i = take_group(chars, i, &mut text)?;
             }
             '|' => {
                 flush!();
+                count(left, 1)?;
                 if chars.get(i + 1) == Some(&'|') {
                     toks.push(Tok::Or);
                     i += 2;
@@ -342,6 +373,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
                 }
             }
             '&' => {
+                count(left, 1)?;
                 if chars.get(i + 1) == Some(&'&') {
                     flush!();
                     toks.push(Tok::And);
@@ -360,11 +392,13 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
             }
             ';' => {
                 flush!();
+                count(left, 1)?;
                 toks.push(Tok::Semi);
                 i += 1;
             }
             '<' => {
                 flush!();
+                count(left, 1)?;
                 toks.push(Tok::Redir(Redir::In));
                 i += 1;
             }
@@ -377,6 +411,7 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
                 } else {
                     flush!();
                 }
+                count(left, 1)?;
                 let append = chars.get(i + 1) == Some(&'>');
                 i += if append { 2 } else { 1 };
                 if is_err && chars.get(i) == Some(&'&') && chars.get(i + 1) == Some(&'1') {
@@ -397,6 +432,9 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
                 }
             }
             _ => {
+                if text.is_empty() {
+                    count(left, 1)?;
+                }
                 in_word = true;
                 text.push(c);
                 i += 1;
@@ -408,17 +446,37 @@ fn tokenize(src: &str, strict: bool, depth: usize) -> Result<Vec<Tok>, String> {
 }
 
 pub fn parse(src: &str) -> Result<Vec<Item>, String> {
-    parse_mode(src, false, 0)
+    let mut left = TOKENS_MAX;
+    parse_str(src, false, &mut left)
 }
 
 /// Like [parse], but rejects `>&2`, which the lenient parser approximates, and takes `$(...)` and
 /// `${NAME}` apart, which it leaves in the text.
 pub fn parse_strict(src: &str) -> Result<Vec<Item>, String> {
-    parse_mode(src, true, 0)
+    let mut left = TOKENS_MAX;
+    parse_strict_within(src, &mut left)
 }
 
-fn parse_mode(src: &str, strict: bool, depth: usize) -> Result<Vec<Item>, String> {
-    let toks = tokenize(src, strict, depth)?;
+/// [parse_strict] for a line that is run while others are still held: `left` is what those left of
+/// [TOKENS_MAX], and what this one took is subtracted.
+pub fn parse_strict_within(src: &str, left: &mut usize) -> Result<Vec<Item>, String> {
+    parse_str(src, true, left)
+}
+
+fn parse_str(src: &str, strict: bool, left: &mut usize) -> Result<Vec<Item>, String> {
+    // one allocation of the right size, and none for what is inside a `$(...)`
+    let mut chars = Vec::with_capacity(src.chars().count());
+    chars.extend(src.chars());
+    parse_mode(&chars, strict, 0, left)
+}
+
+fn parse_mode(
+    chars: &[char],
+    strict: bool,
+    depth: usize,
+    left: &mut usize,
+) -> Result<Vec<Item>, String> {
+    let toks = tokenize(chars, strict, depth, left)?;
     let mut items: Vec<Item> = Vec::new();
     let mut pipe = Pipeline::default();
     let mut cmd = SimpleCmd::default();
@@ -581,14 +639,14 @@ mod tests {
     #[test]
     fn strict_mode_takes_expansions_apart() {
         let one = |kind, text: &str| vec![(kind, String::from(text))];
-        assert_eq!(segs("echo $(date)"), one(SegKind::Subst, "date"));
+        assert_eq!(segs("echo $(date)"), one(SegKind::Subst, ""));
         assert_eq!(segs("echo $()"), one(SegKind::Subst, ""));
         assert_eq!(segs("echo ${x_1}"), one(SegKind::Param, "x_1"));
         assert_eq!(
             segs("echo a$(b c)d${e}f"),
             [
                 (SegKind::Plain, "a".into()),
-                (SegKind::Subst, "b c".into()),
+                (SegKind::Subst, "".into()),
                 (SegKind::Plain, "d".into()),
                 (SegKind::Param, "e".into()),
                 (SegKind::Plain, "f".into()),
@@ -598,7 +656,7 @@ mod tests {
             segs("echo \"a $(b \"c d\") ${e}\""),
             [
                 (SegKind::Double, "a ".into()),
-                (SegKind::Subst, "b \"c d\"".into()),
+                (SegKind::Subst, "".into()),
                 (SegKind::Double, " ".into()),
                 (SegKind::Param, "e".into()),
                 (SegKind::Double, "".into()),
@@ -616,9 +674,16 @@ mod tests {
             "echo \"$(echo \")\")\"",
             "a; b && c | d > e",
         ] {
-            let want = one(SegKind::Subst, inner);
-            assert_eq!(segs(&format!("echo $({inner})")), want);
-            assert_eq!(segs(&format!("echo \"$({inner})\""))[1..2], want);
+            let want = format!("{:?}", parse_strict(inner).unwrap());
+            for (src, at, segs) in [
+                (format!("echo $({inner})"), 0, 1),
+                (format!("echo \"$({inner})\""), 1, 3),
+            ] {
+                let items = parse_strict(&src).unwrap();
+                let word = &items[0].pipe.cmds[0].words[1].0;
+                assert_eq!((items.len(), word.len()), (1, segs), "{src}");
+                assert_eq!(format!("{:?}", word[at].commands), want, "{src}");
+            }
         }
         // the commands are parsed with the line
         let items = parse_strict("x $(a | b; $(c) d)").unwrap();
@@ -665,5 +730,79 @@ mod tests {
             let e = parse_strict(&nested(n)).unwrap_err();
             assert!(e.contains("nested more than"), "{e}");
         }
+    }
+    /// What the parsed line takes on the heap.
+    fn bytes(items: &Vec<Item>) -> usize {
+        let word = |w: &Word| {
+            let own = w.0.capacity() * size_of::<Seg>();
+            let segs = w.0.iter();
+            own + segs
+                .map(|s| s.text.capacity() + bytes(&s.commands))
+                .sum::<usize>()
+        };
+        let cmd = |c: &SimpleCmd| {
+            c.words.capacity() * size_of::<Word>()
+                + c.words.iter().map(word).sum::<usize>()
+                + c.redirs.capacity() * size_of::<(Redir, Option<Word>)>()
+                + c.redirs
+                    .iter()
+                    .filter_map(|r| r.1.as_ref())
+                    .map(word)
+                    .sum::<usize>()
+        };
+        let own = items.capacity() * size_of::<Item>();
+        let cmds = |p: &Pipeline| {
+            p.cmds.capacity() * size_of::<SimpleCmd>() + p.cmds.iter().map(cmd).sum::<usize>()
+        };
+        own + items.iter().map(|i| cmds(&i.pipe)).sum::<usize>()
+    }
+
+    /// 64 KiB, the size of the longest script, of what costs most to keep.
+    #[test]
+    fn what_a_line_can_hold_is_limited() {
+        for (before, unit, after) in [
+            ("", "a;", ""),
+            ("", "a ", ""),
+            ("", "a|", "a"),
+            ("a", ">a ", ""),
+            ("", "a''", ""),
+            ("", "\\a", ""),
+            ("", "$(a)", ""),
+            ("", "$(a) ", ""),
+            ("", "\"$(a)\"", ""),
+            ("\"", "\\$", "\""),
+            ("", "${a}", ""),
+            ("", "a&", ""),
+            ("", "a&&", "a"),
+            ("", "'' ", ""),
+        ] {
+            let line = |n: usize| [before, &unit.repeat(n), after].concat();
+            let e = parse_strict(&line((64 << 10) / unit.len())).expect_err(unit);
+            assert!(e.starts_with("more than 2000 words"), "{unit}: {e}");
+            // a line of 1000 characters, the most that can be typed, is never too long
+            let typed = parse_strict(&line(1000 / unit.len() - 1));
+            assert!(typed.is_ok(), "{unit}: {:?}", typed.err());
+            // the longest line that is taken fits a heap of 2 MiB well
+            let most = (1..=2000).rev().find_map(|n| parse_strict(&line(n)).ok());
+            let size = bytes(&most.expect(unit));
+            assert!(size <= 800 << 10, "{unit}: {size}");
+        }
+        assert!(parse(&"a;".repeat(32 << 10)).is_err());
+        // blank lines and empty statements inside a substitution are kept for a while too
+        assert!(parse_strict(&format!("x $({})", "\n".repeat(60_000))).is_err());
+        // one long word is one word
+        assert!(parse_strict(&"a".repeat(64 << 10)).is_ok());
+        assert!(parse_strict(&format!("echo '{}'", "a ".repeat(32 << 10))).is_ok());
+    }
+
+    #[test]
+    fn lines_that_run_each_other_share_the_limit() {
+        let mut left = TOKENS_MAX;
+        parse_strict_within("sh /a.sh; b", &mut left).unwrap();
+        assert_eq!(left, TOKENS_MAX - 4);
+        parse_strict_within(&"a;".repeat(left / 2), &mut left).unwrap();
+        assert_eq!(left, 0);
+        assert!(parse_strict_within("a", &mut left).is_err());
+        assert!(parse_strict_within("", &mut left).is_ok());
     }
 }

@@ -22,7 +22,8 @@
 //!   prints to the console, not to the shell.
 //! - The words of a command are bounded as they are expanded: by what a program can be started with
 //!   (the limits of [spawnargs]), and by [WORDS_MAX] bytes for all that is held at a time. A pipeline
-//!   has at most [STAGES_MAX] commands.
+//!   has at most [STAGES_MAX] commands. A line, together with the lines that run it, has at most
+//!   [parse::TOKENS_MAX] words and operators.
 //! - Wildcards (`* ? [..]`) are expanded by the shell: sorted, never matching names that start with a
 //!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
 //!   Quote a word to use it literally.
@@ -293,6 +294,9 @@ pub struct Shell {
     substituted: Option<i32>,
     /// Bytes of expanded words that are in memory (see [WORDS_MAX]).
     held: usize,
+    /// How many tokens a line may still have, while the lines that run it are held (a script, the
+    /// line that started it).
+    tokens_left: usize,
 }
 
 impl Default for Shell {
@@ -322,6 +326,7 @@ impl Shell {
             substitutions: 0,
             substituted: None,
             held: 0,
+            tokens_left: parse::TOKENS_MAX,
         }
     }
 
@@ -480,16 +485,20 @@ impl Shell {
 
     fn run_line_at<P: Procs>(&mut self, sys: &mut P, at: Option<(&str, usize)>, line: &str) -> i32 {
         self.reap_finished(sys);
-        let items = match parse::parse_strict(line) {
+        let before = self.tokens_left;
+        let items = match parse::parse_strict_within(line, &mut self.tokens_left) {
             Ok(i) => i,
             Err(e) => {
+                self.tokens_left = before;
                 let loc = at.map(|(f, n)| format!("{f}:{n}: ")).unwrap_or_default();
                 Self::err(sys, "sh", &format!("{loc}syntax error: {e}"));
                 self.status = 2;
                 return 2;
             }
         };
-        self.run_items(sys, &items)
+        let status = self.run_items(sys, &items);
+        self.tokens_left = before;
+        status
     }
 
     fn run_items<P: Procs>(&mut self, sys: &mut P, items: &[Item]) -> i32 {

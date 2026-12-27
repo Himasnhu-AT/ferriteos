@@ -1916,6 +1916,30 @@ fn scripts() {
 }
 
 #[test]
+fn a_line_with_too_many_words_is_not_run() {
+    let mut t = T::new();
+    let many = ["echo first\n", &"a;".repeat(32_750), "\necho last\n"].concat();
+    t.put("/many.sh", many.as_bytes());
+    let (s, o) = t.run("sh /many.sh");
+    let why = "sh: /many.sh:2: syntax error: more than 2000 words and operators";
+    assert!(o.starts_with(&format!("first\n{why}")), "{o}");
+    assert!(o.ends_with("\nlast\n"), "{o}");
+    assert_eq!((s, o.lines().count()), (0, 3), "{o}");
+    // the lines that wait for a script to end count too, and no longer
+    let long = ["false && echo", &" a".repeat(1200), "\n"].concat();
+    t.put("/inner.sh", long.as_bytes());
+    t.put("/outer.sh", ["sh /inner.sh; ", &long].concat().as_bytes());
+    for _ in 0..2 {
+        assert_eq!(t.run("sh /inner.sh"), (1, String::new()));
+        let o = t.run("sh /outer.sh").1;
+        assert!(
+            o.starts_with("sh: /inner.sh:1: syntax error: more than"),
+            "{o}"
+        );
+    }
+}
+
+#[test]
 fn write_errors_are_reported() {
     let mut t = T::new();
     t.out("echo x > /f");
