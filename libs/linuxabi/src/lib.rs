@@ -1,0 +1,22 @@
+//! The Linux side of running Linux programs: what an aarch64 Linux program expects of the system
+//! it runs on, as data and arithmetic that can be tested on the host.
+//!
+//! The kernel (`kernel/src/linux`) owns the processes and their memory; this crate owns the numbers:
+//! which calls exist and which Ferrite call's authority each one needs ([calls]), the error numbers
+//! ([errno]), what is on the stack when a program starts ([stack]), the rules of the heap and of
+//! mmap's arguments ([mem]), clocks ([time]) and the layouts of the structures that calls fill in
+//! ([layout]). Everything is little endian and 64-bit.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod calls;
+pub mod errno;
+pub mod layout;
+pub mod mem;
+pub mod stack;
+pub mod time;
+
+/// Bytes of a page, as told to programs (AT_PAGESZ).
+pub const PAGE: u64 = 4096;
