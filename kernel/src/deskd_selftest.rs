@@ -124,7 +124,7 @@ fn start(link: &mut deskd::Link, session: u32) {
 fn command(link: &mut deskd::Link, line: &str) -> String {
     send(link, &ToDeskd::Input(format!("{line}\n").into_bytes()));
     let mut seen = Vec::new();
-    until(link, 60_000, line, &mut seen, |s| {
+    until(link, PATIENCE_MS, line, &mut seen, |s| {
         text(s).contains('\n') && at_prompt(&text(s))
     });
     text(&seen)
@@ -160,7 +160,7 @@ fn interrupt(
         &ToDeskd::Input(format!("{line}; echo not-reached\n").into_bytes()),
     );
     let mut seen = Vec::new();
-    until(link, 60_000, line, &mut seen, |s| {
+    until(link, PATIENCE_MS, line, &mut seen, |s| {
         text(s)
             .split_once('\n')
             .is_some_and(|(_, out)| out.len() >= printed)
@@ -170,7 +170,7 @@ fn interrupt(
     }
     let mut seen = Vec::new();
     send(link, &ToDeskd::Input(alloc::vec![3]));
-    until(link, 20_000, "the prompt after ^C", &mut seen, |s| {
+    until(link, PATIENCE_MS, "the prompt after ^C", &mut seen, |s| {
         at_prompt(&text(s))
     });
     let after = text(&seen) + &command(link, "echo status=$?");
