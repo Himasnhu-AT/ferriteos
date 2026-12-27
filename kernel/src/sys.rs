@@ -34,6 +34,14 @@ static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 static PERSIST_CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 static BLK_WRITE_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+static SKIP_SELFTESTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+/// `ferrite.skip-selftests=1` was given: another boot of this image has run the long ones.
+pub fn skip_selftests() -> bool {
+    SKIP_SELFTESTS.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(feature = "selftest")]
 /// `ferrite.blk-write-test=1` was given: the disk is scratch and the virtio-blk self-test may write to it.
@@ -118,6 +126,7 @@ pub fn probe_dtb(x0: usize) {
         );
         PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
         BLK_WRITE_TEST.store(opts.blk_write_test, core::sync::atomic::Ordering::Relaxed);
+        SKIP_SELFTESTS.store(opts.skip_selftests, core::sync::atomic::Ordering::Relaxed);
     }
     crate::power::set_conduit(f.string("psci", "method"));
     let mut cpu_ids = [0u64; crate::cpu::MAX_CPUS];

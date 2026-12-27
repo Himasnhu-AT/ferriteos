@@ -247,6 +247,9 @@ pub struct BootOptions {
     /// `ferrite.blk-write-test=1`: let the virtio-blk self-test write to the disk. Only for a scratch
     /// disk; without it the self-test only reads.
     pub blk_write_test: bool,
+    /// `ferrite.skip-selftests=1` (only with `ferrite.login=1`): a kernel with the self-tests goes on to
+    /// the login without the long ones. For boots that look at what is on the disk, after one that ran them.
+    pub skip_selftests: bool,
 }
 
 /// What `ferrite.power-test` asks the kernel to do at the end of a headless boot.
@@ -269,13 +272,15 @@ pub enum OptionError<'a> {
     Conflict,
     /// `ferrite.persist-check=1` without `ferrite.login-test=1`: there is nothing for it to check.
     NeedsLoginTest,
+    /// `ferrite.skip-selftests=1` without `ferrite.login=1`: a boot that does nothing at all.
+    NeedsLogin,
 }
 
 impl BootOptions {
     pub fn parse(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
         let mut o = BootOptions::default();
         let (mut seen_test, mut seen_login, mut seen_persist) = (false, false, false);
-        let (mut seen_power, mut seen_blk_write) = (false, false);
+        let (mut seen_power, mut seen_blk_write, mut seen_skip) = (false, false, false);
         for word in bootargs.split(' ').filter(|w| !w.is_empty()) {
             let Some(opt) = word.strip_prefix("ferrite.") else {
                 continue;
@@ -297,6 +302,7 @@ impl BootOptions {
                 "login" => (&mut o.login, &mut seen_login),
                 "persist-check" => (&mut o.persist_check, &mut seen_persist),
                 "blk-write-test" => (&mut o.blk_write_test, &mut seen_blk_write),
+                "skip-selftests" => (&mut o.skip_selftests, &mut seen_skip),
                 _ => return Err(OptionError::Unknown(word)),
             };
             if value != "1" {
@@ -315,6 +321,9 @@ impl BootOptions {
         }
         if o.persist_check && !o.login_test {
             return Err(OptionError::NeedsLoginTest);
+        }
+        if o.skip_selftests && !o.login {
+            return Err(OptionError::NeedsLogin);
         }
         Ok(o)
     }
@@ -445,6 +454,30 @@ mod tests {
             BootOptions::parse("ferrite.persist-check=1"),
             Err(OptionError::NeedsLoginTest)
         );
+    }
+
+    #[test]
+    fn selftests_are_skipped_only_for_the_interactive_login() {
+        assert!(
+            !BootOptions::parse("ferrite.login=1")
+                .unwrap()
+                .skip_selftests
+        );
+        let o = BootOptions::parse("ferrite.login=1 ferrite.skip-selftests=1").unwrap();
+        assert!(o.login && o.skip_selftests);
+        for (alone, e) in [
+            ("ferrite.skip-selftests=1", OptionError::NeedsLogin),
+            (
+                "ferrite.login-test=1 ferrite.skip-selftests=1",
+                OptionError::NeedsLogin,
+            ),
+            (
+                "ferrite.login=1 ferrite.skip-selftests=0",
+                OptionError::BadValue("ferrite.skip-selftests=0"),
+            ),
+        ] {
+            assert_eq!(BootOptions::parse(alone), Err(e));
+        }
     }
 
     #[test]
