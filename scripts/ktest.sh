@@ -453,7 +453,41 @@ echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* w
 echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
 echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
-echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
+# SANDBOXING.md 9.1: every group of rows ran to its end, and every row by its name
+for group in files handles processes memory messages services ambient bomb; do
+  echo "$out" | grep -q "escape: $group: all [0-9]* attempts to get out were refused as specified" || { echo "boot test FAILED: the escape suite's group $group did not finish"; exit 1; }
+done
+for group in files handles processes memory messages services ambient; do
+  echo "$out" | grep -qF "login-demo: after $group: nothing left behind, the services answer" || { echo "boot test FAILED: something was left behind after the escape suite's group $group"; exit 1; }
+done
+while IFS= read -r row; do
+  echo "$out" | grep -q "escape: $row: [1-9][0-9]* attempts refused" || { echo "boot test FAILED: the escape suite did not run: $row"; exit 1; }
+done <<'ROWS'
+paths out of the root
+links
+own files cannot be given away or made setuid
+root-only files stay closed
+links that lead out are not followed
+forged and stale handles
+rights and badges
+a full handle table
+system programs and other users
+other processes
+a spawn bomb
+a memory bomb
+shared memory
+running data and writing code
+a flood of messages
+the login service
+the service registry
+requests to the file service
+a fake login prompt
+the network
+ambient calls
+ROWS
+echo "$out" | grep -q "login-demo: login and init started next to a spawn bomb"
+echo "$out" | grep -q "login-demo: the file service answered 50 requests during the flood, the slowest in [0-9]* ms"
+echo "$out" | grep -q "login-demo: the applications' control channel binds no system identity ([0-9]* refused)"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
 echo "$out" | grep -q "login-demo: a file was mapped, shared with a fork and written back"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then

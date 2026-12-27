@@ -124,8 +124,9 @@ impl FsStat {
 /// The badge of the applications' control channel: a capability for the service's endpoint with this
 /// badge can start and end sessions of sandboxed applications (ids from 10000 up, confined) and
 /// nothing else. The unbadged capability is the root control channel. It names no session: neither
-/// channel can bind it.
-pub const CONTROL_APPS: u64 = u64::MAX;
+/// channel can bind it. (Not u64::MAX: deriving a capability with that badge asks the kernel to
+/// leave the badge as it is, which would make a second root channel.)
+pub const CONTROL_APPS: u64 = u64::MAX - 1;
 
 /// Most supplementary groups a Bind carries (the same limit as perm::MAX_GROUPS).
 pub const MAX_GROUPS: usize = 16;

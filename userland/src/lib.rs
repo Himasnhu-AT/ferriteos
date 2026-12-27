@@ -977,6 +977,7 @@ fn spawn_caps_call(n_sys: u64, name: &str, args: &[&str], caps: &[(u64, u64)], h
     r as i64
 }
 
+/// A copy of a capability with only the rights in `mask`; EPERM if it does not have all of them.
 pub fn cap_derive(h: u64, mask: u64) -> i64 {
     syscall(SYS_CAP_DERIVE, h, mask, NO_CAP)
 }

@@ -833,10 +833,11 @@ fn login_selftest() {
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
     let t0 = desktop::uptime_ms();
-    // installer + login + sh + the sandboxed application and the program it starts + login-demo
-    // exit 0 (authd and vfsd are killed). On the second boot of the persistence test the sandbox
-    // escape test is skipped (an earlier boot of the disk ran it), so those two do not run.
-    let finishers: u32 = if sys::persist_check() { 4 } else { 6 };
+    // installer + login + sh + login-demo exit 0 (authd and vfsd are killed), and with the sandbox
+    // escape test also the program that the sandboxed application starts, and init with two of its
+    // services (the application itself ends with a status of its own). On the second boot of the
+    // persistence test the escape test is skipped: an earlier boot of the disk ran it.
+    let finishers: u32 = if sys::persist_check() { 4 } else { 8 };
     while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
         irq::wait();
     }

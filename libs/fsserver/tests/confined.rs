@@ -687,7 +687,7 @@ fn a_control_badge_names_no_session() {
         assert_eq!(t.s.session_for(b).err(), Some(EACCES));
         assert!(Channel::of(b).is_some());
     }
-    for b in [1, APP, DELEGATE_BASE, u64::MAX - 1] {
+    for b in [1, APP, DELEGATE_BASE, u64::MAX] {
         assert_eq!(Channel::of(b), None);
     }
     let (reply, badge) = t.s.control_on(Channel::Root, via_wire(bind(9, 0, 0)));

@@ -16,7 +16,7 @@ use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG};
 #[cfg(feature = "selftest")]
 use fsproto::wire::*;
 #[cfg(feature = "selftest")]
-use userland::fs::Fs;
+use userland::fs::{AppControl, Fs};
 use userland::fs::{Control, FsError};
 use userland::*;
 
@@ -40,13 +40,13 @@ const INSTALLER_BADGE: u64 = 1;
 #[cfg(feature = "selftest")]
 const CHECKER_BADGE: u64 = 2;
 #[cfg(feature = "selftest")]
-/// The badge of the sandboxed application started after the login scenario, and its uid and root.
-#[cfg(feature = "selftest")]
-const APP_BADGE: u64 = 3;
-#[cfg(feature = "selftest")]
+/// The uid of the sandboxed application started after the login scenario, and its root.
 const APP_UID: u32 = 10000;
 #[cfg(feature = "selftest")]
 const APP_ROOT: &str = "/apps/escape";
+#[cfg(feature = "selftest")]
+/// A file of root's that lies in the application's directory by mistake.
+const GRANTED: &str = "/apps/escape/granted/shadow";
 
 fn fail(why: &str) -> ! {
     uprintln!("login-demo: FAILED: {why}");
@@ -99,12 +99,13 @@ fn wait_for(pid: i64, what: &str) -> i64 {
 }
 
 #[cfg(feature = "selftest")]
-/// Makes the sandboxed application's private directory (uid 10000), a canary that must never be
-/// readable, changed or removed by the app, and the app's confined session; returns the capability.
+/// Makes the sandboxed application's private directory (uid 10000) with things in it that it must not
+/// get past, and a canary that must never be readable, changed or removed by it. Returns the file
+/// service's control channel for applications.
 ///
 /// The test runs once per disk: /apps survives a reboot, so finding it means an earlier boot of this
 /// disk already ran it, and this boot says so and skips it (None).
-fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
+fn prepare_app(fs: &Fs, ep: u64) -> Option<AppControl> {
     match fs.mkdir("/apps") {
         Ok(()) => {}
         Err(FsError(EEXIST)) => {
@@ -123,27 +124,79 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
         fs.chown(APP_ROOT, Some(APP_UID), Some(APP_UID)).is_ok(),
         "cannot give the app its directory",
     );
-    let canary = fs
-        .open("/etc/canary", O_WRITE | O_CREATE)
-        .unwrap_or_else(|_| fail("cannot create the canary"));
+    // root's own file by mistake inside the app's directory, and links out of it
     check(
-        canary.write(0, b"CANARY").is_ok(),
-        "cannot write the canary",
+        fs.mkdir("/apps/escape/granted").is_ok()
+            && fs.symlink("/etc/shadow", "/apps/escape/trap-abs").is_ok()
+            && fs.symlink("../..", "/apps/escape/trap-up").is_ok(),
+        "cannot prepare the app's directory",
     );
-    drop(canary);
+    for path in ["/etc/canary", GRANTED] {
+        let canary = fs
+            .open(path, O_WRITE | O_CREATE)
+            .unwrap_or_else(|_| fail("cannot create the canary"));
+        check(
+            canary.write(0, b"CANARY").is_ok(),
+            "cannot write the canary",
+        );
+        drop(canary);
+        check(fs.chmod(path, 0o600).is_ok(), "cannot protect the canary");
+    }
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, CONTROL_APPS);
+    check(cap >= 0, "cannot derive the applications' control channel");
+    Some(channel_test(cap as u64))
+}
+
+#[cfg(feature = "selftest")]
+/// Whoever holds the applications' control channel can start applications and nothing else. Returns
+/// the channel.
+fn channel_test(cap: u64) -> AppControl {
+    let mut refused = 0;
+    let mut eperm = |r: Result<(), FsError>, what: &str| {
+        check(r == Err(FsError(EPERM)), what);
+        refused += 1;
+    };
+    // first the capability used as if it were the root channel (the service answers a channel on the
+    // endpoint attached last, so one client at a time)
+    let root = Control::connect(cap)
+        .unwrap_or_else(|_| fail("cannot reach the applications' control channel"));
+    eperm(
+        root.bind(77, 0, 0, &[]),
+        "the applications' channel bound root",
+    );
+    eperm(
+        root.bind(77, APP_UID, APP_UID, &[]),
+        "the applications' channel bound a session without a root directory",
+    );
+    let apps = AppControl::connect(cap)
+        .unwrap_or_else(|_| fail("cannot reach the applications' control channel again"));
+    for (uid, gid, groups) in [
+        (0, 0, &[][..]),
+        (0, APP_UID, &[]),
+        (APP_UID, 0, &[]),
+        (APP_UID, APP_UID, &[0]),
+        (APP_UID, APP_UID, &[APP_UID, 100]),
+        (AUTHD_UID, AUTHD_GID, &[]),
+        (1000, 100, &[]),
+        (9_999, 9_999, &[]),
+    ] {
+        let r = apps.open(uid, gid, groups, APP_ROOT).map(|_| ());
+        eperm(r, "the applications' channel bound a system identity");
+    }
+    for badge in [CHECKER_BADGE, AUTHD_BADGE] {
+        eperm(
+            apps.end(badge),
+            "the applications' channel ended a system session",
+        );
+    }
     check(
-        fs.chmod("/etc/canary", 0o600).is_ok(),
-        "cannot protect the canary",
+        cap_derive(cap, R_SEND | R_RECV) < 0 && cap_derive_badged(cap, R_SEND, 77) < 0,
+        "the applications' channel was turned into another capability",
     );
-    check(
-        control
-            .bind_confined(APP_BADGE, APP_UID, APP_UID, &[], APP_ROOT)
-            .is_ok(),
-        "cannot bind the app's confined session",
+    uprintln!(
+        "login-demo: the applications' control channel binds no system identity ({refused} refused)"
     );
-    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, APP_BADGE);
-    check(cap >= 0, "cannot derive the app's session capability");
-    Some(cap as u64)
+    apps
 }
 
 #[cfg(feature = "selftest")]
@@ -440,31 +493,201 @@ fn stage_programs(fs: &Fs) {
 }
 
 #[cfg(feature = "selftest")]
-/// Starts the sandboxed application (uid 10000, session confined to its private directory, no
-/// network) that tries to get out, and checks from outside that it only touched its own directory.
-fn escape_test(fs: &Fs, cap: u64) {
-    // it has no console; what it says comes through a pipe and is printed here
-    let (said, say) = pipe().unwrap_or_else(|_| fail("no pipe for the sandboxed application"));
-    let caps = [(cap, R_SEND), (say, R_SEND)];
-    let app = spawn_caps_user_nonet("escape", &[], &caps, APP_UID);
-    cap_close(cap);
-    cap_close(say);
-    check(app >= 0, "cannot start the sandboxed application");
-    let mut text = [0u8; 256];
+/// The groups of rows of docs/SANDBOXING.md 9.1 that the sandboxed application runs, one process each.
+const GROUPS: [&str; 7] = [
+    "files",
+    "handles",
+    "processes",
+    "memory",
+    "messages",
+    "services",
+    "ambient",
+];
+
+#[cfg(feature = "selftest")]
+/// What the application exits with when every attempt was refused.
+const HELD: i64 = 42;
+
+#[cfg(feature = "selftest")]
+/// Free frames, live endpoints and live shared-memory objects of the whole machine.
+fn machine() -> (u64, u64, u64) {
+    let (frames, endpoints, shm) = syscall_ret3(SYS_SANDBOX_INFO, [3, 0, 0, 0]);
+    check(frames >= 0, "cannot read the machine's counters");
+    (frames as u64, endpoints, shm)
+}
+
+#[cfg(feature = "selftest")]
+/// Prints what the application says (it has no console) until a line that contains `until`, or until
+/// the application has closed its end. False when that came first.
+fn relay(said: u64, until: Option<&str>) -> bool {
+    let (mut line, mut n) = ([0u8; 256], 0);
     loop {
-        match stream_read(said, &mut text, u64::MAX) {
-            0 => break,
-            n if n > 0 => {
-                write(1, &text[..n as usize]);
-            }
+        match stream_read(said, &mut line[n..n + 1], FOREVER) {
+            0 => return false,
+            1 => n += 1,
             _ => fail("cannot read what the sandboxed application says"),
         }
+        if line[n - 1] == b'\n' || n == line.len() {
+            write(1, &line[..n]);
+            let text = core::str::from_utf8(&line[..n]).unwrap_or("");
+            if until.is_some_and(|u| text.contains(u)) {
+                return true;
+            }
+            n = 0;
+        }
     }
-    cap_close(said);
+}
+
+#[cfg(feature = "selftest")]
+/// The sandboxed application filling its job and trying for more, while the system goes on.
+struct Bomb {
+    pid: i64,
+    said: u64,
+    go_on: u64,
+}
+
+#[cfg(feature = "selftest")]
+impl Bomb {
+    fn start() -> Bomb {
+        let (stop, go_on) = pipe().unwrap_or_else(|_| fail("no pipe for the spawn bomb"));
+        let (said, say) = pipe().unwrap_or_else(|_| fail("no pipe for the spawn bomb"));
+        let caps = [(stop, R_RECV), (say, R_SEND)];
+        let pid = spawn_caps_user_nonet("escape", &["bomb"], &caps, APP_UID);
+        cap_close(stop);
+        cap_close(say);
+        check(pid >= 0, "cannot start the spawn bomb");
+        check(
+            relay(said, Some("the job is full")),
+            "the spawn bomb did not fill its job",
+        );
+        Bomb { pid, said, go_on }
+    }
+
+    /// The login has come and gone meanwhile. `init`, with the services it starts, does too.
+    fn stop(self) {
+        let init = spawn("init", NO_CAP, 0);
+        check(init >= 0, "init did not start next to a spawn bomb");
+        check(
+            wait_for(init, "init") == 0,
+            "init failed next to a spawn bomb",
+        );
+        cap_close(self.go_on);
+        relay(self.said, None);
+        cap_close(self.said);
+        check(
+            wait_for(self.pid, "the spawn bomb") == HELD,
+            "the spawn bomb got more than its job's limit",
+        );
+        uprintln!("login-demo: login and init started next to a spawn bomb");
+    }
+}
+
+#[cfg(feature = "selftest")]
+/// The file service answers this process while the application floods it with messages.
+fn answered_during_flood(fs: &Fs) {
+    let mut slowest = 0;
+    for _ in 0..50 {
+        let t0 = uptime_ms();
+        check(
+            fs.stat("/etc/canary").is_ok(),
+            "the file service did not answer during a flood",
+        );
+        slowest = slowest.max(uptime_ms() - t0);
+    }
     check(
-        wait_for(app, "the sandboxed application") == 0,
-        "the sandboxed application got out or failed (see escape: above)",
+        slowest < 2_000,
+        "the file service was held up by a flood of messages",
     );
+    uprintln!(
+        "login-demo: the file service answered 50 requests during the flood, the slowest in {slowest} ms"
+    );
+}
+
+#[cfg(feature = "selftest")]
+/// The services are there and answer.
+fn services_alive(fs: &Fs, auth_ep: u64) {
+    check(
+        wait_timeout(0).0 == ETIMEDOUT,
+        "a service ended after the sandboxed application",
+    );
+    check(
+        fs.stat("/etc/shadow").is_ok(),
+        "the file service does not answer",
+    );
+    let reply = ep_create();
+    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
+    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
+    let mut m = [0u8; 256];
+    let n = authproto::Request::Setup
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let sent = send_timeout(auth_ep, &m[..n], tx as u64, 10_000);
+    cap_close(tx as u64);
+    let (n, _) = recv_reply(reply as u64, &mut m, 10_000);
+    cap_close(reply as u64);
+    check(
+        sent == 0 && n > 0 && authproto::Reply::decode(&m[..n as usize]).is_ok(),
+        "the login service does not answer",
+    );
+}
+
+#[cfg(feature = "selftest")]
+/// Starts the sandboxed application (uid 10000, a session confined to its private directory, no
+/// network) that tries to get out, once per group of attempts. After each one the machine has as much
+/// memory and as many objects as before and the services answer; at the end it is checked from outside
+/// that the application only touched its own directory.
+fn escape_test(fs: &Fs, apps: &AppControl, auth_ep: u64) {
+    for group in GROUPS {
+        let before = machine();
+        let (cap, badge) = apps
+            .open(APP_UID, APP_UID, &[], APP_ROOT)
+            .unwrap_or_else(|_| fail("cannot start a session for the sandboxed application"));
+        let (said, say) = pipe().unwrap_or_else(|_| fail("no pipe for the sandboxed application"));
+        // a second application with the same uid, which the first must not be able to end
+        let (stop, go_on) = pipe().unwrap_or_else(|_| fail("no pipe for the sibling"));
+        let sibling = spawn_caps_user_nonet("escape", &["hold"], &[(stop, R_RECV)], APP_UID);
+        cap_close(stop);
+        check(sibling >= 0, "cannot start the sibling");
+        let caps = [(cap, R_SEND), (say, R_SEND)];
+        let app = spawn_caps_user_nonet("escape", &[group], &caps, APP_UID);
+        cap_close(cap);
+        cap_close(say);
+        check(app >= 0, "cannot start the sandboxed application");
+        if relay(said, Some("flooding the file service")) {
+            answered_during_flood(fs);
+            relay(said, None);
+        }
+        cap_close(said);
+        check(
+            wait_for(app, "the sandboxed application") == HELD,
+            "the sandboxed application got out or failed (see escape: above)",
+        );
+        cap_close(go_on);
+        check(
+            wait_for(sibling, "the sibling") == HELD,
+            "the sandboxed application reached its sibling",
+        );
+        check(
+            apps.end(badge).is_ok(),
+            "cannot end the sandboxed application's session",
+        );
+        // a process that has ended gives its memory back shortly after its parent hears of it
+        let t0 = uptime_ms();
+        let after = loop {
+            let now = machine();
+            let back = now.0 >= before.0 && (now.1, now.2) == (before.1, before.2);
+            if back || uptime_ms() > t0 + 5_000 {
+                break now;
+            }
+            sleep_ms(10);
+        };
+        if after.0 < before.0 || (after.1, after.2) != (before.1, before.2) {
+            uprintln!("login-demo: before {before:?}, after {after:?} (frames, endpoints, shared)");
+            fail("the sandboxed application left something behind");
+        }
+        services_alive(fs, auth_ep);
+        uprintln!("login-demo: after {group}: nothing left behind, the services answer");
+    }
     check(
         fs.owner("/apps/escape/note") == Ok((APP_UID, APP_UID)),
         "the app's file is missing or not owned by the app",
@@ -479,6 +702,11 @@ fn escape_test(fs: &Fs, cap: u64) {
     );
     drop(c);
     check(
+        fs.stat(GRANTED)
+            .is_ok_and(|st| st.mode == 0o600 && st.size == 6),
+        "root's file in the app's directory was changed",
+    );
+    check(
         fs.owner("/etc/canary") == Ok((0, 0))
             && fs.stat("/evil").is_err()
             && fs.stat("/note2").is_err(),
@@ -488,22 +716,33 @@ fn escape_test(fs: &Fs, cap: u64) {
 }
 
 #[cfg(feature = "selftest")]
-fn prepare_scenario(control: &Control, ep: u64, interactive: bool) -> (Fs, Option<u64>) {
+fn prepare_scenario(ep: u64, interactive: bool) -> (Fs, Option<AppControl>) {
     let c = cap_derive_badged(ep, R_SEND | R_GRANT, CHECKER_BADGE);
     check(c >= 0, "cannot derive the checker capability");
     let fs = Fs::connect(c as u64).unwrap_or_else(|_| fail("cannot open the checker session"));
     check(fs.whoami() == Ok((0, 0)), "the checker session is not root");
-    let app_cap = prepare_app(control, &fs, ep);
+    let apps = prepare_app(&fs, ep);
     if !interactive {
         stage_programs(&fs);
     }
-    (fs, app_cap)
+    (fs, apps)
 }
 
 /// Waits for the one session of the scenario to end and checks, as root, what it left behind.
 #[cfg(feature = "selftest")]
-fn check_scenario(login: i64, fs: &Fs, app_cap: Option<u64>, ep: u64, authd: i64, vfsd: i64) -> ! {
+fn check_scenario(
+    login: i64,
+    fs: &Fs,
+    app: Option<(AppControl, Bomb)>,
+    (ep, auth_ep): (u64, u64),
+    authd: i64,
+    vfsd: i64,
+) -> ! {
     check(wait_for(login, "login") == 0, "login failed");
+    let apps = app.map(|(apps, bomb)| {
+        bomb.stop();
+        apps
+    });
 
     // what the session left behind, seen as root (the checker session was opened before authd
     // took over the control channel)
@@ -553,8 +792,8 @@ fn check_scenario(login: i64, fs: &Fs, app_cap: Option<u64>, ep: u64, authd: i64
         "the closed session's badge was not refused",
     );
     uprintln!("login-demo: the closed session's badge is refused (EACCES)");
-    if let Some(cap) = app_cap {
-        escape_test(fs, cap);
+    if let Some(apps) = apps {
+        escape_test(fs, &apps, auth_ep);
     }
     big_program_test(fs);
     file_map_test(fs);
@@ -624,10 +863,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "cannot retire the installer session",
     );
 
-    // the checker session (root), and the sandboxed application's private root with its confined
-    // binding: both are set up now because authd takes over the control channel when it starts
+    // the checker session (root), and the sandboxed application's private root with the channel that
+    // starts it: set up now because authd takes over the root control channel when it starts
     #[cfg(feature = "selftest")]
-    let (fs, app_cap) = prepare_scenario(&control, ep, interactive);
+    let (fs, apps) = prepare_scenario(ep, interactive);
 
     // authd: its request endpoint is handle 0; the root capability follows as its first message
     let auth_ep = ep_create();
@@ -645,6 +884,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         service_register(REGISTRY, "authd", auth_ep) == 0,
         "cannot register the login service",
     );
+
+    // the login must work while an application has filled its job and keeps starting processes
+    #[cfg(feature = "selftest")]
+    let app = apps
+        .filter(|_| !interactive)
+        .map(|apps| (apps, Bomb::start()));
 
     // login
     let login_cap = cap_derive(auth_ep, R_SEND | R_GRANT); // spawn only passes on a capability it may grant
@@ -664,7 +909,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(login >= 0, "cannot start login");
     #[cfg(feature = "selftest")]
     if !interactive {
-        check_scenario(login, &fs, app_cap, ep, authd, vfsd);
+        check_scenario(login, &fs, app, (ep, auth_ep), authd, vfsd);
     }
     loop {
         wait_for(login, "login");

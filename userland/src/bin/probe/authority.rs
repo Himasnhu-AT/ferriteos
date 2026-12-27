@@ -634,9 +634,9 @@ pub fn filter_self() -> ! {
     expect(15, getpid() as i64 == EPERM);
     expect(16, cap_close(0) == EPERM);
     expect(17, syscall(UPPER, 0, 0, 0) == EPERM);
-    // the first number past the mask, and one far from it, name no call
-    expect(18, syscall(sandbox::filter::LIMIT, 0, 0, 0) == ENOSYS);
-    expect(19, syscall(9999, 0, 0, 0) == ENOSYS);
+    // the first number past the mask, and one far from it, are not allowed either
+    expect(18, syscall(sandbox::filter::LIMIT, 0, 0, 0) == EPERM);
+    expect(19, syscall(9999, 0, 0, 0) == EPERM);
     expect(20, filter(ALL, FILTER_SELF) == (0, 0));
     exit(0)
 }

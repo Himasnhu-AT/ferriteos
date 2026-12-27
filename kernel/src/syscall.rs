@@ -1057,10 +1057,15 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_CAP_DERIVE => {
-            // a0 = capability, a1 = rights mask, a2 = badge to stamp (NONE = keep the current badge)
+            // a0 = capability, a1 = the rights of the copy, a2 = badge to stamp (NONE = keep the
+            // current badge). Asking for a right the capability does not have is EPERM, not a copy
+            // with fewer rights than asked for.
             let Some(c) = cap_of(a0) else {
                 return f.x[0] = EBADF;
             };
+            if a1 & !u64::from(c.rights) != 0 {
+                return f.x[0] = EPERM;
+            }
             let badge = if a2 == NONE { None } else { Some(a2) };
             match c.derive(a1 as u8, badge) {
                 Ok(d) => add_cap(d),
@@ -1549,6 +1554,14 @@ fn dispatch(f: &mut Frame) {
                     }
                     None => ESRCH,
                 }
+            }
+            // for the boot test, which compares them around what it runs: x0 = free frames, x1 = live
+            // endpoints, x2 = live shared-memory objects
+            #[cfg(feature = "selftest")]
+            3 if sched::with_current(|t| t.ident.class == sandbox::Class::System) => {
+                let (endpoints, shm) = ipc::live_objects();
+                (f.x[1], f.x[2]) = (endpoints as u64, shm as u64);
+                crate::mm::frame::free_count() as u64
             }
             _ => EINVAL,
         },

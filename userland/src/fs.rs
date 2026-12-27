@@ -119,6 +119,12 @@ impl Fs {
         self.call_with(req, NO_CAP)
     }
 
+    /// Any request at all, with a capability to go with it, for tests of what a session may ask for.
+    /// The capability is copied, not given away.
+    pub fn request(&self, req: Request, xfer: u64) -> Res<Reply> {
+        self.call_with(req, xfer)
+    }
+
     fn call_with(&self, req: Request, xfer: u64) -> Res<Reply> {
         let (r, cap) = self.call_cap(req, xfer)?;
         if cap >= 0 {
