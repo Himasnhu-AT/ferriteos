@@ -60,7 +60,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - A closed handle never names another capability later: handles are no longer small consecutive numbers. `SYS_CAP_DERIVE` with a right the capability does not have is `EPERM` (the right was left out silently).
 - A job that is not the system's may send 10 000 messages per second, and each of its processes 100 besides; over that `SYS_SEND` is `EAGAIN`.
 - Shared memory (`MAP_SHARED`) cannot be mapped or made executable: `SYS_MMAP` and `SYS_MPROTECT` answer `EINVAL`. A private view of a shared-memory object that may be run has its own copy of the pages.
-- `SYS_SEND` with a timeout of 0 does not wait at all (it waited until the next clock tick). A client that asks the file service to answer on an endpoint nobody receives on cannot hold up the others.
+- `SYS_SEND` with a timeout of 0 does not wait at all (it waited until the next clock tick). A client that takes the file service's answers late, or never, cannot hold up the others.
 - A file session that starts in the place of one that ended with its parent finds nothing of it there: its buffer and its reply endpoint are let go.
 - The file service has a control channel that can only start confined application sessions, each in a directory that the application owns, and limits how many sessions an application can hold.
 - A process with a syscall filter gets `EPERM` for a call number that does not exist (it was `ENOSYS`).
