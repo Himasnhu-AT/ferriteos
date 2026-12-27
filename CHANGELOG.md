@@ -6,6 +6,8 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- The `.app` folder format, documented in [docs/APPS.md](docs/APPS.md), and a loader that reads and checks one (`libs/bundle`, host-tested, fuzz target `bundle`) ([#83](https://github.com/Himasnhu-AT/ferriteos/issues/83)). Nothing starts such a folder yet.
+- Programs can have windows ([#83](https://github.com/Himasnhu-AT/ferriteos/issues/83)): a process of its own draws into shared memory, tells the desktop over IPC what changed, and gets keys, pointer, focus and size changes back. `sketch`, a small drawing pad in the dock, is the first such program and `userland/window` the library it uses. The window server (`libs/wm`, new protocol) treats every client as hostile: one that floods, freezes or sends nonsense is ended and the desktop goes on. A shared-memory object can be 32 MiB (it was 4 MiB). New fuzz target `wm`.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
   - **fork and exec** (`SYS_FORK` 53, `SYS_EXEC` 54): fork shares every private page copy-on-write; exec replaces the image (an embedded program or bytes in memory) and keeps pid, job and capabilities.
@@ -43,6 +45,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - A TCP socket is single use: once connected or accepted it cannot connect, bind or listen again. DNS needs virtio-rng, like TCP.
 
 ### Removed
+- The headless compositor in `libs/wm` and its demo scene, which no program could reach; the window server replaces it.
 - `libs/widget` and `libs/session`, which nothing used, and the in-kernel shell in `libs/fsh`; `libs/fsh` is now only the parser that the userspace shell uses.
 
 ### Fixed

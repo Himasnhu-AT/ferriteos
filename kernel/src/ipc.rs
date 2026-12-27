@@ -514,6 +514,34 @@ fn recv_masked(
     }
 }
 
+/// Takes a message that is waiting, without ever parking the caller (for the kernel's own use: the
+/// desktop loop must not wait on a process). The caller counts as a server of the endpoint from the
+/// first call on, like one that waits.
+pub fn try_recv(ep: &EpRef, me: u32) -> Result<Option<Msg>, IpcError> {
+    let d = sched::irq_save();
+    let r = {
+        let mut e = ep.ep.lock();
+        if !e.servers.contains(&me) && !sched::note_serving(&ep.ep) {
+            Err(IpcError::TooMany)
+        } else {
+            if !e.servers.contains(&me) {
+                e.servers.push(me);
+            }
+            let s = e.take_sender(0);
+            e.served |= s.is_some();
+            Ok(s)
+        }
+    };
+    let r = r.map(|s| {
+        s.map(|s| {
+            sched::wake(s.id);
+            s.msg
+        })
+    });
+    sched::irq_restore(d);
+    r
+}
+
 /// A receiver stops waiting without a message. Before anybody was served that leaves no trace: a
 /// process that only looked is not the server, and its exit must not make the endpoint look dead.
 fn give_up(e: &mut Endpoint, me: u32) {

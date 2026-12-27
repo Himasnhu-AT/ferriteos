@@ -1,0 +1,12 @@
+[package]
+name = "bundle"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+elf = { path = "../elf", version = "0.1.0" }
+manifest = { path = "../manifest", version = "0.1.0" }
+
+[lints]
+workspace = true

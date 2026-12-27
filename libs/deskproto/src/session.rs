@@ -57,8 +57,10 @@ impl Gate {
     /// Whether the desktop acts on `m`. Takes note of a session that started or ended.
     pub fn admit(&mut self, m: &FromDeskd) -> bool {
         match *m {
-            // not about a session (a sign-in answer is matched to its request by its identity)
+            // not about a session (a sign-in answer is matched to its request by its identity, and a
+            // program that ended to the client it was started as, a number that is used only once)
             FromDeskd::Ready { .. }
+            | FromDeskd::AppEnded { .. }
             | FromDeskd::NoDisk
             | FromDeskd::Accounts { .. }
             | FromDeskd::Auth { .. }

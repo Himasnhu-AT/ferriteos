@@ -933,6 +933,8 @@ fn ipc_selftest() {
     settle();
     login_selftest();
     deskd_selftest::run();
+    #[cfg(feature = "dev-accounts")]
+    crate::windows_selftest::run();
     // only on the boot of the persistence test that may write to the disk
     #[cfg(feature = "dev-accounts")]
     if sys::login_test() && sys::blk_write_test() {

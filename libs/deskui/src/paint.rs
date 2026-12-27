@@ -2,12 +2,13 @@
 //!
 //! Everything is drawn through the canvas clip, so painting with the clip set to a damaged
 //! rectangle gives exactly the pixels a full repaint would put there.
-use crate::desk::{DOCK, Desk, Kind, Mode, Stats, Win, fmt_mib, fmt_uptime};
+use crate::desk::{Desk, DockItem, Kind, Mode, Pixels, Stats, Win, fmt_mib, fmt_uptime};
 use crate::gx::Gx;
 use crate::icons;
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
-use gfx::{Corners, Font, Fonts, Q6, rgb};
+use gfx::{Corners, Font, Fonts, Q6, isqrt, rgb};
+use wm::server::WindowId;
 
 const ABOUT_W: i32 = 440;
 const ABOUT_LABEL_W: i32 = 80;
@@ -128,7 +129,7 @@ pub fn monitor_bars(s: &Stats) -> [(&'static str, String, usize); 2] {
 
 impl Desk {
     /// Paints the whole scene into the canvas, limited to its current clip.
-    pub fn paint<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>) {
+    pub fn paint<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, px: &impl Pixels) {
         c.vgrad_dither(0, 0, self.w, self.h, WALL_TOP, WALL_BOTTOM);
         if self.mode() == Mode::Desktop {
             let (cx0, cy0, cx1, cy1) = c.clip_rect();
@@ -142,7 +143,7 @@ impl Desk {
                 if x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1 {
                     continue;
                 }
-                self.draw_win(c, w, Some(i) == top);
+                self.draw_win(c, w, Some(i) == top, px);
             }
             self.draw_bar(c);
             self.draw_dock(c);
@@ -166,13 +167,26 @@ impl Desk {
         c.shadow_soft(px, py, pw, ph, 24, 6, 20, 90);
         c.rrect_aa(px, py, pw, ph, 24, rgb(24, 26, 38), 190, Corners::ALL);
         c.rrect_stroke(px, py, pw, ph, 24, 1, rgb(255, 255, 255), 44, Corners::ALL);
-        let hot = self.dock_hover();
-        for (i, (name, kind)) in DOCK.iter().enumerate() {
+        let hot = self.dock_hit(self.mx, self.my);
+        for i in 0..self.dock_len() {
+            let Some(item) = self.dock_item(i) else {
+                continue;
+            };
             let (x, y, ..) = self.dock_icon(i);
             let lift = if hot == Some(i) { 4 } else { 0 };
-            let a = if kind.is_some() { 255 } else { 120 };
-            icons::dock_icon(c, i, x, y - lift, a);
-            match kind.and_then(|k| self.wins.iter().find(|w| w.kind == k)) {
+            let (name, usable) = match item {
+                DockItem::Own(name, kind) => {
+                    let a = if kind.is_some() { 255 } else { 120 };
+                    icons::dock_icon(c, i, x, y - lift, a);
+                    (name, kind.is_some())
+                }
+                DockItem::App(l) => {
+                    icons::app_icon(c, &self.fonts.display, &l.label, x, y - lift);
+                    (l.label.as_str(), true)
+                }
+            };
+            let open = self.dock_win(item);
+            match open {
                 Some(w) if w.is_minimized() => {
                     // minimised: a smaller, dimmer dot; clicking the icon restores the window
                     c.disc16((x + 28) * 16, (y + 56 + 8) * 16, 28, TEXT, 120);
@@ -181,13 +195,10 @@ impl Desk {
                 None => {}
             }
             if hot == Some(i) {
-                let minimised = kind
-                    .and_then(|k| self.wins.iter().find(|w| w.kind == k))
-                    .is_some_and(|w| w.is_minimized());
-                let label = if minimised {
+                let label = if open.is_some_and(Win::is_minimized) {
                     format!("{name} (minimised)")
-                } else if kind.is_some() {
-                    String::from(*name)
+                } else if usable {
+                    String::from(name)
                 } else {
                     format!("{name} (not available yet)")
                 };
@@ -203,14 +214,53 @@ impl Desk {
         }
     }
 
-    pub(crate) fn dock_hover(&self) -> Option<usize> {
-        (0..DOCK.len()).find(|&i| {
-            let (ix, iy, iw, ih) = self.dock_icon(i);
-            self.mx >= ix && self.mx < ix + iw && self.my >= iy - 4 && self.my < iy + ih
-        })
+    /// Copies what a program shows into its window: at the top left, cut off at the window's size
+    /// and at its rounded lower corners.
+    fn draw_client<S: AsRef<[u32]> + AsMut<[u32]>>(
+        &self,
+        c: &mut Gx<'_, S>,
+        w: &Win,
+        window: WindowId,
+        px: &impl Pixels,
+    ) {
+        let Some((bw, bh)) = px.size(window) else {
+            return;
+        };
+        let s = self.scale;
+        let (x, y, cw, ch) = w.content();
+        let (x, y, cw, ch) = (x * s, y * s, cw * s, ch * s);
+        let shown = |v: u32, room: i32| i32::try_from(v).unwrap_or(i32::MAX).min(room);
+        let (right, bottom) = (x + shown(bw, cw), y + shown(bh, ch));
+        let canvas = c.canvas();
+        let (x0, y0, x1, y1) = canvas.clip_rect();
+        let r = (RADIUS - 1) * s; // inside the frame's own pixel
+        for yy in y.max(y0)..bottom.min(y1) {
+            let up = y + ch - 1 - yy;
+            let inset = if up < r {
+                let v = r - up;
+                r - isqrt((r * r - v * v) as u64) as i32
+            } else {
+                0
+            };
+            let from = (x + inset).max(x0);
+            let to = right.min(x + cw - inset).min(x1);
+            if let Some(row) = canvas.row_mut(yy, from, to)
+                && px.row(window, (from - x) as u32, (yy - y) as u32, row)
+            {
+                for p in row {
+                    *p &= 0x00ff_ffff; // the top byte is the program's to waste
+                }
+            }
+        }
     }
 
-    fn draw_win<S: AsRef<[u32]> + AsMut<[u32]>>(&self, c: &mut Gx<'_, S>, w: &Win, focused: bool) {
+    fn draw_win<S: AsRef<[u32]> + AsMut<[u32]>>(
+        &self,
+        c: &mut Gx<'_, S>,
+        w: &Win,
+        focused: bool,
+        px: &impl Pixels,
+    ) {
         let f = &self.fonts;
         let (x, y, ww, wh) = (w.x, w.y, w.w, w.h);
         c.shadow_soft(
@@ -227,7 +277,7 @@ impl Desk {
             Kind::Terminal => TERM_BG,
             Kind::Monitor => BODY,
             Kind::About => BODY,
-            Kind::Files | Kind::Calculator | Kind::Settings => BODY,
+            Kind::Files | Kind::Calculator | Kind::Settings | Kind::Client(_) => BODY,
             Kind::Editor => TERM_BG,
         };
         c.rrect_aa(x, y, ww, wh, RADIUS, body, 255, Corners::ALL);
@@ -244,11 +294,11 @@ impl Desk {
         let inner = ww - 2 * 84;
         let (tf, tc) = (&f.ui_bold, if focused { TEXT } else { TEXT_FAINT });
         let tyy = y + (TITLE_H - c.lh(tf)) / 2;
-        let tw = c.measure_q6(tf, w.title);
+        let tw = c.measure_q6(tf, &w.title);
         if tw <= inner * Q6 {
-            c.draw_text_q6(tf, (x + ww / 2) * Q6 - tw / 2, tyy, w.title, tc, 255);
+            c.draw_text_q6(tf, (x + ww / 2) * Q6 - tw / 2, tyy, &w.title, tc, 255);
         } else if inner > 0 {
-            c.draw_text_fit(tf, x + 84, tyy, inner, w.title, tc, 255);
+            c.draw_text_fit(tf, x + 84, tyy, inner, &w.title, tc, 255);
         }
         // frame highlight
         c.rrect_stroke(
@@ -268,6 +318,7 @@ impl Desk {
             Kind::Terminal => self.draw_terminal(c, w, focused),
             Kind::Monitor => self.draw_monitor(c, w),
             Kind::About => self.draw_about(c, w),
+            Kind::Client(window) => self.draw_client(c, w, window, px),
             Kind::Files | Kind::Editor | Kind::Calculator | Kind::Settings => {
                 self.draw_app(c, w, focused)
             }

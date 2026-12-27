@@ -8,6 +8,7 @@
 //! the daemon from its commands, what a session left running dies at sign-out and when the shell
 //! exits, and a new session replaces one that was never stopped. Without them (a release image) the
 //! check is that nobody can sign in until a first password is chosen, and that it then works.
+use crate::ipc::Cap;
 use crate::{deskd, desktop, irq, sched};
 use alloc::{format, string::String, vec::Vec};
 use deskproto::{AuthReply, FromDeskd, ToDeskd};
@@ -15,7 +16,7 @@ use deskproto::{AuthReply, FromDeskd, ToDeskd};
 use deskproto::{FsRep, FsReq};
 
 /// Reads the daemon's messages until `done` accepts what has arrived; false after `ms`.
-fn arrives(
+pub fn arrives(
     link: &mut deskd::Link,
     ms: u64,
     what: &str,
@@ -62,7 +63,7 @@ fn text(seen: &[FromDeskd]) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
-fn send(link: &mut deskd::Link, m: &ToDeskd) {
+pub fn send(link: &mut deskd::Link, m: &ToDeskd) {
     link.send(m)
         .unwrap_or_else(|e| panic!("desktop session: {e}"));
 }
@@ -84,7 +85,13 @@ fn fs(link: &mut deskd::Link, id: u32, req: FsReq) -> FsRep {
 }
 
 /// Puts a name and password to the daemon and returns what the login service said.
-fn sign_in(link: &mut deskd::Link, id: u32, unlock: bool, name: &str, password: &str) -> AuthReply {
+pub fn sign_in(
+    link: &mut deskd::Link,
+    id: u32,
+    unlock: bool,
+    name: &str,
+    password: &str,
+) -> AuthReply {
     send(
         link,
         &ToDeskd::Auth {
@@ -111,7 +118,7 @@ fn at_prompt(text: &str) -> bool {
 }
 
 /// Starts the shell of a granted sign-in and waits for its prompt.
-fn start(link: &mut deskd::Link, session: u32) {
+pub fn start(link: &mut deskd::Link, session: u32) {
     send(link, &ToDeskd::Start { session });
     let mut seen = Vec::new();
     until(link, 20_000, "the shell prompt", &mut seen, |s| {
@@ -246,8 +253,8 @@ fn supervision() {
         len: 100,
     };
 
-    let mut daemon =
-        deskd::Supervisor::start(true).unwrap_or_else(|e| panic!("service supervision: {e}"));
+    let mut daemon = deskd::Supervisor::start(true, no_windows())
+        .unwrap_or_else(|e| panic!("service supervision: {e}"));
     accounts(&mut daemon);
     session(&mut daemon, 1);
     assert_eq!(
@@ -459,9 +466,14 @@ fn printing_does_not_block_commands(link: &mut deskd::Link, checks: &mut Checks)
     });
 }
 
+/// In the place of the window server's endpoint, for the tests that open no windows.
+fn no_windows() -> Cap {
+    Cap::new_endpoint()
+}
+
 /// Starts the daemon and waits until it says what it found.
-fn open_link(disk: bool) -> (deskd::Link, FromDeskd) {
-    let mut link = deskd::spawn(disk).unwrap_or_else(|e| panic!("desktop session: {e}"));
+pub fn open_link(disk: bool, windows: &Cap) -> (deskd::Link, FromDeskd) {
+    let mut link = deskd::spawn(disk, windows).unwrap_or_else(|e| panic!("desktop session: {e}"));
     let mut seen = Vec::new();
     until(&mut link, 90_000, "the services", &mut seen, |s| {
         s.iter().any(|m| matches!(m, FromDeskd::Accounts { .. }))
@@ -479,7 +491,7 @@ fn open_link(disk: bool) -> (deskd::Link, FromDeskd) {
 }
 
 /// Closing the link stops the daemon and its services.
-fn close(link: deskd::Link) {
+pub fn close(link: deskd::Link) {
     let pid = link.pid;
     drop(link);
     let t0 = desktop::uptime_ms();
@@ -494,7 +506,7 @@ fn close(link: deskd::Link) {
 }
 
 pub fn run() {
-    let (mut link, accounts) = open_link(false);
+    let (mut link, accounts) = open_link(false, &no_windows());
     let summary = scenario(&mut link, accounts);
     close(link);
     crate::println!("selftest: desktop session OK ({summary})");
@@ -508,7 +520,7 @@ pub fn persistence(reboot: bool) {
         crate::println!("selftest: desktop persistence SKIPPED: no disk");
         return;
     }
-    let (mut link, _) = open_link(true);
+    let (mut link, _) = open_link(true, &no_windows());
     let granted = sign_in(&mut link, 1, false, "alice", "wonderland");
     assert!(matches!(granted, AuthReply::Granted { uid: 1000, .. }));
     start(&mut link, 1);
@@ -578,7 +590,7 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
 #[cfg(not(feature = "dev-accounts"))]
 pub fn first_password() {
     use deskproto::SetupReply;
-    let (mut link, _) = open_link(false);
+    let (mut link, _) = open_link(false, &no_windows());
     let link_ref = &mut link;
     let setup = |link: &mut deskd::Link, id: u32, password: &str| {
         send(

@@ -1,6 +1,6 @@
 # Application sandboxing: research and design
 
-Status: **a design, partly implemented.** What exists: `libs/manifest` (host-tested, not used by the kernel or userland yet) and kernel and file-service
+Status: **a design, partly implemented.** What exists: `libs/manifest` and `libs/bundle`, which reads a whole `.app` folder ([APPS.md](APPS.md)) (both host-tested, not used by the kernel or userland yet), and kernel and file-service
 enforcement of the pieces listed below. There is no `appd`, no install records, no per-class syscall tables and no audit log, and no application is started
 sandboxed outside the boot tests. Every claim about Ferrite below names the file it was read from; line numbers are as of the commit this document was
 first written against and have drifted, and section 3 describes that commit except where a row says what has changed since.
@@ -106,7 +106,7 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G12 | *Closed since: per-uid limits on space and metadata, and the filesystem is as large as its disk (1 MiB in memory when there is none).* **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
 | G13 | **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
 | G14 | *Partly closed since: TCP sockets are capabilities and creating them or resolving names needs a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
-| G15 | **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
+| G15 | *Partly closed since: a program gets a window through a badged capability, input goes to the focused window only, and the server copies out of the client's shared memory without mapping it; the server is still in the kernel.* **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
 | G16 | **No audit log**; denials print to the console at best. | `syscall.rs:463` (`user fault` println) |
 | G17 | *Partly closed since: there is an entropy source (virtio-rng) and programs can be started from files; there are still no signed packages.* **No installer/packaging**: programs are linked into the kernel image; no signature scheme (Ed25519 is M18), no entropy source for uids/nonces. | `proc.rs:232`, README |
 | G18 | *Partly closed since: the scheduler runs on all CPUs with three priority classes; there is still no CPU share.* **Single-CPU round-robin scheduler**: CPU share cannot be enforced (only `ticks` are counted), a CPU hog affects everyone. No ASLR/PAC/BTI/KASLR (M21). | `sched.rs`, README "Not done" |
@@ -308,7 +308,7 @@ Each step is one PR-sized change with its own tests. "M" is the existing roadmap
 | S11 | Class/ceiling policy for break-glass (feature + boot flag), markers | M22 | release-image check: symbol absent; normal boot prints `SANDBOX: ENFORCING` |
 | S12 | Scheduler: per-job CPU accounting and share (needs priority classes) | M15 | CPU-hog app cannot starve `init`: measured latency bound |
 | S13 | `netd` as a process with host allow-lists, resolution, pinning, rebind test; `SYS_NET_*` removed from the app ABI | M17 | hermetic loopback tests; rebinding test; private-range refusal |
-| S14 | Compositor `window` cap: client surfaces as read-only shm for the compositor, per-window input, trusted-path login/picker, remove console from apps | M16 | focus and ownership tests exist host-side (`libs/wm`); add boot test of fake-prompt attempt |
+| S14 | Compositor `window` cap: client surfaces as read-only shm for the compositor, per-window input, trusted-path login/picker, remove console from apps | M16 | focus and ownership tests exist host-side (`libs/wm`, `libs/deskui/tests/clients.rs`) and at boot (`selftest: windows OK`); the window capability exists; add boot test of fake-prompt attempt |
 | S15 | Signed install records (Ed25519), monotonic version check, package format | M18 | Wycheproof-style vectors; downgrade refused |
 | S16 | Mitigations that reduce what a compromised app can do to the kernel: KASLR, user ASLR, PAC/BTI | M21 | measured, not assumed (existing M21 bar) |
 | S17 | CI gate: adversarial boot test, `manifest` and `instrec` fuzz targets and sysfilter lattice test required in the matrix; no skip | M22 | CI job fails if the escape suite is not run |

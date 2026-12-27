@@ -36,6 +36,16 @@ pub const MAX_NAME: usize = 32;
 pub const MAX_PASSWORD: usize = 128;
 /// Most accounts the daemon names for the login screen.
 pub const MAX_USERS: usize = 16;
+/// Longest name of a program the desktop starts.
+pub const MAX_APP: usize = 32;
+
+/// Whether `s` may name a program to start: lower-case letters, digits and `-`, a letter first.
+pub fn valid_app(s: &str) -> bool {
+    s.len() <= MAX_APP
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
 
 /// Why bytes are not a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,6 +187,18 @@ pub enum ToDeskd {
         id: u32,
         password: Vec<u8>,
     },
+    /// Starts the program `app` in the open session, with a capability to the window server that
+    /// carries `client`. Its end, or that it could not be started, is told with
+    /// [FromDeskd::AppEnded].
+    Open {
+        client: u64,
+        app: String,
+    },
+    /// Ends the program started as `client` and everything it started. One that has ended already
+    /// is no error.
+    EndApp {
+        client: u64,
+    },
 }
 
 /// What a sign-in request came to.
@@ -254,6 +276,12 @@ pub enum FromDeskd {
     Fs {
         id: u32,
         rep: FsRep,
+    },
+    /// The program started as `client` has ended (with its exit status), or could not be started
+    /// (a negative error number).
+    AppEnded {
+        client: u64,
+        code: i64,
     },
     /// The machine has a disk and the file service cannot use it. The daemon starts nothing in its
     /// place (the accounts are on that disk) and ends.
@@ -641,6 +669,18 @@ impl Message for ToDeskd {
                 w.bytes(password);
                 6
             }
+            ToDeskd::Open { client, app } => {
+                if !valid_app(app) {
+                    return Err(ProtoError::Malformed);
+                }
+                w.u64(*client);
+                w.str(app);
+                7
+            }
+            ToDeskd::EndApp { client } => {
+                w.u64(*client);
+                8
+            }
         };
         frame(ty, w)
     }
@@ -686,6 +726,14 @@ impl Message for ToDeskd {
                 }
                 ToDeskd::Setup { id, password }
             }
+            7 => {
+                let (client, app) = (r.u64()?, r.str()?);
+                if !valid_app(&app) {
+                    return Err(ProtoError::Malformed);
+                }
+                ToDeskd::Open { client, app }
+            }
+            8 => ToDeskd::EndApp { client: r.u64()? },
             t => return Err(ProtoError::UnknownType(t)),
         };
         r.finish()?;
@@ -767,6 +815,11 @@ impl Message for FromDeskd {
                 6
             }
             FromDeskd::NoDisk => 10,
+            FromDeskd::AppEnded { client, code } => {
+                w.u64(*client);
+                w.i64(*code);
+                11
+            }
         };
         frame(ty, w)
     }
@@ -775,6 +828,10 @@ impl Message for FromDeskd {
         let mut r = R(payload);
         let m = match ty {
             10 => FromDeskd::NoDisk,
+            11 => FromDeskd::AppEnded {
+                client: r.u64()?,
+                code: r.i64()?,
+            },
             1 => FromDeskd::Ready {
                 persistent: match r.u8()? {
                     0 => false,
@@ -1020,6 +1077,11 @@ mod tests {
                 id: 18,
                 req: FsReq::Abort { path: p() },
             },
+            ToDeskd::Open {
+                client: u64::MAX,
+                app: "a-program-with-digits-0123456789".into(),
+            },
+            ToDeskd::EndApp { client: 3 },
         ]
     }
 
@@ -1132,6 +1194,10 @@ mod tests {
                     uid: u32::MAX,
                 }),
             },
+            FromDeskd::AppEnded {
+                client: u64::MAX,
+                code: -13,
+            },
         ]
     }
 
@@ -1212,6 +1278,29 @@ mod tests {
         let mut f = Framer::new();
         f.push(&m);
         assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed));
+    }
+
+    #[test]
+    fn a_program_name_is_a_name_and_nothing_else() {
+        for ok in ["sketch", "a", "app-2"] {
+            assert!(valid_app(ok), "{ok}");
+        }
+        let long = "a".repeat(MAX_APP + 1);
+        for bad in [
+            "", "-a", "2a", "A", "a b", "../sh", "a/b", "a\0", "\u{e9}", &long,
+        ] {
+            assert!(!valid_app(bad), "{bad:?}");
+            let app = String::from(bad);
+            assert!(ToDeskd::Open { client: 1, app }.encode().is_err());
+            // and one that comes in all the same is refused
+            let mut m = alloc::vec![7, (10 + bad.len()) as u8, 0];
+            m.extend(1u64.to_le_bytes());
+            m.extend((bad.len() as u16).to_le_bytes());
+            m.extend(bad.as_bytes());
+            let mut f = Framer::new();
+            f.push(&m);
+            assert_eq!(f.pop::<ToDeskd>(), Err(ProtoError::Malformed), "{bad:?}");
+        }
     }
 
     #[test]

@@ -639,3 +639,29 @@ fn golden_cursor() {
         e.assert_untouched_outside();
     }
 }
+
+#[test]
+fn a_row_is_handed_out_only_inside_the_clip() {
+    let mut c = Canvas::new(8, 4, 0);
+    c.set_clip(2, 1, 5, 2); // columns 2..7, rows 1..3
+    for (y, x0, x1) in [
+        (0, 2, 7),
+        (3, 2, 7),
+        (-1, 2, 7),
+        (i32::MAX, 2, 7),
+        (1, 1, 7),
+        (1, 2, 8),
+        (1, -3, 4),
+        (1, 4, 4),
+        (1, 5, 4),
+        (1, 2, i32::MAX),
+        (1, i32::MIN, i32::MAX),
+    ] {
+        assert!(c.row_mut(y, x0, x1).is_none(), "row {y}, {x0}..{x1}");
+    }
+    c.row_mut(2, 2, 7).unwrap().fill(9);
+    assert_eq!(c.row_mut(1, 3, 4).unwrap().len(), 1);
+    c.reset_clip();
+    let set: Vec<i32> = (0..32).filter(|i| c.get(i % 8, i / 8) == Some(9)).collect();
+    assert_eq!(set, [18, 19, 20, 21, 22]);
+}

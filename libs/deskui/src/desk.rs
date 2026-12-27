@@ -14,6 +14,8 @@ use authd::auth::Authenticator;
 use gfx::{Fonts, Pointer};
 use perm::Cred;
 use power::PowerSupply;
+use wm::proto::{BTN_LEFT, PointerKind};
+use wm::server::WindowId;
 use wm::{Rect, Region};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,11 +27,15 @@ pub enum Kind {
     Editor,
     Calculator,
     Settings,
+    /// A window of a program, by the window server's number: the program draws the contents.
+    Client(WindowId),
 }
 
 impl Kind {
+    /// The title of a window of the desktop's own; a program names its windows itself.
     pub const fn title(self) -> &'static str {
         match self {
+            Kind::Client(_) => "",
             Kind::Terminal => "Terminal",
             Kind::Monitor => "System Monitor",
             Kind::About => "About Ferrite",
@@ -52,6 +58,51 @@ pub const DOCK: [(&str, Option<Kind>); 7] = [
     ("Calculator", Some(Kind::Calculator)),
 ];
 
+/// A program the dock starts, next to the desktop's own applications.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Launcher {
+    /// The name the program is started by.
+    pub app: String,
+    /// What the dock calls it.
+    pub label: String,
+}
+
+/// What a place in the dock stands for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DockItem<'a> {
+    Own(&'static str, Option<Kind>),
+    App(&'a Launcher),
+}
+
+/// Something a program's window has to be told, in the order it happened. Positions are in the
+/// window's own buffer pixels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WinInput {
+    Focus {
+        window: WindowId,
+        gained: bool,
+    },
+    Key {
+        window: WindowId,
+        key: Key,
+        mods: Mods,
+        pressed: bool,
+    },
+    Pointer {
+        window: WindowId,
+        kind: PointerKind,
+        at: (i32, i32),
+        buttons: u8,
+    },
+    /// The user pressed the close button.
+    Close {
+        window: WindowId,
+    },
+}
+
+/// Most keys that count as held at once; a press beyond that is passed on without its release.
+const MAX_HELD: usize = 16;
+
 #[derive(Clone, Debug)]
 pub struct Win {
     pub kind: Kind,
@@ -59,7 +110,9 @@ pub struct Win {
     pub y: i32,
     pub w: i32,
     pub h: i32,
-    pub title: &'static str,
+    pub title: String,
+    /// The program behind a [`Kind::Client`] window; empty for the desktop's own.
+    pub app: String,
     pub pid: u32,
     restore: Option<(i32, i32, i32, i32)>, // set while maximised
     minimized: bool,
@@ -80,6 +133,19 @@ impl Win {
             && py >= self.y
             && py < self.y + self.h
     }
+    /// The part a program draws, in logical pixels: everything inside the frame below the title.
+    pub fn content(&self) -> R {
+        (
+            self.x + 1,
+            self.y + TITLE_H,
+            self.w - 2,
+            self.h - TITLE_H - 1,
+        )
+    }
+    /// Whether a point is on the grip that resizes the window.
+    fn on_grip(&self, px: i32, py: i32) -> bool {
+        px >= self.x + self.w - GRIP && py >= self.y + self.h - GRIP
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +153,8 @@ enum Grab {
     None,
     Move(i32, i32),
     Size(i32, i32),
+    /// The button went down in a program's window, which gets the pointer until it is up again.
+    Client(WindowId),
 }
 
 /// What the screen shows.
@@ -152,6 +220,8 @@ pub enum Event {
     Unlocked,
     Shutdown,
     Restart,
+    /// The user started the program of this name from the dock.
+    Launch(String),
 }
 
 /// Who checks what is typed into the login and lock screens.
@@ -305,6 +375,19 @@ pub struct Desk {
     mixer: Mixer<Box<dyn AudioDevice>>,
     supply: Box<dyn PowerSupply>,
     pub(crate) power: power::Status,
+    launchers: Vec<Launcher>,
+    /// What the programs' windows have not been told yet.
+    win_input: Vec<WinInput>,
+    /// The program's window that was told it has the focus, and the one the pointer is over with
+    /// the last position it was told.
+    client_focus: Option<WindowId>,
+    client_hover: Option<(WindowId, (i32, i32))>,
+    /// Keys a window was told are down.
+    held: Vec<(WindowId, Key)>,
+    /// How often the user pressed a key or the button: a program that was slow to start must not
+    /// take the focus from someone who has gone on working.
+    activity: u64,
+    opened: i32,
 }
 
 impl Desk {
@@ -354,6 +437,13 @@ impl Desk {
             mixer: Mixer::new(Box::new(NoDevice)),
             power: supply.status(),
             supply,
+            launchers: Vec::new(),
+            win_input: Vec::new(),
+            client_focus: None,
+            client_hover: None,
+            held: Vec::new(),
+            activity: 0,
+            opened: 0,
         };
         d.stats.scale = scale as u32;
         d.stats.screen_w = (w * scale) as u32;
@@ -680,7 +770,19 @@ impl Desk {
                 };
                 (96 + 36 * n, y0 + 24 + 28 * n, w, h)
             }
+            Kind::Client(_) => self.cascade((MIN_WIN_W, MIN_WIN_H)),
         };
+        self.fit((x, y, w, h))
+    }
+
+    /// Where the next program's window of this size opens.
+    fn cascade(&self, (w, h): (i32, i32)) -> R {
+        let n = self.opened % 8;
+        (72 + 32 * n, TOP_BAR + 32 + 28 * n, w, h)
+    }
+
+    /// Moves and shrinks a new window's frame so that it is on the screen and clear of the dock.
+    fn fit(&self, (x, y, w, h): R) -> R {
         let w = w.min(self.w - 16).max(MIN_WIN_W.min(self.w - 16));
         let h = h
             .min(self.h - TOP_BAR - 24)
@@ -722,13 +824,42 @@ impl Desk {
 
     /// The dock's background panel.
     pub fn dock_panel(&self) -> (i32, i32, i32, i32) {
-        let n = DOCK.len() as i32;
+        let n = self.dock_len() as i32;
         let w = n * DOCK_ICON + (n - 1) * DOCK_GAP + 2 * DOCK_PAD;
         ((self.w - w) / 2, self.h - DOCK_BOTTOM - DOCK_H, w, DOCK_H)
     }
 
-    fn dock_hit(&self, x: i32, y: i32) -> Option<usize> {
-        (0..DOCK.len()).find(|&i| {
+    /// Places in the dock.
+    pub fn dock_len(&self) -> usize {
+        DOCK.len() + self.launchers.len()
+    }
+
+    pub(crate) fn dock_item(&self, i: usize) -> Option<DockItem<'_>> {
+        match DOCK.get(i) {
+            Some((name, kind)) => Some(DockItem::Own(name, *kind)),
+            None => self.launchers.get(i - DOCK.len()).map(DockItem::App),
+        }
+    }
+
+    /// The topmost window a place in the dock stands for; one that is not minimised comes first.
+    pub(crate) fn dock_win(&self, item: DockItem<'_>) -> Option<&Win> {
+        let of = |w: &&Win| match item {
+            DockItem::Own(_, kind) => Some(w.kind) == kind,
+            DockItem::App(l) => matches!(w.kind, Kind::Client(_)) && w.app == l.app,
+        };
+        let mut all = self.wins.iter().rev().filter(of);
+        let first = all.clone().next();
+        all.find(|w| !w.minimized).or(first)
+    }
+
+    /// The programs the dock offers after the desktop's own applications.
+    pub fn set_launchers(&mut self, launchers: Vec<Launcher>) {
+        self.launchers = launchers;
+        self.damage_all();
+    }
+
+    pub(crate) fn dock_hit(&self, x: i32, y: i32) -> Option<usize> {
+        (0..self.dock_len()).find(|&i| {
             let (ix, iy, iw, ih) = self.dock_icon(i);
             x >= ix && x < ix + iw && y >= iy - 4 && y < iy + ih
         })
@@ -748,7 +879,12 @@ impl Desk {
     pub(crate) fn dock_area(&self) -> R {
         let (x, y, w, h) = self.dock_panel();
         let mut area = (x - 24, y - 56, w + 48, h + 88);
-        for (i, (name, _)) in DOCK.iter().enumerate() {
+        for i in 0..self.dock_len() {
+            let name = match self.dock_item(i) {
+                Some(DockItem::Own(name, _)) => name,
+                Some(DockItem::App(l)) => &l.label,
+                None => continue,
+            };
             let (ix, ..) = self.dock_icon(i);
             let label = format!("{name} (not available yet)");
             let tw = (self.fonts.small.measure(&label) + self.scale - 1) / self.scale + 20;
@@ -935,7 +1071,24 @@ impl Desk {
             d.mx = x.clamp(0, d.w - 1);
             d.my = y.clamp(0, d.h - 1);
             d.apply_grab();
-        })
+        });
+        self.settle();
+        if let Some((window, last)) = self.client_hover {
+            let at = self.at_in(window).unwrap_or(last);
+            if at != last {
+                self.client_hover = Some((window, at));
+                let buttons = match self.grab {
+                    Grab::Client(_) => BTN_LEFT,
+                    _ => 0,
+                };
+                self.win_input.push(WinInput::Pointer {
+                    window,
+                    kind: PointerKind::Move,
+                    at,
+                    buttons,
+                });
+            }
+        }
     }
 
     /// Moves the pointer by a relative amount.
@@ -950,8 +1103,13 @@ impl Desk {
 
     /// Primary button pressed (`true`) or released.
     pub fn button(&mut self, down: bool) {
+        self.settle();
+        self.activity += u64::from(down);
         self.tracked(|d| {
             if !down {
+                if let Grab::Client(window) = d.grab {
+                    d.press_client(window, PointerKind::Up);
+                }
                 d.grab = Grab::None;
             } else {
                 match d.mode {
@@ -959,7 +1117,279 @@ impl Desk {
                     Mode::Login | Mode::Locked => d.click_login(),
                 }
             }
+        });
+        self.settle();
+    }
+
+    // ---- windows of programs -------------------------------------------------------------
+
+    /// The pointer's position in the contents of a program's window, in buffer pixels.
+    fn at_in(&self, window: WindowId) -> Option<(i32, i32)> {
+        let w = self.client(window)?;
+        let (x, y, ..) = w.content();
+        Some(((self.mx - x) * self.scale, (self.my - y) * self.scale))
+    }
+
+    fn client(&self, window: WindowId) -> Option<&Win> {
+        self.wins.iter().find(|w| w.kind == Kind::Client(window))
+    }
+
+    fn client_mut(&mut self, window: WindowId) -> Option<&mut Win> {
+        (self.wins.iter_mut()).find(|w| w.kind == Kind::Client(window))
+    }
+
+    fn press_client(&mut self, window: WindowId, kind: PointerKind) {
+        // who gets the press must have heard of the focus and the pointer first
+        self.settle();
+        if let Some(at) = self.at_in(window) {
+            self.client_hover = Some((window, at));
+            self.win_input.push(WinInput::Pointer {
+                window,
+                kind,
+                at,
+                buttons: if kind == PointerKind::Down {
+                    BTN_LEFT
+                } else {
+                    0
+                },
+            });
+        }
+    }
+
+    /// The program's window the pointer belongs to: the one that holds it while the button is
+    /// down, else the one whose contents are visible under it.
+    fn hovered_client(&self) -> Option<WindowId> {
+        if self.mode != Mode::Desktop {
+            return None;
+        }
+        match self.grab {
+            Grab::Client(window) => return self.client(window).map(|_| window),
+            Grab::Move(..) | Grab::Size(..) => return None,
+            Grab::None => {}
+        }
+        let (x, y) = (self.mx, self.my);
+        if self.popup != Popup::None
+            || self.switcher.is_some()
+            || y < TOP_BAR
+            || self.dock_hit(x, y).is_some()
+        {
+            return None;
+        }
+        let w = self.wins.iter().rev().find(|w| w.contains(x, y))?;
+        match w.kind {
+            Kind::Client(window) if contains(w.content(), x, y) && !w.on_grip(x, y) => Some(window),
+            _ => None,
+        }
+    }
+
+    /// Tells the programs' windows whether they have the focus and the pointer, when that changed.
+    /// Called before and after everything the user does, so what a window is told is in order.
+    fn settle(&mut self) {
+        let focus = match self.top_kind() {
+            Some(Kind::Client(window)) => Some(window),
+            _ => None,
+        };
+        if focus != self.client_focus {
+            if let Some(window) = self.client_focus {
+                self.held.retain(|h| h.0 != window);
+                self.win_input.push(WinInput::Focus {
+                    window,
+                    gained: false,
+                });
+            }
+            if let Some(window) = focus {
+                self.win_input.push(WinInput::Focus {
+                    window,
+                    gained: true,
+                });
+            }
+            self.client_focus = focus;
+        }
+        let hover = self.hovered_client();
+        if hover != self.client_hover.map(|h| h.0) {
+            if let Some((window, at)) = self.client_hover.take() {
+                self.win_input.push(WinInput::Pointer {
+                    window,
+                    kind: PointerKind::Leave,
+                    at,
+                    buttons: 0,
+                });
+            }
+            if let Some(window) = hover
+                && let Some(at) = self.at_in(window)
+            {
+                self.client_hover = Some((window, at));
+                self.win_input.push(WinInput::Pointer {
+                    window,
+                    kind: PointerKind::Move,
+                    at,
+                    buttons: 0,
+                });
+            }
+        }
+    }
+
+    /// Takes what the programs' windows are to be told since the last call.
+    pub fn take_win_input(&mut self) -> Vec<WinInput> {
+        self.settle();
+        core::mem::take(&mut self.win_input)
+    }
+
+    /// Changes whenever the user presses a key or the button.
+    pub fn activity(&self) -> u64 {
+        self.activity
+    }
+
+    /// The smallest and the largest contents a window can have, in logical pixels.
+    pub fn content_limits(&self) -> ((u32, u32), (u32, u32)) {
+        let inner = |w: i32, h: i32| ((w - 2).max(1) as u32, (h - TITLE_H - 1).max(1) as u32);
+        let (_, _, w, h) = self.fit((0, 0, i32::MAX, i32::MAX));
+        (inner(MIN_WIN_W.min(w), MIN_WIN_H.min(h)), inner(w, h))
+    }
+
+    /// Opens a program's window with contents of `w` x `h` buffer pixels. Without `focus` it opens
+    /// below the window the user is working in.
+    pub fn open_client(
+        &mut self,
+        window: WindowId,
+        app: &str,
+        title: &str,
+        (w, h): (u32, u32),
+        focus: bool,
+    ) {
+        let logical = |v: u32| (v as i32).max(0).div_euclid(self.scale);
+        let size = (logical(w) + 2, logical(h) + TITLE_H + 1);
+        let (x, y, w, h) = self.fit(self.cascade(size));
+        self.opened += 1;
+        self.tracked(|d| {
+            d.next_pid += 1;
+            let win = Win {
+                kind: Kind::Client(window),
+                x,
+                y,
+                w,
+                h,
+                title: title.into(),
+                app: app.into(),
+                pid: d.next_pid,
+                restore: None,
+                minimized: false,
+            };
+            match d.top_idx() {
+                Some(top) if !focus => d.wins.insert(top, win),
+                _ => d.wins.push(win),
+            }
+        });
+    }
+
+    /// Takes a program's window off the desktop.
+    pub fn close_client(&mut self, window: WindowId) {
+        self.tracked(|d| {
+            if let Some(i) = (d.wins.iter()).position(|w| w.kind == Kind::Client(window)) {
+                if Some(i) == d.top_idx() {
+                    d.grab = Grab::None; // it was about this window
+                }
+                d.wins.remove(i);
+            }
+        });
+        self.held.retain(|h| h.0 != window);
+        self.win_input.retain(|i| i.window() != window);
+        if self.client_focus == Some(window) {
+            self.client_focus = None;
+        }
+        if self.client_hover.is_some_and(|h| h.0 == window) {
+            self.client_hover = None;
+        }
+    }
+
+    pub fn title_client(&mut self, window: WindowId, title: &str) {
+        let Some(w) = self.client_mut(window) else {
+            return;
+        };
+        w.title = title.into();
+        if !w.minimized {
+            let bar = rc(w.x, w.y, w.w, TITLE_H);
+            self.damage.add(bar);
+        }
+        self.damage.add(rc(0, 0, self.w, TOP_BAR));
+        if self.switcher.is_some() {
+            self.damage_switcher();
+        }
+    }
+
+    /// A part of a window's contents changed; the rectangle is in buffer pixels.
+    pub fn damage_client(&mut self, window: WindowId, r: Rect) {
+        let s = self.scale as i64;
+        let Some(w) = self.client(window).filter(|w| !w.minimized) else {
+            return;
+        };
+        if self.mode != Mode::Desktop {
+            return; // unlocking repaints everything
+        }
+        // outwards to whole logical pixels, and inside the contents
+        let (cx, cy, cw, ch) = w.content();
+        let x0 = (r.left().div_euclid(s)).clamp(0, cw as i64);
+        let y0 = (r.top().div_euclid(s)).clamp(0, ch as i64);
+        let x1 = (r.right() + s - 1).div_euclid(s).clamp(x0, cw as i64);
+        let y1 = (r.bottom() + s - 1).div_euclid(s).clamp(y0, ch as i64);
+        if x1 > x0 && y1 > y0 {
+            let r = rc(
+                cx + x0 as i32,
+                cy + y0 as i32,
+                (x1 - x0) as i32,
+                (y1 - y0) as i32,
+            );
+            self.damage.add(r);
+        }
+    }
+
+    /// The programs' windows and the size their contents have now, in buffer pixels.
+    pub fn client_sizes(&self) -> impl Iterator<Item = (WindowId, u32, u32)> {
+        self.wins.iter().filter_map(|w| {
+            let Kind::Client(window) = w.kind else {
+                return None;
+            };
+            let (_, _, cw, ch) = w.content();
+            let dev = |v: i32| (v.max(1) * self.scale) as u32;
+            Some((window, dev(cw), dev(ch)))
         })
+    }
+
+    /// The program's window that has the focus.
+    pub fn focused_client(&self) -> Option<WindowId> {
+        match self.top_kind() {
+            Some(Kind::Client(window)) => Some(window),
+            _ => None,
+        }
+    }
+
+    /// A key press the focused window's program gets.
+    pub(crate) fn key_client(&mut self, window: WindowId, key: Key, mods: Mods) {
+        self.settle();
+        self.win_input.push(WinInput::Key {
+            window,
+            key,
+            mods,
+            pressed: true,
+        });
+        if !self.held.contains(&(window, key)) && self.held.len() < MAX_HELD {
+            self.held.push((window, key));
+        }
+    }
+
+    /// The key that was pressed as `key` is up again. Only the window that got the press hears it.
+    pub fn key_up(&mut self, key: Key, mods: Mods) {
+        self.settle();
+        let held = &mut self.held;
+        while let Some(i) = held.iter().position(|h| h.1 == key) {
+            let (window, _) = held.remove(i);
+            self.win_input.push(WinInput::Key {
+                window,
+                key,
+                mods,
+                pressed: false,
+            });
+        }
     }
 
     fn apply_grab(&mut self) {
@@ -980,7 +1410,7 @@ impl Desk {
                 top.restore = None;
                 self.clamp_win(last);
             }
-            Grab::None => {}
+            Grab::None | Grab::Client(_) => {}
         }
     }
 
@@ -1012,9 +1442,15 @@ impl Desk {
             }
             return;
         }
-        if let Some(i) = self.dock_hit(mx, my) {
-            if let Some(k) = DOCK[i].1 {
-                self.open(k);
+        if let Some(item) = self.dock_hit(mx, my).and_then(|i| self.dock_item(i)) {
+            let shown = self.dock_win(item).map(|w| w.kind);
+            match (item, shown) {
+                (_, Some(k)) | (DockItem::Own(_, Some(k)), None) => self.open(k),
+                (DockItem::App(l), None) => {
+                    let app = l.app.clone();
+                    self.events.push(Event::Launch(app));
+                }
+                (DockItem::Own(_, None), None) => {}
             }
             return;
         }
@@ -1025,7 +1461,12 @@ impl Desk {
         let in_title = my < win.y + TITLE_H;
         let hit = |(cx, cy): (i32, i32)| (mx - cx).pow(2) + (my - cy).pow(2) <= 64;
         if in_title && hit(Self::close_button(&win)) {
-            return; // close: the window is dropped
+            if let Kind::Client(window) = win.kind {
+                // the program closes it, or asks about unsaved work in it
+                self.wins.push(win);
+                self.win_input.push(WinInput::Close { window });
+            }
+            return; // close: a window of the desktop's own is dropped
         }
         if in_title && hit(Self::min_button(&win)) {
             // minimise: to the bottom of the stack, hidden; the dock shows it and restores it
@@ -1040,7 +1481,7 @@ impl Desk {
         let top = self.wins.len() - 1;
         if maximize {
             self.toggle_max(top);
-        } else if mx >= wx + self.wins[top].w - 20 && my >= wy + self.wins[top].h - 20 {
+        } else if self.wins[top].on_grip(mx, my) {
             self.grab = Grab::Size(wx + self.wins[top].w - mx, wy + self.wins[top].h - my);
         } else if in_title {
             if self.wins[top].restore.is_some() {
@@ -1050,7 +1491,14 @@ impl Desk {
             self.grab = Grab::Move(mx - w.x, my - w.y);
         } else {
             let kind = self.wins[top].kind;
-            self.app_click(kind, mx, my);
+            if let Kind::Client(window) = kind
+                && contains(self.wins[top].content(), mx, my)
+            {
+                self.grab = Grab::Client(window);
+                self.press_client(window, PointerKind::Down);
+            } else {
+                self.app_click(kind, mx, my);
+            }
         }
     }
 
@@ -1235,6 +1683,9 @@ impl Desk {
                 d.wins.push(w);
                 return;
             }
+            if let Kind::Client(_) = k {
+                return; // only its program can open it
+            }
             let (x, y, w, h) = d.slot(k);
             d.next_pid += 1;
             d.wins.push(Win {
@@ -1243,7 +1694,8 @@ impl Desk {
                 y,
                 w,
                 h,
-                title: k.title(),
+                title: k.title().into(),
+                app: String::new(),
                 pid: d.next_pid,
                 restore: None,
                 minimized: false,
@@ -1274,6 +1726,7 @@ impl Desk {
     /// every key; on the desktop only Alt-Tab, the switcher and Escape for popups are used, the
     /// rest goes to the focused app).
     pub fn key(&mut self, key: Key, m: Mods) -> bool {
+        self.activity += 1;
         match self.mode {
             Mode::Login | Mode::Locked => {
                 self.key_login(key, m);
@@ -1702,6 +2155,15 @@ impl Desk {
     /// pixels) and returns the rectangles that changed in device pixels, for the caller to present.
     /// Empty when nothing was damaged.
     pub fn render<S: AsRef<[u32]> + AsMut<[u32]>>(&mut self, c: &mut gfx::Canvas<S>) -> Vec<Rect> {
+        self.render_with(c, &NoPixels)
+    }
+
+    /// [`Desk::render`] with the contents of the programs' windows.
+    pub fn render_with<S: AsRef<[u32]> + AsMut<[u32]>>(
+        &mut self,
+        c: &mut gfx::Canvas<S>,
+        px: &impl Pixels,
+    ) -> Vec<Rect> {
         let rects = self.damage.take();
         if rects.is_empty() {
             return rects;
@@ -1719,7 +2181,7 @@ impl Desk {
             let mut g = Gx::new(c, s);
             for r in &rects {
                 g.set_clip(r.x, r.y, r.w as i32, r.h as i32);
-                self.paint(&mut g);
+                self.paint(&mut g, px);
             }
             g.reset_clip();
         }
@@ -1736,10 +2198,19 @@ impl Desk {
     /// Repaints the whole screen (no damage bookkeeping): the reference the partial repaints are
     /// tested against.
     pub fn render_full<S: AsRef<[u32]> + AsMut<[u32]>>(&mut self, c: &mut gfx::Canvas<S>) {
+        self.render_full_with(c, &NoPixels)
+    }
+
+    /// [`Desk::render_full`] with the contents of the programs' windows.
+    pub fn render_full_with<S: AsRef<[u32]> + AsMut<[u32]>>(
+        &mut self,
+        c: &mut gfx::Canvas<S>,
+        px: &impl Pixels,
+    ) {
         self.damage.clear();
         let mut g = Gx::new(c, self.scale);
         g.reset_clip();
-        self.paint(&mut g);
+        self.paint(&mut g, px);
         self.frames += 1;
     }
 
@@ -1749,6 +2220,39 @@ impl Desk {
 
     pub(crate) fn volume(&self) -> audio::View {
         self.mixer.view()
+    }
+}
+
+impl WinInput {
+    pub fn window(&self) -> WindowId {
+        match *self {
+            WinInput::Focus { window, .. }
+            | WinInput::Key { window, .. }
+            | WinInput::Pointer { window, .. }
+            | WinInput::Close { window } => window,
+        }
+    }
+}
+
+/// Where the contents of the programs' windows come from while the desktop paints.
+pub trait Pixels {
+    /// The size of what `window` shows, in buffer pixels. It need not be the window's size: what is
+    /// larger is cut off, and what is missing shows the window's background.
+    fn size(&self, window: WindowId) -> Option<(u32, u32)>;
+    /// Copies the pixels of row `y` from column `x` on into `out`. False when there are none; `out` is
+    /// then unchanged.
+    fn row(&self, window: WindowId, x: u32, y: u32, out: &mut [u32]) -> bool;
+}
+
+/// No program has a window.
+pub struct NoPixels;
+
+impl Pixels for NoPixels {
+    fn size(&self, _: WindowId) -> Option<(u32, u32)> {
+        None
+    }
+    fn row(&self, _: WindowId, _: u32, _: u32, _: &mut [u32]) -> bool {
+        false
     }
 }
 

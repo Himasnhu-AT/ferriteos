@@ -14,6 +14,7 @@ mod appwin;
 pub mod clock;
 mod desk;
 pub mod gx;
+pub mod host;
 mod icons;
 pub mod layout;
 pub mod login;
@@ -25,8 +26,8 @@ pub mod theme;
 
 pub use clock::Wall;
 pub use desk::{
-    Desk, Event, Key, Kind, Mode, Mods, Net, NoAccounts, Popup, SessionUser, Stats, Win, fmt_mib,
-    fmt_uptime,
+    Desk, Event, Key, Kind, Launcher, Mode, Mods, Net, NoAccounts, NoPixels, Pixels, Popup,
+    SessionUser, Stats, Win, WinInput, fmt_mib, fmt_uptime,
 };
 pub use layout::UserItem;
 pub use login::{Field, Login, Notice, Secret};

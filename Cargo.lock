@@ -36,6 +36,14 @@ name = "blkdev"
 version = "0.1.0"
 
 [[package]]
+name = "bundle"
+version = "0.1.0"
+dependencies = [
+ "elf",
+ "manifest",
+]
+
+[[package]]
 name = "conin"
 version = "0.1.0"
 
@@ -135,6 +143,7 @@ dependencies = [
  "spin",
  "utilspec",
  "virtq",
+ "wm",
 ]
 
 [[package]]
@@ -274,6 +283,3 @@ version = "0.1.0"
 [[package]]
 name = "wm"
 version = "0.1.0"
-dependencies = [
- "gfx",
-]
