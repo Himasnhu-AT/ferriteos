@@ -505,8 +505,8 @@ the network
 ambient calls
 ROWS
 echo "$out" | grep -q "login-demo: login and init started next to a spawn bomb"
-# during a flood of messages, and during one of requests to answer where nobody receives
-[ "$(echo "$out" | grep -c "login-demo: the file service answered 50 requests during the flood, the slowest in [0-9]* ms")" = 2 ]
+# during a flood of messages, and during those of requests whose answers are taken never, and late
+[ "$(echo "$out" | grep -c "login-demo: the file service answered 50 requests during the flood, the slowest in [0-9]* ms")" = 3 ] || { echo "boot test FAILED: the file service did not answer others during each of the three floods"; exit 1; }
 echo "$out" | grep -q "login-demo: the sessions after a new holder of the channel start in empty places"
 echo "$out" | grep -q "login-demo: the applications' control channel binds no system identity ([0-9]* refused)"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
