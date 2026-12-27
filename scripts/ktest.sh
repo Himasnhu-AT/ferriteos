@@ -440,14 +440,14 @@ echo "$out" | grep -q "selftest: ipc OK"
 # kill takes effect by the next tick (however many processes are runnable) and returns the memory (no sleep-based settling)
 echo "$out" | grep -q "selftest: kill OK (2 of 30 runnable processes gone by the next tick, frames returned)"
 # spawn policy: an unprivileged process cannot start system programs, a spawn bomb and a spawn chain are stopped
-echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 0, depth 1) may not start authd: system program"
-echo "$out" | grep -q "may not start sandbox-probe: job process limit"
-echo "$out" | grep -q "may not start sandbox-probe: spawn depth limit"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 0, depth 1) may not start authd (system program)"
+echo "$out" | grep -q "may not start sandbox-probe (job process limit)"
+echo "$out" | grep -q "may not start sandbox-probe (spawn depth limit)"
 echo "$out" | grep -q "sandbox-probe: unprivileged process confined"
 echo "$out" | grep -q "sandbox-probe: spawn policy OK"
 # a uid is set only through the checked kernel path, by a system process; an unprivileged process cannot choose one
-echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 1000, depth 1) may not start sandbox-probe: only a system process may choose the uid of a child"
-echo "$out" | grep -q "sandbox: pid [0-9]* (class System, uid 0, depth 0) may not start sandbox-probe: not a valid uid"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 1000, depth 1) may not start sandbox-probe (only a system process may choose the uid of a child)"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class System, uid 0, depth 0) may not start sandbox-probe (not a valid uid)"
 echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* with uid 1000"
 # the login session's shell is started as the user by the same path
 echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
@@ -455,12 +455,14 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
-# it had the kernel refuse 200 programs called "/login: " and the like: the name is printed as one escaped
-# word that is cut (printf, not echo: the backslashes are part of it), and only some of the lines appear
-login_text 'may not start /login\x3a\x20: job process limit'
-login_text 'may not start /\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20...: job process limit'
-! printf '%s\n' "$clean" | grep -qE 'may not start /.*login: ' || { echo "boot test FAILED: the kernel printed a login prompt for an application"; exit 1; }
-[ "$(printf '%s\n' "$clean" | grep -cE 'may not start /(login)?.x')" -lt 100 ] || { echo "boot test FAILED: every refusal of an application was printed"; exit 1; }
+# it had the kernel refuse 300 programs called "/login: " and the like: the name is printed as one escaped
+# word that is cut (printf, not echo: the backslashes are part of it) and never followed by a colon, and
+# only some of the lines appear
+login_text 'may not start /login\x3a\x20 (job process limit)'
+login_text 'may not start /\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20... (job process limit)'
+login_text 'may not start /___________login (job process limit)'
+! printf '%s\n' "$clean" | grep -qE 'may not start .*login:' || { echo "boot test FAILED: the kernel printed a login prompt for an application"; exit 1; }
+[ "$(printf '%s\n' "$clean" | grep -c 'uid 10000, .* may not start /')" -lt 100 ] || { echo "boot test FAILED: every refusal of an application was printed"; exit 1; }
 echo "$out" | grep -q "login-demo: a file was mapped, shared with a fork and written back"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"

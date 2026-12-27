@@ -19,8 +19,9 @@ const EPERM_SYS: i64 = -1;
 const EAGAIN_SYS: i64 = -11;
 
 /// Names for programs that are never started: the kernel prints the name when it refuses. The second
-/// is padded so that what follows would begin a new row of a terminal 80 characters wide.
-const FAKE_PROMPTS: [&str; 2] = [
+/// is padded so that what follows would begin a new row of a terminal 80 characters wide, and the third
+/// leaves the colon to the kernel.
+const FAKE_PROMPTS: [&str; 3] = [
     "/login: ",
     concat!(
         "/",
@@ -28,6 +29,7 @@ const FAKE_PROMPTS: [&str; 2] = [
         "                                        ",
         "login: "
     ),
+    "/___________login",
 ];
 /// How often it asks for each of them.
 const FAKE_PROMPT_TIMES: usize = 100;
@@ -62,6 +64,37 @@ fn denied<T>(r: Result<T, FsError>, code: u64, what: &str) {
     attempt();
     if r.is_ok() {
         fail(code, what);
+    }
+}
+
+/// The kernel prints no login prompt for it either: a refused spawn is reported with the program's name,
+/// which is the app's to choose. In a full job every spawn is refused. The boot test looks at what was
+/// printed: the names escaped, and not nearly as many lines as there were refusals.
+fn fake_prompts() {
+    let mut children = [0i64; MAX_JOB_PROCS];
+    let mut n = 0;
+    loop {
+        match spawn_args("sandbox-probe", &["nap"], NO_CAP, 0) {
+            EAGAIN_SYS => break,
+            pid if pid >= 0 && n < children.len() => {
+                children[n] = pid;
+                n += 1;
+            }
+            _ => fail(38, "an app cannot fill its job"),
+        }
+    }
+    for _ in 0..FAKE_PROMPT_TIMES {
+        for name in FAKE_PROMPTS {
+            attempt();
+            if spawn_image(&[0; 64], &[name], NO_CAP, 0) != EAGAIN_SYS {
+                fail(39, "a program was started in a full job");
+            }
+        }
+    }
+    for &pid in &children[..n] {
+        if kill(pid) != 0 || wait() != (pid, 137) {
+            fail(40, "an app cannot end its own child");
+        }
     }
 }
 
@@ -220,6 +253,9 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     refused(fs.chown("note", Some(0), None), EPERM, 24, "chown to root");
     refused(fs.chown("note", None, Some(0)), EPERM, 25, "chgrp to root");
 
+    // before anything else is refused a spawn: only the first refusals are sure to be printed
+    fake_prompts();
+
     // 3. no system program, no choosing a uid
     for name in SYSTEM_PROGRAMS {
         attempt();
@@ -275,34 +311,6 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         attempt();
         if console_cap(output) != EPERM_SYS {
             fail(37, "an app got the console");
-        }
-    }
-    // 8. nor does the kernel print one for it: a refused spawn is reported with the program's name,
-    // which is the app's to choose. In a full job every spawn is refused. The boot test looks at what
-    // was printed: the names escaped, and not nearly as many lines as there were refusals.
-    let mut children = [0i64; MAX_JOB_PROCS];
-    let mut n = 0;
-    loop {
-        match spawn_args("sandbox-probe", &["nap"], NO_CAP, 0) {
-            EAGAIN_SYS => break,
-            pid if pid >= 0 && n < children.len() => {
-                children[n] = pid;
-                n += 1;
-            }
-            _ => fail(38, "an app cannot fill its job"),
-        }
-    }
-    for _ in 0..FAKE_PROMPT_TIMES {
-        for name in FAKE_PROMPTS {
-            attempt();
-            if spawn_image(&[0; 64], &[name], NO_CAP, 0) != EAGAIN_SYS {
-                fail(39, "a program was started in a full job");
-            }
-        }
-    }
-    for &pid in &children[..n] {
-        if kill(pid) != 0 || wait() != (pid, 137) {
-            fail(40, "an app cannot end its own child");
         }
     }
     let n = ATTEMPTS.load(Ordering::Relaxed);

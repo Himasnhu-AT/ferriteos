@@ -335,7 +335,8 @@ const MAX_SPAWN_CAPS: u64 = 8;
 /// Says on the console that the caller was refused something, or was ended for what it did. A program
 /// can bring that about as often as it likes, so a job gets only so many lines
 /// ([sandbox::report::Reports]); the next one that is printed says how many are missing. A name in
-/// `what` that came from a program goes through [Shown].
+/// `what` that came from a program goes through [Shown], and no colon follows it: on a terminal where the
+/// line wraps, the name `/xxxlogin` and a colon would make a row that begins with a prompt.
 fn report(what: core::fmt::Arguments) {
     let meter = sched::with_current(|t| t.meter.clone());
     match meter.reports().admit(crate::desktop::uptime_ms()) {
@@ -379,7 +380,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
             report(format_args!(
-                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {}: {d}",
+                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {} ({d})",
                 n.0,
                 n.1.class,
                 n.1.uid,
@@ -397,7 +398,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
             report(format_args!(
-                "sandbox: pid {id} may not start {}: job memory quota ({r:?})",
+                "sandbox: pid {id} may not start {} (job memory quota: {r:?})",
                 Shown(name)
             ));
             ENOMEM

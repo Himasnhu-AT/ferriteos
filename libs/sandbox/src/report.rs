@@ -12,8 +12,8 @@ pub const NAME_SHOWN: usize = 64;
 
 /// A name that came from a program, as the kernel prints it: one word of at most [NAME_SHOWN] printable
 /// ASCII characters. Every other byte is written `\xNN`, and so are the space (a name cannot be padded
-/// until it begins a new row of the terminal), the colon (it ends the name in the kernel's messages,
-/// and a prompt) and the backslash (an escape is always the kernel's).
+/// until it begins a new row of the terminal), the colon (it ends a prompt; the kernel puts none behind a
+/// name either) and the backslash (an escape is always the kernel's).
 pub struct Shown<'a>(pub &'a str);
 
 impl fmt::Display for Shown<'_> {
