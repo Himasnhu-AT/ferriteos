@@ -86,6 +86,14 @@ pub struct Stats {
     pub events_dropped: u32,
 }
 
+/// A datagram that leaves in fragments, of which some have gone out ([`Stack::udp_start`]).
+pub struct InParts {
+    ip: ipv4::Header,
+    mac: Mac,
+    /// Bytes of the packet's payload, the UDP header among them, that have gone out.
+    sent: usize,
+}
+
 /// What the owner of a request learns when asking for its outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Completion<T> {

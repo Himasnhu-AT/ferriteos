@@ -505,7 +505,7 @@ fn a_datagram_in_fragments_needs_a_checksum() {
     let mut u = udp_datagram_any((PEER, 9), (IP, 700), &bytes(3000));
     u[6..8].copy_from_slice(&[0, 0]);
     for (p, d) in cut(&u, 1480) {
-        w.deliver(&frame(&head(PEER, 1), p, d));
+        w.deliver(&frame(&head(PEER, 1), p, &d));
     }
     assert_eq!(w.stack.last_drop(), Some(Error::BadChecksum));
     assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));

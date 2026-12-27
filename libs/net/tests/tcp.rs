@@ -117,8 +117,12 @@ fn how_much_can_be_sent_and_read_is_known_before() {
     assert_eq!(d.a.room(c), Err(Error::Closed));
     assert_eq!(d.a.send(c, b""), Err(Error::Closed));
     assert_eq!(d.b.room(l), Err(Error::NotConnected));
-    d.a.close(c, d.now).unwrap();
-    assert_eq!(d.a.unread(c), Err(Error::BadSocket));
+    let stale = net::tcp::SockId {
+        gen_: c.gen_.wrapping_add(1),
+        ..c
+    };
+    assert_eq!(d.a.unread(stale), Err(Error::BadSocket));
+    assert_eq!(d.a.room(stale), Err(Error::BadSocket));
 }
 
 #[test]
