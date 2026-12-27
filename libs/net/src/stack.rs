@@ -60,6 +60,8 @@ pub struct PingOk {
     pub ttl: u8,
 }
 
+/// What happened to the interface, and echo replies. The queue is short, so what programs can have many
+/// of at the same time is not in it: the outcome of a DNS query is only in [`Stack::take_dns`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// A lease was acquired or renewed and the interface is configured.
@@ -73,8 +75,6 @@ pub enum Event {
         seq: u16,
         result: Result<PingOk, Error>,
     },
-    /// Outcome of a DNS query.
-    Dns(Result<Answer, Error>),
 }
 
 /// Event counters. They are driven by remote traffic, so they wrap instead of overflowing.
@@ -93,8 +93,9 @@ pub enum Completion<T> {
     Pending,
     /// The request finished; the outcome is handed out once.
     Done(T),
-    /// There is no such request: it was cancelled, its outcome was already taken, or the outcome
-    /// went unclaimed until newer ones displaced it.
+    /// There is no such request: it was cancelled, its outcome was already taken, or nobody claimed
+    /// that until newer ones displaced it (an echo request) or for too long (a DNS query, see
+    /// [`dns::UNCLAIMED_MS`]).
     Gone,
 }
 
@@ -718,9 +719,8 @@ impl Stack {
             && from == self.dns_target()
             && let Some(q) = self.queries.as_mut()
             && let Some(i) = q.on_port(uh.dst_port)
-            && let Some(r) = q.handle(i, now, data, ours)
+            && q.handle(i, now, data, ours)
         {
-            self.push_event(Event::Dns(r));
             return Ok(());
         }
         // not an answer: a program's socket may have the same port and ask the same server
@@ -1182,9 +1182,9 @@ impl Stack {
 
     /// Ends every DNS query that is running.
     fn fail_dns(&mut self, now: u64, e: Error) {
-        for i in 0..dns::MAX_QUERIES {
-            if self.queries.as_mut().is_some_and(|q| q.fail(i, now, e)) {
-                self.push_event(Event::Dns(Err(e)));
+        if let Some(q) = self.queries.as_mut() {
+            for i in 0..dns::MAX_QUERIES {
+                q.fail(i, now, e);
             }
         }
     }
@@ -1210,17 +1210,14 @@ impl Stack {
             let Some(q) = self.queries.as_mut() else {
                 return;
             };
-            match q.poll(i, now, &mut self.buf[UDP_DATA..]) {
-                Ok(Some((n, src_port))) => {
-                    let ports = (src_port, port);
-                    if let Err(e) = self.send_udp_in_place(self.ip, server, mac, ports, n, tx)
-                        && self.queries.as_mut().is_some_and(|q| q.fail(i, now, e))
-                    {
-                        self.push_event(Event::Dns(Err(e)));
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => self.push_event(Event::Dns(Err(e))),
+            let Some((n, src_port)) = q.poll(i, now, &mut self.buf[UDP_DATA..]) else {
+                continue;
+            };
+            let ports = (src_port, port);
+            if let Err(e) = self.send_udp_in_place(self.ip, server, mac, ports, n, tx)
+                && let Some(q) = self.queries.as_mut()
+            {
+                q.fail(i, now, e);
             }
         }
     }

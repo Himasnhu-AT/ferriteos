@@ -249,8 +249,8 @@ impl Net {
                 net::Event::DhcpFailed => {
                     crate::println!("net: DHCP failed: no usable answer from any server")
                 }
-                // the stack keeps these for the request they belong to; its caller collects them
-                net::Event::Ping { .. } | net::Event::Dns(_) => {}
+                // the stack keeps it for the request it belongs to; its caller collects it
+                net::Event::Ping { .. } => {}
             }
         }
     }
@@ -526,7 +526,7 @@ fn with_udp<T>(f: impl FnOnce(&mut udp_sock::Udp) -> Result<T, Error>) -> Result
     })
 }
 
-/// Who the sockets of the calling process are charged to.
+/// Who the sockets and the name lookups of the calling process are charged to.
 fn owner() -> Owner {
     sched::with_process(|t| Owner {
         process: t.id,
@@ -535,8 +535,8 @@ fn owner() -> Owner {
     })
 }
 
-/// Pumps `sock_open` makes when there is no room: a connection closed at both ends over loopback
-/// needs a few exchanges of segments before its slots are free.
+/// Most extra pumps `sock_open` makes when there is no room: a connection closed at both ends over
+/// loopback needs a few exchanges of segments before its slots are free.
 const CLOSE_ROUNDS: usize = 8;
 
 /// A new unconnected TCP socket, charged to the calling process: EMFILE when it or its job has as many as
@@ -550,7 +550,16 @@ pub fn sock_open() -> Result<Arc<SockHandle>, i64> {
         n.pump();
         let mut r = n.stack.tcp().map_err(errno)?.open_for(owner);
         for _ in 0..CLOSE_ROUNDS {
-            if !matches!(r, Err(Error::TooManySockets | Error::SocketQuota)) {
+            // a pump looks through the whole table, so none is made that cannot help: an owner at
+            // its limit gains only from what its own job closed, and right after a pump the next
+            // one finds something to do only if segments are still on their way over loopback
+            let t = n.stack.tcp().map_err(errno)?;
+            let may_help = match r {
+                Err(Error::SocketQuota) => t.closing(owner),
+                Err(Error::TooManySockets) => true,
+                _ => false,
+            };
+            if !may_help || !t.loopback_pending() {
                 break;
             }
             n.dirty = true;
@@ -612,7 +621,8 @@ pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) 
 }
 
 /// Waits for a finished connection on a listener. It is charged to the calling process, which may be
-/// another one than the listener's: EMFILE when that has as many sockets as it may.
+/// another one than the listener's: EMFILE when that has as many sockets as it may, ENOBUFS when it is
+/// not a system process, the listener is one's, and the connection would come out of the reserve.
 pub fn sock_accept(
     h: &SockHandle,
     deadline: Option<u64>,

@@ -240,10 +240,11 @@ fn time_wait_ignores_rst_and_reacks_a_retransmitted_fin() {
     assert!(k.d.a.status(k.c).is_err() || k.d.a.status(k.c).unwrap().state != State::TimeWait);
 }
 
-#[test]
-fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
+/// A is the server, B the client; A shuts its connection down first and is in TIME-WAIT. Returns
+/// A's listener, A's end of the connection, which is still held, and a new SYN of the same client
+/// with a higher sequence number.
+fn server_in_time_wait() -> (Duo, SockId, SockId, Header) {
     let mut d = Duo::new(cfg(), 8 * 1024, 8 * 1024);
-    // A is the server, B the client; A closes first and holds TIME-WAIT
     let l = d.a.open().unwrap();
     d.a.bind(l, [0; 4], 80).unwrap();
     d.a.listen(l, 2).unwrap();
@@ -268,18 +269,55 @@ fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
         wscale: None,
         ..Header::default()
     };
-    let seg = craft(B_IP, A_IP, &h, &[]);
+    (d, l, s, h)
+}
+
+/// Feeds a segment of B to A; returns what A sent back.
+fn from_b(d: &mut Duo, h: &Header) -> Vec<Header> {
     let mut out = vec![];
     let now = d.now;
-    d.a.rx_segment(now, B_IP, A_IP, &seg, &mut |s, d, b| {
-        out.push(tcp_wire::parse(b, s, d).unwrap().0);
-        Ok(())
-    })
+    d.a.rx_segment(
+        now,
+        B_IP,
+        A_IP,
+        &craft(B_IP, A_IP, h, &[]),
+        &mut |s, d, b| {
+            out.push(tcp_wire::parse(b, s, d).unwrap().0);
+            Ok(())
+        },
+    )
     .unwrap();
+    out
+}
+
+#[test]
+fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
+    let (mut d, _, s, h) = server_in_time_wait();
+    d.a.close(s, d.now).unwrap();
+    let out = from_b(&mut d, &h);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].flags, SYN | ACK);
     assert_eq!(out[0].ack, h.seq.wrapping_add(1));
+    assert_eq!(d.a.status(s), Err(Error::BadSocket));
     // a SYN that is not higher is challenged instead
+}
+
+#[test]
+fn a_new_syn_does_not_take_a_time_wait_socket_from_its_holder() {
+    let (mut d, l, s, h) = server_in_time_wait();
+    let before = d.a.info(s).unwrap();
+    let out = from_b(&mut d, &h);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].flags, ACK, "a challenge ACK");
+    assert_eq!(out[0].ack, before.rcv_nxt);
+    assert_eq!(d.a.stats().challenge_acks, 1);
+    assert_eq!(d.a.status(s).unwrap().state, State::TimeWait);
+    assert_eq!(d.a.in_use(), 2, "the listener and the old connection");
+    // once it is closed, the client's next try gets through
+    d.a.close(s, d.now).unwrap();
+    assert_eq!(from_b(&mut d, &h)[0].flags, SYN | ACK);
+    assert_eq!(d.a.in_use(), 2);
+    assert!(d.a.status(l).is_ok());
 }
 
 #[test]
