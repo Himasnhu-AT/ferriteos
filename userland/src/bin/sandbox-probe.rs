@@ -51,7 +51,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             sleep_ms(1000);
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
-        (Some("kernel"), _) => kernel(),
+        (Some("kernel"), slow) => kernel(slow == Some("slow")),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
         (Some("no-output"), _) => authority::no_output(),
@@ -278,13 +278,13 @@ fn nonet_child() -> ! {
 }
 
 /// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
-/// exit status names the failing check.
-fn kernel() -> ! {
+/// exit status names the failing check. With `slow` also those that have to wait out timeouts.
+fn kernel(slow: bool) -> ! {
     poller_is_not_a_server();
     poller_that_dies_with_a_client_waiting();
     poller_that_dies_after_the_server_looked();
     poller_that_outlives_the_last_one();
-    file_session_after_an_abandoned_answer();
+    file_session_after_an_abandoned_answer(slow);
     dead_server();
     dead_reply_server();
     map_exact();
@@ -1191,7 +1191,7 @@ fn interrupted<T>(bell: u64, request: impl FnOnce() -> T) -> T {
 /// The file service drops a session that sends a request while an answer is owed to it. After a
 /// reattach the session serves requests again, data included (the login service reads /etc/shadow
 /// back so).
-fn file_session_after_an_abandoned_answer() {
+fn file_session_after_an_abandoned_answer(slow: bool) {
     use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
     use userland::fs::{Control, Fs};
     const BADGE: u64 = 7;
@@ -1302,7 +1302,10 @@ fn file_session_after_an_abandoned_answer() {
     if through < 0 {
         fail(243, "cannot derive the session capability");
     }
-    file_service_that_answers_late(through as u64);
+    if slow {
+        file_service_that_answers_late(through as u64);
+        print("sandbox-probe: late answers of the file service OK\n");
+    }
     drop(control);
     kill(service);
     reap();
