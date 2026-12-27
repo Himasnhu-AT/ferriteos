@@ -468,7 +468,7 @@ fn chains_to_a_root_store() {
         std::fs::write(pki.0.join("bundle"), bundle).unwrap();
         let mut c = Command::new("python3");
         c.arg(scripts.join("make-root-store.py"));
-        c.args(["bundle", ".", "a test"]).current_dir(&pki.0);
+        c.args(["bundle", "."]).current_dir(&pki.0);
         let out = c.output().expect("python3 runs the script");
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
         out.status.success().then_some(()).ok_or(said)
@@ -483,7 +483,8 @@ fn chains_to_a_root_store() {
     let kinds = [
         "ed25519", "p256", "p384", "rsa2048", "rsa3072", "rsa4096", "p521",
     ];
-    let mut bundle = String::new();
+    let as_of = "## Certificate data from Mozilla as of: Tue Mar  3 04:12:05 2026 GMT\n";
+    let mut bundle = String::from(as_of);
     for k in kinds {
         let hash: &[&str] = if k == "ed25519" { &[] } else { &["-sha384"] };
         let ext = if k == "p384" { &path0 } else { CA };
@@ -544,6 +545,19 @@ fn chains_to_a_root_store() {
     let got = verify(&["by-rsa4096"], &store[..store.len() - 1], time);
     assert!(matches!(got, Err(Error::BadCertificate(_))), "{got:?}");
 
+    // The same bundle gives the same store, and it says of which day it is.
+    make(&bundle).unwrap();
+    assert_eq!(std::fs::read(pki.0.join("roots.der")).unwrap(), store);
+    assert_eq!(
+        std::fs::read_to_string(pki.0.join("roots.day")).unwrap(),
+        "20515\n"
+    );
+    let said = make(&pem("p256")).expect_err("no date");
+    assert!(said.contains("does not name its date"), "{said}");
+    let twice = bundle.clone() + &pem("p256");
+    let said = make(&twice).expect_err("a root twice");
+    assert!(said.contains("the same root twice"), "{said}");
+
     // What the store cannot express stops the script.
     for (what, ext) in [
         ("not a CA", "basicConstraints=critical,CA:FALSE\n"),
@@ -565,7 +579,7 @@ fn chains_to_a_root_store() {
         ),
     ] {
         pki.cert("odd", ("Odd", "p256"), None, ext, "30", &[]);
-        let said = make(&pem("odd")).expect_err(what);
+        let said = make(&format!("{as_of}{}", pem("odd"))).expect_err(what);
         assert!(said.contains(what), "{what}: {said}");
     }
 }

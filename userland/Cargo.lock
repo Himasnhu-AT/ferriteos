@@ -133,6 +133,10 @@ name = "psinfo"
 version = "0.1.0"
 
 [[package]]
+name = "roots"
+version = "0.1.0"
+
+[[package]]
 name = "sandbox"
 version = "0.1.0"
 
@@ -188,6 +192,7 @@ dependencies = [
  "net",
  "perm",
  "psinfo",
+ "roots",
  "sandbox",
  "spawnargs",
  "tls",

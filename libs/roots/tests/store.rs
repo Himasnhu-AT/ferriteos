@@ -36,3 +36,24 @@ fn a_root_is_found_by_its_name() {
     let nobody = [0x30, 0x00];
     assert_eq!(RootStore(roots::STORE).roots(Some(&nobody)).count(), 0);
 }
+
+#[test]
+fn no_root_is_there_twice() {
+    let mut all: Vec<_> = RootStore(roots::STORE)
+        .roots(None)
+        .map(|r| r.unwrap())
+        .map(|r| (r.subject, format!("{:?}", r.key)))
+        .collect();
+    let n = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), n);
+}
+
+#[test]
+fn the_date_of_the_list_is_plausible() {
+    const YEAR: u64 = 365 * 86400;
+    assert!(roots::MADE > 56 * YEAR, "{}", roots::MADE);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    assert!(roots::MADE <= now.unwrap().as_secs(), "made in the future");
+}

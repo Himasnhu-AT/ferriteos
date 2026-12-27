@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 """Writes the root certificate store that ships with the system (libs/roots) from a PEM bundle.
 
-This is developer tooling: nothing here runs in the OS build. The store holds, for each root, only what
-a verifier needs (subject, validity, public key, path length), in the form that tls::x509::RootStore reads:
-one DER SEQUENCE per root, sorted, so that the same bundle always gives the same bytes.
+This is developer tooling: nothing here runs in the OS build, and it needs only Python 3. The store holds,
+for each root, what a verifier needs (subject, validity, public key, path length), in the form that
+tls::x509::RootStore reads: one DER SEQUENCE per root, sorted, so that a bundle always gives the same bytes.
 
-Usage: make-root-store.py BUNDLE OUT_DIR ORIGIN
+Usage: make-root-store.py BUNDLE OUT_DIR [YYYY-MM-DD]
 
-BUNDLE is a file of PEM certificates, all of them trusted to issue certificates for servers. ORIGIN says
-in one line where it comes from (source, date, licence). OUT_DIR gets roots.der and roots.txt, a list of
-what is in the store and what was left out, for people to read and for the tests in libs/roots.
+  scripts/make-root-store.py cacert.pem libs/roots
+
+BUNDLE is Mozilla's list of roots for servers as PEM, as https://curl.se/docs/caextract.html publishes it
+(MPL 2.0). Its date is read from the line "Certificate data from Mozilla as of: ..." in it; give it as the
+third argument if the bundle has no such line. OUT_DIR gets
+  roots.der  the store
+  roots.txt  what is in it and what was left out, with date, checksum and licence, for people and for tests
+  roots.day  the date, in days since 1970: a clock that shows an earlier one is wrong
 
 A root is left out only for a key that libs/tls cannot verify with. Anything that would need a rule the
 store cannot express (name constraints, an extended key usage without servers, a certificate that is not a
-CA) stops the script: that needs a decision, not a default.
+CA) stops the script: that needs a decision, not a default. Rules that Mozilla keeps outside the certificates
+(no trust in what a root issued after some date) are not in a PEM bundle and so not in the store.
 """
 
 import base64
+import collections
+import datetime
 import hashlib
 import re
 import sys
@@ -121,37 +129,63 @@ def root(der):
     return sequence(subject[2], validity[2], spki[2], path_len), name, last, kind, usable
 
 
+def bundle_date(data, given):
+    """The date of Mozilla's list: the one given, or the one the bundle names."""
+    if given:
+        return datetime.date.fromisoformat(given)
+    m = re.search(rb"Certificate data from Mozilla as of: \w+ (\w+) +(\d+) [\d:]+ (\d{4})", data)
+    if not m:
+        sys.exit("make-root-store: the bundle does not name its date: give it as the third argument")
+    month, day, year = (g.decode() for g in m.groups())
+    return datetime.datetime.strptime(f"{year} {month} {day}", "%Y %b %d").date()
+
+
 def main():
-    if len(sys.argv) != 4 or "\n" in sys.argv[3]:
+    if len(sys.argv) not in (3, 4):
         sys.exit(__doc__)
-    bundle, out_dir, origin = sys.argv[1:]
+    bundle, out_dir = sys.argv[1:3]
     with open(bundle, "rb") as f:
         data = f.read()
+    date = bundle_date(data, sys.argv[3] if len(sys.argv) == 4 else None)
     blocks = re.findall(rb"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", data, re.S)
     if not blocks:
-        sys.exit("make-root-store: no certificate in " + bundle)
-    store, kept, dropped = [], [], []
+        sys.exit("make-root-store: no certificate in the bundle")
+    store, kept, dropped, kinds = [], [], [], collections.Counter()
     for block in blocks:
         der = base64.b64decode(b"".join(block.split()), validate=True)
         entry, name, last, kind, usable = root(der)
         line = f"{hashlib.sha256(der).hexdigest()}  {last}  {kind:<8}  {name}\n"
+        kinds[kind] += 1
         if usable:
             store.append(entry)
         (kept if usable else dropped).append(line)
     if len(set(store)) != len(store):
         sys.exit("make-root-store: the same root twice")
     store.sort()
-    kept.sort(key=lambda s: s[78:])
-    dropped.sort(key=lambda s: s[78:])
+    kept.sort(key=lambda s: (s[78:], s))
+    dropped.sort(key=lambda s: (s[78:], s))
+    checksum = hashlib.sha256(data).hexdigest()
     with open(f"{out_dir}/roots.der", "wb") as f:
         f.write(b"".join(store))
+    with open(f"{out_dir}/roots.day", "w", encoding="ascii") as f:
+        f.write(f"{(date - datetime.date(1970, 1, 1)).days}\n")
     with open(f"{out_dir}/roots.txt", "w", encoding="utf-8") as f:
-        f.write("# Written by scripts/make-root-store.py: the contents of roots.der. Do not edit.\n")
-        f.write(f"# Origin: {origin}\n# SHA-256 of the bundle: {hashlib.sha256(data).hexdigest()}\n")
-        f.write("# Columns: SHA-256 of the certificate, last day of its validity, key, name.\n")
-        f.write(f"\n[in the store: {len(kept)}]\n" + "".join(kept))
-        f.write(f"\n[left out, no verifier for the key: {len(dropped)}]\n" + "".join(dropped))
-    print(f"make-root-store: {len(kept)} roots, {sum(map(len, store))} bytes, {len(dropped)} left out")
+        f.write(f"""# Written by scripts/make-root-store.py: the contents of roots.der. Do not edit.
+# Origin: Mozilla's CA certificate list (certdata.txt of NSS) of {date}, as a PEM bundle with the SHA-256
+# {checksum}
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL
+# was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+# Columns: SHA-256 of the certificate, last day of its validity, key, name.
+
+[in the store: {len(kept)}]
+{"".join(kept)}
+[left out, no verifier for the key: {len(dropped)}]
+{"".join(dropped)}""")
+    print(f"input:    {len(data)} bytes, SHA-256 {checksum}, list of {date}")
+    print("keys:     " + ", ".join(f"{n} x {kind}" for kind, n in sorted(kinds.items())))
+    print(f"store:    {len(kept)} roots, {sum(map(len, store))} bytes")
+    print(f"left out: {len(dropped)}")
+    print("".join("  " + line for line in dropped), end="")
 
 
 main()

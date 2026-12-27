@@ -2,7 +2,7 @@
 name = "roots"
 version = "0.1.0"
 edition.workspace = true
-license = "BSD-3-Clause AND MPL-2.0"
+license.workspace = true
 
 [dev-dependencies]
 tls = { path = "../tls", version = "0.1.0" }

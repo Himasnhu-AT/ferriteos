@@ -12,6 +12,7 @@ yanked = "deny"
 # libs/gfx/fonts/ come from SIL OFL 1.1 fonts (Inter, JetBrains Mono), recorded in NOTICE with the
 # licence texts next to the data. No font or rasteriser crate is used (the bitmaps are baked by
 # tools/fontgen/gen.py, which is not part of any build), so OFL-1.1 stays out of the allow list below.
+# The same goes for the root certificates in libs/roots (MPL 2.0, recorded in NOTICE and roots.txt).
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0"]
 

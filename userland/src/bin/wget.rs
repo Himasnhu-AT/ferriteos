@@ -17,7 +17,7 @@ use userland::*;
 ///   --sni NAME   https: the DNS name for SNI and certificate matching (required for an IP URL)
 /// Without a trust option the certificate chain of an https server has to lead to one of the roots
 /// shipped with the system (libs/roots). Validity periods are checked against the real-time clock,
-/// which the machine's host sets.
+/// which the machine's host sets; one that is before the day of that list is refused.
 /// Prints "wget: HTTP <status>, <n> bytes, crc32 <hex>". Exit 0 for a complete 2xx response, 1 for
 /// anything else (a redirect shows its Location), 2 for bad usage.
 const TIMEOUT_MS: u64 = 15_000;
@@ -318,6 +318,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 };
             }
             None => {}
+        }
+        if matches!(opts.trust, None | Some(Trust::CaHex(_))) && clock_secs() < roots::MADE {
+            print(
+                "wget: https refused: the clock is wrong (it is before the day this system's root certificates\n\
+                 wget: were collected), so no certificate can be checked; there is no fallback\n",
+            );
+            exit(1)
         }
     }
     let h = net_socket();
