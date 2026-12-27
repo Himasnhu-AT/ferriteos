@@ -159,7 +159,7 @@ fn resets_for_spoofed_segments_do_not_fill_the_arp_cache() {
             window: 1024,
             mss: None,
             wscale: None,
-            ..Header::default()
+            ..net::tcp_wire::Header::default()
         };
         let mut seg = [0u8; 64];
         let len = net::tcp_wire::finish(&mut seg, src, IP, &h, 0).unwrap();
@@ -533,7 +533,7 @@ fn retransmitted_syn_acks_to_spoofed_senders_do_not_fill_the_arp_cache() {
             window: 1024,
             mss: None,
             wscale: None,
-            ..Header::default()
+            ..net::tcp_wire::Header::default()
         };
         let mut seg = [0u8; 64];
         let len = net::tcp_wire::finish(&mut seg, src, IP, &h, 0).unwrap();
