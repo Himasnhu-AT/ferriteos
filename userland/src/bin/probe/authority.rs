@@ -302,11 +302,19 @@ pub fn fuzz() -> ! {
             rng.arg(),
             rng.arg(),
         ];
+        let mut last = [0; 2]; // the seventh and the eighth, for the one call that has them
         match n {
             // nothing readable, so nothing reaches the console
             SYS_WRITE => a[1] = rng.bad_ptr(),
-            // the timeout of its second half is 0 here (see syscall6)
-            SYS_SEND | SYS_CALL => a[4] = rng.short_wait(),
+            SYS_SEND => a[4] = rng.short_wait(),
+            SYS_CALL => {
+                // nothing that must be right for the request to go out is noise too often
+                a[4] = rng.pick(&[0, 0, 0, 1, 60_001]);
+                last = [SCRATCH, rng.pick(&[0, 0, 0, 1, 60_001])];
+                if rng.below(8) == 0 {
+                    last[0] = rng.bad_ptr();
+                }
+            }
             SYS_RECV | SYS_RECV_REPLY => a[3] = rng.short_wait(),
             SYS_WAIT => a[0] = rng.timeout(),
             SYS_SLEEP => a[0] = rng.short_wait(),
@@ -353,7 +361,7 @@ pub fn fuzz() -> ! {
         }
         // the pointers in `a` that the kernel may write through are invalid or inside the scratch
         // mapping, which holds no Rust value
-        syscall6(n, a);
+        syscall8(n, [a[0], a[1], a[2], a[3], a[4], a[5], last[0], last[1]]);
     }
     fuzz_reset();
     // the process and the calls it lives on still work
