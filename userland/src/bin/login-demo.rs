@@ -716,9 +716,29 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
             kill(left) == 0 && wait().0 == left,
             "cannot end the new user's program",
         );
+        // locked when it is deleted: the next account of the name does not inherit that
+        let wrong = Request::Login {
+            user: NAME,
+            password: b"not the password",
+        };
+        for _ in 0..4 {
+            expect(auth_ep, &wrong, Status::Denied, "a wrong password");
+        }
+        expect(auth_ep, &sign_in_dana, Status::Locked, "a locked account");
         expect(way, &delete, Status::AccountDone, "deleting the account");
         expect(auth_ep, &sign_in_dana, Status::Denied, "its password");
         expect(way, &add, Status::HomeTaken, "a name with files left");
+        check(fs.rmdir(HOME).is_ok(), "cannot remove the directory left");
+        let (done, next, _) = ask_login_service(way, &add);
+        check(
+            done == Status::AccountDone && next as u32 > uid,
+            "the name cannot be used again, or got the old uid",
+        );
+        let logout = Request::Logout {
+            session: sign_in(NAME, PASSWORD),
+        };
+        expect(auth_ep, &logout, Status::LoggedOut, "its sign-out");
+        expect(way, &delete, Status::AccountDone, "deleting it again");
         check(fs.rmdir(HOME).is_ok(), "cannot remove the directory left");
     }
     expect(way, &delete, Status::NoSuchUser, "an unknown name");

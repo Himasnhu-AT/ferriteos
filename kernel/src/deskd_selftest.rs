@@ -576,10 +576,12 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
 /// Then root deletes it, and it is gone from there.
 #[cfg(not(feature = "dev-accounts"))]
 fn new_account_at_the_desktop(link: &mut deskd::Link) {
-    /// Waits for `what` in the shell's output.
+    const PASSWORD: &str = "erin's own";
+    /// Waits for `what` in the shell's output. What is typed as a password is not shown.
     fn shows(link: &mut deskd::Link, what: &str) {
         let mut seen = Vec::new();
         until(link, 90_000, what, &mut seen, |s| text(s).contains(what));
+        assert!(!text(&seen).contains(PASSWORD), "the password is shown");
     }
     /// Signs out and returns the accounts the daemon then tells the login screen about.
     fn sign_out(link: &mut deskd::Link) -> Vec<String> {
@@ -600,7 +602,7 @@ fn new_account_at_the_desktop(link: &mut deskd::Link) {
     send(link, &ToDeskd::Input(b"useradd erin\n".to_vec()));
     for prompt in ["New password: ", "Again: "] {
         shows(link, prompt);
-        send(link, &ToDeskd::Input(b"erin's own\n".to_vec()));
+        send(link, &ToDeskd::Input([PASSWORD.as_bytes(), b"\n"].concat()));
     }
     shows(link, "erin can sign in now (uid 1000");
     assert_eq!(sign_out(link), ["root", "erin"]);
@@ -609,7 +611,7 @@ fn new_account_at_the_desktop(link: &mut deskd::Link) {
         gid: 1000,
         home: "/home/erin".into(),
     };
-    assert_eq!(sign_in(link, 6, false, "erin", "erin's own"), theirs);
+    assert_eq!(sign_in(link, 6, false, "erin", PASSWORD), theirs);
     start(link, 6);
     let out = command(link, "id");
     assert!(out.contains("uid=1000 gid=1000"), "{out:?}");
@@ -620,7 +622,7 @@ fn new_account_at_the_desktop(link: &mut deskd::Link) {
     let out = command(link, "userdel erin");
     assert!(out.contains("userdel: erin is deleted"), "{out:?}");
     assert_eq!(sign_out(link), ["root"]);
-    let gone = sign_in(link, 8, false, "erin", "erin's own");
+    let gone = sign_in(link, 8, false, "erin", PASSWORD);
     assert_eq!(gone, AuthReply::Denied);
     crate::println!(
         "selftest: accounts OK (one added and deleted at the desktop, the login screen follows)"
@@ -753,6 +755,10 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     );
 
     // the shell can reach the login service, nothing it starts can, and a user gets nowhere there
+    checks.expect(
+        sched::rights_of(shells[0].0, 3) == Some(crate::ipc::R_SEND),
+        "the shell may only send to the login service, and not pass that on",
+    );
     command(link, "run sandbox-probe no-login-service");
     let out = command(link, "echo status=$?");
     checks.expect(

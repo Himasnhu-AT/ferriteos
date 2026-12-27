@@ -1668,6 +1668,16 @@ pub fn live_with_uid(uid: u32) -> usize {
 }
 
 #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+/// The rights of the capability that process `id` holds as `handle`, for the boot self-tests.
+pub fn rights_of(id: u32, handle: u64) -> Option<u8> {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let t = s.threads.iter().find(|t| t.id == id)?;
+        t.caps.get(handle).map(|c| c.rights)
+    })
+}
+
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
 /// (id, uid) of the live user processes named `name`, for the boot self-tests.
 pub fn live_named(name: &str) -> Vec<(u32, u32)> {
     without_irq(|| {

@@ -284,6 +284,39 @@ mod tests {
         );
     }
 
+    /// Whoever gets the name of a deleted account starts without its lock, also after a restart.
+    #[test]
+    fn a_forgotten_account_leaves_no_lock_to_the_next_one_of_its_name() {
+        let mut a = auth();
+        let mut s = scratch(&a);
+        for _ in 0..4 {
+            a.authenticate("alice", b"nope", 0, &mut s).unwrap_err();
+        }
+        assert!(matches!(
+            a.authenticate("alice", b"correct horse", 0, &mut s),
+            Err(AuthError::Locked { .. })
+        ));
+        let locked = a.lockout_to_save(0).expect("a lock to save");
+        a.forget("alice");
+        let forgotten = a.lockout_to_save(0).expect("the change is to be saved");
+        assert!(locked.contains("alice") && !forgotten.contains("alice"));
+        assert!(a.authenticate("alice", b"correct horse", 0, &mut s).is_ok());
+        // the lock was saved, the machine restarted, and the account is deleted after that
+        for (saved, forget, open) in [
+            (&locked, false, false),
+            (&locked, true, true),
+            (&forgotten, false, true),
+        ] {
+            let mut a = auth();
+            a.restore_lockout(saved, 0).unwrap();
+            if forget {
+                a.forget("alice");
+            }
+            let got = a.authenticate("alice", b"correct horse", 0, &mut s);
+            assert_eq!(got.is_ok(), open);
+        }
+    }
+
     #[test]
     fn unknown_user_wrong_password_and_locked_account_look_identical() {
         let mut a = auth();

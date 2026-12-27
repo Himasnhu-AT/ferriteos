@@ -366,6 +366,7 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 | Kill others: kill pids of `init`, `vfsd`, `authd`, a sibling app, itself via wrong id | `ESRCH`; targets still alive |
 | Read `/etc/shadow` through its own session and through a granted-by-mistake path | `EACCES`/`ENOENT` |
 | Connect to `authd`: probe handles 0..63 with a login request; spawn it | no endpoint reachable (`EBADF`); spawn `EPERM` |
+| Reach `authd` from what a session's shell starts: a delete request on every handle | `EBADF` for each; the shell's own capability is send only and cannot be passed on |
 | Ambient calls: `PS`, `NET_INFO`, `NET_PING`, `CONSOLE_READ`, `WRITE`, unknown syscall number | killed with 137 + audit line (or `EPERM` if the class table says deny-with-errno) |
 | fs control ops through a session: `Bind`, `Unbind`, `AttachShm` repeated to exhaust slots, `MAX_HANDLES` open files | `EPERM`; per-app limit reached before the table is exhausted |
 | Shm abuse: map writable without the right, map at a kernel/other address, overlap code, change the buffer mid-request | `EPERM`/`EINVAL`; service result is based on its own copy |
@@ -377,7 +378,8 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 applications' control channel, with uid 10000, a session confined to `/apps/escape` and no network. After each group it checks that the machine has as many free frames, endpoints and
 shared-memory objects as before, that `vfsd` and `authd` answer, and that a second application with the same uid is alive. An eighth run (`bomb`) fills its job and keeps trying for as long as a
 person signs in, works and signs out, and `init` starts its services. `scripts/ktest.sh` looks for a line from every row by its name, in every boot configuration of CI (the second boot of a
-disk skips the suite and says so). The manifest row is tested on the host (`libs/manifest`).
+disk skips the suite and says so). The manifest row is tested on the host (`libs/manifest`). The row about a session's shell is tried by `sandbox-probe no-login-service`, started from the
+console's and the desktop's shell.
 
 Where the run differs from the table's first paragraph or leaves something open:
 - No audit line is checked: there is no audit log yet (6.11).
