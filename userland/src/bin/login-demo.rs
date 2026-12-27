@@ -159,6 +159,31 @@ fn prepare_app(fs: &Fs, ep: u64) -> Option<AppControl> {
 }
 
 #[cfg(feature = "selftest")]
+/// What the file service answers a client that attaches to the session of `cap`: OK, or EACCES if there is
+/// no such session. Unlike [Fs::connect] it maps no buffer, so it can be asked beside an open [Fs], which
+/// has its own at the only address there is for one.
+fn attach_status(cap: u64) -> i32 {
+    let reply = ep_create() as u64;
+    let tx = cap_derive(reply, R_SEND | R_GRANT) as u64;
+    let mut m = [0u8; MAX_MSG];
+    let n = Request::AttachReply
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    check(
+        send_timeout(cap, &m[..n], tx, CALL_TIMEOUT_MS) == 0,
+        "the file service takes no request to attach",
+    );
+    let (n, _) = recv_reply(reply, &mut m, CALL_TIMEOUT_MS);
+    check(n > 0, "the file service does not answer who attaches");
+    let status = Reply::decode(&m[..n as usize])
+        .unwrap_or_else(|_| fail("the file service's answer is malformed"))
+        .status;
+    cap_close(tx);
+    cap_close(reply);
+    status
+}
+
+#[cfg(feature = "selftest")]
 /// A holder of the applications' channel that does not take its answers: nobody waits for it, and what
 /// was started over the channel ends when somebody attaches to it anew.
 fn silent_holder(cap: u64, fs: &Fs) {
@@ -167,7 +192,10 @@ fn silent_holder(cap: u64, fs: &Fs) {
     let (session, _) = first
         .open(APP_UID, APP_UID, &[], APP_ROOT)
         .unwrap_or_else(|_| fail("cannot start a session for an application"));
-    let works = Fs::connect(session).is_ok();
+    check(
+        attach_status(session) == OK,
+        "a session just started for an application does not answer",
+    );
     let reply = ep_create() as u64;
     let tx = cap_derive(reply, R_SEND | R_GRANT) as u64;
     let mut m = [0u8; MAX_MSG];
@@ -187,7 +215,7 @@ fn silent_holder(cap: u64, fs: &Fs) {
         "a second holder of the applications' channel is not answered",
     );
     check(
-        works && Fs::connect(session).err() == Some(FsError(EACCES)),
+        attach_status(session) == EACCES,
         "a session outlived the holder that started it",
     );
     let bind = Request::BindConfined {
