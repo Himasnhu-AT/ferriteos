@@ -80,3 +80,23 @@ fn a_charge_returns_its_pages_when_dropped() {
     }
     assert_eq!(m.used(), 0);
 }
+
+#[test]
+fn a_flood_leaves_every_other_process_of_the_job_its_share() {
+    let m = Meter::new(1);
+    let (flood, shell) = (process_sends(), process_sends());
+    let mut sent = 0;
+    while m.may_send(&flood, 1000) {
+        sent += 1;
+    }
+    assert_eq!(sent, JOB_SEND_BURST + PROCESS_SEND_BURST);
+    let mut got = 0;
+    for ms in 1000..2000 {
+        // the flood takes whatever the job has at once
+        while m.may_send(&flood, ms) {}
+        got += u32::from(m.may_send(&shell, ms));
+    }
+    // the burst, and the rate for a second
+    let share = PROCESS_SEND_BURST + PROCESS_SENDS_PER_SEC;
+    assert!((share - 1..=share).contains(&got), "{got}");
+}

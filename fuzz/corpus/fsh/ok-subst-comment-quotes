@@ -1,0 +1,2 @@
+echo $(echo a # it is
+echo 'b c') "$(echo \$x)"

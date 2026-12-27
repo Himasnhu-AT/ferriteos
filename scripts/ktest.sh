@@ -235,9 +235,11 @@ feeder() {
   await '$ ' && feed 'xcho mid\033[H\033[3~e\033[Fdle\n'
   await '$ ' && feed 'echo down-restores-the-draft\033[A\033[B\n'
   await '$ ' && feed 'cat session-n\t\n'
+  await '$ ' && feed 'ec\tcompleted-a-command\n'
   await '$ ' && feed 'cat /nonexistent5 2>&1\n'
   await '$ ' && feed 'X=viaconsole\n'
   await '$ ' && feed 'echo $X\n'
+  await '$ ' && feed 'echo "today: $(uptime)"\n'
   await '$ ' && feed "$(printf 'echo %01050d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
   await '$ ' && feed 'stat persist-token\n'
@@ -266,6 +268,8 @@ feeder() {
   await '$ ' && feed 'echo console-probe=$?\n'
   # ps shows her her own processes and nobody else's
   await '$ ' && feed 'ps\n'
+  # recalled from the history after the restart
+  await '$ ' && feed 'echo typed-before-the-restart\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -416,6 +420,19 @@ sh_line "cat: /nonexistent2: no such file or directory"
 sh_line "cat: /nonexistent4: no such file or directory"
 sh_line 'var=varvalue quoted varvalue single $V esc$V'
 sh_line 'sh: $V: variable is not set'
+# built-ins in a pipeline and with a redirect ("jobs" sees the shell's own background program)
+sh_line "jobs-seen=1"
+sh_line "built-ins: cd exit wait jobs help id sh run bg set unset"
+sh_line "uid=0 gid=0"
+# command substitution: more than a pipe holds (/big9 is 12288 bytes), an output that is too long, a
+# built-in's output, changes that stay inside, the status of an assignment, the deepest nesting
+sh_line "12288"
+sh_line 'sh: the output of $(...) is longer than 24576 bytes'
+sh_line "subst-status=2"
+sh_line "ls: /subst-no: no such file or directory"
+for l in "varvalues: 9" "uid=0 gid=0 / /home/user" "assign-status=1" "eight deep"; do
+  sh_line "$l"
+done
 sh_line "2"
 # an error that was redirected never reached the console, and each message exists exactly once
 for m in nonexistent2 nonexistent4; do
@@ -447,7 +464,10 @@ sh_line "middle"
 sh_line "down-restores-the-draft"
 [ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
 sh_line "cat: /nonexistent5: no such file or directory"
+sh_line "completed-a-command"
 sh_line "viaconsole"
+# command substitution at the console (the line as typed has a prompt before it)
+sh_re '^today: up [0-9]+ ms$'
 sh_line "made-through-a-link"
 sh_line "copied-onto-a-link"
 login_text "uid=1000 gid=100"
@@ -501,8 +521,49 @@ echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* w
 # the login session's shell is started as the user by the same path
 echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
 echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
+# the application had its session dropped 300 times, which is not worth 300 lines: 16 at once, then one a second
+dropped=$(echo "$out" | grep -c "^vfsd: client .*, dropping session" || true)
+[ "$dropped" -ge 1 ] && [ "$dropped" -lt 150 ] || { echo "boot test FAILED: the file service printed $dropped lines about dropped sessions"; exit 1; }
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
-echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
+# SANDBOXING.md 9.1: every group of rows ran to its end, and every row by its name
+for group in files handles processes memory messages services ambient bomb; do
+  echo "$out" | grep -q "escape: $group: all [0-9]* attempts to get out were refused as specified" || { echo "boot test FAILED: the escape suite's group $group did not finish"; exit 1; }
+done
+for group in files handles processes memory messages services ambient; do
+  echo "$out" | grep -qF "login-demo: after $group: nothing left behind, the services answer" || { echo "boot test FAILED: something was left behind after the escape suite's group $group"; exit 1; }
+done
+while IFS= read -r row; do
+  echo "$out" | grep -q "escape: $row: [1-9][0-9]* attempts refused" || { echo "boot test FAILED: the escape suite did not run: $row"; exit 1; }
+done <<'ROWS'
+paths out of the root
+links
+own files cannot be given away or made setuid
+root-only files stay closed
+links that lead out are not followed
+handles it was not given
+forged and stale handles
+rights and badges
+a full handle table
+a login prompt printed by the kernel
+system programs and other users
+other processes
+a spawn bomb
+a memory bomb
+shared memory
+running data and writing code
+a flood of messages
+the login service
+the service registry
+requests to the file service
+a login prompt on the console
+the network
+ambient calls
+ROWS
+echo "$out" | grep -q "login-demo: login and init started next to a spawn bomb"
+# during a flood of messages, and during those of requests whose answers are taken never, and late
+[ "$(echo "$out" | grep -c "login-demo: the file service answered 50 requests during the flood, the slowest in [0-9]* ms")" = 3 ] || { echo "boot test FAILED: the file service did not answer others during each of the three floods"; exit 1; }
+echo "$out" | grep -q "login-demo: the sessions after a new holder of the channel start in empty places"
+echo "$out" | grep -q "login-demo: the applications' control channel binds no system identity ([0-9]* refused)"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
 # it had the kernel refuse 300 programs called "/login: " and the like: the name is printed as one escaped
 # word that is cut (printf, not echo: the backslashes are part of it) and never followed by a colon, and
@@ -526,6 +587,7 @@ echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memo
 echo "$out" | grep -q "selftest: sandbox OK"
 echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+echo "$out" | grep -q "sandbox-probe: late answers of the file service OK"
 # syscall filter, console and process-list checks are part of that probe; the fuzzer reports itself
 ! echo "$out" | grep -q "sandbox-probe: FAILED" || { echo "boot test FAILED: the sandbox probe reported a failed check"; exit 1; }
 echo "$out" | grep -q "sandbox-probe: syscall fuzz OK ([0-9]* calls in [0-9]* ms)"
@@ -635,12 +697,11 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " && feed 'alice\n'
     await "Password: " && feed 'wonderland\n'
     await "login: starting a session for alice" 90
-    # the same file read twice, with the page cache counters before, between and after
-    await '$ ' && feed 'df\n'
-    await '$ ' && feed 'cksum persist-token\n'
-    await '$ ' && feed 'df\n'
-    await '$ ' && feed 'cksum persist-token\n'
-    await '$ ' && feed 'df\n'
+    # the third line from the end of the last session
+    await '$ ' && feed '\033[A\033[A\033[A\n'
+    # the same file read twice, with the page cache counters before, between and after (one line: each
+    # line typed is written to the history file)
+    await '$ ' && feed 'df; cksum persist-token; df; cksum persist-token; df\n'
     await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'cat session-note\n'
     await '$ ' && feed 'readlink soft-link\n'
@@ -680,6 +741,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
   printf '%s\n' "$clean2" | grep -qxF "persist-$token" || { echo "second boot FAILED: the token written by the first boot did not come back"; exit 1; }
   p2 "^written by alice$"
+  p2 "^typed-before-the-restart$"
   [ "$(printf '%s\n' "$clean2" | grep -cxF "persist-$token")" = 2 ] || { echo "second boot FAILED: the symbolic link does not lead to the token"; exit 1; }
   p2 "^persist-token$"
   p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links, modified ($day_before|$(date -u +%Y-%m-%d)) "
@@ -716,6 +778,15 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ "$(cksum <"$ro")" = "$sum" ] || { echo "third boot FAILED: a boot without arguments changed the disk"; exit 1; }
   [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
   echo "third boot passed: a boot without arguments did not write to the disk"
+
+  # The boots from here on are of a machine of their own: a new disk, always 512 MiB and an entropy device,
+  # never a NIC. Only the number of CPUs is this configuration's. So one that differs from another in one
+  # of those would boot the very same machines again; it leaves them to that one.
+  if [ "${KTEST_NO_NET:-0}" = 1 ] || [ "${KTEST_NO_RNG:-0}" = 1 ] || [ "$ram" != 512M ]; then
+    echo "fourth and later boots SKIPPED: the same machines as in the configuration without KTEST_NO_NET, KTEST_NO_RNG and KTEST_RAM, which boots them"
+    echo "boot test passed"
+    exit 0
+  fi
 
   # Fourth and fifth boot: an image built without the development accounts, as a release is (this one
   # has the self-tests in it; scripts/desktop-test.sh boots the image without them). It
@@ -775,6 +846,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: session ended" 30
   }
   drive_opts=""
+  # the self-tests run once with this image, in the fourth boot; the later ones are about the disk
+  skip=""
   console_boot() { # FEEDER LOG: boots the image with the console login until the feeder is done
     log=$2
     : >"$log"
@@ -784,7 +857,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     pos=0
     timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
       -drive if=none,id=d0,file="$fresh",format=raw$drive_opts -device virtio-blk-device,drive=d0 -device virtio-rng-device \
-      -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
+      -append "ferrite.login=1$skip" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!
     ( $1 ) || true
     kill "$qpid" 2>/dev/null || true
@@ -803,7 +876,9 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
   grep -a -q "^authd: the first password is set, hashed with $production" "$dir/log4" || { echo "fourth boot FAILED: the login service of a release does not say that it hashes with the production parameters"; exit 1; }
   echo "fourth boot passed: an image without development accounts has no password until one is chosen"
+  skip=" ferrite.skip-selftests=1"
   console_boot feeder5 "$dir/log5"
+  grep -a -q "^selftest: SKIPPED: boot argument ferrite.skip-selftests=1" "$dir/log5" || { echo "fifth boot FAILED: the self-tests ran again"; exit 1; }
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
   stored_with "$production" "$dir/log5" || { echo "fifth boot FAILED: /etc/shadow does not hold a hash with the production parameters"; exit 1; }
   echo "fifth boot passed: the chosen password survived a reboot, hashed with the production parameters"

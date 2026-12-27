@@ -5,6 +5,7 @@
 //!
 //! Pure logic with atomics only: the kernel owns one [Meter] per job and passes the numbers in.
 use crate::Class;
+use crate::rate::Bucket;
 use crate::report::Reports;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +16,17 @@ pub const SESSION_PAGES: usize = 8192;
 /// Pages one system process may hold at once (256 MiB of the 512 MiB machine is the most any single
 /// service could ask for). There is no unlimited class.
 pub const SYSTEM_PAGES: usize = 65536;
+/// Messages per second a job that is not a system process may send. A file operation is one message
+/// for up to 64 KiB, so a copy of one large file is held to about 300 MB/s and no slower by this; a
+/// loop that only sends is what it stops.
+pub const JOB_SENDS_PER_SEC: u32 = 10_000;
+/// Messages it may send at once after being quiet.
+pub const JOB_SEND_BURST: u32 = 2_000;
+/// Messages per second that each process may send besides, from its own share: whatever the rest of its job
+/// sends, it can still talk to the services (a shell while one of its programs floods them).
+pub const PROCESS_SENDS_PER_SEC: u32 = 100;
+/// Messages of that share it may send at once.
+pub const PROCESS_SEND_BURST: u32 = 20;
 /// Free frames that unprivileged jobs can never take: they stay for system services.
 pub const FRAME_RESERVE: usize = 512;
 
@@ -80,12 +92,19 @@ impl<M: Deref<Target = Meter>> Drop for Charge<M> {
     }
 }
 
-/// What one job uses of what is limited per job: pages against a fixed limit, and lines on the console.
+/// What one job uses of what is limited per job: pages against a fixed limit, messages against a rate, and
+/// lines on the console.
 #[derive(Debug)]
 pub struct Meter {
     used: AtomicUsize,
     limit: usize,
     reports: Reports,
+    sends: Bucket,
+}
+
+/// The share of a new process.
+pub const fn process_sends() -> Bucket {
+    Bucket::new(PROCESS_SENDS_PER_SEC, PROCESS_SEND_BURST)
 }
 
 impl Meter {
@@ -94,7 +113,15 @@ impl Meter {
             used: AtomicUsize::new(0),
             limit,
             reports: Reports::new(),
+            sends: Bucket::new(JOB_SENDS_PER_SEC, JOB_SEND_BURST),
         }
+    }
+
+    /// Counts a message that a process of the job wants to send now, against the process's `own` share
+    /// first; false if that is used up and the job has sent too many lately (the caller does not ask for
+    /// system processes, which are not limited).
+    pub fn may_send(&self, own: &Bucket, now_ms: u64) -> bool {
+        own.take(now_ms) || self.sends.take(now_ms)
     }
 
     /// What the kernel has printed about the job.

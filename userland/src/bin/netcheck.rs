@@ -68,7 +68,7 @@ fn pair_accepting(port: u16, mask: u64) -> (u64, u64, u64) {
     let c = net_socket();
     check(c >= 0, "socket");
     expect("connect", sock_connect(c as u64, LO, port, 5000), 0);
-    let via = cap_derive(ln as u64, mask & 0xff);
+    let via = cap_derive(ln as u64, mask & (R_SEND | R_RECV | R_GRANT | R_CONNECT));
     check(via >= 0, "derive");
     let (s, ip, _) = sock_accept(via as u64, 2000);
     check(s >= 0, "accept");

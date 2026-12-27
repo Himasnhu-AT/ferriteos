@@ -61,10 +61,14 @@ const fn mask(calls: &[u64]) -> u128 {
 /// Calls no filter takes away: a process must be able to end, and narrowing is always safe.
 const ALWAYS: u128 = mask(&[EXIT, FILTER]);
 
-/// May a process with `filter` make system call `n`? Numbers from [LIMIT] up are not filtered: they
-/// name no call (see there), and the dispatcher answers them with ENOSYS.
+/// May a process with `filter` make system call `n`? Numbers from [LIMIT] up name no call (see there).
+/// They are refused like any other number the filter does not name; only a process with no filter at
+/// all gets as far as the dispatcher, which answers them with ENOSYS.
 pub const fn allows(filter: u128, n: u64) -> bool {
-    n >= LIMIT || (filter | ALWAYS) & (1 << n) != 0
+    if n >= LIMIT {
+        return filter == ALL;
+    }
+    (filter | ALWAYS) & (1 << n) != 0
 }
 
 /// What every utility needs: its streams and a file-service session (messages and the shared
@@ -86,6 +90,45 @@ const UTILITY: u128 = ALWAYS
         SANDBOX_INFO,
         STREAM_READ,
         STREAM_WRITE,
+    ]);
+
+/// What a sandboxed application may call: everything that acts on itself, on its children and on the
+/// capabilities it holds. Not in it: the console, the process list, the network interface, the disk,
+/// starting a process as a user and ending a whole job.
+pub const APP: u128 = UTILITY
+    | mask(&[
+        KILL,
+        SLEEP,
+        CLOCK,
+        SPAWN_IMAGE,
+        13,  // SPAWN
+        14,  // WAIT
+        22,  // PIPE
+        26,  // SPAWN_CAPS
+        29,  // SHM_MAP_EXACT
+        34,  // MMAP
+        36,  // MUNMAP
+        37,  // MPROTECT
+        38,  // THREAD
+        39,  // FUTEX
+        40,  // SOCKET, which also needs network access, and what is done with one
+        41,  // CONNECT
+        42,  // BIND
+        43,  // LISTEN
+        44,  // ACCEPT
+        45,  // SOCK_SEND
+        46,  // SOCK_RECV
+        47,  // SHUTDOWN
+        48,  // RESOLVE, which needs network access too
+        50,  // GETRANDOM
+        52,  // PEER_DEAD
+        53,  // FORK
+        54,  // EXEC
+        55,  // SIGACTION
+        56,  // SIGRETURN
+        57,  // SIGPROCMASK
+        58,  // SIGALTSTACK
+        104, // SERVICE, which needs a capability for the registry
     ]);
 
 /// The filter the utility program `name` is started with.
@@ -144,11 +187,14 @@ mod tests {
     }
 
     #[test]
-    fn numbers_that_name_no_call_reach_the_dispatcher() {
+    fn a_number_that_names_no_call_passes_only_without_a_filter() {
         assert_eq!(LIMIT, 128);
-        assert!(allows(0, LIMIT));
-        assert!(allows(0, 9999));
-        assert!(allows(0, u64::MAX));
+        for n in [LIMIT, 9999, u64::MAX] {
+            assert!(allows(ALL, n));
+            for filter in [0, APP, UTILITY, ALL & !(1 << PS)] {
+                assert!(!allows(filter, n), "{n}");
+            }
+        }
     }
 
     #[test]
