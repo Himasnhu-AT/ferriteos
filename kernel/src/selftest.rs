@@ -665,6 +665,7 @@ fn mm_selftest() {
     if first_boot() {
         run_probe("jobcheck", 1, "process groups, sessions, stop and continue");
         run_probe("ttycheck", 1, "terminals");
+        crate::tty::dead_session_selftest();
         assert_eq!(crate::tty::live(), 0, "terminals leaked");
     }
     let t0 = desktop::uptime_ms();
