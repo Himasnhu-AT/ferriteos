@@ -1380,8 +1380,9 @@ pub fn held(find: impl FnOnce(&CapTable) -> Option<&Cap>) -> Option<Cap> {
         let cap = find(&s.threads[l].caps)?.clone();
         if let Some(loan) = &cap.loan {
             let using = &mut s.threads[c].using;
+            let known = using.iter().flatten().any(|u| Arc::ptr_eq(u, loan));
             // a call that looks at more than two (a spawn) does not wait with them
-            if let Some(free) = using.iter_mut().find(|u| u.is_none()) {
+            if !known && let Some(free) = using.iter_mut().find(|u| u.is_none()) {
                 *free = Some(loan.clone());
             }
         }
@@ -1420,7 +1421,8 @@ pub fn take_back(loan: &Arc<Loan>) {
             taken.push(c);
         }
         // the caller's reference, and those counted here
-        Arc::strong_count(loan) <= 1 + taken.len() + t.caps.handles_to_end(loan)
+        !loan.has_others_under()
+            && Arc::strong_count(loan) <= 1 + taken.len() + t.caps.handles_to_end(loan)
     });
     drop(taken);
     if alone {

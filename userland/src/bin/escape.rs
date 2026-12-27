@@ -145,6 +145,20 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         "flood" => loop {
             send_now(0, b"x", NO_CAP, 0);
         },
+        // every taking back looks for copies in all processes, because of the loan under it
+        "flood-loans" => loop {
+            let Ok((lent, end)) = cap_lend(0, R_SEND) else {
+                exit(1)
+            };
+            let Ok((copy, inner)) = cap_lend(lent, R_SEND) else {
+                exit(1)
+            };
+            if loan_end(end) != 0 || cap_close(copy) != EBADF_SYS {
+                exit(1)
+            }
+            cap_close(end);
+            cap_close(inner);
+        },
         "ambient-child" => {
             every_ambient_call(|_, got| {
                 if got != EPERM_SYS {
@@ -487,6 +501,28 @@ fn handles() {
         cap_close(h);
     }
     row("rights and badges");
+
+    // what was lent is gone when it is taken back, and only the lender can do that
+    let (lent, end) = cap_lend(ep, R_SEND).unwrap_or_else(|_| fail(87, "cannot lend"));
+    let copy = cap_derive(lent, R_SEND) as u64;
+    let shm = shm_create(1) as u64;
+    for h in [ep, lent, copy, SESSION] {
+        sys_refused(loan_end(h), EBADF_SYS, 87, "ended a loan without the right");
+    }
+    for (h, mask, errno) in [(lent, R_SEND | R_RECV, EPERM_SYS), (shm, R_MAP, EINVAL_SYS)] {
+        let got = cap_lend(h, mask).err().unwrap_or(0);
+        sys_refused(got, errno, 87, "lent what cannot be lent");
+    }
+    if loan_end(end) != 0 {
+        fail(87, "cannot take back");
+    }
+    for h in [lent, copy] {
+        let got = send_now(h, b"x", NO_CAP, 0);
+        sys_refused(got, EBADF_SYS, 87, "used what was taken back");
+    }
+    cap_close(shm);
+    cap_close(end);
+    row("what was lent and taken back");
 
     // the table is full at 64, with an error; a receive that could not store what comes with a
     // message does not wait for one
@@ -947,7 +983,9 @@ fn messages() {
     }
     cap_close(go);
     ended(silent, HELD as i64, 83, "the silent service");
-    // the file service itself, with messages that are no requests. login-demo uses it meanwhile.
+    // the file service itself, with messages that are no requests. login-demo uses it meanwhile, and the
+    // kernel is kept busy with taking back loans.
+    let loans = must_start("flood-loans", &[(ep, R_SEND)]);
     report!("escape: flooding the file service");
     let end = uptime_ms() + 1500;
     let (mut taken, mut over) = (0u32, 0u32);
@@ -963,6 +1001,10 @@ fn messages() {
         }
         attempt();
     }
+    if kill(loans) != 0 {
+        fail(88, "lending and taking back went wrong");
+    }
+    ended(loans, 137, 88, "the flood of loans");
     report!("escape: the file service took {taken} messages, {over} were over the rate");
     // the service ended the session of a client that does not take its answers; a new one works
     if fs.reattach().is_err() || fs.stat(".").is_err() {

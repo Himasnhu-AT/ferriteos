@@ -22,8 +22,8 @@
 //! - thread records, capability tables, exit records (64 per process) and messages in flight: 3 MiB;
 //! - a program image copied from the caller (up to 32 MiB), which is [admit_copy]ed: it is only
 //!   made while its size and all the copies in progress still leave the reserve free;
-//! - the loans that lent capabilities are on: each capability keeps at most loans::MAX_DEPTH = 4 alive, of
-//!   64 bytes: under 3 MiB.
+//! - the loans that lent capabilities are on: each capability keeps one alive, of under 100 bytes, with
+//!   at most loans::MAX_DEPTH = 4 marks of 32 bytes: under 3 MiB.
 //!
 //! That is under 31 MiB besides the image copies. The one structure that grew with neither a
 //! capability slot nor a quota page was an address space's list of shared-memory mappings, which is

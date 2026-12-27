@@ -485,6 +485,7 @@ root-only files stay closed
 links that lead out are not followed
 forged and stale handles
 rights and badges
+what was lent and taken back
 a full handle table
 system programs and other users
 other processes

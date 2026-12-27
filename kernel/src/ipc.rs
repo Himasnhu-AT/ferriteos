@@ -309,7 +309,7 @@ impl Cap {
         }
     }
     /// Whether it was taken back: then it is good for nothing, wherever it still is.
-    fn is_dead(&self) -> bool {
+    pub fn is_dead(&self) -> bool {
         self.loan.as_ref().is_some_and(|l| l.is_over())
     }
     fn is_out_on(&self, loan: &Loan) -> bool {
@@ -429,9 +429,9 @@ impl CapTable {
     pub fn give(&mut self, cap: Cap) -> Result<u64, Cap> {
         self.slots.insert(cap)
     }
-    /// Stores two capabilities, or neither: (their handles).
+    /// Stores two capabilities, or neither: (their handles). Neither if one was taken back meanwhile.
     pub fn insert_both(&mut self, a: Cap, b: Cap) -> Result<(u64, u64), (Cap, Cap)> {
-        if self.slots.free() < 2 {
+        if self.slots.free() < 2 || a.is_dead() || b.is_dead() {
             return Err((a, b));
         }
         let first = match self.slots.insert(a) {

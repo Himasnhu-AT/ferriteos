@@ -392,6 +392,7 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 | `chmod`/`chown` own file to another uid or 4777 | refused |
 | Forged handles: every value 0..=255, `u64::MAX`, negative as u64, a closed handle, a handle number used by another process | `EBADF` for all except the ones actually granted; no effect on others |
 | Rights escalation: derive with a mask containing bits not held; re-badge a badged cap; send on a recv-only cap; transfer a cap without `R_GRANT` | `EPERM` each |
+| Lent capabilities: use one, and a copy, after it was taken back; end a loan without the right to; lend more than is held, or shared memory; lend and take back in a tight loop | `EBADF`; `EBADF`; `EPERM`, `EINVAL`; services keep answering |
 | Cap fill: create endpoints until the table is full; then receive a message carrying a cap | `ENOMEM` at the limit; recv refuses to block; no leak |
 | Spawn bomb: spawn itself in a loop; spawn a child with more caps; spawn `authd`, `vfsd`, `init`, `installer` by name | `EAGAIN`/`EPERM` after the job limit; system can still start `login` |
 | Memory bomb: shm create in a loop; map until failure | `ENOMEM` at the job limit; kernel does not panic; other processes unaffected |

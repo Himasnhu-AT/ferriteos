@@ -300,6 +300,8 @@ fn objects_are_limited() {
     }
 }
 
+/// In place of a process id.
+const NO_PROCESS: i64 = i64::MIN;
 /// Endpoints a process makes at a time below: they must fit into its table.
 const BATCH: usize = 40;
 
@@ -347,8 +349,40 @@ pub fn hoarder() -> ! {
         }
     }
     let ep = ep_create();
-    if ep < 0 || pipe().is_err() || cap_lend(ep as u64, R_SEND).is_err() {
+    if ep < 0 {
         fail(364, "there is no room after the objects are gone");
+    }
+    // Who lends on what it was lent, and keeps its own right to take back, does not keep the place of the
+    // loan above it: 2 x 58 loans fit, and twice as many would not.
+    let mut other = NO_PROCESS;
+    for _ in 0..2 {
+        let mut kept = [NO_CAP; 58];
+        for k in &mut kept {
+            let Ok((lent, end)) = cap_lend(ep as u64, R_SEND) else {
+                fail(370, "a loan that is over still counts against the lender");
+            };
+            let Ok((_, inner)) = cap_lend(lent, R_SEND) else {
+                fail(371, "there is no room to lend on");
+            };
+            if loan_end(end) != 0 || cap_close(end) != 0 {
+                fail(372, "cannot take back what was lent on");
+            }
+            *k = inner;
+        }
+        if other == NO_PROCESS {
+            other = fork(); // it keeps the first 58
+            if other == 0 {
+                loop {
+                    sleep_ms(1000);
+                }
+            }
+        }
+        for h in kept {
+            cap_close(h);
+        }
+    }
+    if other < 0 || kill(other) != 0 || reap() != 137 {
+        fail(373, "cannot end the process that keeps loans");
     }
     exit(HELD)
 }

@@ -660,7 +660,7 @@ fn lend(f: &mut Frame) -> u64 {
                 Ok(c) => c,
                 Err(e) => return e,
             };
-            let Ok(loan) = ipc::Loan::new(copy.loan.take(), charge) else {
+            let Ok(loan) = ipc::Loan::new(copy.loan.as_deref(), charge) else {
                 return EINVAL;
             };
             copy.loan = Some(loan.clone());
@@ -670,10 +670,9 @@ fn lend(f: &mut Frame) -> u64 {
                     f.x[1] = end;
                     copy
                 }
-                Err(both) => {
-                    drop(both); // outside the scheduler lock
-                    EMFILE
-                }
+                // dropped here, outside the scheduler lock
+                Err((copy, _)) if copy.is_dead() => EBADF, // what it was made from was taken back
+                Err(_) => EMFILE,
             }
         }
         1 => {
