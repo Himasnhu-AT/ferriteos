@@ -50,6 +50,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Data loss: a normal boot no longer writes test patterns to the disk; a failed `cp` keeps the existing destination; an Editor whose open failed no longer saves over the file; a first format or an installation interrupted by a power cut is finished on the next boot.
 - A slow virtio-blk request no longer marks the disk broken until reboot (the driver sleeps, times out after 10 s and waits for the outstanding request before the next one).
 - Kernel: a kill that raced with the victim going to sleep was lost; senders to a server that had exited waited forever; an interrupt during entry to a new thread could replace its user entry point; TPIDR_EL0 was not switched between threads.
+- Kernel: `mprotect` to executable cleaned only the first cache line of each page, so a program that generated code could run stale instructions.
 - Network: a 1518-byte VLAN frame panicked the kernel; a DNS or ping answer could be delivered to another process; a DHCP client that had given up never tried again.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
