@@ -67,6 +67,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("poll-until-told"), _) => poll_until_told(),
         (Some("file-reader"), _) => file_reader(),
         (Some("mute-client"), _) => mute_client(),
+        (Some("relay"), _) => relay(),
         (Some("reply-server"), _) => reply_server(),
         (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
         (Some("linger"), _) => {
@@ -988,9 +989,123 @@ fn poller_that_outlives_the_last_one() {
     }
 }
 
-/// The file service drops a session that sends a request while an answer is owed to it, which is
-/// what the Close of a file does when the answer before it came too late. After a reattach the
-/// session serves requests again, data included (the login service reads /etc/shadow back so).
+/// How long [relay] keeps a request back: longer than a client waits for the answer, and shorter than
+/// that and what it waits to be heard again.
+const LATE_MS: u64 = 3000;
+
+/// Stands between a client and the file service, whose capability the first message brings, and
+/// passes the requests on. A message without a badge delays the next one, so that its answer comes
+/// too late.
+fn relay() -> ! {
+    let mut buf = [0u8; 256];
+    let (n, service) = recv(0, &mut buf);
+    if n < 0 || service < 0 {
+        fail(251, "the relay was not given the file service");
+    }
+    let mut late = false;
+    loop {
+        let (n, cap, badge) = recv_full(0, &mut buf, FOREVER);
+        if n < 0 {
+            exit(0)
+        }
+        if badge == 0 {
+            late = true;
+            continue;
+        }
+        if core::mem::take(&mut late) {
+            sleep_ms(LATE_MS);
+        }
+        let xfer = if cap < 0 { NO_CAP } else { cap as u64 };
+        if send(service as u64, &buf[..n as usize], xfer) != 0 {
+            fail(252, "the relay cannot pass a request on");
+        }
+        if cap >= 0 {
+            cap_close(xfer);
+        }
+    }
+}
+
+/// What a client sees of a file service that answers too late: the one request fails and the next
+/// ones work, with the files that are open, unless the service gave the session up in between. Then
+/// a file of the old session is not taken for one of the new.
+fn file_service_that_answers_late(session: u64) {
+    use fsproto::wire::{O_CREATE, O_READ, O_WRITE};
+    use userland::fs::{Fs, FsError};
+    const TIMED_OUT: i32 = ETIMEDOUT as i32;
+    const STALE: i32 = EBADF as i32;
+    let ep = ep_create();
+    if ep < 0 {
+        fail(253, "no endpoint");
+    }
+    let ep = ep as u64;
+    let relay = spawn_args("sandbox-probe", &["relay"], ep, R_RECV);
+    if relay < 0 || send(ep, b"the service", session) != 0 {
+        fail(253, "cannot start the relay");
+    }
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, 1);
+    if cap < 0 {
+        fail(253, "cannot derive a capability for the relay");
+    }
+    let Ok(fs) = Fs::connect(cap as u64) else {
+        fail(254, "cannot open a session through the relay")
+    };
+    let delay_next = || {
+        if send(ep, b"late", NO_CAP) != 0 {
+            fail(255, "the relay did not take its order");
+        }
+    };
+    let text = b"written, though nobody waited for the answer";
+    let is_text = |f: &userland::fs::File| {
+        let mut buf = [0u8; 64];
+        matches!(f.read(0, &mut buf), Ok(n) if &buf[..n] == text)
+    };
+
+    let Ok(f) = fs.open("/late", O_READ | O_WRITE | O_CREATE) else {
+        fail(256, "cannot make a file through the relay")
+    };
+    delay_next();
+    if f.write(0, text) != Err(FsError(TIMED_OUT)) {
+        fail(257, "the late answer was not late");
+    }
+    // the Close of a file is what comes next when a write fails
+    if !is_text(&f) || f.close().is_err() {
+        fail(258, "a late answer cost the client its open file");
+    }
+
+    let Ok(old) = fs.open("/late", O_READ) else {
+        fail(259, "a late answer cost the client its session")
+    };
+    delay_next();
+    if fs.stat("/late").err() != Some(FsError(TIMED_OUT)) {
+        fail(257, "the late answer was not late");
+    }
+    sleep_ms(LATE_MS + 1000); // the service waits as long as a client does for its answer to be taken
+    let Ok(new) = fs.open("/late", O_READ) else {
+        fail(
+            260,
+            "the service gave the session up and there is no new one",
+        )
+    };
+    if old.read(0, &mut [0u8; 8]) != Err(FsError(STALE)) || old.close() != Err(FsError(STALE)) {
+        fail(
+            261,
+            "a file of the session before is taken for one of this session",
+        );
+    }
+    if !is_text(&new) {
+        fail(262, "the new session does not read");
+    }
+    drop(new);
+    fs.close();
+    kill(relay);
+    reap();
+    cap_close(cap as u64);
+    cap_close(ep);
+}
+
+/// The file service drops a session that sends a request while an answer is owed to it. After a
+/// reattach the session serves requests again, data included (the login service reads /etc/shadow
+/// back so).
 fn file_session_after_an_abandoned_answer() {
     use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
     use userland::fs::{Control, Fs};
@@ -1021,7 +1136,7 @@ fn file_session_after_an_abandoned_answer() {
         fail(243, "cannot derive the session capability");
     }
     let cap = cap as u64;
-    let Ok(mut fs) = Fs::connect(cap) else {
+    let Ok(fs) = Fs::connect(cap) else {
         fail(244, "cannot open the session")
     };
     let text = b"stored before the answer was given up on";
@@ -1087,10 +1202,18 @@ fn file_session_after_an_abandoned_answer() {
     client_that_is_stopped_often(&fs, client(BADGE + 10, "file-reader"));
     client_that_stops_without_its_answer(&fs, client(BADGE + 11, "mute-client"));
     fs.close();
+    if control.bind(BADGE + 1, 0, 0, &[]).is_err() {
+        fail(243, "cannot bind a session");
+    }
+    let through = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE + 1);
+    if through < 0 {
+        fail(243, "cannot derive the session capability");
+    }
+    file_service_that_answers_late(through as u64);
     drop(control);
     kill(service);
     reap();
-    for c in [cap, root as u64, ep] {
+    for c in [cap, through as u64, root as u64, ep] {
         cap_close(c);
     }
 }

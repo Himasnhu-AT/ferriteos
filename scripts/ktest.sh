@@ -186,9 +186,11 @@ feeder() {
   await '$ ' && feed 'xcho mid\033[H\033[3~e\033[Fdle\n'
   await '$ ' && feed 'echo down-restores-the-draft\033[A\033[B\n'
   await '$ ' && feed 'cat session-n\t\n'
+  await '$ ' && feed 'ec\tcompleted-a-command\n'
   await '$ ' && feed 'cat /nonexistent5 2>&1\n'
   await '$ ' && feed 'X=viaconsole\n'
   await '$ ' && feed 'echo $X\n'
+  await '$ ' && feed 'echo "today: $(uptime)"\n'
   await '$ ' && feed "$(printf 'echo %01050d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
   await '$ ' && feed 'stat persist-token\n'
@@ -217,6 +219,8 @@ feeder() {
   await '$ ' && feed 'echo console-probe=$?\n'
   # ps shows her her own processes and nobody else's
   await '$ ' && feed 'ps\n'
+  # recalled from the history after the restart
+  await '$ ' && feed 'echo typed-before-the-restart\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -370,6 +374,19 @@ sh_line "cat: /nonexistent2: no such file or directory"
 sh_line "cat: /nonexistent4: no such file or directory"
 sh_line 'var=varvalue quoted varvalue single $V esc$V'
 sh_line 'sh: $V: variable is not set'
+# built-ins in a pipeline and with a redirect ("jobs" sees the shell's own background program)
+sh_line "jobs-seen=1"
+sh_line "built-ins: cd exit wait jobs help id sh run bg set unset"
+sh_line "uid=0 gid=0"
+# command substitution: more than a pipe holds (/big9 is 12288 bytes), an output that is too long, a
+# built-in's output, changes that stay inside, the status of an assignment, the deepest nesting
+sh_line "12288"
+sh_line 'sh: the output of $(...) is longer than 24576 bytes'
+sh_line "subst-status=2"
+sh_line "ls: /subst-no: no such file or directory"
+for l in "varvalues: 9" "uid=0 gid=0 / /home/user" "assign-status=1" "eight deep"; do
+  sh_line "$l"
+done
 sh_line "2"
 # an error that was redirected never reached the console, and each message exists exactly once
 for m in nonexistent2 nonexistent4; do
@@ -401,7 +418,10 @@ sh_line "middle"
 sh_line "down-restores-the-draft"
 [ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
 sh_line "cat: /nonexistent5: no such file or directory"
+sh_line "completed-a-command"
 sh_line "viaconsole"
+# command substitution at the console (the line as typed has a prompt before it)
+sh_re '^today: up [0-9]+ ms$'
 sh_line "made-through-a-link"
 sh_line "copied-onto-a-link"
 login_text "uid=1000 gid=100"
@@ -563,12 +583,11 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " && feed 'alice\n'
     await "Password: " && feed 'wonderland\n'
     await "login: starting a session for alice" 90
-    # the same file read twice, with the page cache counters before, between and after
-    await '$ ' && feed 'df\n'
-    await '$ ' && feed 'cksum persist-token\n'
-    await '$ ' && feed 'df\n'
-    await '$ ' && feed 'cksum persist-token\n'
-    await '$ ' && feed 'df\n'
+    # the third line from the end of the last session
+    await '$ ' && feed '\033[A\033[A\033[A\n'
+    # the same file read twice, with the page cache counters before, between and after (one line: each
+    # line typed is written to the history file)
+    await '$ ' && feed 'df; cksum persist-token; df; cksum persist-token; df\n'
     await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'cat session-note\n'
     await '$ ' && feed 'readlink soft-link\n'
@@ -608,6 +627,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
   printf '%s\n' "$clean2" | grep -qxF "persist-$token" || { echo "second boot FAILED: the token written by the first boot did not come back"; exit 1; }
   p2 "^written by alice$"
+  p2 "^typed-before-the-restart$"
   [ "$(printf '%s\n' "$clean2" | grep -cxF "persist-$token")" = 2 ] || { echo "second boot FAILED: the symbolic link does not lead to the token"; exit 1; }
   p2 "^persist-token$"
   p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links, modified ($day_before|$(date -u +%Y-%m-%d)) "
