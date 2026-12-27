@@ -81,11 +81,61 @@ fn hostile_attachments() {
     cap_close(reply);
 }
 
+/// A service that takes the reply endpoint and refuses the transfer buffer, as one does that has
+/// no room for it.
+fn refusing_service(ep: u64) -> ! {
+    let mut reply = NO_CAP;
+    loop {
+        let mut m = [0u8; 256];
+        let (n, cap, _) = recv_full(ep, &mut m, 10_000);
+        if n < 0 {
+            exit(1);
+        }
+        let status = match Request::decode(&m[..n as usize]) {
+            Ok(Request::AttachReply) => {
+                if reply != NO_CAP {
+                    cap_close(reply);
+                }
+                reply = cap as u64;
+                OK
+            }
+            _ => {
+                if cap >= 0 {
+                    cap_close(cap as u64);
+                }
+                ENOSPC
+            }
+        };
+        if let Ok(n) = Reply::err(status).encode(&mut m) {
+            send_timeout(reply, &m[..n], NO_CAP, 2000);
+        }
+    }
+}
+
+/// More attempts to connect fail than a process can have handles, each with a buffer mapped at the usual
+/// address. Whoever connects after that needs the address, and handles.
+fn failed_connections() {
+    let ep = ep_create();
+    check(ep >= 0, 60);
+    let child = fork();
+    if child == 0 {
+        refusing_service(ep as u64);
+    }
+    check(child > 0, 61);
+    for _ in 0..70 {
+        check(err(Fs::connect(ep as u64)) == ENOSPC, 62);
+    }
+    check(kill(child) == 0 && wait().0 == child, 63);
+    cap_close(ep as u64);
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     hostile_attachments();
     print("vfs-client: misdeclared transfer buffers refused\n");
+    failed_connections();
+    print("vfs-client: failed connections leave nothing behind\n");
     // the same session, attached properly, still works
     let fs = match Fs::connect(0) {
         Ok(f) => f,

@@ -89,6 +89,16 @@ pub struct NoSuchUser;
 /// (`fsserver::BindPolicy`).
 pub const PEOPLE: core::ops::RangeInclusive<u32> = 1000..=9999;
 
+/// Why an account cannot get a new password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordError {
+    NoSuchUser,
+    /// The account of a service: nobody signs in as one.
+    System,
+    /// It had no password, and [MAX_SIGN_INS] accounts can sign in already.
+    TooMany,
+}
+
 /// Accounts that can sign in there may be: the login screen has a place for each of them.
 pub const MAX_SIGN_INS: usize = 16;
 
@@ -348,6 +358,16 @@ impl UserDb {
         Ok(())
     }
 
+    /// The highest id of [PEOPLE] that an account or a group has, or 0. What a deleted account had must be
+    /// remembered: its files keep the group too, which need not have the number of the user.
+    pub fn highest_id(&self) -> u32 {
+        let used = self.users.iter().flat_map(|u| [u.uid, u.gid]);
+        used.chain(self.groups.iter().map(|g| g.gid))
+            .filter(|id| PEOPLE.contains(id))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// The database with a new account, in a group of its own with the same name and number. The id is
     /// above every one in use and above `last_id`, the highest that was ever given out: files of a
     /// deleted account must not become somebody else's. Returns the id too.
@@ -366,13 +386,11 @@ impl UserDb {
         if self.users.iter().filter(|u| u.hash.is_some()).count() >= MAX_SIGN_INS {
             return Err(AddError::TooMany);
         }
-        let used = self.users.iter().flat_map(|u| [u.uid, u.gid]);
-        let id = used
-            .chain(self.groups.iter().map(|g| g.gid))
-            .chain([last_id])
-            .filter(|id| PEOPLE.contains(id))
-            .max()
-            .map_or(*PEOPLE.start(), |id| id + 1);
+        let id = self
+            .highest_id()
+            .max(last_id)
+            .saturating_add(1)
+            .max(*PEOPLE.start());
         if !PEOPLE.contains(&id) {
             return Err(AddError::NoIdLeft);
         }
@@ -392,6 +410,27 @@ impl UserDb {
             hash: Some(hash),
         });
         Ok((db, id))
+    }
+
+    /// The database with another password for `name`, and the account's uid.
+    pub fn with_password(
+        &self,
+        name: &str,
+        hash: PasswordHash,
+    ) -> Result<(UserDb, u32), PasswordError> {
+        let user = self.user(name).ok_or(PasswordError::NoSuchUser)?;
+        if user.uid != 0 && !PEOPLE.contains(&user.uid) {
+            return Err(PasswordError::System);
+        }
+        let sign_ins = self.users.iter().filter(|u| u.hash.is_some()).count();
+        if user.hash.is_none() && sign_ins >= MAX_SIGN_INS {
+            return Err(PasswordError::TooMany);
+        }
+        let uid = user.uid;
+        let mut db = self.clone();
+        db.set_hash(name, Some(hash))
+            .map_err(|_| PasswordError::NoSuchUser)?;
+        Ok((db, uid))
     }
 
     /// The database without this account: also not as a member of any group, and without the group
@@ -477,6 +516,41 @@ mod tests {
     }
 
     #[test]
+    fn a_password_is_changed_for_people_and_root_only() {
+        let pw = alloc::format!("{PW}svc:x:50:50::/:/bin/false\n");
+        let gr = alloc::format!("{GR}svc:x:50:\n");
+        let db = parse(&pw, &gr, &alloc::format!("{}svc:!\n", shadow())).unwrap();
+        let new = || PasswordHash::parse(&hash(b"c")).unwrap();
+        for (name, uid) in [("alice", 1000), ("root", 0)] {
+            let (with, id) = db.with_password(name, new()).unwrap();
+            assert_eq!(id, uid);
+            assert_eq!(with.user(name).unwrap().hash, Some(new()));
+            // and nothing else is different
+            let mut same = with.clone();
+            same.set_hash(name, db.user(name).unwrap().hash.clone())
+                .unwrap();
+            assert_eq!(same, db);
+            assert_eq!(reparsed(&with), with);
+        }
+        let no = |name| db.with_password(name, new()).unwrap_err();
+        assert_eq!(no("svc"), PasswordError::System);
+        assert_eq!(no("carol"), PasswordError::NoSuchUser);
+        // root has none here, and there is a limit to how many can sign in
+        let mut full = db.clone();
+        while let Ok((next, id)) =
+            full.with_user(&alloc::format!("u{}", full.users().len()), 0, new())
+        {
+            assert!(id > 1001);
+            full = next;
+        }
+        assert_eq!(
+            full.with_password("root", new()),
+            Err(PasswordError::TooMany)
+        );
+        assert!(full.with_password("alice", new()).is_ok());
+    }
+
+    #[test]
     fn an_account_is_added_and_deleted_and_its_id_is_not_used_again() {
         let db = parse(PW, GR, &shadow()).unwrap();
         let new = || PasswordHash::parse(&hash(b"c")).unwrap();
@@ -489,6 +563,20 @@ mod tests {
         let without = with.without_user("carol").unwrap();
         assert_eq!(without, db, "nothing of the account is left");
         assert_eq!(without.with_user("dave", id, new()).unwrap().1, id + 1);
+        // the group of a deleted account can have a higher number than any user, also one shared with it
+        let high = parse(
+            "root:x:0:0::/root:/bin/sh\nann:x:1000:1700::/home/ann:/bin/sh\n",
+            "root:x:0:\nann:x:1700:\n",
+            &alloc::format!("root:!\nann:{}\n", hash(b"a")),
+        )
+        .unwrap();
+        assert_eq!(high.highest_id(), 1700);
+        let none = high.without_user("ann").unwrap();
+        assert_eq!(none.highest_id(), 0);
+        assert_eq!(
+            none.with_user("dave", high.highest_id(), new()).unwrap().1,
+            1701
+        );
         // names and ids that cannot be given
         for name in ["alice", "wheel"] {
             assert_eq!(db.with_user(name, 0, new()), Err(AddError::NameTaken));

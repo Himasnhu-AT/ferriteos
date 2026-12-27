@@ -19,7 +19,7 @@
 //! - `cmd &` runs a pipeline in the background (its input is empty, its output goes to the console);
 //!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
 //! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`, and
-//!   `useradd userdel` are built in because only the shell can reach the login service; everything
+//!   `useradd userdel passwd` are built in because only the shell can reach the login service; everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
 //!   program of the kernel's built-in set (it talks to the console directly), and
 //!   `run PATH [ARG...]` (a name with a `/`) starts an executable file.
