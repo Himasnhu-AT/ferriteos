@@ -270,8 +270,6 @@ pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
 pub const EOVERFLOW: i64 = -75;
-/// The job has sent more messages lately than it may (sandbox::rate): the message was not sent.
-pub const EAGAIN: i64 = -11;
 /// Writing to a pipe nobody reads, or sending to an endpoint whose every receiver has exited.
 pub const EPIPE: i64 = -32;
 
@@ -289,7 +287,7 @@ pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
     loop {
         let t0 = uptime_ms();
         let r = send_now(ep, msg, xfer, left);
-        if r != EAGAIN || left == 0 {
+        if r != errno::EAGAIN || left == 0 {
             return r;
         }
         // a process whose filter has no SYS_SLEEP asks again at once: the kernel refuses cheaply
@@ -383,12 +381,14 @@ pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
     syscall(SYS_NET_PING, u32::from_be_bytes(ip) as u64, timeout_ms, 0)
 }
 
-/// Error numbers of the socket calls (negative results). A module of its own: the file-system
+/// Error numbers of the socket calls and of a refused send (negative results). A module of its own: the file-system
 /// protocol has same-named constants of another type.
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
     pub const EBADF: i64 = -9;
+    /// The job has sent more messages lately than it may (sandbox::rate): the message was not sent.
+    pub const EAGAIN: i64 = -11;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
     pub const ENOTSUP: i64 = -95;

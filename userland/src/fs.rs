@@ -556,7 +556,7 @@ impl File<'_> {
         let handle = self.h;
         match self.fs.call(Request::Lock { handle, exclusive }) {
             Ok(_) => Ok(true),
-            Err(FsError(fsproto::wire::EAGAIN)) => Ok(false),
+            Err(FsError(EAGAIN)) => Ok(false),
             Err(e) => Err(e),
         }
     }
