@@ -91,12 +91,14 @@ pub const SPAWN_DISCARD: u64 = 1 << 33;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
-/// Raw system call: number in x8, up to three arguments in x0..x2, result in x0.
+/// Raw system call: number in x8, up to three arguments in x0..x2, result in x0. A call may set x1
+/// and x2 too, so every wrapper declares them as changed.
 pub fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     let r: u64;
     // SAFETY: svc traps into the kernel, which validates every argument; no memory is touched here.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r, in("x1") a1, in("x2") a2, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r, inlateout("x1") a1 => _,
+             inlateout("x2") a2 => _, options(nostack));
     }
     r as i64
 }
@@ -222,7 +224,8 @@ pub fn syscall2(n: u64, a0: u64, a1: u64, a2: u64) -> (i64, i64) {
     let (r0, r1): (u64, u64);
     // SAFETY: as in syscall(); the kernel validates all arguments.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r0, inlateout("x1") a1 => r1, in("x2") a2, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a0 => r0, inlateout("x1") a1 => r1,
+             inlateout("x2") a2 => _, options(nostack));
     }
     (r0 as i64, r1 as i64)
 }
@@ -238,7 +241,7 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
     // SAFETY: as in syscall(); the kernel validates all arguments.
     unsafe {
         asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
-             in("x2") a[2], in("x3") a[3], in("x4") a[4], options(nostack));
+             inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], options(nostack));
     }
     (r0 as i64, r1 as i64)
 }
@@ -296,13 +299,20 @@ pub fn recv_full(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
 
 /// The two receive calls: same arguments, same three results.
 fn recv_call(n: u64, ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64) {
+    let (at, len) = (buf.as_mut_ptr() as u64, buf.len() as u64);
+    let (r0, r1, r2) = syscall_ret3(n, [ep, at, len, timeout_ms]);
+    (r0, r1 as i64, r2)
+}
+
+/// Raw syscall for the calls that set x2 besides x0 and x1: up to four arguments, returning all three.
+pub fn syscall_ret3(n: u64, a: [u64; 4]) -> (i64, u64, u64) {
     let (r0, r1, r2): (u64, u64, u64);
-    // SAFETY: as in syscall(); the kernel validates the buffer and all other arguments.
+    // SAFETY: as in syscall(); the kernel validates every argument, buffers included.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") ep => r0, inlateout("x1") buf.as_mut_ptr() as u64 => r1,
-             inlateout("x2") buf.len() as u64 => r2, in("x3") timeout_ms, options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
+             inlateout("x2") a[2] => r2, in("x3") a[3], options(nostack));
     }
-    (r0 as i64, r1 as i64, r2)
+    (r0 as i64, r1, r2)
 }
 
 /// Waits for the answer to a request: like [recv_timeout], but ends with EPIPE as soon as no other
@@ -566,10 +576,20 @@ pub const FILTER_CHILDREN: u64 = 1;
 /// Narrows the system calls this process or its future children may make: bit n of `mask` allows
 /// call number n, and a call that is not allowed fails with EPERM. The mask is intersected with the
 /// one in force, so nothing is ever given back; children inherit it. Exiting and this call itself
-/// stay allowed. Returns (0 or a negative error, the mask now in force for the scope).
-pub fn filter(mask: u64, scope: u64) -> (i64, u64) {
-    let (r, m) = syscall2(SYS_FILTER, mask, scope, 0);
-    (r, m as u64)
+/// stay allowed. The mask covers every call there is, 0 to 127: a mask that names only low numbers
+/// gives up all from 64 up. Returns (0 or a negative error, the mask now in force for the scope); the
+/// mask means nothing after an error.
+pub fn filter(mask: u128, scope: u64) -> (i64, u128) {
+    let (low, high) = sandbox::filter::halves(mask);
+    let (r, low, high) = syscall_ret3(SYS_FILTER, [low, scope, high, 0]);
+    (r, sandbox::filter::from_halves(low, high))
+}
+
+/// The syscall filter of the child `pid` of this process: (0 or a negative error, the mask, which
+/// means nothing after an error).
+pub fn filter_of_child(pid: u64) -> (i64, u128) {
+    let (r, low, high) = syscall_ret3(SYS_SANDBOX_INFO, [2, pid, 0, 0]);
+    (r, sandbox::filter::from_halves(low, high))
 }
 
 pub fn cap_close(h: u64) -> i64 {

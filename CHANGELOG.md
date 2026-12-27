@@ -34,6 +34,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - `KTEST_PROFILE=release` runs the boot test against the test kernel built in the release profile.
 
 ### Changed
+- The syscall filter covers call numbers 0 to 127 (it was 0 to 63). `SYS_FILTER` takes the mask of calls 64 to 127 in x2 and returns that half in x2, as does `SYS_SANDBOX_INFO` selector 2; a caller that leaves it zero gives those calls up.
 - Release builds keep arithmetic overflow checks (kernel and userland); an overflow is a fail-stop panic, not a silent wrap.
 - The boot self-tests, the scripted scenarios and the programs they run are behind the `selftest` cargo feature. Without it the kernel boots straight to the desktop or the console login. `scripts/release.sh` refuses an image that contains self-tests or development accounts.
 - The public development accounts exist only with the `dev-accounts` feature (`cargo kbuild` and `cargo krun` enable it).
@@ -55,7 +56,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ### Security
 - Console input is a capability: the login passes it to the session's shell, and a program that was not handed it cannot read what is typed.
 - `ps` lists only the processes of the caller's uid (system processes see all).
-- Per-process syscall filter: a 64-bit allowlist that can only be narrowed and is inherited by children; the utilities the shell starts get a small one. What each system call requires of its caller is declared in one table, and a call number without an entry is refused.
+- Per-process syscall filter: a 128-bit allowlist that can only be narrowed and is inherited by children; the utilities the shell starts get a small one. What each system call requires of its caller is declared in one table, and a call number without an entry is refused.
 - A program started by a confined process is confined too, and a utility can end only processes of its own user.
 - Kernel heap reserve: with less than 32 MiB of kernel heap free, calls that create kernel objects fail with ENOMEM for unprivileged processes. Page tables for shared-memory mappings are charged to the job, and a mapping that cannot be completed maps nothing.
 - Per-user quota in the file service: one user can take at most 3/8 of its space and metadata, all users together 7/8.

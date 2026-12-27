@@ -50,6 +50,16 @@ fn every_call_constant_has_an_entry_and_every_entry_a_constant() {
 }
 
 #[test]
+fn every_call_can_be_filtered() {
+    use sandbox::filter::{ALL, EXIT, FILTER, LIMIT, allows};
+    for (number, name) in constants() {
+        assert!(number < LIMIT, "{name}: no filter covers {number}");
+        let always = number == EXIT || number == FILTER;
+        assert_eq!(allows(ALL & !(1 << number), number), always, "{name}");
+    }
+}
+
+#[test]
 fn every_call_is_dispatched_by_its_constant_and_nothing_else_is() {
     let mut dispatched = Vec::new();
     let arms = arms();

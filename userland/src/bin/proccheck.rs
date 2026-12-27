@@ -7,7 +7,8 @@ use userland::*;
 /// What a process is, whichever of its threads asks, and what signals do to it. Every scenario runs
 /// in a forked child, which ends with [OK] when everything held; only the first process ends with 0.
 ///
-/// - any thread spawns, waits, kills and shares the capabilities; its filter is the process's
+/// - any thread spawns, waits, kills and shares the capabilities; its filter is the process's, and
+///   fork and exec keep it, calls from 64 up included
 /// - an exit or a fault in any thread ends the process; exec from any thread ends the others
 /// - signals: SIGCHLD, EINTR and SA_RESTART from blocking calls, a thread other than the first,
 ///   SIGSEGV on an alternate stack
@@ -18,6 +19,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let Ok(a) = args(ptr, len) else { exit(100) };
     if a.get(0) == Some("after-exec") {
         after_exec(a.get(1).and_then(|s| s.parse().ok()), a.get(2));
+    }
+    if a.get(0) == Some("still-filtered") {
+        still_filtered();
+        exit(OK)
     }
     parent()
 }
@@ -230,14 +235,45 @@ fn after_exec(write_end: Option<u64>, pid: Option<&str>) -> ! {
     exit(OK)
 }
 
-extern "C" fn narrows(_: usize) -> ! {
-    check(filter(!(1 << SYS_FORK), 0).0 == 0, "cannot filter");
+/// A call number in the upper half of a filter. Filtered it is EPERM, whether it names a call or not.
+const UPPER: u64 = 127;
+
+/// Takes one call away from the process, in the thread that runs this.
+extern "C" fn narrows(call: usize) -> ! {
+    check(filter(!(1 << call), FILTER_SELF).0 == 0, "cannot filter");
     thread_exit()
+}
+
+/// [UPPER] is refused, to this process and to what it starts, and cannot be had back.
+fn still_filtered() {
+    check(syscall(UPPER, 0, 0, 0) == EPERM, "the upper half was lost");
+    for scope in [FILTER_SELF, FILTER_CHILDREN] {
+        check(
+            filter(sandbox::filter::ALL, scope) == (0, !(1 << UPPER)),
+            "a filter is not the one that was set",
+        );
+    }
 }
 
 fn filtered() -> ! {
     let tid = AtomicU32::new(0);
-    let id = start(narrows, 0, &tid);
+    let id = start(narrows, UPPER as usize, &tid);
+    thread_join(&tid, id);
+    still_filtered();
+    let pid = fork();
+    check(pid >= 0, "fork failed");
+    if pid == 0 {
+        still_filtered();
+        exec_embedded("proccheck", &["still-filtered"]);
+        exit(1)
+    }
+    let (p, code) = wait();
+    check(
+        p == pid && code as u64 == OK,
+        "a filter did not survive fork and exec",
+    );
+    let tid = AtomicU32::new(0);
+    let id = start(narrows, SYS_FORK as usize, &tid);
     thread_join(&tid, id);
     check(fork() == EPERM, "fork was not filtered");
     exit(OK)
