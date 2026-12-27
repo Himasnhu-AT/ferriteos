@@ -837,7 +837,13 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
 
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Res<(Reply, i64)> {
     let mut b = [0u8; 256];
-    let (n, cap) = call(ep, m, xfer, reply, &mut b, CALL_TIMEOUT_MS);
+    let (n, cap) = loop {
+        // a signal that this program handles can only end the call before the service has the request
+        match call(ep, m, xfer, reply, &mut b, CALL_TIMEOUT_MS) {
+            (errno::EINTR, _) => {}
+            r => break r,
+        }
+    };
     if n < 0 {
         return Err(FsError(n as i32));
     }

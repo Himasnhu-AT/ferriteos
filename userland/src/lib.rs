@@ -3,6 +3,7 @@
 
 pub mod console;
 pub mod fs;
+pub mod stdio;
 pub mod tty;
 
 use core::arch::asm;
@@ -96,6 +97,8 @@ pub const R_CONNECT: u64 = 32;
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.
 pub const SPAWN_DISCARD: u64 = 1 << 33;
+/// Mask bit of spawn_image: the capability argument is the address of a list, the mask its length.
+pub const SPAWN_LIST: u64 = 1 << 34;
 pub const NO_CAP: u64 = u64::MAX;
 pub const SHM_BASE: u64 = 0x1_1000_0000;
 
@@ -115,10 +118,41 @@ pub fn write(fd: u64, buf: &[u8]) -> i64 {
     syscall(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64)
 }
 
+/// Where [print] prints: [NO_CAP] for the console.
+static OUTPUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
+
+/// Makes [print] and what is built on it print to the stream `h` (see [stdio::attach]).
+pub fn set_output(h: u64) {
+    OUTPUT.store(h, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn output() -> u64 {
+    OUTPUT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// Prints on the console, if this process holds console output: it was started by the kernel, was
-/// handed it, or has it from a parent that did not choose its uid. Otherwise nothing is printed.
+/// handed it, or has it from a parent that did not choose its uid. Otherwise nothing is printed. A
+/// program that was given streams prints there instead, once it has said so (see [stdio::attach]).
 pub fn print(s: &str) {
-    write(1, s.as_bytes());
+    print_bytes(s.as_bytes());
+}
+
+/// The status of a program that ended because nobody reads what it prints: that of one ended by SIGPIPE.
+pub const NO_READER: u64 = 128 + 13;
+
+/// [print] for output that need not be text.
+pub fn print_bytes(b: &[u8]) {
+    match output() {
+        NO_CAP => {
+            write(1, b);
+        }
+        // nobody reads it any more: the program would go on for nobody, perhaps without end
+        h => {
+            if stream_write_all(h, b).is_err() {
+                exit(NO_READER)
+            }
+        }
+    }
 }
 
 /// Console output for core::fmt (no allocation): `uprint!("{} {}", a, b)`.
@@ -176,7 +210,7 @@ impl core::fmt::Write for LineBuf {
 
 /// What [uprint!] calls.
 pub fn print_fmt(a: core::fmt::Arguments) {
-    stream_print_fmt(NO_CAP, a);
+    stream_print_fmt(output(), a);
 }
 
 /// What [stream_println!] calls.
@@ -188,7 +222,7 @@ pub fn stream_print_fmt(to: u64, a: core::fmt::Arguments) {
 
 /// Prints the parts one after the other, in one write if they fit in 256 bytes.
 pub fn print_parts(parts: &[&str]) {
-    let mut line = LineBuf::new(NO_CAP);
+    let mut line = LineBuf::new(output());
     for p in parts {
         let _ = core::fmt::Write::write_str(&mut line, p);
     }
@@ -482,6 +516,7 @@ pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
+    pub const EINTR: i64 = -4;
     pub const EBADF: i64 = -9;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
@@ -1127,6 +1162,25 @@ pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
 /// zeros afterwards, so the image and the program made from it are not both charged to the job.
 pub fn spawn_image_discard(image: &mut [u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
     spawn_image(image, argv, cap, mask | SPAWN_DISCARD)
+}
+
+/// [spawn_image_discard] with a list of capabilities as [spawn_caps] takes it.
+pub fn spawn_image_caps(image: &mut [u8], argv: &[&str], caps: &[(u64, u64)]) -> i64 {
+    let mut list = [0u64; 16];
+    if caps.len() > 8 {
+        return -7; // E2BIG
+    }
+    for (i, (h, m)) in caps.iter().enumerate() {
+        list[2 * i] = *h;
+        list[2 * i + 1] = *m;
+    }
+    let count = caps.len() as u64;
+    spawn_image(
+        image,
+        argv,
+        list.as_ptr() as u64,
+        count | SPAWN_LIST | SPAWN_DISCARD,
+    )
 }
 
 /// [spawn_image] with the image's pointer and length and the argument blob exactly as given (for

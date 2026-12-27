@@ -9,6 +9,7 @@ static mut COUNTER: u64 = 41;
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
+    stdio::attach();
     print(GREETING);
     // .data and .bss are mapped read/write and initialised by the loader
     // SAFETY: single-threaded process; COUNTER is only touched here.

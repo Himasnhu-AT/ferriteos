@@ -23,6 +23,8 @@ impl Console for PipeConsole {
         match stream_read(self.input, buf, timeout_ms) {
             n if n > 0 => Ok(n as usize),
             ETIMEDOUT => Err(IoError::Timeout),
+            // a signal that the program handles: nothing was read, as if nothing had been typed yet
+            errno::EINTR => self.read(buf, timeout_ms),
             // the other end closed: the caller decides what that means (the shell ends)
             0 => Err(IoError::Other(0)),
             n => Err(IoError::Other(n)),

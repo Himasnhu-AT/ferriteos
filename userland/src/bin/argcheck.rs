@@ -9,6 +9,7 @@ use userland::*;
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    stdio::attach();
     let Ok(a) = args(ptr, len) else {
         print("argcheck: undecodable arguments\n");
         exit(2)
@@ -41,7 +42,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         put(b"\n");
     }
-    write(1, &line[..n]);
+    print_bytes(&line[..n]);
     // the environment case: the parent set these variables, nothing else may be there
     if a.get(0) == Some("env") {
         let ok = a.len() == 2

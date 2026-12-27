@@ -10,6 +10,7 @@
 
 const SYS_WRITE: u64 = 1;
 const SYS_EXIT: u64 = 2;
+const SYS_STREAM_WRITE: u64 = 24;
 const MIB: usize = 1024 * 1024;
 const RESERVE_SIZE: usize = 21 * MIB;
 
@@ -22,11 +23,15 @@ pub fn pattern(v: usize) -> u8 {
     ((v.wrapping_mul(251) ^ (v >> 12)) as u8) | 1
 }
 
-fn syscall(n: u64, a0: u64, a1: u64, a2: u64) {
+/// A system call whose last argument, if it takes four, is a timeout: none.
+fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    let r;
     // SAFETY: a system call; the pointers among the arguments are valid for the lengths passed.
     unsafe {
-        core::arch::asm!("svc #0", inlateout("x0") a0 => _, in("x1") a1, in("x2") a2, in("x8") n);
+        core::arch::asm!("svc #0", inlateout("x0") a0 => r, inlateout("x1") a1 => _, inlateout("x2") a2 => _,
+             in("x3") u64::MAX, in("x8") n);
     }
+    r
 }
 
 fn exit(code: u64) -> ! {
@@ -40,8 +45,12 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     exit(101)
 }
 
+/// To standard output (handle 1) if a shell started this program, else to the console.
 fn say(s: &[u8]) {
-    syscall(SYS_WRITE, 1, s.as_ptr() as u64, s.len() as u64);
+    let (at, len) = (s.as_ptr() as u64, s.len() as u64);
+    if syscall(SYS_STREAM_WRITE, 1, at, len) < 0 {
+        syscall(SYS_WRITE, 1, at, len);
+    }
 }
 
 #[unsafe(no_mangle)]

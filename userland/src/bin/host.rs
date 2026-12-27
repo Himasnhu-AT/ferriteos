@@ -10,6 +10,7 @@ use userland::*;
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    stdio::attach();
     let name = match args(ptr, len) {
         Ok(a) if a.len() == 1 => a.get(0).unwrap_or(""),
         _ => {

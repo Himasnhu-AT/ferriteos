@@ -5,12 +5,16 @@
 //! spawn/wait/kill/ps, output through the console write call.
 //!
 //! The file-service capability is handle 0 (see sh-demo and login). Without arguments the shell runs
-//! one script, the file [SCRIPT]; `sh -i [HOME]` is the interactive shell: it reads command lines
-//! from the console (line editing is in the host-tested `lineedit` crate), starts in HOME, and
-//! leaves on `exit` or ^D. `sh -t HOME` is the same shell on a terminal: the capabilities are the
-//! file-service session (handle 0), the stream it reads (handle 1) and the stream it prints to
-//! (handle 2), which the utilities it starts get as their standard streams; nothing touches the
-//! serial console. Any other arguments are a usage error.
+//! one script, the file [SCRIPT], and prints on the console. `sh -t HOME` is the interactive shell of a
+//! session, whose terminal is handle 1: it reads command lines (line editing is in the host-tested
+//! `lineedit` crate), starts in HOME, and leaves on `exit`, on ^D or when the terminal is gone. The
+//! programs it starts get the terminal as their standard streams; nothing touches the serial console.
+//! Any other arguments are a usage error.
+//!
+//! The shell edits the line itself, so while it waits for one the terminal passes every key on. While a
+//! command runs, the terminal has the settings it had at the start, whatever an earlier program set. Each
+//! pipeline is a process group of its own: ^C ends the one in the foreground and not the shell, nor what
+//! runs in the background. ^Z does nothing yet.
 #![no_std]
 #![no_main]
 
@@ -20,11 +24,12 @@ use alloc::{string::String, vec::Vec};
 use lineedit::{Completer, Done, IoError, LineReader, Matches, Reject};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
-use userland::console::{PipeConsole, SysConsole};
+use userland::console::PipeConsole;
 use userland::fs::{File, Fs};
+use userland::tty::Termios;
 use userland::*;
 use ush::history::History;
-use ush::{E, EFAULT, Procs, Res, Shell, Sys};
+use ush::{E, EFAULT, Procs, Program, Res, Shell, Stdio, Stream, Sys};
 use utilspec::{In, Out, Stage};
 
 /// Path of the script the shell runs.
@@ -88,8 +93,8 @@ static ALLOC: ShellAlloc = ShellAlloc {
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
-/// Handles of the streams a shell on a terminal reads and prints to.
-const TERM: (u64, u64) = (1, 2);
+/// Handle of the terminal of an interactive shell.
+const TERM: u64 = 1;
 
 /// Handle of the stream the shell prints to in terminal mode (`NO_CAP` on the serial console).
 static TERM_OUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
@@ -105,6 +110,79 @@ fn say(s: &str) {
     }
 }
 
+/// ^C was typed, and the shell itself was in the foreground.
+static INTERRUPTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: u64, _: u64) {
+    INTERRUPTED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The terminal of an interactive shell, and which of its jobs has it.
+struct Terminal {
+    /// What a command finds, and what the shell needs to read a line.
+    for_commands: Termios,
+    for_editing: Termios,
+    /// The shell's own group.
+    group: i64,
+    /// The job that is being started: is it for the foreground, and its group once there is one.
+    starting: Option<(bool, Option<i64>)>,
+    /// The group in the foreground, if it is not the shell's.
+    lent_to: Option<i64>,
+}
+
+impl Terminal {
+    /// Makes [TERM] the terminal of this shell's session. Err: the call's error.
+    fn take() -> Result<Terminal, i64> {
+        for (sig, handler) in [
+            (SIGINT, on_interrupt as extern "C" fn(u64, u64) as usize),
+            (SIGQUIT, SIG_IGN),
+            // the shell changes the terminal when a job has it, and is never stopped itself
+            (SIGTSTP, SIG_IGN),
+            (SIGTTIN, SIG_IGN),
+            (SIGTTOU, SIG_IGN),
+        ] {
+            let r = sigaction(sig, handler, 0);
+            if r < 0 {
+                return Err(r);
+            }
+        }
+        let r = tty::take_session(TERM);
+        if r < 0 {
+            return Err(r);
+        }
+        let mut for_commands = tty::settings(TERM)?;
+        // the shell cannot continue a stopped job yet, so no key stops one
+        for_commands.keys[tty::cc::VSUSP] = 0;
+        Ok(Terminal {
+            for_commands,
+            for_editing: for_commands.for_line_editor(),
+            group: getpgid(0),
+            starting: None,
+            lent_to: None,
+        })
+    }
+
+    /// The terminal can be gone at any time: the next read says so.
+    fn set(&self, settings: &Termios) {
+        let _ = tty::set(TERM, settings, tty::When::Now);
+    }
+
+    /// Gives the terminal to `group`. One of its processes may have been stopped because it used the
+    /// terminal before it had it.
+    fn lend(&mut self, group: i64) {
+        if tty::set_foreground(TERM, group) == 0 {
+            self.lent_to = Some(group);
+            kill_group(group, SIGCONT);
+        }
+    }
+
+    fn take_back(&mut self) {
+        if self.lent_to.take().is_some() {
+            let _ = tty::set_foreground(TERM, self.group);
+        }
+    }
+}
+
 struct UserSys<'a> {
     fs: &'a Fs,
     /// Capabilities for the console, handed to the utilities as their standard streams. `con_in` is
@@ -113,6 +191,8 @@ struct UserSys<'a> {
     con_out: u64,
     /// Delegated file-service sessions of running utilities: (pid, badge), revoked when the pid is collected.
     sessions: Vec<(u64, u64)>,
+    /// None in a shell that runs a script: all it starts stays in its own group.
+    term: Option<Terminal>,
 }
 
 fn code(e: userland::fs::FsError) -> E {
@@ -124,11 +204,10 @@ fn status(r: i64) -> Res<u64> {
 }
 
 impl<'a> UserSys<'a> {
-    fn new(fs: &'a Fs, term: Option<(u64, u64)>) -> UserSys<'a> {
+    fn new(fs: &'a Fs, term: Option<Terminal>) -> UserSys<'a> {
         let (i, o) = match term {
-            Some((i, o)) => (i as i64, o as i64),
-            // the session's shell holds console input (login gave it) and copies it for its
-            // foreground utilities; a shell running a script may hold none
+            Some(_) => (TERM as i64, TERM as i64),
+            // a shell that runs a script may hold no console input
             None => (console_cap(false), console_cap(true)),
         };
         if o < 0 {
@@ -140,7 +219,29 @@ impl<'a> UserSys<'a> {
             con_in: if i < 0 { NO_CAP } else { i as u64 },
             con_out: o as u64,
             sessions: Vec::new(),
+            term,
         }
+    }
+
+    /// Starts a process with `start`, which returns its pid or an error, in the group of the job that it
+    /// belongs to.
+    fn start(&mut self, start: impl FnOnce() -> i64) -> Res<u64> {
+        let Some(t) = &mut self.term else {
+            return status(start());
+        };
+        let (foreground, group) = t.starting.unwrap_or((false, None));
+        let place = spawn_into(group.unwrap_or(GROUP_NEW));
+        if place < 0 {
+            return Err(place as E);
+        }
+        let pid = start();
+        if pid >= 0 && group.is_none() {
+            t.starting = Some((foreground, Some(pid)));
+            if foreground {
+                t.lend(pid);
+            }
+        }
+        status(pid)
     }
 
     /// Ends the file-service session delegated to the utility with this pid, if it had one.
@@ -268,19 +369,68 @@ impl<'a> Procs for UserSys<'a> {
     fn whoami(&mut self) -> Res<(u32, u32)> {
         self.fs.whoami().map_err(code)
     }
-    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
+    fn start_program(
+        &mut self,
+        program: Program,
+        args: &[String],
+        io: Stdio<u64, u64>,
+    ) -> Res<u64> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        status(spawn_args(name, &refs, NO_CAP, 0))
+        let (con_in, con_out) = (self.con_in, self.con_out);
+        let stdin = match io.stdin {
+            Stream::Pipe(h) => Some(*h),
+            // a shell without console input has none to pass on
+            Stream::Terminal if con_in != NO_CAP => Some(con_in),
+            Stream::Terminal | Stream::Nothing => None,
+        };
+        let out = |s| match s {
+            Stream::Pipe(h) => *h,
+            Stream::Terminal | Stream::Nothing => con_out,
+        };
+        let (stdout, stderr) = (out(io.stdout), out(io.stderr));
+        self.start(|| {
+            stdio::start_with(stdin, stdout, stderr, |caps| match program {
+                Program::Named(name) => spawn_caps(&name, &refs, caps),
+                Program::File(mut image) => spawn_image_caps(&mut image, &refs, caps),
+            })
+        })
     }
-    fn spawn_image(&mut self, mut image: Vec<u8>, argv: &[String]) -> Res<u64> {
-        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        status(userland::spawn_image_discard(&mut image, &refs, NO_CAP, 0))
+    fn new_job(&mut self, foreground: bool) {
+        if let Some(t) = &mut self.term {
+            t.starting = Some((foreground, None));
+        }
+    }
+    fn job_started(&mut self) {
+        if let Some(t) = &mut self.term {
+            t.starting = None;
+        }
+    }
+    fn job_done(&mut self) {
+        if let Some(t) = &mut self.term {
+            t.take_back();
+        }
+    }
+    fn interrupted(&mut self) -> bool {
+        INTERRUPTED.swap(false, core::sync::atomic::Ordering::Relaxed)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
-        let (pid, code) = wait();
-        let pid = status(pid)?;
-        self.release(pid);
-        Ok((pid, code))
+        loop {
+            let (pid, event) = wait_for(0, WUNTRACED, FOREVER).map_err(|e| e as E)?;
+            match event {
+                ChildEvent::Ended(code) => {
+                    self.release(pid as u64);
+                    return Ok((pid as u64, code));
+                }
+                // stopped for using the terminal just before it was given to its job (see
+                // Terminal::lend); a job in the background stays stopped
+                _ => {
+                    let group = getpgid(pid);
+                    if self.term.as_ref().is_some_and(|t| t.lent_to == Some(group)) {
+                        kill_group(group, SIGCONT);
+                    }
+                }
+            }
+        }
     }
     fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>> {
         let (pid, code) = wait_timeout(0);
@@ -335,16 +485,17 @@ impl<'a> Procs for UserSys<'a> {
         caps.push((self.con_out, R_SEND));
         let all = stage.encode(args);
         let refs: Vec<&str> = all.iter().map(String::as_str).collect();
-        let pid = spawn_caps(name, &refs, &caps);
+        let pid = self.start(|| spawn_caps(name, &refs, &caps));
         if let Some((cap, badge)) = delegated {
             cap_close(cap); // the child has its own copy now
-            if pid < 0 {
-                let _ = self.fs.revoke(badge);
-            } else {
-                self.sessions.push((pid as u64, badge));
+            match pid {
+                Ok(pid) => self.sessions.push((pid, badge)),
+                Err(_) => {
+                    let _ = self.fs.revoke(badge);
+                }
             }
         }
-        status(pid)
+        pid
     }
 }
 
@@ -353,7 +504,6 @@ const MAX_LINE: usize = 1000;
 
 enum Mode {
     Script,
-    Interactive { home: String },
     Terminal { home: String },
 }
 
@@ -362,12 +512,6 @@ fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
     let mut it = a.iter();
     match (it.next(), it.next(), it.next()) {
         (None, ..) => Some(Mode::Script),
-        (Some("-i"), None, _) => Some(Mode::Interactive {
-            home: String::from("/"),
-        }),
-        (Some("-i"), Some(home), None) if home.starts_with('/') => Some(Mode::Interactive {
-            home: String::from(home),
-        }),
         (Some("-t"), Some(home), None) if home.starts_with('/') => Some(Mode::Terminal {
             home: String::from(home),
         }),
@@ -421,21 +565,16 @@ fn history_lost(e: E) {
     ));
 }
 
-/// The interactive loop over any console; `term` is the terminal's stream handles, if any.
-fn interactive(fs: &Fs, home: &str, term: Option<(u64, u64)>) -> ! {
-    match term {
-        Some((i, o)) => interactive_on(fs, home, term, &mut PipeConsole::new(i, o)),
-        None => interactive_on(fs, home, term, &mut SysConsole),
-    }
-}
-
-fn interactive_on<C: lineedit::Console>(
-    fs: &Fs,
-    home: &str,
-    term: Option<(u64, u64)>,
-    con: &mut C,
-) -> ! {
-    let mut sys = UserSys::new(fs, term);
+fn interactive(fs: &Fs, home: &str) -> ! {
+    let term = match Terminal::take() {
+        Ok(t) => t,
+        Err(e) => {
+            say(&alloc::format!("sh: cannot take the terminal ({e})\n"));
+            exit(11)
+        }
+    };
+    let mut con = PipeConsole::new(TERM, TERM);
+    let mut sys = UserSys::new(fs, Some(term));
     let mut shell = Shell::new();
     // start in the home directory; if it cannot be entered say so and stay in /
     let quoted = alloc::format!("cd '{home}'");
@@ -460,12 +599,15 @@ fn interactive_on<C: lineedit::Console>(
         _ => open_history(&mut sys, home, uid, &mut rd),
     };
     loop {
+        if let Some(t) = &sys.term {
+            t.set(&t.for_editing);
+        }
         say(prompt);
         let mut completer = ShellCompleter {
             sys: &mut sys,
             cwd: &shell.cwd,
         };
-        match rd.read_line_with(con, true, FOREVER, prompt.as_bytes(), &mut completer) {
+        match rd.read_line_with(&mut con, true, FOREVER, prompt.as_bytes(), &mut completer) {
             Ok(Done::Line) => {
                 let line = String::from(rd.line());
                 if let Some(h) = &mut history
@@ -473,6 +615,9 @@ fn interactive_on<C: lineedit::Console>(
                 {
                     history_lost(e);
                     history = None;
+                }
+                if let Some(t) = &sys.term {
+                    t.set(&t.for_commands);
                 }
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {
@@ -489,9 +634,9 @@ fn interactive_on<C: lineedit::Console>(
                 Reject::NotAscii => "sh: line has a non-ASCII character; not run\n",
                 Reject::Control => "sh: line has a control character; not run\n",
             }),
-            Err(IoError::Lost) => say("\nsh: console input was lost; the line was discarded\n"),
             // the terminal closed its end: the session is over
-            Err(IoError::Other(0)) if term.is_some() => exit(shell.status as u64),
+            Err(IoError::Other(0)) => exit(shell.status as u64),
+            Err(IoError::Lost) => {} // nothing is lost between a terminal and its session
             Err(IoError::Timeout) => {} // cannot happen with FOREVER; the prompt is shown again
             Err(IoError::Other(e)) => {
                 say(&alloc::format!("sh: console read failed ({e})\n"));
@@ -512,13 +657,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             .init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE)
     };
     let Some(mode) = parse_args(ptr, len) else {
-        print("usage: sh [-i [HOME] | -t HOME]\n");
+        print("usage: sh [-t HOME]\n");
         exit(2)
     };
     // from here on every message goes where the shell's output goes
     if let Mode::Terminal { .. } = mode {
-        TERM_OUT.store(TERM.1, core::sync::atomic::Ordering::Relaxed);
-        set_error_stream(TERM.1);
+        TERM_OUT.store(TERM, core::sync::atomic::Ordering::Relaxed);
+        set_error_stream(TERM);
     }
     let fs = match Fs::connect(0) {
         Ok(f) => f,
@@ -530,10 +675,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(10)
         }
     };
-    match &mode {
-        Mode::Interactive { home } => interactive(&fs, home, None),
-        Mode::Terminal { home } => interactive(&fs, home, Some(TERM)),
-        Mode::Script => {}
+    if let Mode::Terminal { home } = &mode {
+        interactive(&fs, home);
     }
     let mut sys = UserSys::new(&fs, None);
     let mut shell = Shell::new();
