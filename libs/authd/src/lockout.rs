@@ -11,7 +11,8 @@
 //! failure forgets them. Somebody who tries a password whenever that is possible gets 9 in the first
 //! 16 minutes and at most 96 a day from then on, and gains nothing by letting a day pass
 //! (four quick ones). There is no lock that lasts: on a machine with one account it would let anybody
-//! at the keyboard shut its owner out for good, and the longest one is the most a bystander can do.
+//! at the keyboard shut its owner out for good. As it is, a bystander who tries again each time a
+//! lock ends can keep the owner out for as long as they go on, and for 15 minutes after that.
 //!
 //! Time is a caller-supplied millisecond counter; it is only compared, never assumed to start at
 //! zero, and a clock that steps backwards cannot shorten a lock.
@@ -37,17 +38,32 @@
 //! machine is off (wall-clock time); what is saved are durations. If the clock is behind the time of
 //! the save, no time counts as passed. A lock is never longer than the policy's longest.
 //!
-//! What is typed as a name is now and then a password, so only names of accounts are written down.
-//! Every name, of an account or not, is saved as its hash bucket (one of 1024), and a name that is
-//! not known otherwise goes on from its bucket. So names that share a bucket can start higher after a
-//! restart, never lower, and that does not tell which of them are real. (An account that signed in
-//! since then is saved as cleared, and does not start higher.)
+//! Names are saved as their hash bucket (one of 1024), with the most failures and the longest lock of
+//! all names in it, and after a restart every name goes on from its bucket. So no failure and no lock
+//! is lost, and what a name answers does not tell whether it is an account. The price is that names
+//! that share a bucket answer for each other: a restart can turn a lock of one into a lock of all,
+//! also of an account that had fewer failures of its own. Whoever does that on purpose could have
+//! failed the account's own name as many times instead.
+//!
+//! A name that signs in after a restart no longer answers for its bucket: from then on it is saved
+//! with a state of its own. That tells that somebody signed in, but so does a count that starts again
+//! without any restart.
+//!
+//! What is typed as a name is now and then a password, so no other name is written down. Its bucket
+//! is: somebody who has the disk can rule out 1023 of 1024 guesses at a password that was typed as a
+//! name lately. Only a key that is not on that disk could prevent this, and there is nowhere to keep
+//! one. Fewer buckets would tell less, but more names would lock each other.
 //!
 //! A saved table that does not parse is an error, and [Table::distrusting] is what to go on with:
 //! every name has used up its free attempts.
 
 use crate::userdb::valid_name;
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec::Vec,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policy {
@@ -186,9 +202,10 @@ pub struct TableFull;
 /// Counters for names the table has forgotten.
 const BUCKETS: usize = 1024;
 
-fn bucket(name: &str) -> usize {
-    // FNV-1a. It need not be secret: making another name collide only raises a count, which
-    // anybody can do by failing that name directly.
+pub(crate) fn bucket(name: &str) -> usize {
+    // FNV-1a. Anybody can work out which names share a bucket. Failing one of them raises the count
+    // of the others and, after a restart, locks them; that takes as many attempts as failing the
+    // others directly.
     let h = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
     });
@@ -213,9 +230,12 @@ fn number(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Table {
     map: BTreeMap<String, State>,
+    /// The names in `map` that have signed in since their bucket was saved. Only these are saved with
+    /// a state of their own; every other name goes on from its bucket.
+    signed_in: BTreeSet<String>,
     /// What was saved, by hash bucket: for the names that are not in `map`.
     restored: BTreeMap<usize, State>,
     /// What forgotten names leave behind: the largest failure count forgotten in each hash bucket.
@@ -223,11 +243,14 @@ pub struct Table {
     forgotten: Vec<u8>,
     /// Failures for which there was no slot, all names together.
     overflow: State,
+    /// Until when the table that was restored had no room (see [Table::full_until]). Most of the names
+    /// it was full of are not in this one.
+    was_full_until: u64,
     /// When `forgotten` or `overflow` last grew or wore off.
     worn_at: u64,
     /// The table size of the policy last used.
     cap: usize,
-    /// Something changed since the table was last saved.
+    /// Something changed since the table was last stored.
     unsaved: bool,
 }
 
@@ -256,14 +279,18 @@ impl Table {
         }
     }
 
-    /// Has the table changed since it was last saved (or made)?
+    /// Has the table changed since it was last stored (or made)?
     pub fn unsaved(&self) -> bool {
         self.unsaved
     }
 
-    /// The table as text for [Table::restore]. `is_account` tells which names may be written down.
-    pub fn save(&mut self, now: u64, p: &Policy, is_account: impl Fn(&str) -> bool) -> String {
+    /// The text [Table::save] made of the table as it is now has been stored.
+    pub fn saved(&mut self) {
         self.unsaved = false;
+    }
+
+    /// The table as text for [Table::restore]. It counts as unsaved until [Table::saved].
+    pub fn save(&self, now: u64, p: &Policy) -> String {
         let mut buckets = self.restored.clone();
         for (name, s) in &self.map {
             let b = buckets.entry(bucket(name)).or_default();
@@ -272,8 +299,8 @@ impl Table {
         buckets.retain(|_, s| s.matters(now, p));
         let mut out = format!("{SAVE_HEADER} {now}\n");
         for (name, s) in &self.map {
-            // one that was cleared is worth a line as long as its bucket says something else
-            if is_account(name) && buckets.contains_key(&bucket(name)) {
+            // (without a line for its bucket it starts from nothing anyway)
+            if self.signed_in.contains(name) && buckets.contains_key(&bucket(name)) {
                 out += &format!("name {name} {}\n", s.save(now, p));
             }
         }
@@ -284,7 +311,8 @@ impl Table {
             out += &format!("forgotten {b} {n}\n");
         }
         let worn = now.saturating_sub(self.worn_at);
-        out += &format!("overflow {} {worn}\n", self.overflow.save(now, p));
+        let full = self.full_until().saturating_sub(now);
+        out += &format!("overflow {} {worn} {full}\n", self.overflow.save(now, p));
         out
     }
 
@@ -336,6 +364,7 @@ impl Table {
         match f[..] {
             ["name", name, a, b, c] if valid_name(name) && self.map.len() < p.max_tracked => {
                 let s = State::restore([a, b, c], elapsed, now, p)?;
+                self.signed_in.insert(String::from(name));
                 self.map.insert(String::from(name), s).is_none()
             }
             ["bucket", key, a, b, c] => {
@@ -349,9 +378,12 @@ impl Table {
                 let n = u8::try_from(number(n)?).ok()?;
                 n > 0 && core::mem::replace(&mut self.forgotten[place(key)?], n) == 0
             }
-            ["overflow", a, b, c, worn] => {
+            ["overflow", a, b, c, worn, full] => {
                 self.overflow = State::restore([a, b, c], elapsed, now, p)?;
                 self.worn_at = now.saturating_sub(elapsed).saturating_sub(number(worn)?);
+                self.was_full_until = now
+                    .saturating_add(number(full)?.min(p.max_delay_ms))
+                    .saturating_sub(elapsed);
                 *ended = true;
                 true
             }
@@ -375,13 +407,26 @@ impl Table {
         if let Some(s) = self.known(name) {
             s.check(now)?;
         }
-        if !self.map.contains_key(name)
-            && self.map.len() >= self.cap
-            && self.map.values().all(|s| s.check(now).is_err())
-        {
-            self.overflow.check(now)?;
+        if self.map.contains_key(name) {
+            return Ok(());
         }
-        Ok(())
+        // the lock that all names without a slot share, until there is a slot
+        State {
+            locked_until: self.overflow.locked_until.min(self.full_until()),
+            ..State::default()
+        }
+        .check(now)
+    }
+
+    /// Until when a name that is not in the table finds no room in it: the end of the first lock, if
+    /// every slot is taken. (A slot whose name is not locked can be had, and then this is past.)
+    fn full_until(&self) -> u64 {
+        let first = if self.map.len() >= self.cap {
+            self.map.values().map(|s| s.locked_until).min()
+        } else {
+            None
+        };
+        self.was_full_until.max(first.unwrap_or(0))
     }
 
     fn wear(&mut self, now: u64, p: &Policy) {
@@ -401,25 +446,29 @@ impl Table {
         self.wear(now, p);
         self.cap = p.max_tracked;
         self.unsaved = true;
-        if !self.map.contains_key(name) && self.map.len() >= p.max_tracked {
+        let new = !self.map.contains_key(name);
+        if new && now < self.full_until() {
+            self.overflow.record_failure(now, p);
+            self.worn_at = now;
+            return Err(TableFull);
+        }
+        if new && self.map.len() >= p.max_tracked {
             // locked names are never evicted, so a lock cannot be flushed by name flooding; of the
             // others, those with the fewest failures go, and their count stays behind as the floor
             let unlocked = self.map.values().filter(|s| s.check(now).is_ok());
-            let Some(fewest) = unlocked.map(|s| s.counting(now, p)).min() else {
-                self.overflow.record_failure(now, p);
-                self.worn_at = now;
-                return Err(TableFull);
-            };
+            // (there is one: otherwise the table is full)
+            let fewest = unlocked.map(|s| s.counting(now, p)).min().unwrap_or(0);
             if self.forgotten.is_empty() {
                 self.forgotten.resize(BUCKETS, 0);
             }
-            let forgotten = &mut self.forgotten;
+            let (forgotten, signed_in) = (&mut self.forgotten, &mut self.signed_in);
             let left = u8::try_from(fewest).unwrap_or(u8::MAX);
             self.map.retain(|n, s| {
                 let keep = s.check(now).is_err() || s.counting(now, p) > fewest;
                 if !keep {
                     let c = &mut forgotten[bucket(n)];
                     *c = (*c).max(left);
+                    signed_in.remove(n);
                 }
                 keep
             });
@@ -445,11 +494,13 @@ impl Table {
 
     pub fn record_success(&mut self, name: &str) {
         let was = self.map.remove(name);
+        self.signed_in.remove(name);
         // the bucket stays, for the other names in it: that this one is cleared is noted, if there
         // is room for it
         let cleared = self.restored.contains_key(&bucket(name)) && self.map.len() < self.cap;
         if cleared {
             self.map.insert(String::from(name), State::default());
+            self.signed_in.insert(String::from(name));
         }
         if was != cleared.then(State::default) {
             self.unsaved = true;
@@ -757,6 +808,29 @@ mod tests {
     }
 
     #[test]
+    fn a_name_without_a_slot_is_told_when_it_can_have_one() {
+        let long = Policy {
+            base_delay_ms: 8000,
+            ..P
+        };
+        let mut t = Table::new();
+        for n in ["a", "b", "c", "d"] {
+            for _ in 0..4 {
+                t.record_failure(n, 0, &long).unwrap(); // locked until 8000
+            }
+        }
+        for _ in 0..4 {
+            // the lock they share would last until 15 000
+            assert_eq!(t.record_failure("new", 7000, &long), Err(TableFull));
+        }
+        let wait = Locked {
+            retry_after_ms: 1000,
+        };
+        assert_eq!(t.check("new", 7000), Err(wait));
+        assert!(t.check("new", 8000).is_ok());
+    }
+
+    #[test]
     fn table_is_bounded_and_never_evicts_locked_names() {
         let mut t = Table::new();
         for n in ["a", "b"] {
@@ -785,12 +859,11 @@ mod tests {
     }
 
     /// The table as it is after a restart that took `off`.
-    fn restarted(t: &mut Table, at: u64, off: u64, p: &Policy) -> Table {
-        let text = t.save(at, p, |n| ACCOUNTS.contains(&n));
+    fn restarted(t: &Table, at: u64, off: u64, p: &Policy) -> Table {
+        let text = t.save(at, p);
         Table::restore(&text, at + off, p).unwrap_or_else(|e| panic!("{e:?}\n{text}"))
     }
 
-    const ACCOUNTS: [&str; 2] = ["root", "alice"];
     /// A wall clock is far from zero.
     const T: u64 = 1_800_000_000_000;
 
@@ -814,12 +887,12 @@ mod tests {
             let mut t = Table::new();
             fail(&mut t, name, 5, T); // locked for 2 s
             let left = |t: &Table, now| t.check(name, now).map_err(|l| l.retry_after_ms);
-            let again = restarted(&mut t, T + 100, 0, &P);
+            let again = restarted(&t, T + 100, 0, &P);
             assert_eq!(left(&again, T + 100), Err(1900));
-            let again = restarted(&mut t, T + 100, 500, &P);
+            let again = restarted(&t, T + 100, 500, &P);
             assert_eq!(left(&again, T + 600), Err(1400));
             // when the lock has run out the count is still there: the next failure locks for longer
-            let mut again = restarted(&mut t, T + 100, 5_000, &P);
+            let mut again = restarted(&t, T + 100, 5_000, &P);
             assert_eq!(left(&again, T + 5_100), Ok(()));
             assert_eq!(again.state(name).failures(), 5);
             fail(&mut again, name, 1, T + 5_100);
@@ -827,7 +900,7 @@ mod tests {
             // and it is forgotten when it would have been
             let end = T + 2_000 + P.forget_after_ms;
             for (now, failures) in [(end - 1, 6), (end, 1)] {
-                let mut again = restarted(&mut t, T + 3_000, now - T - 3_000, &P);
+                let mut again = restarted(&t, T + 3_000, now - T - 3_000, &P);
                 fail(&mut again, name, 1, now);
                 assert_eq!(again.state(name).failures(), failures);
             }
@@ -845,7 +918,7 @@ mod tests {
                 }
                 Err(l) => now += l.retry_after_ms,
             }
-            t = restarted(&mut t, now, 0, &P);
+            t = restarted(&t, now, 0, &P);
         }
         assert_eq!(n, tries(&mut State::default(), T, T + 100_000, &P));
     }
@@ -854,7 +927,7 @@ mod tests {
     fn a_clock_that_is_behind_the_save_neither_unlocks_nor_locks_for_longer() {
         let mut t = Table::new();
         fail(&mut t, "root", 5, T);
-        let text = t.save(T, &P, |_| true);
+        let text = t.save(T, &P);
         for now in [0, 1, 1_000, T - 1] {
             let t = Table::restore(&text, now, &P).unwrap();
             assert_eq!(
@@ -880,33 +953,100 @@ mod tests {
     }
 
     #[test]
-    fn only_names_of_accounts_are_written_down() {
+    fn only_names_that_signed_in_are_written_down() {
         let mut t = Table::new();
         fail(&mut t, "root", 1, T);
         fail(&mut t, "hunter2", 4, T);
-        let text = t.save(T, &P, |n| ACCOUNTS.contains(&n));
-        assert!(text.contains("name root 1 "), "{text}");
-        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!t.save(T, &P).contains("name"), "{}", t.save(T, &P));
+        let mut t = restarted(&t, T, 0, &P);
+        t.record_success("root");
+        fail(&mut t, "root", 1, T);
+        fail(&mut t, "correct-horse", 1, T);
+        let text = t.save(T, &P);
+        assert!(text.contains("\nname root 1 "), "{text}");
+        assert_eq!(text.matches("name").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_table_is_unsaved_until_it_is_said_to_be_stored() {
+        let mut t = Table::new();
+        fail(&mut t, "root", 1, T);
+        let text = t.save(T, &P);
+        assert!(t.unsaved(), "nobody has stored it yet");
+        assert_eq!(t.save(T, &P), text);
+        t.saved();
+        assert!(!t.unsaved());
+        fail(&mut t, "root", 1, T);
+        assert!(t.unsaved());
     }
 
     #[test]
     fn a_restart_does_not_tell_which_names_have_an_account() {
-        // whichever of two names in a bucket failed, and whichever has an account, the other one
-        // looks the same afterwards
+        // the table is not told which of the two has one, and after a restart they answer alike,
+        // however often each has failed before
         let mate = bucket_mate("root");
-        for (failed, other) in [("root", mate.as_str()), (mate.as_str(), "root")] {
-            let mut t = Table::new();
-            fail(&mut t, failed, 4, T);
-            assert!(t.check(other, T).is_ok());
-            let mut t = restarted(&mut t, T, 0, &P);
-            for n in [failed, other] {
-                assert!(t.check(n, T).is_err(), "{n}");
-                assert_eq!(t.state(n).failures(), 4, "{n}");
+        for i in 0..6 {
+            for j in 0..6 {
+                let mut t = Table::new();
+                fail(&mut t, "root", i, T);
+                fail(&mut t, &mate, j, T);
+                let t = restarted(&t, T, 0, &P);
+                assert_eq!(t.check("root", T), t.check(&mate, T), "{i} {j}");
+                assert_eq!(t.state("root"), t.state(&mate), "{i} {j}");
+                assert_eq!(t.state("root").failures() as usize, i.max(j));
+                // and from then on each has a count of its own again
+                for (one, other) in [("root", mate.as_str()), (mate.as_str(), "root")] {
+                    let (mut t, now) = (t.clone(), T + P.max_delay_ms);
+                    fail(&mut t, one, 1, now);
+                    assert_eq!(t.state(one).failures() as usize, i.max(j) + 1);
+                    assert_eq!(t.state(other).failures() as usize, i.max(j));
+                }
             }
-            fail(&mut t, other, 1, T + 1_000);
-            assert_eq!(t.state(other).failures(), 5);
-            assert_eq!(t.state(failed).failures(), 4);
         }
+    }
+
+    #[test]
+    fn a_restart_never_shortens_a_lock_or_drops_a_failure() {
+        let mate = bucket_mate("root");
+        let names = ["root", &mate, "alice", "a", "b", "c", "d", "e"];
+        let left =
+            |t: &Table, n: &str, now| t.check(n, now).map_or_else(|l| l.retry_after_ms, |()| 0);
+        let (mut t, mut now, mut rnd) = (Table::new(), T, 1u64);
+        let mut full = 0;
+        for step in 0..20_000 {
+            // any generator will do (this is Knuth's MMIX)
+            rnd = rnd
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let r = (rnd >> 33) as usize;
+            let n = names[r % names.len()];
+            now += [0, 0, 0, 0, 0, 300, 2_000, 9_000][r / 8 % 8];
+            match r / 64 % 32 {
+                0 => t = restarted(&t, now, 0, &P),
+                1 => now += P.forget_after_ms / 2,
+                2 | 3 if t.check(n, now).is_ok() => t.record_success(n),
+                _ if t.check(n, now).is_ok() => {
+                    let _ = t.record_failure(n, now, &P);
+                }
+                _ => {}
+            }
+            let again = restarted(&t, now, 0, &P);
+            for n in names {
+                let (was, is) = (left(&t, n, now), left(&again, n, now));
+                assert!(is >= was, "step {step}, {n}: {was} ms became {is}");
+                if is > 0 {
+                    continue;
+                }
+                // the next failure has the same consequences, or worse ones
+                let (mut t, mut again) = (t.clone(), again.clone());
+                let room = t.record_failure(n, now, &P);
+                assert_eq!(again.record_failure(n, now, &P), room, "step {step}, {n}");
+                full += usize::from(room.is_err());
+                let (was, is) = (left(&t, n, now), left(&again, n, now));
+                assert!(is >= was, "step {step}, {n}: {was} ms became {is}");
+            }
+        }
+        assert!(full > 0, "the table was never full");
     }
 
     #[test]
@@ -915,12 +1055,12 @@ mod tests {
         let mut t = Table::new();
         fail(&mut t, "root", 4, T);
         let now = T + 1_000;
-        let mut t = restarted(&mut t, T, 1_000, &P);
+        let mut t = restarted(&t, T, 1_000, &P);
         assert!(!t.unsaved());
         t.record_success("root");
         assert!(t.unsaved());
         for _ in 0..3 {
-            t = restarted(&mut t, now, 0, &P);
+            t = restarted(&t, now, 0, &P);
             assert_eq!(t.state("root").failures(), 0);
             assert_eq!(t.state(&mate).failures(), 4);
             // nothing changes with the next one, so nothing has to be stored
@@ -929,6 +1069,13 @@ mod tests {
         }
         fail(&mut t, "root", 3, now);
         assert!(t.check("root", now).is_ok());
+        // its count is its own, whatever the bucket comes to, and so is its lock
+        fail(&mut t, &mate, 1, now);
+        let mut t = restarted(&t, now, 0, &P);
+        assert!(t.check(&mate, now).is_err());
+        assert_eq!(t.state("root").failures(), 3);
+        fail(&mut t, "root", 1, now);
+        assert!(restarted(&t, now, 0, &P).check("root", now).is_err());
     }
 
     #[test]
@@ -938,7 +1085,7 @@ mod tests {
             fail(&mut t, n, 3, T);
         }
         fail(&mut t, "d", 1, T); // the others make room
-        let mut t = restarted(&mut t, T, 0, &P);
+        let mut t = restarted(&t, T, 0, &P);
         fail(&mut t, "root", 1, T);
         assert!(t.check("root", T).is_err(), "the fourth failure locks");
 
@@ -955,8 +1102,31 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(t.record_failure("new", T, &long), Err(TableFull));
         }
-        let text = t.save(T, &long, |_| true);
-        let t = Table::restore(&text, T, &long).unwrap();
+        let mut t = restarted(&t, T, 0, &long);
+        assert!(t.check("never-tried", T + 7_999).is_err());
+        // until the first of the names that had filled the table is no longer locked
+        assert!(t.check("never-tried", T + 8_000).is_ok());
+        assert_eq!(t.record_failure("never-tried", T + 8_000, &long), Ok(()));
+    }
+
+    #[test]
+    fn a_table_that_was_full_still_counts_all_new_names_together_after_a_restart() {
+        let long = Policy {
+            base_delay_ms: 8000,
+            ..P
+        };
+        let mut t = Table::new();
+        for n in ["a", "b", "c", "d"] {
+            for _ in 0..4 {
+                t.record_failure(n, T, &long).unwrap();
+            }
+        }
+        for i in 0..4 {
+            t = restarted(&t, T, 0, &long);
+            let n = format!("new{i}");
+            assert!(t.check(&n, T).is_ok());
+            assert_eq!(t.record_failure(&n, T, &long), Err(TableFull));
+        }
         assert!(t.check("never-tried", T).is_err());
     }
 
@@ -964,7 +1134,7 @@ mod tests {
     fn a_full_table_turns_away_a_name_that_was_restored_too() {
         let mut t = Table::new();
         fail(&mut t, "stranger", 1, T);
-        let mut t = restarted(&mut t, T, 0, &P);
+        let mut t = restarted(&t, T, 0, &P);
         for n in ["a", "b", "c", "d"] {
             fail(&mut t, n, 7, T); // locked for 8 s
         }
@@ -984,14 +1154,21 @@ mod tests {
             fail(&mut t, n, 1 + i % 5, T + 300 * i as u64);
         }
         let now = T + 2_000;
-        let text = t.save(now, &P, |n| ACCOUNTS.contains(&n));
-        let mut again = Table::restore(&text, now, &P).unwrap();
-        assert_eq!(again.save(now, &P, |n| ACCOUNTS.contains(&n)), text);
+        let mut t = restarted(&t, now, 0, &P);
+        t.record_success("a");
+        for n in ["a", "e", "root", "alice"] {
+            fail(&mut t, n, 4, now); // the table is full of locked names
+        }
+        let text = t.save(now, &P);
+        for part in ["\nname a 4 1000 ", "\nbucket ", "\nforgotten ", " 1000\n"] {
+            assert!(text.contains(part), "{part:?} in {text}");
+        }
+        assert_eq!(restarted(&t, now, 0, &P).save(now, &P), text);
     }
 
     #[test]
     fn a_saved_table_is_read_strictly() {
-        let good = "ferrite-lockout-v1 5000\nname root 4 1000 0\nbucket 7 4 1000 0\nforgotten 9 3\noverflow 0 0 0 0\n";
+        let good = "ferrite-lockout-v1 5000\nname root 4 1000 0\nbucket 7 4 1000 0\nforgotten 9 3\noverflow 0 0 0 0 0\n";
         assert!(Table::restore(good, 5000, &P).is_ok());
         // cut short anywhere
         for n in 0..good.len() {
@@ -1015,10 +1192,12 @@ mod tests {
             ("forgotten 9 3", "forgotten 9 0", 4),
             ("forgotten 9 3", "forgotten 9 3\nforgotten 9 3", 5),
             ("forgotten 9 3", "", 4),
-            ("overflow 0 0 0 0\n", "overflow 0 0 0 0\n\n", 6),
+            ("overflow 0 0 0 0 0", "overflow 0 0 0 0", 5),
+            ("overflow 0 0 0 0 0", "overflow 0 0 0 0 -1", 5),
+            ("overflow 0 0 0 0 0\n", "overflow 0 0 0 0 0\n\n", 6),
             (
-                "overflow 0 0 0 0\n",
-                "overflow 0 0 0 0\noverflow 0 0 0 0\n",
+                "overflow 0 0 0 0 0\n",
+                "overflow 0 0 0 0 0\noverflow 0 0 0 0 0\n",
                 6,
             ),
         ] {
@@ -1050,17 +1229,18 @@ mod tests {
             locked_until: 0,
             failed_at: T + 1 - p.forget_after_ms,
         };
-        let mut t = Table {
-            map: (0..p.max_tracked)
-                .map(|i| (format!("{i:a>32}"), old))
-                .collect(),
+        let names = (0..p.max_tracked).map(|i| format!("{i:a>32}"));
+        let t = Table {
+            map: names.clone().map(|n| (n, old)).collect(),
+            signed_in: names.collect(),
             restored: (0..BUCKETS).map(|b| (b, old)).collect(),
             forgotten: alloc::vec![u8::MAX; BUCKETS],
             overflow: old,
+            was_full_until: T + p.max_delay_ms,
             cap: p.max_tracked,
             ..Table::default()
         };
-        let text = t.save(T, &p, |_| true);
+        let text = t.save(T, &p);
         assert_eq!(text.lines().count(), 1 + p.max_tracked + 2 * BUCKETS + 1);
         assert!(text.len() <= fsproto::wire::BUF_SIZE, "{}", text.len());
         assert!(Table::restore(&text, T, &p).is_ok());
