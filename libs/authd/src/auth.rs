@@ -86,14 +86,18 @@ impl Authenticator {
         self.table = Table::distrusting(now_ms, &self.policy);
     }
 
-    /// The lockout state as text, if an attempt has changed it since it was last asked for. It is to
-    /// be stored before the attempt is answered, or a restart right after buys another one.
-    pub fn lockout_to_save(&mut self, now_ms: u64) -> Option<String> {
-        let db = &self.db;
-        self.table.unsaved().then(|| {
-            self.table
-                .save(now_ms, &self.policy, |name| db.user(name).is_some())
-        })
+    /// The lockout state as text, if an attempt has changed it since it was last stored. It is to be
+    /// stored before the attempt is answered, or a restart right after buys another one.
+    pub fn lockout_to_save(&self, now_ms: u64) -> Option<String> {
+        self.table
+            .unsaved()
+            .then(|| self.table.save(now_ms, &self.policy))
+    }
+
+    /// What [Authenticator::lockout_to_save] gave has been stored. Until this is said, every attempt
+    /// asks for it to be stored again.
+    pub fn lockout_saved(&mut self) {
+        self.table.saved();
     }
 
     pub fn db(&self) -> &UserDb {
@@ -414,6 +418,66 @@ mod tests {
     }
 
     #[test]
+    fn a_lockout_that_could_not_be_stored_is_offered_again_at_the_next_attempt() {
+        let mut a = auth();
+        let mut s = scratch(&a);
+        for _ in 0..4 {
+            let _ = a.authenticate("alice", b"bad", 0, &mut s);
+        }
+        assert!(a.lockout_to_save(0).is_some());
+        // the store failed, and the next attempt is refused: that changes nothing in the table
+        assert!(matches!(
+            a.authenticate("alice", b"bad", 1, &mut s),
+            Err(AuthError::Locked { .. })
+        ));
+        assert!(a.lockout_to_save(1).is_some());
+        a.lockout_saved();
+        assert_eq!(a.lockout_to_save(1), None);
+    }
+
+    #[test]
+    fn a_restart_answers_the_same_for_a_real_and_a_made_up_name() {
+        const T: u64 = 1_800_000_000_000;
+        // the bucket of a name is no secret, so somebody can find one that shares alice's
+        let mate = (0..)
+            .map(|i| format!("x{i}"))
+            .find(|n| crate::lockout::bucket(n) == crate::lockout::bucket("alice"))
+            .unwrap();
+        let mut s = scratch(&auth());
+        let mut run = |tried: [(&str, usize); 2]| {
+            let mut a = auth();
+            for (name, times) in tried {
+                for _ in 0..times {
+                    let _ = a.authenticate(name, b"bad", T, &mut s);
+                }
+            }
+            let mut replies = Vec::new();
+            for restart in 0..2 {
+                let now = T + restart * 700;
+                if let Some(text) = a.lockout_to_save(now) {
+                    a = auth();
+                    a.restore_lockout(&text, now).unwrap();
+                }
+                for at in [0, 600, 5_000] {
+                    for (name, _) in tried {
+                        replies.push(a.authenticate(name, b"bad", now + at, &mut s));
+                    }
+                }
+            }
+            replies
+        };
+        for i in 0..5 {
+            for j in 0..5 {
+                assert_eq!(
+                    run([("alice", i), (&mate, j)]),
+                    run([(&mate, i), ("alice", j)]),
+                    "{i} {j}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_stored_lockout_that_is_damaged_gives_nobody_free_attempts() {
         let mut s = scratch(&auth());
         for damaged in ["", "ferrite-lockout-v1 0\n", "no such thing"] {
@@ -581,6 +645,10 @@ mod tests {
 
     /// root's hash is as new ones are, alice's is from a time of cheaper ones.
     fn mixed(salt: &[u8]) -> Authenticator {
+        accounts(STRONG, salt)
+    }
+
+    fn accounts(root: Params, salt: &[u8]) -> Authenticator {
         let hash = |p: Params, pw: &[u8], salt: &[u8]| {
             let mut mem = vec![ZERO_BLOCK; p.blocks()];
             PasswordHash::create(p, pw, salt, &mut mem)
@@ -588,11 +656,11 @@ mod tests {
                 .encode()
         };
         let db = UserDb::parse(
-            "root:x:0:0::/root:/bin/sh\nalice:x:1000:0::/home/alice:/bin/sh\n",
+            "root:x:0:0::/root:/bin/sh\nalice:x:1000:0::/home/alice:/bin/sh\nsvc:x:50:0::/:/bin/false\n",
             "root:x:0:\n",
             &format!(
-                "root:{}\nalice:{}\n",
-                hash(STRONG, b"toor", &[3; 16]),
+                "root:{}\nalice:{}\nsvc:!\n",
+                hash(root, b"toor", &[3; 16]),
                 hash(P, b"correct horse", salt)
             ),
         )
@@ -661,6 +729,35 @@ mod tests {
 
     #[test]
     fn every_failure_costs_the_same_work() {
+        let dear = Params {
+            m_kib: 36,
+            t: 9,
+            p: 1,
+        };
+        for root in [STRONG, dear] {
+            let mut a = accounts(root, &[7; 16]);
+            let mut s = scratch(&a);
+            for (name, password) in [
+                ("root", "wrong"),
+                ("alice", "wrong"), // her hash is a cheap one
+                ("svc", "wrong"),   // no password
+                ("ghost", "wrong"), // no account
+                ("No Name", "wrong"),
+                ("", ""),
+            ] {
+                let before = argon2::FILLED.get();
+                let got = a.authenticate(name, password.as_bytes(), 0, &mut s);
+                let work = argon2::FILLED.get() - before;
+                assert_eq!(got, Err(AuthError::Denied), "{name:?}");
+                // less than the smallest hash there is
+                let short = root.work() - work;
+                assert!(short < 8, "{name:?}: {short} of {} KiB short", root.work());
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_made_up_reaches_the_work_of_the_most_expensive_hash() {
         let p = |m_kib, t| Params { m_kib, t, p: 1 };
         // what is made up for a hash of each kind, up to the work of the most expensive one
         for (done, work, m) in [

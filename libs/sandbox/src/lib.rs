@@ -210,6 +210,7 @@ pub mod exits;
 pub mod filter;
 pub mod quota;
 pub mod rate;
+pub mod report;
 pub mod services;
 
 #[cfg(test)]

@@ -21,8 +21,8 @@ const SESSION: i64 = 2;
 // bits of diskprog's probe status
 const NO_DISK: i64 = 1 << 2;
 const NO_NET: i64 = 1 << 3;
-const NO_CONSOLE: i64 = 1 << 4;
-/// What an ordinary program of this user looks like.
+const CONFINED: i64 = 1 << 5;
+/// What an ordinary program of this user looks like: it has the console and is not confined.
 const PLAIN: i64 = SESSION | NO_DISK | (UID as i64) << 8;
 
 fn check(ok: bool, what: &str) {
@@ -266,7 +266,7 @@ fn as_user() {
 }
 
 fn confined() {
-    let ok = probe("/t/prog", 0).is_ok_and(|code| code & NO_CONSOLE != 0);
+    let ok = probe("/t/prog", 0).is_ok_and(|code| code & CONFINED != 0);
     let _ = stream_write_all(0, if ok { b"y" } else { b"n" });
 }
 

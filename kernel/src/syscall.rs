@@ -7,6 +7,7 @@ use alloc::sync::Arc;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use sandbox::authority;
+use sandbox::report::Shown;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -45,14 +46,14 @@ pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 /// The service registry. a0 = the operation, a1 = a capability for the registry, a2/a3 = a service name.
-/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send and
-/// grant rights, a copy of which clients get (needs R_RECV on a1; EEXIST if a live process has the
+/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send,
+/// receive and grant rights, a copy of which clients get, to send only (needs R_RECV on a1; EEXIST if a live process has the
 /// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
 /// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
 /// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
 /// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
 /// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
-/// name or the caller provides as many services as it may, EMFILE if the caller's table is full.
+/// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
@@ -160,7 +161,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_CLOCK: u64 = 51;
 
 /// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
-/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// endpoint has exited, or the provider that offered it as a service has and nobody else came to receive
+/// on it (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
@@ -343,6 +345,20 @@ const NONE: u64 = u64::MAX;
 /// Most capabilities one spawn can hand to the child.
 const MAX_SPAWN_CAPS: u64 = 8;
 
+/// Says on the console that the caller was refused something, or was ended for what it did. A program
+/// can bring that about as often as it likes, so a job gets only so many lines
+/// ([sandbox::report::Reports]); the next one that is printed says how many are missing. A name in
+/// `what` that came from a program goes through [Shown], and no colon follows it: on a terminal where the
+/// line wraps, the name `/xxxlogin` and a colon would make a row that begins with a prompt.
+pub(crate) fn report(what: core::fmt::Arguments) {
+    let meter = sched::with_current(|t| t.meter.clone());
+    match meter.reports().admit(crate::desktop::uptime_ms()) {
+        Some(0) => crate::println!("{what}"),
+        Some(n) => crate::println!("{what} ({n} earlier messages about this job not shown)"),
+        None => {}
+    }
+}
+
 /// Starts a program and records its parent. A table that cannot hold the capabilities, or too many
 /// processes, are errors.
 fn start_program(
@@ -357,8 +373,9 @@ fn start_program(
         Ok(id) => {
             if let sched::Origin::ProcessAs(uid) = origin {
                 crate::println!(
-                    "sandbox: pid {} started {name} as pid {id} with uid {uid}",
-                    current_id()
+                    "sandbox: pid {} started {} as pid {id} with uid {uid}",
+                    current_id(),
+                    Shown(name)
                 );
             }
             500 + id as u64
@@ -368,20 +385,21 @@ fn start_program(
 }
 
 /// The error number for a program that was not started. A refusal by the policy or the quota is
-/// also counted and reported on the console.
+/// also counted and reported on the console ([report]).
 fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     match e {
         crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
-            crate::println!(
-                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
+            report(format_args!(
+                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {} ({d})",
                 n.0,
                 n.1.class,
                 n.1.uid,
-                n.1.depth
-            );
+                n.1.depth,
+                Shown(name)
+            ));
             match d {
                 sandbox::Deny::SystemProgram | sandbox::Deny::SetUid => EPERM,
                 sandbox::Deny::BadUid => EINVAL,
@@ -392,7 +410,10 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
-            crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
+            report(format_args!(
+                "sandbox: pid {id} may not start {} (job memory quota: {r:?})",
+                Shown(name)
+            ));
             ENOMEM
         }
         crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
@@ -567,9 +588,9 @@ fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
         Ok(()) => 0,
         Err(MapError::Quota(r)) => {
             let id = current_id();
-            crate::println!(
+            report(format_args!(
                 "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
-            );
+            ));
             ENOMEM
         }
         Err(MapError::OutOfMemory) => ENOMEM,
@@ -682,7 +703,10 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
             if !matches!(cap.obj, Obj::Endpoint(_)) {
                 return EBADF;
             }
-            if cap.rights & (ipc::R_SEND | ipc::R_GRANT) != ipc::R_SEND | ipc::R_GRANT {
+            // who cannot receive on it serves nobody: a client could register what it connected to, and
+            // keep it from being dead when its provider ends
+            let provider = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT;
+            if cap.rights & provider != provider {
                 return EPERM;
             }
             let Ok(offer) = cap.derive(ipc::R_SEND, None) else {
@@ -693,11 +717,11 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
                 Ok(()) => 0,
                 Err(why) => {
                     if why == Refused::Reserved {
-                        crate::println!(
+                        report(format_args!(
                             "sandbox: pid {} (class {class:?}) may not register the service {}",
                             current_id(),
                             core::str::from_utf8(name.as_bytes()).unwrap_or("?")
-                        );
+                        ));
                     }
                     refused(why)
                 }
@@ -745,6 +769,11 @@ const SHM_MAX_PAGES: u64 = 1024;
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
+    #[cfg(feature = "selftest")]
+    assert!(
+        !sched::with_process(|t| t.confined && t.caps.console_output(0).is_some()),
+        "a confined process holds console output"
+    );
     let (unfiltered, admitted) = sched::with_process(|t| {
         let caller = authority::Caller {
             confined: t.confined,
@@ -959,10 +988,10 @@ fn dispatch(f: &mut Frame) {
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
                     #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
-                    crate::println!(
+                    report(format_args!(
                         "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
                         current_id()
-                    );
+                    ));
                     ENOMEM
                 }
                 Err(crate::mm::uspace::ShmError::NoMemory) => ENOMEM,
@@ -2143,14 +2172,14 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     if matches!(ec, 0x20 | 0x24) && signal::deliver_fault(f, far) {
         return;
     }
-    crate::println!(
+    report(format_args!(
         "user fault in pid {}: EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} - process killed",
         500 + sched::current_pid(),
         ec,
         esr,
         f.elr,
         far
-    );
+    ));
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     sched::exit_process(sched::EXIT_FAULT)

@@ -124,26 +124,33 @@ impl core::fmt::Write for ConsoleWriter {
     }
 }
 
-/// Console output collected so that a line is one write: programs and the kernel share the console, and
-/// what is written in pieces can have somebody else's line in the middle. Longer output than the
-/// buffer goes out in pieces.
+/// Output collected so that a line is one write: programs and the kernel share the console, and what is
+/// written in pieces can have somebody else's line in the middle. Longer output than the buffer goes
+/// out in pieces.
 struct LineBuf {
     buf: [u8; 256],
     len: usize,
+    /// The stream it goes to, or [NO_CAP] for the console.
+    to: u64,
 }
 
 impl LineBuf {
-    const fn new() -> LineBuf {
+    const fn new(to: u64) -> LineBuf {
         LineBuf {
             buf: [0; 256],
             len: 0,
+            to,
         }
     }
     fn flush(&mut self) {
-        if self.len > 0 {
-            write(1, &self.buf[..self.len]);
-            self.len = 0;
+        let line = &self.buf[..self.len];
+        if self.to != NO_CAP {
+            // that nobody reads the stream any more is not the printing program's business
+            let _ = stream_write_all(self.to, line);
+        } else if !line.is_empty() {
+            write(1, line);
         }
+        self.len = 0;
     }
 }
 
@@ -162,14 +169,19 @@ impl core::fmt::Write for LineBuf {
 
 /// What [uprint!] calls.
 pub fn print_fmt(a: core::fmt::Arguments) {
-    let mut line = LineBuf::new();
+    stream_print_fmt(NO_CAP, a);
+}
+
+/// What [stream_println!] calls.
+pub fn stream_print_fmt(to: u64, a: core::fmt::Arguments) {
+    let mut line = LineBuf::new(to);
     let _ = core::fmt::Write::write_fmt(&mut line, a);
     line.flush();
 }
 
 /// Prints the parts one after the other, in one write if they fit in 256 bytes.
 pub fn print_parts(parts: &[&str]) {
-    let mut line = LineBuf::new();
+    let mut line = LineBuf::new(NO_CAP);
     for p in parts {
         let _ = core::fmt::Write::write_str(&mut line, p);
     }
@@ -187,6 +199,14 @@ macro_rules! uprint {
 macro_rules! uprintln {
     ($($a:tt)*) => {
         $crate::print_fmt(format_args!("{}\n", format_args!($($a)*)))
+    };
+}
+
+/// [uprintln!] to the stream capability given first, for a program that was not given the console.
+#[macro_export]
+macro_rules! stream_println {
+    ($to:expr, $($a:tt)*) => {
+        $crate::stream_print_fmt($to, format_args!("{}\n", format_args!($($a)*)))
     };
 }
 
@@ -208,7 +228,8 @@ pub fn yield_now() {
 }
 
 /// 1 if every process that received on the endpoint behind `h` (held with the send right) has
-/// exited, 0 if not, or a negative error.
+/// exited, or the provider that offered it as a service has and nobody else came to receive on it; 0 if
+/// not, or a negative error.
 pub fn peer_dead(h: u64) -> i64 {
     syscall(SYS_PEER_DEAD, h, 0, 0)
 }
@@ -274,7 +295,8 @@ pub const EOVERFLOW: i64 = -75;
 pub const EPIPE: i64 = -32;
 
 /// Sends a message (and optionally transfers a capability); blocks until received. EPIPE: processes
-/// have received on the endpoint and all of them have exited (an endpoint nobody has received on
+/// have received on the endpoint and all of them have exited, or the provider that offered it as a
+/// service has ended and nobody else came to receive on it (any other endpoint nobody has received on
 /// yet is waited for).
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
@@ -875,7 +897,7 @@ fn service(op: u64, registry: u64, name: &str, offer: u64) -> i64 {
 }
 
 /// Registers this process as the provider of the service `name`, until it ends: whoever connects gets
-/// a copy of `offer`, an endpoint capability held with the send and grant rights. `registry` is a
+/// a copy of `offer` to send with; it is an endpoint held with the send, receive and grant rights. `registry` is a
 /// capability for the service registry with R_RECV. EEXIST if the name is taken, EPERM if the
 /// capability is not good for it or it is a reserved name and this is not a system process.
 pub fn service_register(registry: u64, name: &str, offer: u64) -> i64 {
@@ -891,6 +913,13 @@ pub fn service_connect(registry: u64, name: &str) -> i64 {
 /// A copy of `registry` that is good for `name` only, to hand to one provider or client.
 pub fn service_narrow(registry: u64, name: &str) -> i64 {
     service(2, registry, name, 0)
+}
+
+/// Is this process confined, as a utility and what it starts are? Asks for a console there is none of:
+/// a confined caller is refused (EPERM) before the kernel looks at that, any other is told EINVAL,
+/// whether it holds the console or not. For tests; a syscall filter without the call says EPERM too.
+pub fn is_confined() -> bool {
+    syscall(SYS_CONSOLE_CAP, 2, 0, 0) == errno::EPERM
 }
 
 /// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
@@ -1148,9 +1177,26 @@ pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
     )
 }
 
+/// Where a panic is reported: [NO_CAP] for the console.
+static ERROR_STREAM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
+
+/// Has a panic of this program reported on the stream `h`. For a program that was not given the console
+/// (nothing it prints there arrives) and holds a stream for its messages.
+pub fn set_error_stream(h: u64) {
+    ERROR_STREAM.store(h, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// How long a panic waits for room in a full stream: a reader that has stopped reading does not keep
+/// the program from ending.
+const PANIC_WRITE_MS: u64 = 1000;
+
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    print("user panic\n");
+    let text = b"user panic\n";
+    match ERROR_STREAM.load(core::sync::atomic::Ordering::Relaxed) {
+        NO_CAP => write(1, text),
+        h => stream_write(h, text, PANIC_WRITE_MS),
+    };
     exit(101)
 }
 

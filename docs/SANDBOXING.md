@@ -16,8 +16,10 @@ Enforced today:
   that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS` (`EPERM` for a process with a filter: 6.6). A new system call needs an entry.
 - **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the session's shell. Output (`SYS_WRITE`)
   belongs to the programs the kernel starts. A child has it if its parent holds it and may grant it, unless the parent chose a uid for the child: there, where a
-  user's session or an application starts, it has to be handed over in the spawn call, or the child has none. The login hands it to the shell of a console
-  session. A desktop session and a sandboxed application get neither, so they cannot print a login prompt (T: boot `sandbox-probe`, `escape`, and the desktop
+  user's session or an application starts, it has to be handed over in the spawn call, or the child has none. A forked child is a copy with every capability of
+  its parent, those it may not grant included, so it has output exactly if its parent does; threads share it, and it stays across an exec, except of a utility,
+  which is confined and has none of its own. The login hands it to the shell of a console
+  session. A desktop session and a sandboxed application get neither, so neither can write to the console (T: boot `sandbox-probe`, `escape`, and the desktop
   session's shell).
 - **Service registry** (`libs/sandbox/src/services.rs`, `SYS_SERVICE` = 104): registering a service under a name and finding one each need a capability for the
   registry, for every name or for one. The kernel gives it only to the programs that start the system's services (`deskd`, `login-demo`). A reserved name
@@ -31,6 +33,11 @@ Enforced today:
   10000 up that are confined to a root directory, and only those bound over the same channel. The root directory must be owned by that uid (it is found without permission checks), at most half of the service's
   bindings are applications', nobody waits for a holder that does not take its answers, and when the channel is attached to anew what it had started ends. An application's session can start 3 more, and applications together
   leave `SLOTS_KEPT_FROM_APPS` of the session slots free (`libs/fsserver/src/lib.rs`).
+- **What the kernel prints about a program is the kernel's text** (`libs/sandbox/src/report.rs`). It says on the console when it refuses a spawn or memory and
+  when a program faults. A program's name in such a line is one word of at most 64 printable ASCII characters, with spaces, colons and everything else escaped
+  (`\x20`), and a job gets 16 such lines at once and then one per second; the next line that is printed says how many are missing. So an application can make
+  a line of the kernel appear that contains a word it chose, but not a prompt: no colon is printed in the word or behind it
+  (T: `libs/sandbox/tests/report.rs`, boot `escape`).
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
@@ -284,7 +291,7 @@ The kernel does not need to know the uid for file access (the file service deriv
 ### 6.9 Services and the registry
 No global name lookup exists for apps; `appd` wires `connect` caps at spawn. A *provider* (a service that registers a name) needs a `Register` capability that only `init`/`appd` hand out, and a name on `RESERVED_SERVICES` (`authd`, `vfsd`, `init`, `appd`, `audit`, `netd`, `fs`, `compositor`, `kernel`) can be registered only by its system owner.
 Done in the kernel: `SYS_SERVICE` with a capability that is good for all names or for one, to register, to connect or both, and the reserved names (T: `libs/sandbox/tests/services.rs`; boot: `sandbox-probe`). What a client gets is a copy of the endpoint capability the provider chose to offer, with the send right only (and the grant right if the registry capability has it).
-The table has 32 places. As many as there are reserved names are kept for those, and a process that is not the system's has at most four names, so applications cannot keep a system service from starting again. When a provider ends, its names are free and whoever waits on its endpoint, or sends to it later, gets `EPIPE`, also if the provider never served anybody; an endpoint that another process serves goes on. Not done: `appd`, and which names an application may provide, which belongs to the design of the service manager.
+The table has 32 places. As many as there are reserved names are kept for those, and the processes of a job that is not the system's have at most four names together, so applications cannot keep a system service from starting again. When a provider ends, its names are free and whoever waits on its endpoint, or sends to it later, gets `EPIPE`, also if the provider never served anybody; an endpoint that another process serves goes on. Not done: `appd`, and which names an application may provide, which belongs to the design of the service manager.
 `libs/manifest` already refuses to let an app *request* a reserved service. Manifest version 1 has no `provide` capability: an app cannot publish a system-wide service; two apps cooperate by a parent passing an endpoint to a child it spawned.
 
 ### 6.10 Shared memory
