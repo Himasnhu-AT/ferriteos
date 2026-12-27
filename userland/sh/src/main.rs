@@ -173,6 +173,10 @@ impl Terminal {
         if tty::set_foreground(TERM, group) == 0 {
             self.lent_to = Some(group);
             kill_group(group, SIGCONT);
+            // typed after the job had started and before it had the terminal
+            if INTERRUPTED.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                kill_group(group, SIGINT);
+            }
         }
     }
 

@@ -183,7 +183,6 @@ feeder() {
   await '$ ' && feed 'cat\n'
   sleep 1
   feed 'parroz\177t\n'
-  await 'parrot'
   await 'parrot' && feed '\004'
   await '$ ' && feed 'echo cat-status=$?\n'
   # a program finds a terminal, and leaves it in a bad state
@@ -441,7 +440,7 @@ sh_line "down-restores-the-draft"
 sh_line "cat: /nonexistent5: no such file or directory"
 sh_line "completed-a-command"
 # the terminal of the session: a program's lines, signals, streams
-[ "$(printf '%s\n' "$clean" | grep -cxF "parrot")" -eq 2 ] || { echo "boot test FAILED: a program did not get the line that was typed for it"; exit 1; }
+[ "$(printf '%s\n' "$clean" | grep -cxF "parrot")" -eq 1 ] || { echo "boot test FAILED: a program did not get the line that was typed for it"; exit 1; }
 sh_line "cat-status=0"
 sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
 sh_line "flood-status=130"

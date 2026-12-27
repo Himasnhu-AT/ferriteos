@@ -1,6 +1,6 @@
 //! Programs that the boot test starts with `run` in a session, on the serial console and in the
 //! desktop's Terminal.
-use tty::{Termios, When, lflag};
+use userland::tty::{self, Termios, When, lflag};
 use userland::*;
 
 const EPERM: i64 = -1;
@@ -40,9 +40,18 @@ pub fn terminal() -> ! {
         tty::session(stdio::STDOUT) == getsid(0) && getsid(0) != getpid() as i64,
         "it is not the terminal of the session",
     );
+    // the shell gives the terminal to a job once it has started it
+    let t0 = uptime_ms();
+    while tty::foreground(stdio::STDOUT) != getpgid(0) {
+        check(
+            uptime_ms() < t0 + 20_000,
+            "the program is not in the foreground",
+        );
+        sleep_ms(5);
+    }
     check(
-        tty::foreground(stdio::STDOUT) == getpgid(0) && getpgid(0) == getpid() as i64,
-        "the program is not a job in the foreground",
+        getpgid(0) == getpid() as i64,
+        "the program is not a job of its own",
     );
     check(
         tty::control(stdio::STDOUT, TIOCSTI, b"x".as_ptr() as u64) == ENOTTY,
