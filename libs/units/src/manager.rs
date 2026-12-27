@@ -1,0 +1,418 @@
+use crate::unit::{Ready, Restart, Unit};
+use alloc::{string::String, vec::Vec};
+use deskproto::supervise::Restarts;
+
+/// Why a unit cannot be managed at all. The others are not affected, except those that need it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Problem {
+    /// It needs a unit that does not exist, or that has a problem itself.
+    Needs(String),
+    /// It needs itself, directly or through others.
+    Circle,
+    /// Another unit has the name already.
+    NameTaken,
+    /// There are [crate::MAX_UNITS] already.
+    TooMany,
+}
+
+/// Why a unit is not running and will not be started again by itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    /// It is not to be started again after a failure. The status it ended with, if it ran.
+    Once(Option<u64>),
+    /// It failed again and again. The status it ended with last, if it ran.
+    TooOften(Option<u64>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    /// Not running: it was stopped, or something it needs is not there.
+    Down,
+    /// Running and not ready yet, since then.
+    Starting(u64),
+    Up,
+    /// Asked to stop, or killed, at that time.
+    Stopping {
+        since: u64,
+        killed: bool,
+        /// It is ending because it failed, not because somebody wanted it to.
+        failed: bool,
+    },
+    /// It failed and is started again at that time.
+    Pausing(u64),
+    /// It has done its work and ended with status 0.
+    Finished,
+    Failed(Failure),
+}
+
+/// What the service manager has to do to the unit with this number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    /// Start it, then call [Manager::could_not_start] if that failed.
+    Start(usize),
+    /// Ask it to stop.
+    Ask(usize),
+    Kill(usize),
+}
+
+/// What somebody who looks up a unit's service is told.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lookup {
+    /// It is there.
+    Up,
+    /// It will be: ask again.
+    Soon,
+    /// It will not be unless somebody starts it.
+    Gone,
+}
+
+struct Entry {
+    name: String,
+    unit: Unit,
+    /// Places in the list, all before this one's.
+    needs: Vec<usize>,
+    state: State,
+    /// It is to run.
+    wanted: bool,
+    /// It is to stop and then to start again.
+    again: bool,
+    restarts: Restarts,
+}
+
+impl Entry {
+    fn runs(&self) -> bool {
+        matches!(
+            self.state,
+            State::Starting(_) | State::Up | State::Stopping { .. }
+        )
+    }
+    /// It is there for those that need it, and is to stay.
+    fn serves(&self) -> bool {
+        matches!(self.state, State::Up | State::Finished) && self.wanted && !self.again
+    }
+}
+
+/// The units and what is to become of them. Tell it what happened, then carry out what [Manager::next]
+/// says until it says nothing more, then wait for the next event, but not beyond [Manager::wake_at].
+///
+/// A unit runs only while all it needs is ready. When one of those ends or is to stop, the unit is
+/// stopped first, and starts again when it is back.
+pub struct Manager {
+    /// Those that are needed come before those that need them.
+    list: Vec<Entry>,
+}
+
+impl Manager {
+    /// Puts the units in order. Those that cannot be managed come back with the reason.
+    pub fn new(units: Vec<(String, Unit)>) -> (Manager, Vec<(String, Problem)>) {
+        let mut bad = Vec::new();
+        let mut left: Vec<(String, Unit)> = Vec::new();
+        for (name, unit) in units {
+            if left.iter().any(|(n, _)| *n == name) {
+                bad.push((name, Problem::NameTaken));
+            } else if left.len() == crate::MAX_UNITS {
+                bad.push((name, Problem::TooMany));
+            } else {
+                left.push((name, unit));
+            }
+        }
+        let mut list: Vec<Entry> = Vec::new();
+        // each round takes the first unit whose needs are all in the list
+        while let Some(i) = left.iter().position(|(_, u)| {
+            u.needs
+                .iter()
+                .all(|need| list.iter().any(|e| e.name == *need))
+        }) {
+            let (name, unit) = left.remove(i);
+            let needs = (0..list.len())
+                .filter(|&e| unit.needs.contains(&list[e].name))
+                .collect();
+            list.push(Entry {
+                name,
+                unit,
+                needs,
+                state: State::Down,
+                wanted: true,
+                again: false,
+                restarts: Restarts::default(),
+            });
+        }
+        // The rest needs something that is not there, or is in a circle, or needs one of those. Taking
+        // out whatever has a need that is nowhere leaves the circles and what hangs on them.
+        while let Some((i, need)) = left.iter().enumerate().find_map(|(i, (_, u))| {
+            let nowhere = |n: &&String| {
+                !list.iter().any(|e| e.name == **n) && !left.iter().any(|(l, _)| l == *n)
+            };
+            Some((i, u.needs.iter().find(nowhere)?.clone()))
+        }) {
+            bad.push((left.remove(i).0, Problem::Needs(need)));
+        }
+        while let Some(i) = left.iter().position(|(name, _)| reaches(&left, name, name)) {
+            // all of one circle, before what only leads to it
+            let circle: Vec<String> = left
+                .iter()
+                .map(|(n, _)| n)
+                .filter(|n| reaches(&left, &left[i].0, n) && reaches(&left, n, &left[i].0))
+                .cloned()
+                .collect();
+            left.retain(|(n, _)| !circle.contains(n));
+            bad.extend(circle.into_iter().map(|n| (n, Problem::Circle)));
+        }
+        for (name, unit) in left {
+            let missing = |n: &&String| !list.iter().any(|e| e.name == **n);
+            let need = unit.needs.iter().find(missing).cloned().unwrap_or_default();
+            bad.push((name, Problem::Needs(need)));
+        }
+        (Manager { list }, bad)
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.list.iter().position(|e| e.name == name)
+    }
+    pub fn name(&self, i: usize) -> &str {
+        &self.list[i].name
+    }
+    pub fn unit(&self, i: usize) -> &Unit {
+        &self.list[i].unit
+    }
+    pub fn state(&self, i: usize) -> State {
+        self.list[i].state
+    }
+
+    /// The unit it waits for: one it needs that is not ready.
+    pub fn waits_for(&self, i: usize) -> Option<usize> {
+        let e = &self.list[i];
+        let waits = e.wanted && e.state == State::Down;
+        e.needs
+            .iter()
+            .copied()
+            .find(|n| waits && !self.list[*n].serves())
+    }
+
+    pub fn lookup(&self, i: usize) -> Lookup {
+        // For each up to this one, whether it serves and will go on to, and whether it will at some time.
+        // What it needs comes before it.
+        let mut seen: Vec<(bool, bool)> = Vec::with_capacity(i + 1);
+        for e in &self.list[..=i] {
+            let stays = e.serves() && e.needs.iter().all(|n| seen[*n].0);
+            let comes = e.wanted
+                && !matches!(e.state, State::Failed(_))
+                && e.needs.iter().all(|n| seen[*n].1);
+            seen.push((stays, comes));
+        }
+        match (self.list[i].state, seen[i]) {
+            (State::Up, (true, _)) => Lookup::Up,
+            (State::Finished, (true, _)) | (_, (_, false)) => Lookup::Gone,
+            _ => Lookup::Soon,
+        }
+    }
+
+    /// Somebody wants it to run, and with it what it needs. One that was given up gets all its tries again.
+    pub fn start(&mut self, i: usize) {
+        let mut wanted = alloc::vec![false; self.list.len()];
+        wanted[i] = true;
+        // what a unit needs comes before it, so every one is marked before its turn
+        for n in (0..=i).rev() {
+            let e = &mut self.list[n];
+            if !wanted[n] || n != i && e.serves() {
+                continue;
+            }
+            e.needs.iter().for_each(|need| wanted[*need] = true);
+            e.wanted = true;
+            if matches!(
+                e.state,
+                State::Failed(_) | State::Finished | State::Pausing(_)
+            ) {
+                e.state = State::Down;
+                e.restarts = Restarts::default();
+            }
+        }
+    }
+
+    /// Somebody wants it not to run. What needs it stops before it does.
+    pub fn stop(&mut self, i: usize) {
+        let e = &mut self.list[i];
+        e.wanted = false;
+        e.again = false;
+        if !e.runs() {
+            e.state = State::Down;
+        }
+    }
+
+    /// Stops it, if it runs, and starts it.
+    pub fn restart(&mut self, i: usize) {
+        self.start(i);
+        let e = &mut self.list[i];
+        e.again = e.runs();
+    }
+
+    /// Everything stops, what needs something before what it needs.
+    pub fn stop_all(&mut self) {
+        (0..self.list.len()).for_each(|i| self.stop(i));
+    }
+
+    /// Nothing runs any more.
+    pub fn all_down(&self) -> bool {
+        !self.list.iter().any(Entry::runs)
+    }
+
+    /// The unit says that it is ready. Only one that is starting can become ready.
+    pub fn ready(&mut self, i: usize, now: u64) {
+        let e = &mut self.list[i];
+        if matches!(e.state, State::Starting(_)) {
+            e.state = State::Up;
+            e.restarts.ready(now);
+        }
+    }
+
+    /// Its process has ended, with this status.
+    pub fn ended(&mut self, i: usize, status: u64, now: u64) {
+        let e = &mut self.list[i];
+        if !e.runs() {
+            return;
+        }
+        // whoever asked for a stop or another start gets that, however it ended
+        if core::mem::take(&mut e.again) || !e.wanted {
+            e.state = State::Down;
+            return;
+        }
+        match e.state {
+            State::Stopping { failed: false, .. } => e.state = State::Down,
+            State::Stopping { .. } => self.failed(i, Some(status), now),
+            _ if status == 0 && e.unit.restart != Restart::Always => e.state = State::Finished,
+            _ => self.failed(i, Some(status), now),
+        }
+    }
+
+    /// It could not be started.
+    pub fn could_not_start(&mut self, i: usize, now: u64) {
+        if matches!(self.list[i].state, State::Starting(_) | State::Up) {
+            self.failed(i, None, now);
+        }
+    }
+
+    fn failed(&mut self, i: usize, status: Option<u64>, now: u64) {
+        let e = &mut self.list[i];
+        e.state = if e.unit.restart == Restart::Never {
+            State::Failed(Failure::Once(status))
+        } else {
+            match e.restarts.failed(now) {
+                Some(pause) => State::Pausing(now.saturating_add(pause)),
+                None => State::Failed(Failure::TooOften(status)),
+            }
+        };
+    }
+
+    /// The next thing to do, if there is one now. It counts as done from here on.
+    pub fn next(&mut self, now: u64) -> Option<Action> {
+        // stopping goes from the end, so that whatever needs a unit has been looked at before it
+        for i in (0..self.list.len()).rev() {
+            let e = &self.list[i];
+            let served = e.needs.iter().all(|n| self.list[*n].serves());
+            let in_use = self.list[i + 1..]
+                .iter()
+                .any(|d| d.needs.contains(&i) && d.runs());
+            let leaves = !e.wanted || e.again || !served;
+            let (start_ms, stop_ms) = (e.unit.start_ms, e.unit.stop_ms);
+            let e = &mut self.list[i];
+            match e.state {
+                State::Starting(_) | State::Up if leaves && !in_use => {
+                    let killed = stop_ms == 0;
+                    e.state = State::Stopping {
+                        since: now,
+                        killed,
+                        failed: false,
+                    };
+                    return Some(if killed {
+                        Action::Kill(i)
+                    } else {
+                        Action::Ask(i)
+                    });
+                }
+                State::Starting(since) if now >= since.saturating_add(start_ms) => {
+                    e.state = State::Stopping {
+                        since: now,
+                        killed: true,
+                        failed: true,
+                    };
+                    return Some(Action::Kill(i));
+                }
+                State::Stopping {
+                    since,
+                    killed: false,
+                    failed,
+                } if now >= since.saturating_add(stop_ms) => {
+                    e.state = State::Stopping {
+                        since,
+                        killed: true,
+                        failed,
+                    };
+                    return Some(Action::Kill(i));
+                }
+                State::Pausing(until) if now >= until => e.state = State::Down,
+                // its work is to be done again when what it was done for has gone and come back
+                State::Finished if !served => e.state = State::Down,
+                _ => {}
+            }
+        }
+        for i in 0..self.list.len() {
+            let e = &self.list[i];
+            if e.state == State::Down && e.wanted && e.needs.iter().all(|n| self.list[*n].serves())
+            {
+                let e = &mut self.list[i];
+                e.again = false;
+                e.state = State::Starting(now);
+                if e.unit.ready == Ready::Started {
+                    self.ready(i, now);
+                }
+                return Some(Action::Start(i));
+            }
+        }
+        None
+    }
+
+    /// When [Manager::next] can have something to do although nothing happened until then.
+    pub fn wake_at(&self) -> Option<u64> {
+        self.list
+            .iter()
+            .filter_map(|e| match e.state {
+                State::Starting(since) => Some(since.saturating_add(e.unit.start_ms)),
+                State::Stopping {
+                    since,
+                    killed: false,
+                    ..
+                } => Some(since.saturating_add(e.unit.stop_ms)),
+                State::Pausing(until) => Some(until),
+                _ => None,
+            })
+            .min()
+    }
+}
+
+/// Whether `from` needs `to`, directly or through others in the list.
+fn reaches(units: &[(String, Unit)], from: &str, to: &str) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut open: Vec<&str> = alloc::vec![from];
+    while let Some(name) = open.pop() {
+        for need in units
+            .iter()
+            .filter(|(n, _)| n == name)
+            .flat_map(|(_, u)| &u.needs)
+        {
+            if need == to {
+                return true;
+            }
+            if !seen.contains(&need.as_str()) {
+                seen.push(need);
+                open.push(need);
+            }
+        }
+    }
+    false
+}
