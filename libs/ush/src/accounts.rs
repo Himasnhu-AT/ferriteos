@@ -1,10 +1,10 @@
-//! The built-ins that change who can sign in: `useradd` and `userdel`. They are not programs of their
+//! The built-ins that change who can sign in, and how: `useradd`, `userdel` and `passwd`. They are not programs of their
 //! own because the capability they need, the session's way to the login service, stays with the shell:
 //! nothing the shell starts gets it. The login service decides; it knows which session asks from the
-//! capability, and refuses everybody's but root's.
+//! capability, and refuses everybody's but root's, except for one's own password.
 use crate::{Procs, Shell, errmsg, say};
 use alloc::{format, string::String};
-use authproto::{MAX_PASSWORD, MAX_USER, Request, Status};
+use authproto::{MAX_PASSWORD, MAX_USER, Request, Status, wait_seconds};
 use fsproto::wire::ENOSYS;
 
 const ONLY_ROOT: &str = "only root can change the accounts";
@@ -41,17 +41,24 @@ struct Done {
 
 /// Puts the request to the login service; its answer in words, or what it did.
 fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<Done, String> {
-    let (status, value) = sys.change_account(req).map_err(|e| match e {
+    match ask(sys, req)? {
+        (status @ (Status::AccountDone | Status::AccountUnfinished), value) => Ok(Done {
+            uid: value,
+            finished: status == Status::AccountDone,
+        }),
+        (status, _) => Err(refusal(status).into()),
+    }
+}
+
+fn ask<P: Procs>(sys: &mut P, req: &Request) -> Result<(Status, u64), String> {
+    sys.change_account(req).map_err(|e| match e {
         ENOSYS => String::from("this shell has no way to the login service"),
         e => format!("the login service does not answer: {}", errmsg(e)),
-    })?;
-    Err(String::from(match status {
-        Status::AccountDone | Status::AccountUnfinished => {
-            return Ok(Done {
-                uid: value,
-                finished: status == Status::AccountDone,
-            });
-        }
+    })
+}
+
+fn refusal(status: Status) -> &'static str {
+    match status {
         Status::Denied => ONLY_ROOT,
         Status::TooShort => "a password has at least 8 characters",
         Status::NoEntropy => {
@@ -62,7 +69,7 @@ fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<Done, String> {
         Status::BadName => BAD_NAME,
         Status::HomeTaken => "its home directory exists already: move or remove that first",
         Status::SignedIn => "is signed in, or has programs running",
-        Status::SystemAccount => "an account of the system cannot be deleted",
+        Status::SystemAccount => "an account of the system cannot be changed",
         Status::Full => "there is no room for another account",
         Status::TooMany => "as many accounts can sign in as there may be (16)",
         Status::Changed => {
@@ -72,38 +79,42 @@ fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<Done, String> {
             "an earlier change of the accounts and one by hand in /etc are in each other's way (the login service says on the console what can be done)"
         }
         _ => "the login service could not do it (it says why on the console)",
-    }))
+    }
 }
 
-/// Asks for a new password twice; None after saying why there is none.
-fn new_password<P: Procs>(sys: &mut P) -> Option<String> {
-    let mut entry = |prompt: &str| match sys.hidden_line(prompt) {
+/// Asks for a password; None after saying why there is none.
+fn entry<P: Procs>(sys: &mut P, who: &str, prompt: &str) -> Option<String> {
+    match sys.hidden_line(prompt) {
         Ok(Some(line)) if line.len() > MAX_PASSWORD => {
             wipe(line);
             let why = format!("a password has at most {MAX_PASSWORD} characters");
-            Shell::err(sys, "useradd", &why);
+            Shell::err(sys, who, &why);
             None
         }
         Ok(Some(line)) => Some(line),
         Ok(None) => {
-            Shell::err(sys, "useradd", "nothing was changed");
+            Shell::err(sys, who, "nothing was changed");
             None
         }
         Err(ENOSYS) => {
-            Shell::err(sys, "useradd", "a password can only be typed at a terminal");
+            Shell::err(sys, who, "a password can only be typed at a terminal");
             None
         }
         Err(e) => {
             Shell::err(
                 sys,
-                "useradd",
+                who,
                 &format!("cannot read the password: {}", errmsg(e)),
             );
             None
         }
-    };
-    let first = entry("New password: ")?;
-    let Some(second) = entry("Again: ") else {
+    }
+}
+
+/// Asks for a new password twice; None after saying why there is none.
+fn new_password<P: Procs>(sys: &mut P, who: &str) -> Option<String> {
+    let first = entry(sys, who, "New password: ")?;
+    let Some(second) = entry(sys, who, "Again: ") else {
         wipe(first);
         return None;
     };
@@ -111,7 +122,7 @@ fn new_password<P: Procs>(sys: &mut P) -> Option<String> {
     wipe(second);
     if !same {
         wipe(first);
-        Shell::err(sys, "useradd", "the passwords do not match");
+        Shell::err(sys, who, "the passwords do not match");
         return None;
     }
     Some(first)
@@ -127,7 +138,7 @@ pub(crate) fn useradd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
         Shell::err(sys, "useradd", ONLY_ROOT);
         return 1;
     }
-    let Some(password) = new_password(sys) else {
+    let Some(password) = new_password(sys, "useradd") else {
         return 1;
     };
     let answer = change(
@@ -186,4 +197,82 @@ pub(crate) fn userdel<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Asks for the user's own password and has it checked; false after saying what is wrong.
+fn confirm<P: Procs>(sys: &mut P, user: &str) -> bool {
+    let Some(password) = entry(sys, "passwd", "Current password: ") else {
+        return false;
+    };
+    let password_is = Request::Confirm {
+        user,
+        password: password.as_bytes(),
+    };
+    let answer = ask(sys, &password_is);
+    wipe(password);
+    let why = match answer {
+        Ok((Status::Confirmed, _)) => return true,
+        Ok((Status::WrongPassword, _)) => "that is not the password".into(),
+        Ok((Status::Denied, _)) => format!("{user}: only root can change somebody else's password"),
+        Ok((Status::Locked, ms)) => format!(
+            "too many wrong passwords; try again in {} seconds",
+            wait_seconds(ms)
+        ),
+        Ok((Status::Busy, _)) => "too many wrong passwords lately; try again later".into(),
+        Ok((status, _)) => refusal(status).into(),
+        Err(why) => why,
+    };
+    Shell::err(sys, "passwd", &why);
+    false
+}
+
+pub(crate) fn passwd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
+    let user = match args {
+        [] => "",
+        [name] if !name.is_empty() && name.len() <= MAX_USER => name,
+        [name] => {
+            Shell::err(sys, "passwd", &format!("{name}: {BAD_NAME}"));
+            return 1;
+        }
+        _ => {
+            Shell::err(sys, "passwd", "usage: passwd [NAME]");
+            return 2;
+        }
+    };
+    // root is not asked for its own password before it changes another's. Whether a name is root's own the
+    // login service knows, and says so
+    let root = matches!(sys.whoami(), Ok((0, _)));
+    if (user.is_empty() || !root) && !confirm(sys, user) {
+        return 1;
+    }
+    let Some(password) = new_password(sys, "passwd") else {
+        return 1;
+    };
+    let new = Request::SetPassword {
+        user,
+        password: password.as_bytes(),
+    };
+    let mut answer = ask(sys, &new);
+    if matches!(answer, Ok((Status::ConfirmFirst, _))) {
+        if !confirm(sys, user) {
+            wipe(password);
+            return 1;
+        }
+        answer = ask(sys, &new);
+    }
+    wipe(password);
+    let why = match answer {
+        Ok((Status::PasswordSet, _)) => {
+            say(sys, "passwd: the password is changed\n");
+            return 0;
+        }
+        Ok((Status::ConfirmFirst, _)) => "nothing was changed: that took too long",
+        Ok((status, _)) => refusal(status),
+        Err(why) => {
+            Shell::err(sys, "passwd", &why);
+            return 1;
+        }
+    };
+    Shell::err(sys, "passwd", why);
+    1
 }

@@ -431,6 +431,7 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   login_text "login-demo: adding an account SKIPPED: no random number source"
 else
   login_text "login-demo: accounts are added and deleted by root's session and by nobody else"
+  login_text "login-demo: passwords are changed by their owners, who say the old one, and by root"
 fi
 # a file that was just written has today's date, from the real-time clock (either day, over midnight)
 sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
@@ -898,6 +899,11 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "New password: " && feed "$2\n"
     await "Again: " && feed "$2\n"
   }
+  new_password() { # PASSWORD, for a passwd that has just been typed (or has the old password)
+    await "New password: " && feed "$1\n"
+    await "Again: " && feed "$1\n"
+    await "passwd: the password is changed" 90
+  }
   feeder11() {
     await "no display device: headless mode" 180
     sign_in root 'correct horse' '# '
@@ -907,8 +913,20 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     new_account carol 'battery staple'
     await "useradd: carol can sign in now (uid 1000, home /home/carol)" 90
     await '# '
+    feed 'passwd carol\n'
+    new_password 'from root'
+    await '# '
     sign_out
-    sign_in carol 'battery staple' '$ '
+    # her own she changes herself, and only with the old one
+    sign_in carol 'from root' '$ '
+    feed 'passwd\n'
+    await "Current password: " && feed 'battery staple\n'
+    await "passwd: that is not the password" 90
+    await '$ '
+    feed 'passwd\n'
+    await "Current password: " && feed 'from root\n'
+    new_password 'battery staple'
+    await '$ '
     for c in 'id' 'pwd' 'echo mine > note' 'userdel root'; do
       feed "$c\n" && await '$ '
     done
@@ -943,15 +961,27 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     sign_in dave 'other password' '$ '
     feed 'cat /home/carol/note\n' && await '$ '
     sign_out
+    # the first password was not for ever
+    sign_in root 'correct horse' '# '
+    feed 'passwd\n'
+    await "Current password: " && feed 'correct horse\n'
+    new_password 'better horse'
+    await '# '
+    sign_out
+    await "login: " && feed 'root\n'
+    await "Password: " && feed 'correct horse\n'
+    await "Login incorrect" 90
+    sign_in root 'better horse' '# '
+    sign_out
   }
   console_boot feeder12 "$dir/log12"
   clean12=$(tr -d '\r' <"$dir/log12")
   p12() { printf '%s\n' "$clean12" | grep -qxF -- "$1" || { echo "twelfth boot FAILED: missing: $1"; exit 1; }; }
   [ "$(printf '%s\n' "$clean12" | grep -cxF "mine")" -eq 1 ] || { echo "twelfth boot FAILED: the new account's file did not survive, or somebody else read it"; exit 1; }
   p12 "cat: /home/carol/note: permission denied"
-  for pw in 'battery staple' 'other password'; do
+  for pw in 'battery staple' 'other password' 'from root' 'better horse'; do
     ! printf '%s\n' "$clean11$clean12" | grep -qF -- "$pw" || { echo "twelfth boot FAILED: a password appeared in the console output"; exit 1; }
   done
-  echo "twelfth boot passed: an account outlived the power going off, and a deleted one cannot sign in"
+  echo "twelfth boot passed: an account and its changed password outlived the power going off, a deleted one cannot sign in, and root changed its own password"
 fi
 echo "boot test passed"

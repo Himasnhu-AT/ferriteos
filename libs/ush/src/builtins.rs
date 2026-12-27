@@ -9,14 +9,14 @@ use fsproto::wire::{EACCES, EINVAL, EISDIR, ENOTDIR, O_READ};
 
 pub(crate) const BUILTINS: &[&str] = &[
     "cd", "exit", "wait", "jobs", "help", "id", "sh", "run", "bg", "set", "unset", "useradd",
-    "userdel",
+    "userdel", "passwd",
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
-const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset useradd userdel\n\
+const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset useradd userdel passwd\n\
     programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
@@ -40,6 +40,7 @@ pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[Str
         "unset" => unset(sh, sys, args),
         "useradd" => crate::accounts::useradd(sys, args),
         "userdel" => crate::accounts::userdel(sys, args),
+        "passwd" => crate::accounts::passwd(sys, args),
         _ => {
             Shell::err(sys, name, "not a built-in");
             127

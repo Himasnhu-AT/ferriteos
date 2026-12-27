@@ -89,6 +89,16 @@ pub struct NoSuchUser;
 /// (`fsserver::BindPolicy`).
 pub const PEOPLE: core::ops::RangeInclusive<u32> = 1000..=9999;
 
+/// Why an account cannot get a new password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordError {
+    NoSuchUser,
+    /// The account of a service: nobody signs in as one.
+    System,
+    /// It had no password, and [MAX_SIGN_INS] accounts can sign in already.
+    TooMany,
+}
+
 /// Accounts that can sign in there may be: the login screen has a place for each of them.
 pub const MAX_SIGN_INS: usize = 16;
 
@@ -402,6 +412,27 @@ impl UserDb {
         Ok((db, id))
     }
 
+    /// The database with another password for `name`, and the account's uid.
+    pub fn with_password(
+        &self,
+        name: &str,
+        hash: PasswordHash,
+    ) -> Result<(UserDb, u32), PasswordError> {
+        let user = self.user(name).ok_or(PasswordError::NoSuchUser)?;
+        if user.uid != 0 && !PEOPLE.contains(&user.uid) {
+            return Err(PasswordError::System);
+        }
+        let sign_ins = self.users.iter().filter(|u| u.hash.is_some()).count();
+        if user.hash.is_none() && sign_ins >= MAX_SIGN_INS {
+            return Err(PasswordError::TooMany);
+        }
+        let uid = user.uid;
+        let mut db = self.clone();
+        db.set_hash(name, Some(hash))
+            .map_err(|_| PasswordError::NoSuchUser)?;
+        Ok((db, uid))
+    }
+
     /// The database without this account: also not as a member of any group, and without the group
     /// that was made for it.
     pub fn without_user(&self, name: &str) -> Result<UserDb, DeleteError> {
@@ -482,6 +513,41 @@ mod tests {
 
     fn reparsed(db: &UserDb) -> UserDb {
         parse(&db.to_passwd(), &db.to_group(), &db.to_shadow()).unwrap()
+    }
+
+    #[test]
+    fn a_password_is_changed_for_people_and_root_only() {
+        let pw = alloc::format!("{PW}svc:x:50:50::/:/bin/false\n");
+        let gr = alloc::format!("{GR}svc:x:50:\n");
+        let db = parse(&pw, &gr, &alloc::format!("{}svc:!\n", shadow())).unwrap();
+        let new = || PasswordHash::parse(&hash(b"c")).unwrap();
+        for (name, uid) in [("alice", 1000), ("root", 0)] {
+            let (with, id) = db.with_password(name, new()).unwrap();
+            assert_eq!(id, uid);
+            assert_eq!(with.user(name).unwrap().hash, Some(new()));
+            // and nothing else is different
+            let mut same = with.clone();
+            same.set_hash(name, db.user(name).unwrap().hash.clone())
+                .unwrap();
+            assert_eq!(same, db);
+            assert_eq!(reparsed(&with), with);
+        }
+        let no = |name| db.with_password(name, new()).unwrap_err();
+        assert_eq!(no("svc"), PasswordError::System);
+        assert_eq!(no("carol"), PasswordError::NoSuchUser);
+        // root has none here, and there is a limit to how many can sign in
+        let mut full = db.clone();
+        while let Ok((next, id)) =
+            full.with_user(&alloc::format!("u{}", full.users().len()), 0, new())
+        {
+            assert!(id > 1001);
+            full = next;
+        }
+        assert_eq!(
+            full.with_password("root", new()),
+            Err(PasswordError::TooMany)
+        );
+        assert!(full.with_password("alice", new()).is_ok());
     }
 
     #[test]

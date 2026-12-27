@@ -63,6 +63,15 @@ pub enum Request<'a> {
     AddUser { user: &'a str, password: &'a [u8] },
     /// Deletes an account; its files stay. As [Request::AddUser], with the uid it had.
     DeleteUser { user: &'a str },
+    /// The password of the account that the asking session belongs to, checked and counted like a sign-in.
+    /// Only over a session's capability. Answered with [Status::Confirmed]: for the next few minutes the
+    /// session may change that password once. An empty `user` is the session's own; anybody else's is
+    /// [Status::Denied].
+    Confirm { user: &'a str, password: &'a [u8] },
+    /// A new password for an account; an empty `user` is the asking session's own. Only over a session's
+    /// capability. One's own needs [Request::Confirm] first, also for root (else [Status::ConfirmFirst]);
+    /// anybody else's is for root to change. Answered with [Status::PasswordSet].
+    SetPassword { user: &'a str, password: &'a [u8] },
     /// The `index`th account. Answered with [Status::Account] or, past the end,
     /// [Status::NoSuchUser].
     Account { index: u32 },
@@ -73,7 +82,13 @@ impl Request<'_> {
     /// badge is the session's id, so the login service knows who asks. Every other request is for the
     /// programs that start sessions, whose capability has no badge.
     pub fn from_session(&self) -> bool {
-        matches!(self, Request::AddUser { .. } | Request::DeleteUser { .. })
+        matches!(
+            self,
+            Request::AddUser { .. }
+                | Request::DeleteUser { .. }
+                | Request::Confirm { .. }
+                | Request::SetPassword { .. }
+        )
     }
 }
 
@@ -85,6 +100,8 @@ const OP_SHARE: u8 = 18;
 const OP_ADD_USER: u8 = 19;
 const OP_DELETE_USER: u8 = 20;
 const OP_ACCOUNT: u8 = 21;
+const OP_CONFIRM: u8 = 22;
+const OP_SET_PASSWORD: u8 = 23;
 
 fn put(out: &mut [u8], n: &mut usize, b: &[u8]) -> Result<(), WireError> {
     let end = n.checked_add(b.len()).ok_or(WireError::NoSpace)?;
@@ -152,13 +169,18 @@ impl<'a> Request<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
         let mut n = 0;
         match *self {
-            Request::Login { user, password } | Request::AddUser { user, password } => {
+            Request::Login { user, password }
+            | Request::AddUser { user, password }
+            | Request::Confirm { user, password }
+            | Request::SetPassword { user, password } => {
                 text_ok(user, MAX_USER)?;
                 if password.len() > MAX_PASSWORD {
                     return Err(WireError::TooLong);
                 }
                 let op = match self {
                     Request::Login { .. } => OP_LOGIN,
+                    Request::Confirm { .. } => OP_CONFIRM,
+                    Request::SetPassword { .. } => OP_SET_PASSWORD,
                     _ => OP_ADD_USER,
                 };
                 put(out, &mut n, &[op, user.len() as u8])?;
@@ -198,7 +220,7 @@ impl<'a> Request<'a> {
     pub fn decode(b: &'a [u8]) -> Result<Request<'a>, WireError> {
         let mut i = In { b, n: 0 };
         let r = match i.u8()? {
-            op @ (OP_LOGIN | OP_ADD_USER) => {
+            op @ (OP_LOGIN | OP_ADD_USER | OP_CONFIRM | OP_SET_PASSWORD) => {
                 let user = i.user()?;
                 let pl = i.u8()? as usize;
                 if pl > MAX_PASSWORD {
@@ -207,6 +229,8 @@ impl<'a> Request<'a> {
                 let password = i.take(pl)?;
                 match op {
                     OP_LOGIN => Request::Login { user, password },
+                    OP_CONFIRM => Request::Confirm { user, password },
+                    OP_SET_PASSWORD => Request::SetPassword { user, password },
                     _ => Request::AddUser { user, password },
                 }
             }
@@ -282,6 +306,14 @@ pub enum Status {
     /// Like AccountDone, and the change counts, but it is not in all files yet and a new account may be
     /// without its home directory. The service carries on with it at its next chance.
     AccountUnfinished = 44,
+    /// The password is the one of the account the session belongs to.
+    Confirmed = 45,
+    /// It is not. (Not [Status::Denied]: whose account it is is no secret here.)
+    WrongPassword = 46,
+    /// The session has to say its own password before it changes it.
+    ConfirmFirst = 47,
+    /// The new password counts.
+    PasswordSet = 48,
 }
 
 impl Status {
@@ -311,6 +343,10 @@ impl Status {
             42 => Status::TooMany,
             43 => Status::Conflict,
             44 => Status::AccountUnfinished,
+            45 => Status::Confirmed,
+            46 => Status::WrongPassword,
+            47 => Status::ConfirmFirst,
+            48 => Status::PasswordSet,
             _ => return None,
         })
     }
@@ -513,6 +549,14 @@ mod tests {
                 password: &[b'p'; MAX_PASSWORD],
             },
             Request::DeleteUser { user: "carol" },
+            Request::Confirm {
+                user: "",
+                password: b"mine",
+            },
+            Request::SetPassword {
+                user: &max_user,
+                password: &[b'p'; MAX_PASSWORD],
+            },
             Request::Account { index: u32::MAX },
         ] {
             assert_eq!(rt(r), r);
@@ -540,7 +584,7 @@ mod tests {
         assert!(Reply::account("x", u32::MAX, true).is_err());
         assert!(Reply::new(Status::AccountDone, 0, "").is_err());
         assert!(Reply::new(Status::AccountUnfinished, 0, "").is_err());
-        for s in 32..=44 {
+        for s in 32..=48 {
             assert_eq!(Status::from_u8(s).unwrap() as u8, s);
         }
     }
@@ -561,6 +605,8 @@ mod tests {
         }
         assert!(Request::AddUser { user, password }.from_session());
         assert!(Request::DeleteUser { user }.from_session());
+        assert!(Request::Confirm { user, password }.from_session());
+        assert!(Request::SetPassword { user, password }.from_session());
     }
 
     #[test]

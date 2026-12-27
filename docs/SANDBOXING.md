@@ -26,7 +26,7 @@ Enforced today:
   (`authd`, `vfsd`, ...) can be registered only by a system process, whatever it was handed. A name is free again when its provider ends.
 - **Login service**: a session's shell holds a capability for `authd` (handle 3), to send only and not to pass on, so no utility, script or application it starts has
   one (T: boot `sandbox-probe no-login-service`, from the console and the desktop shell). Its badge is the session's id. `authd` accepts only adding and deleting
-  accounts on it, and only for a live session of root's (T: boot `login-demo`). `SYS_SANDBOX_INFO` selector 4, how many processes a uid has, is for system processes.
+  accounts on it, for a live session of root's, and changing passwords: the session's own after it said the old one, anybody else's for root (T: boot `login-demo`). `SYS_SANDBOX_INFO` selector 4, how many processes a uid has, is for system processes.
 - **Handles are not used again** (`libs/handles/src/lib.rs`): a handle is a slot and the number of times the slot was used, so a closed handle is `EBADF`
   for good, also after its slot holds another capability. Asking `SYS_CAP_DERIVE` for a right the capability does not have is `EPERM`.
 - **Sending has a rate** (`libs/sandbox/src/rate.rs`): the jobs of processes that are not system processes may send 10 000 messages per second, 2 000 at once;
