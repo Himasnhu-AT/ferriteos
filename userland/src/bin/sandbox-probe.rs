@@ -68,7 +68,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("file-reader"), _) => file_reader(),
         (Some("mute-client"), _) => mute_client(),
         (Some("reply-server"), _) => reply_server(),
-        (Some("confined-killer"), Some(sibling)) => confined_killer(sibling),
+        (Some("confined-killer"), Some(sibling)) => killer(sibling, true),
+        (Some("free-killer"), Some(sibling)) => killer(sibling, false),
         (Some("linger"), _) => {
             sleep_ms(1500);
             exit(0)
@@ -448,6 +449,12 @@ fn caps_user() -> ! {
     if stream_write(0, b"u", 1000) != 1 {
         fail(182, "cannot write to the given pipe");
     }
+    if kill_scope("free-killer") != b'y' {
+        fail(
+            183,
+            "a process does not reach its sibling with SIGCONT, or with more than that",
+        );
+    }
     exit(0)
 }
 
@@ -462,7 +469,7 @@ fn confined() -> ! {
         b's'
     } else {
         match reap() {
-            0 => kill_scope(),
+            0 => kill_scope("confined-killer"),
             _ => b'n',
         }
     };
@@ -470,8 +477,8 @@ fn confined() -> ! {
     exit(0)
 }
 
-/// Starts a sibling that ends by itself and a confined program that is told the sibling's pid.
-fn kill_scope() -> u8 {
+/// Starts a sibling that ends by itself and a [killer] that is told the sibling's pid.
+fn kill_scope(mode: &str) -> u8 {
     let sibling = spawn_args("sandbox-probe", &["linger"], NO_CAP, 0);
     if sibling < 0 {
         return b's';
@@ -485,7 +492,7 @@ fn kill_scope() -> u8 {
         n /= 10;
     }
     let pid = core::str::from_utf8(&digits[at..]).unwrap_or("0");
-    let killer = spawn_args("sandbox-probe", &["confined-killer", pid], NO_CAP, 0);
+    let killer = spawn_args("sandbox-probe", &[mode, pid], NO_CAP, 0);
     if killer < 0 {
         return b's';
     }
@@ -511,14 +518,19 @@ fn kill_scope() -> u8 {
     }
 }
 
-/// A confined program that is no utility: it may kill the child it starts (exit 1 if it cannot) and
-/// must not be able to kill its sibling (exit 2 if it can).
-fn confined_killer(sibling: &str) -> ! {
+/// It may kill the child it starts (exit 1 if it cannot) and must not be able to kill its sibling
+/// (exit 2 if it can). SIGCONT reaches a whole session, but not for a confined process. That one
+/// may not ask for its session: that the two are in one is seen by the same program, started the
+/// same way, that is not confined.
+fn killer(sibling: &str, confined: bool) -> ! {
     let Ok(sibling) = sibling.parse::<i64>() else {
         exit(3)
     };
-    // SIGCONT reaches a whole session, but not for a confined process
-    if kill(sibling) != ESRCH || kill_signal(sibling, SIGCONT) != ESRCH {
+    if !confined && (getsid(0) <= 0 || getsid(sibling) != getsid(0)) {
+        exit(3)
+    }
+    let continued = if confined { ESRCH } else { 0 };
+    if kill(sibling) != ESRCH || kill_signal(sibling, SIGCONT) != continued {
         exit(2)
     }
     let own = spawn_args("sandbox-probe", &["linger"], NO_CAP, 0);
