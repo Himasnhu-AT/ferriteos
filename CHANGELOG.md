@@ -22,6 +22,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - The shell has command substitution, `echo "today: $(uptime)"`, and `${NAME}` ([#85](https://github.com/Himasnhu-AT/ferriteos/issues/85)). The output is one word, at most 24 KiB; `run`, `bg` and `&` cannot be used inside `$(...)`. The words of a line can have 96 KiB in all, and a pipeline 32 commands.
 - The shell keeps its history across sessions, in `~/.sh_history`, except lines that begin with a space. `ls` hides names that begin with a dot; `ls -a` shows them.
 - A program that the file service answered too late can go on: only that request fails (`ETIMEDOUT`), and a file it opened is closed again. Before, the service ended the session at the next one.
+- The shell refuses a line with more than 1500 words and operators and goes on with the next one. A script with 64 KiB of `a;` in a line used up its memory and ended it.
 - Tab completes command names in the shell where a command starts, also after `|` and `$(`.
 - Shell built-ins work in pipelines and with `>` and `>>`: `jobs | grep spin`, `help > file`. Not `run` and `bg`, whose programs print to the console, also not in a script that is run this way.
 - The shell accepts command lines of up to 1000 characters (it was 200). A disk of 128 MiB or more can hold about 60 000 files (it was half of that): names are kept in the file service's memory. A commit whose superblock write the disk dropped is reported.
