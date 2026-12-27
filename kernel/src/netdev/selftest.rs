@@ -141,8 +141,9 @@ impl Net {
 }
 
 /// Boot self-test: the loopback TCP tests (no NIC needed), then, with a NIC, DHCP, ARP, ICMP echo,
-/// a DNS query (informational), the EL0 `ping` tool and an HTTP fetch from the host. Prints SKIPPED,
-/// not OK, when no NIC is attached; ktest accepts that only with KTEST_NO_NET=1.
+/// a DNS query to the host's resolver (informational), the EL0 `ping` tool, and, from the servers of
+/// the test script, many name lookups at the same time and an HTTP fetch. Prints SKIPPED, not OK, when
+/// no NIC is attached; ktest accepts that only with KTEST_NO_NET=1.
 pub fn selftest() {
     let have_nic = init(
         "selftest: virtio-net SKIPPED: no virtio-net device attached (use -device virtio-net-device)",
@@ -211,6 +212,11 @@ fn announced_port(file: &str) -> Option<u16> {
 /// Ten programs look up a name each, all at the same time. They ask the script's own DNS server,
 /// not the host's resolver: it answers nobody until it has all ten questions, so lookups that waited
 /// for each other would time out. The script checks the addresses that `host` prints.
+///
+/// Then `netcheck lookups`: twenty processes of one job look up a name each, four more than a job may
+/// have lookups. The server answers only when it has the questions of sixteen of them and that of
+/// another job, and not at all if a seventeenth comes before that. So the four must have waited for a
+/// place (EBUSY would fail the program), and all must have been charged to their job.
 fn dns_selftest(gw: Ipv4) {
     let Some(port) = announced_port("opt/ferrite/dns-port") else {
         crate::println!(
@@ -232,8 +238,12 @@ fn dns_selftest(gw: Ipv4) {
     let args: Vec<_> = names.iter().map(|n| [n.as_str()]).collect();
     let progs: Vec<(&str, &[&str])> = args.iter().map(|a| ("host", &a[..])).collect();
     run_programs(&progs, 10, 15_000);
+    // it, the first process of the job and the twenty
+    run_programs(&[("netcheck", &["lookups"])], 22, 30_000);
     ask(None);
-    crate::println!("selftest: net dns OK (10 programs resolved names at the same time)");
+    crate::println!(
+        "selftest: net dns OK (10 programs resolved names at the same time; 20 lookups of one job shared its 16 places)"
+    );
 }
 
 /// Fetches a file from a server the test script started on the host (reachable through slirp at the
