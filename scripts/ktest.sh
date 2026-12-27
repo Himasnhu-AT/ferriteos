@@ -481,7 +481,7 @@ a flood of messages
 the login service
 the service registry
 requests to the file service
-a fake login prompt
+a login prompt on the console
 the network
 ambient calls
 ROWS

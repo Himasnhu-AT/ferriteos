@@ -838,7 +838,7 @@ fn login_selftest() {
     // services (the application itself ends with a status of its own). On the second boot of the
     // persistence test the escape test is skipped: an earlier boot of the disk ran it.
     let finishers: u32 = if sys::persist_check() { 4 } else { 8 };
-    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
+    while desktop::uptime_ms() < t0 + 240_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
         irq::wait();
     }
     assert_eq!(

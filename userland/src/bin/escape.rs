@@ -1076,7 +1076,7 @@ fn ambient() {
     }
     let got = syscall(SYS_CONSOLE_READ, [0u8; 8].as_mut_ptr() as u64, 8, 0);
     sys_refused(got, EPERM_SYS, 37, "an app read the console");
-    row("a fake login prompt");
+    row("a login prompt on the console");
     let got = syscall(SYS_SOCKET, 0, 0, 0);
     sys_refused(
         got,

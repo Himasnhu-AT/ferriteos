@@ -13,7 +13,7 @@ Enforced today:
   narrows; a child inherits it, and the utilities the shell starts get a small allowlist. The mask is passed as two halves (x0 = calls 0 to 63, x2 = calls 64
   to 127, x1 = the scope), and an upper half left at zero is closed, not open. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
 - **Declared authority per system call** (`libs/sandbox/src/authority.rs`): one table entry per call number states what the call requires of its caller; the part
-  that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
+  that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS` (`EPERM` for a process with a filter: 6.6). A new system call needs an entry.
 - **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the session's shell. Output (`SYS_WRITE`)
   belongs to the programs the kernel starts. A child has it if its parent holds it and may grant it, unless the parent chose a uid for the child: there, where a
   user's session or an application starts, it has to be handed over in the spawn call, or the child has none. The login hands it to the shell of a console
@@ -22,6 +22,13 @@ Enforced today:
 - **Service registry** (`libs/sandbox/src/services.rs`, `SYS_SERVICE` = 104): registering a service under a name and finding one each need a capability for the
   registry, for every name or for one. The kernel gives it only to the programs that start the system's services (`deskd`, `login-demo`). A reserved name
   (`authd`, `vfsd`, ...) can be registered only by a system process, whatever it was handed. A name is free again when its provider ends.
+- **Handles are not used again** (`libs/sandbox/src/handles.rs`): a handle is a slot and the number of times the slot was used, so a closed handle is `EBADF`
+  for good, also after its slot holds another capability. Asking `SYS_CAP_DERIVE` for a right the capability does not have is `EPERM`.
+- **Sending has a rate** (`libs/sandbox/src/rate.rs`): the jobs of processes that are not system processes may send 10 000 messages per second, 2 000 at once;
+  over that `SYS_SEND` is `EAGAIN` and the receiver does not notice.
+- **A control channel for applications** at the file service (badge `CONTROL_APPS`): its holder can bind and end only sessions with a uid, gid and groups from
+  10000 up that are confined to a root directory, and only those bound over the same channel. An application's session can start 3 more, and applications together
+  leave 4 of the 16 session slots free.
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
@@ -104,12 +111,12 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G3 | **Process/thread limit is global**: `MAX_THREADS = 1024` (and, since #82, at most `MAX_UNPRIVILEGED = 128` processes that are not system processes, and `MAX_JOB_THREADS = 512` processes and threads in one job), and `MAX_EXIT_RECORDS = 256`. A spawn bomb is a system-wide denial of service, and it starves `init` restarts and `login`. | `sched.rs:127, 253, 111` |
 | G4 | *Partly closed since: per-job page quota and a kernel heap reserve (see Status).* **No memory quota.** `SYS_SHM_CREATE` allows 16 pages per call and unlimited calls; ELF/stack mapping is unaccounted. Kernel heap exhaustion is a **panic** (the documented, tested behaviour), so a memory bomb takes the whole machine down. | `syscall.rs:224-236`, `mm/uspace.rs:41`, README "Not done: memory quotas", ROADMAP M2/M20 |
 | G5 | *Partly closed since: `SYS_PS` is scoped by uid, console input and output are capabilities, network calls need the per-process network flag.* **Ambient syscalls**, usable by every process with no capability: `SYS_PS` (lists all processes: information leak), `SYS_NET_INFO` / `SYS_NET_PING` (network), `SYS_CONSOLE_READ` and `SYS_WRITE` (the one global console: an app can print a fake `login:` prompt and read the password, so there is **no trusted path**), `SYS_UPTIME` (timing source), `SYS_GETPID`. | `syscall.rs:110, 134, 275, 386, 416, 427` |
-| G6 | *Partly closed since: a per-process syscall filter is checked in `dispatch`; a refused call is `EPERM` and an unknown number is still `ENOSYS`, neither kills nor logs.* **No syscall filter.** `dispatch` checks nothing about the caller; an unknown number returns `ENOSYS` and the process carries on instead of being killed and logged. | `syscall.rs:107` (`dispatch`), `syscall.rs:438` (`_ => ENOSYS`) |
-| G7 | **Capabilities are freely forwardable**: new endpoints and shm get `R_GRANT` (`ipc.rs:81`, `syscall.rs:231`), so a client that is handed a service cap can pass it to anyone it can message. No revocation (ROADMAP M5 "Capability revocation: P"). Handle slots are reused immediately (`ipc.rs:123-137`), no generation tag (stale-handle confusion; low risk while processes are single-threaded). `MAX_CAPS = 64` is one global constant. | `ipc.rs:24, 81, 124` |
-| G8 | **IPC is unmetered.** No send rate, no per-process cap on queued messages (bounded only by the thread limit times 256 bytes). `send` may wait forever (`deadline_arg`). | `ipc.rs:send`, `syscall.rs:70` (`deadline_arg`) |
+| G6 | *Partly closed since: a per-process syscall filter is checked in `dispatch`; a refused call and, for a process with a filter, an unknown number are `EPERM`; neither kills nor logs.* **No syscall filter.** `dispatch` checks nothing about the caller; an unknown number returns `ENOSYS` and the process carries on instead of being killed and logged. | `syscall.rs:107` (`dispatch`), `syscall.rs:438` (`_ => ENOSYS`) |
+| G7 | *Partly closed since: a closed handle stays dead, and a capability handed over without `R_GRANT` cannot be sent on or given to a child; there is still no revocation.* **Capabilities are freely forwardable**: new endpoints and shm get `R_GRANT` (`ipc.rs:81`, `syscall.rs:231`), so a client that is handed a service cap can pass it to anyone it can message. No revocation (ROADMAP M5 "Capability revocation: P"). Handle slots are reused immediately (`ipc.rs:123-137`), no generation tag (stale-handle confusion; low risk while processes are single-threaded). `MAX_CAPS = 64` is one global constant. | `ipc.rs:24, 81, 124` |
+| G8 | *Partly closed since: a send rate per job; a sender still chooses its own timeout, or none.* **IPC is unmetered.** No send rate, no per-process cap on queued messages (bounded only by the thread limit times 256 bytes). `send` may wait forever (`deadline_arg`). | `ipc.rs:send`, `syscall.rs:70` (`deadline_arg`) |
 | G9 | *Closed since for confined sessions (`Request::BindConfined`).* **The file service has one global namespace.** Every session resolves from `/` with absolute paths only; an absolute symlink target resets resolution to inode 0 (`stack = vec![0]`), so even a "private directory" session could follow a symlink out. ".." is clamped only at the global root. | `fsserver/src/lib.rs:91-97, 275`, `vfs/src/lib.rs:266-290` |
-| G10 | **The control channel can bind any uid, including 0**, to any badge. Whoever holds it (init, authd) is all-powerful; `appd` would need a *delegated* bind with a bounded uid range. | `fsserver/src/lib.rs:221-` (`control`), `vfsd/src/main.rs` (badge 0 branch) |
-| G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot; the table is still fixed (16 sessions), with no per-app cap.* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
+| G10 | *Closed since for applications: a second control channel binds only application identities (see Status). `authd` still holds the unrestricted one.* **The control channel can bind any uid, including 0**, to any badge. Whoever holds it (init, authd) is all-powerful; `appd` would need a *delegated* bind with a bounded uid range. | `fsserver/src/lib.rs:221-` (`control`), `vfsd/src/main.rs` (badge 0 branch) |
+| G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot, an application's session can start at most 3 others, and 4 slots are kept from applications; the table is still fixed (16 sessions).* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
 | G12 | *Closed since: per-uid limits on space and metadata, and the filesystem is as large as its disk (1 MiB in memory when there is none).* **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
 | G13 | *Partly closed since: the registry exists and is a capability (see Status); there is no `appd` that wires applications to it.* **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
 | G14 | *Partly closed since: TCP sockets are capabilities and creating them or resolving names needs a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
@@ -236,7 +243,7 @@ Apps get **no raw network**. A `net` capability is a send cap to `netd` badged w
 Hostnames only: the manifest cannot spell an IP literal (`HostPat::parse` rejects an all-digit last label) or "any host". DNS lookups are part of `connect`, not a separate right, so an app with no `net` line cannot even resolve. ICMP and raw sockets are `session`/`system` only (the `ping` tool is a `session` program with an `icmp` class). Until `netd` is a process (ROADMAP M12/M17), the only enforcement possible is the syscall filter denying `SYS_NET_*` to apps.
 
 ### 6.6 Syscall allow-list per class (kernel)
-*Not implemented as described here. What exists is the per-process mask and the declared-authority table (see Status); class tables and kill-on-deny are still design.*
+*Not implemented as described here. What exists is the per-process mask and the declared-authority table (see Status); class tables and kill-on-deny are still design. The allow-list for an application exists as `sandbox::filter::APP`: it has none of the calls the table below denies to an app except `SPAWN` by name, and a process with it (or any filter) gets `EPERM` for a number that names no call. Whoever starts an application has to set it; today only the boot test does.*
 
 A static table per class: `const FILTER: [[Action; NUM_SYSCALLS]; 4]`, `Action` = `Allow | Deny(errno) | Kill`, checked first in `dispatch`. Properties:
 - **Default deny**: numbers beyond the table and any `Kill` entry end the process with `EXIT_KILLED` and an audit event (`ENOSYS` and carry on is what an attacker probing for gaps wants).
@@ -261,7 +268,7 @@ A static table per class: `const FILTER: [[Action; NUM_SYSCALLS]; 4]`, `Action` 
 ### 6.7 Resource limits (per job, charged in the kernel)
 Seven limits, the ones in the manifest (`Limits`). Each process is capped by the manifest values; the job total is carved out of the parent's: **memory pages** (private frames incl. page tables, stack, heap, ELF; charged in `AddrSpace::map_new`), **processes/threads** (every process is one thread today), **handles** (mirrors
 `ipc::MAX_CAPS`, 64, which becomes per-job configurable up to that ceiling), **shm pages** (charged to the *creating* job until the object is freed, even if others hold it),
-**CPU permille** (needs the M15 scheduler; recorded as not enforced until then), **spawn depth**, **IPC messages per second** (token bucket in `SYS_SEND`; over the limit is `EAGAIN`, counted and audited, never an unbounded block).
+**CPU permille** (needs the M15 scheduler; recorded as not enforced until then), **spawn depth**, **IPC messages per second** (token bucket in `SYS_SEND`; over the limit is `EAGAIN`, counted and audited, never an unbounded block; done with one fixed rate for every job, not yet counted or audited).
 Rules: limits are hierarchical (a child's are within its parent's and are carved out of the parent's job); exceeding one is an error for the caller, plus an audit event, plus a kill only for memory (a process that cannot allocate is not made to
 panic the kernel: the allocation fails with `ENOMEM`); **the kernel heap must stop panicking on exhaustion** for charged allocations (ROADMAP M20 already asks for this), and a *system reserve* of frames, thread slots and exit records is kept so `init`, `login` and `appd` can always make progress during an attack.
 Kill the job (all processes) when its parent's job handle is closed or its `appd` entry is removed.
@@ -269,6 +276,7 @@ Kill the job (all processes) when its parent's job handle is closed or its `appd
 ### 6.8 Identity
 Per-app uid/gid from a reserved range (10000-59999), allocated by `appd` and recorded in the install record, never reused for a different app id. Private directories are owned by that uid, mode 0700; `libs/perm` already enforces owner/group/other, and root is never an app uid.
 **Bind delegation**: today `control` (`fsserver/src/lib.rs:221`) accepts any uid. Split the control capability into badged classes: `init` keeps the unrestricted one; `authd` may bind uids 1000-9999; `appd` may bind only 10000-59999 with no supplementary groups. `vfsd` enforces the range per control badge (a pure function in `fsserver`, host-tested).
+Done for applications: `vfsd` serves two control channels, the unrestricted one and one with the badge `CONTROL_APPS` under `BindPolicy::APP`, which chooses the session's badge itself and returns the session capability (`userland::fs::AppControl`). Not done: `authd` holds the unrestricted channel, because it derives its sessions' capabilities from it.
 The kernel does not need to know the uid for file access (the file service derives it from the badge); the kernel records it only for audit and `ps`.
 
 ### 6.9 Services and the registry
@@ -362,7 +370,21 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 | Fake prompt: write `login:` to console and read a line | `WRITE`/`CONSOLE_READ` denied |
 | Manifest attacks (host side): oversize, nesting, duplicate keys, 5 000 caps, CR/LF, Unicode, wildcard hosts | parse error naming the line |
 
-Each row is **T** only when the program runs in `scripts/ktest.sh` and the row's expectation is asserted; until then it is **P** in the roadmap register (no row is marked T by this change except the host-tested manifest rows).
+**Every row above runs.** `login-demo` starts `escape` once per group of rows (`files`, `handles`, `processes`, `memory`, `messages`, `services`, `ambient`), each time over the
+applications' control channel, with uid 10000, a session confined to `/apps/escape` and no network. After each group it checks that the machine has as many free frames, endpoints and
+shared-memory objects as before, that `vfsd` and `authd` answer, and that a second application with the same uid is alive. An eighth run (`bomb`) fills its job and keeps trying for as long as a
+person signs in, works and signs out, and `init` starts its services. `scripts/ktest.sh` looks for a line from every row by its name, in every boot configuration of CI (the second boot of a
+disk skips the suite and says so). The manifest row is tested on the host (`libs/manifest`).
+
+Where the run differs from the table's first paragraph or leaves something open:
+- No audit line is checked: there is no audit log yet (6.11).
+- There is no `appd`: the program is started by the test, and sets the application filter (`sandbox::filter::APP`) itself, in the group `ambient` only. The other groups run without it, so
+  that it is the kernel's own checks that refuse.
+- The ambient calls are the `EPERM` variant of their row. Data that is run and code that is written end the process with status 139 (a fault).
+- `init` is not running while pids are tried; `vfsd`, `authd` and the sibling are. An empty path, one of 4097 bytes and one with a NUL are refused by the client library, whatever the error.
+- The path that changes under a request is raced for one second; the test can find a mistake there but not prove that there is none.
+
+Each row is **T** only when the program runs in `scripts/ktest.sh` and the row's expectation is asserted.
 
 ### 9.2 Host-side tests and fuzzing
 - `libs/manifest` (**done**): every rejection kind, ceilings at the exact boundary, every truncation of a valid manifest rejected, every single-byte edit either rejected or canonical, 3 000+ random manifests round-tripping, grant partition and non-widening, `covers` reflexive and transitive, spawn never escalates and depth strictly decreases. Fuzz target `manifest` (**builds; not yet run in CI**) asserts canonical re-encoding and grant invariants.
