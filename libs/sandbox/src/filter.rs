@@ -113,18 +113,20 @@ mod tests {
     #[test]
     fn exiting_and_narrowing_cannot_be_filtered_out() {
         assert!(allows(0, EXIT) && allows(0, FILTER));
-        for n in (0..LIMIT).filter(|&n| n != EXIT && n != FILTER && n != CALL) {
+        for n in (0..LIMIT).filter(|&n| n != EXIT && n != FILTER) {
             assert!(!allows(0, n));
             assert!(allows(ALL, n));
-            assert!(allows(1 << n, n));
+            // the one call that takes more than its own bit
+            assert_eq!(allows(1 << n, n), n != CALL);
         }
     }
 
     #[test]
     fn the_upper_half_is_filtered_like_the_lower() {
-        for n in (64..128).filter(|&n| n != CALL) {
+        for n in 64..128 {
             assert!(!allows(0, n) && !allows(u64::MAX.into(), n), "{n}");
-            assert!(allows(from_halves(0, 1 << (n - 64)), n), "{n}");
+            assert!(allows(from_halves(u64::MAX, 1 << (n - 64)), n), "{n}");
+            assert_eq!(allows(from_halves(0, 1 << (n - 64)), n), n != CALL, "{n}");
             assert!(!allows(!(1 << n), n), "{n}");
             assert!(!allows(from_halves(1 << (n - 64), 0), n), "{n}");
         }
