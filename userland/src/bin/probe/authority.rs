@@ -896,8 +896,12 @@ fn services() {
         ),
         ("provider-execs", "a provider lost its name by exec"),
         ("provider-threads", "a thread could not register a service"),
+        (
+            "provider-refused",
+            "a name was not refused, or not each time",
+        ),
     ] {
-        let threads = mode == "provider-threads";
+        let threads = matches!(mode, "provider-threads" | "provider-refused");
         for _ in 0..if threads { 20 } else { 1 } {
             let name = service_narrow(REGISTRY, "probe-life");
             let Ok((wait_end, go)) = pipe() else {
@@ -942,7 +946,7 @@ fn services() {
     }
 }
 
-/// The provider `pid` registers probe-life again and again, and is refused, until `go` is closed. A client
+/// The provider `pid` offers its endpoint again and again, and is refused, until `go` is closed. A client
 /// that waits for it then is told that it is gone, also when the last thing that happened to the endpoint
 /// was a refusal.
 fn client_of_a_provider_that_ends(pid: i64, go: u64) {
@@ -1107,6 +1111,54 @@ pub fn provider_threads() -> ! {
         }
     }
     exit(if stream_read(1, &mut [0u8; 1], 30_000) == 0 {
+        HELD
+    } else {
+        4
+    })
+}
+
+/// Mode `provider-refused`: probe-life is registered once. Other threads offer the same endpoint under a
+/// name that handle 0 is not good for, until the process ends (when the pipe at handle 1 is closed). So
+/// nothing registers the name again, and if a refusal is under way when the kernel frees it, only the end of
+/// that refusal can tell a waiting client.
+pub fn provider_refused() -> ! {
+    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    /// More than one, so that some refusal is nearly always under way.
+    const THREADS: u64 = 3;
+    static REFUSED: [AtomicU32; THREADS as usize] = [const { AtomicU32::new(0) }; THREADS as usize];
+    static OTHER: AtomicU32 = AtomicU32::new(0);
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn offers(ep: usize) -> ! {
+        let mine = &REFUSED[NEXT.fetch_add(1, Relaxed) as usize];
+        loop {
+            if service_register(0, "probe-other", ep as u64) == EPERM {
+                mine.fetch_add(1, Relaxed);
+            } else {
+                OTHER.fetch_add(1, Relaxed);
+            }
+        }
+    }
+    const STACK: u64 = 16 * 1024;
+    let stacks = mmap_anon(THREADS * STACK, PROT_READ | PROT_WRITE);
+    let ep = ep_create();
+    if stacks <= 0 || ep < 0 || service_register(0, "probe-life", ep as u64) != 0 {
+        exit(1)
+    }
+    for i in 1..=THREADS {
+        let top = stacks as u64 + i * STACK;
+        if thread_create(offers, top, ep as usize, core::ptr::null_mut()) < 0 {
+            exit(2)
+        }
+    }
+    let give_up = uptime_ms() + 5000;
+    while REFUSED.iter().any(|n| n.load(Relaxed) == 0) {
+        if uptime_ms() > give_up {
+            exit(3)
+        }
+        sleep_ms(1);
+    }
+    let told = stream_read(1, &mut [0u8; 1], 30_000) == 0;
+    exit(if told && OTHER.load(Relaxed) == 0 {
         HELD
     } else {
         4
