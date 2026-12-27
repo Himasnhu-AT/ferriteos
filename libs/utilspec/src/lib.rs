@@ -1,7 +1,9 @@
 //! How the shell starts a utility program and what it passes: the list of utility programs, and the
 //! stage header that travels in the first arguments of the spawn call.
 //!
-//! A utility is started as `NAME stage1 CWD FS IN OUT ARG...`:
+//! A utility is started as `NAME stage1 CWD FS IN OUT ERR ARG...`:
+//! - `stage1` marks the header; `stage1:COMMAND` is an `echo` that prints the output of the shell's
+//!   built-in COMMAND (lower-case letters), whose name its messages bear;
 //! - CWD is the shell's working directory (absolute), the base for relative operands;
 //! - FS is `fs` when the shell delegated a file-service session as capability 0, else `nofs`;
 //! - IN is `in:cap` (a stream capability), `in:null` (empty input, end of file at once) or
@@ -64,6 +66,9 @@ pub enum ErrOut {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage {
+    /// The command whose output the utility prints, if it is not its own: a built-in of the shell. Its
+    /// messages bear that name.
+    pub stands_for: Option<String>,
     pub cwd: String,
     pub fs: bool,
     pub stdin: In,
@@ -102,7 +107,10 @@ impl Stage {
     /// The arguments to spawn with: header, then the utility's own arguments.
     pub fn encode(&self, user_args: &[String]) -> Vec<String> {
         let mut v = Vec::with_capacity(HEADER_ARGS + user_args.len());
-        v.push(String::from(MARKER));
+        v.push(match &self.stands_for {
+            None => String::from(MARKER),
+            Some(name) => alloc::format!("{MARKER}:{name}"),
+        });
         v.push(self.cwd.clone());
         v.push(String::from(if self.fs { "fs" } else { "nofs" }));
         v.push(match &self.stdin {
@@ -133,9 +141,17 @@ impl Stage {
 
     /// Strict inverse of [Stage::encode]: the header and the user's arguments.
     pub fn decode<'a>(args: &[&'a str]) -> Result<(Stage, Vec<&'a str>), HeaderError> {
-        if args.len() < HEADER_ARGS || args[0] != MARKER {
-            return Err(HeaderError::NotAStage);
-        }
+        let marker = args.first().and_then(|a| a.strip_prefix(MARKER));
+        let stands_for = match marker.map(|m| (m, m.strip_prefix(':'))) {
+            _ if args.len() < HEADER_ARGS => return Err(HeaderError::NotAStage),
+            Some(("", _)) => None,
+            Some((_, Some(name)))
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase()) =>
+            {
+                Some(String::from(name))
+            }
+            _ => return Err(HeaderError::NotAStage),
+        };
         if !args[1].starts_with('/') {
             return Err(HeaderError::BadCwd);
         }
@@ -199,6 +215,7 @@ impl Stage {
         }
         Ok((
             Stage {
+                stands_for,
                 cwd: String::from(args[1]),
                 fs,
                 stdin,
@@ -247,6 +264,7 @@ mod tests {
 
     fn stage(fs: bool, stdin: In, stdout: Out) -> Stage {
         Stage {
+            stands_for: None,
             cwd: "/home/user".into(),
             fs,
             stdin,
@@ -289,6 +307,9 @@ mod tests {
             ),
             &[],
         );
+        let mut st = stage(false, In::Cap, Out::Cap);
+        st.stands_for = Some("help".into());
+        roundtrip(&st, &["-n", "x"]);
         for err in [
             ErrOut::ToOut,
             ErrOut::File {
@@ -342,6 +363,20 @@ mod tests {
             &["x", "/", "fs", "in:cap", "out:cap", "err:cap"],
             HeaderError::NotAStage,
         );
+        for marker in [
+            "",
+            "stage",
+            "stage12",
+            "stage1:",
+            "stage1:a b",
+            "stage1:/x",
+            "stage1:A",
+        ] {
+            bad(
+                &[marker, "/", "fs", "in:cap", "out:cap", "err:cap"],
+                HeaderError::NotAStage,
+            );
+        }
         bad(
             &["stage1", "rel", "fs", "in:cap", "out:cap", "err:cap"],
             HeaderError::BadCwd,
