@@ -1018,8 +1018,14 @@ pub fn provider_stays() -> ! {
 
 /// Mode `client`: handle 0 leads to a service that will never answer; its end must end the wait.
 pub fn client() -> ! {
-    let got = send_timeout(0, b"x", NO_CAP, 30_000);
-    exit(if got == EPIPE { HELD } else { 1 })
+    // a client that nobody tells finds out too, when its own time is up
+    let t0 = uptime_ms();
+    let got = send_timeout(0, b"x", NO_CAP, 20_000);
+    exit(if got == EPIPE && uptime_ms() < t0 + 10_000 {
+        HELD
+    } else {
+        1
+    })
 }
 
 /// Is probe-life registered, and by a process that is alive?
@@ -1118,9 +1124,9 @@ pub fn provider_threads() -> ! {
 }
 
 /// Mode `provider-refused`: probe-life is registered once. Other threads offer the same endpoint under a
-/// name that handle 0 is not good for, until the process ends (when the pipe at handle 1 is closed). So
-/// nothing registers the name again, and if a refusal is under way when the kernel frees it, only the end of
-/// that refusal can tell a waiting client.
+/// name that handle 0 is not good for, until the process ends (when the pipe at handle 1 is closed). The
+/// kernel of the boot test takes long to refuse this one, so a refusal is under way when it frees the name.
+/// Nothing registers that again, and only the end of the refusal can tell a waiting client.
 pub fn provider_refused() -> ! {
     use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
     /// More than one, so that some refusal is nearly always under way.
@@ -1131,7 +1137,7 @@ pub fn provider_refused() -> ! {
     extern "C" fn offers(ep: usize) -> ! {
         let mine = &REFUSED[NEXT.fetch_add(1, Relaxed) as usize];
         loop {
-            if service_register(0, "probe-other", ep as u64) == EPERM {
+            if service_register(0, "probe-slow", ep as u64) == EPERM {
                 mine.fetch_add(1, Relaxed);
             } else {
                 OTHER.fetch_add(1, Relaxed);
