@@ -293,6 +293,8 @@ pub struct Sock {
     high_rxt: u32,
     /// The one extra retransmission of the last data was made in this recovery.
     rescued: bool,
+    /// The peer has everything that was sent again and nothing after it: the end of the window is lost.
+    tail_lost: bool,
     srtt: u64,
     rttvar: u64,
     have_rtt: bool,
@@ -370,6 +372,7 @@ impl Sock {
             board: Scoreboard::new(),
             high_rxt: 0,
             rescued: false,
+            tail_lost: false,
             srtt: 0,
             rttvar: 0,
             have_rtt: false,
@@ -1484,7 +1487,10 @@ impl Tcp {
                 } else if s.sack_ok {
                     // what was sent again has arrived and the segment after it, which was sent
                     // before, has not: it is lost even if the peer reports nothing beyond it
-                    s.retx_one |= ge(ack, s.high_rxt);
+                    if ge(ack, s.high_rxt) {
+                        s.retx_one = true;
+                        s.tail_lost |= s.board.is_empty();
+                    }
                 } else {
                     // partial acknowledgement: retransmit the next hole, deflate
                     s.retx_one = true;
@@ -1568,6 +1574,7 @@ impl Tcp {
             s.in_recovery = true;
             s.high_rxt = s.snd_una;
             s.rescued = false;
+            s.tail_lost = false;
             s.retx_one = true;
             s.rtt_probe = None;
             self.stats.fast_retx = self.stats.fast_retx.wrapping_add(1);
@@ -1961,7 +1968,8 @@ impl Tcp {
 
     /// In a recovery with selective acknowledgements: sends again what is missing, as far as the
     /// congestion window allows (NextSeg of RFC 6675). With `lost` only gaps that count as lost;
-    /// otherwise all gaps, and then, once, the last segment, whose loss nothing else would show.
+    /// otherwise all gaps, and then, when the end of the window is known to be lost, once its last segment:
+    /// the report about that one shows what else is missing. (RFC 6675 sends it without knowing.)
     /// False if a segment could not be sent yet.
     fn fill_gaps(&mut self, i: usize, lost: bool, out: Out<'_>) -> bool {
         loop {
@@ -1973,9 +1981,16 @@ impl Tcp {
             let top = s.board.top(s.snd_una);
             let (start, end, rescue) = match s.board.gap(s.snd_una, s.high_rxt, mss, lost) {
                 Some((a, b)) => (a, b, false),
-                None if !lost && !s.rescued && lt(top, s.snd_nxt) => {
-                    let last = s.snd_nxt.wrapping_sub(mss);
-                    (if gt(last, top) { last } else { top }, s.snd_nxt, true)
+                None if !lost && s.tail_lost && !s.rescued => {
+                    // what was sent since the recovery began may well be on its way
+                    let end = s.recover.wrapping_add(1);
+                    let end = if lt(s.snd_nxt, end) { s.snd_nxt } else { end };
+                    let last = end.wrapping_sub(mss);
+                    let from = if gt(s.high_rxt, top) { s.high_rxt } else { top };
+                    if !lt(from, end) {
+                        return true;
+                    }
+                    (if gt(last, from) { last } else { from }, end, true)
                 }
                 None => return true,
             };
