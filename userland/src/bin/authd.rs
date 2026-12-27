@@ -152,7 +152,9 @@ struct Clock {
 impl Clock {
     fn new() -> Clock {
         Clock {
-            at_boot_ms: clock_secs().saturating_mul(1000).saturating_sub(uptime_ms()),
+            at_boot_ms: clock_secs()
+                .saturating_mul(1000)
+                .saturating_sub(uptime_ms()),
         }
     }
     fn now(&self) -> u64 {

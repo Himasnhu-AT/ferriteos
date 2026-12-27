@@ -377,7 +377,7 @@ mod tests {
     fn a_service_that_restarts_goes_on_with_the_lockout_it_stored() {
         const T: u64 = 1_800_000_000_000;
         let mut s = scratch(&auth());
-        let mut stored = None;
+        let mut stored: Option<String> = None;
         for _ in 0..4 {
             // a new service for every attempt
             let mut a = auth();

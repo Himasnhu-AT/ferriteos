@@ -164,6 +164,9 @@ impl State {
         if left > 0 && quiet > 0 {
             return None;
         }
+        if failures == 0 && left == 0 {
+            return Some(State::default()); // says nothing, however long ago it was
+        }
         let left = left.min(p.max_delay_ms);
         let quiet_since = now
             .saturating_add(left)
