@@ -435,12 +435,10 @@ pub fn verify_chain<'a>(
         checks: 0,
         why: None,
     };
-    let mut n = 0;
-    for der_bytes in chain {
+    for (n, der_bytes) in chain.enumerate() {
         *search.others.get_mut(n).ok_or(Error::ChainTooLong)? = Certificate::parse(der_bytes)
             .map_err(|e| search.why.get_or_insert(e))
             .ok();
-        n += 1;
     }
     if !leaf.server_auth_ok || leaf.key_usage.is_some_and(|ku| ku & 0x80 == 0) {
         return Err(Error::BadChainConstraints);
