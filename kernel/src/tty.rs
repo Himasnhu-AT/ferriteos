@@ -25,9 +25,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use pipe::WaitList;
 use spin::Mutex;
-use tty::{
-    Access, Caller, Flush, HungUp, Owner, Read, Ready, Refused, Taken, Termios, Tty, Use, Winsize,
-};
+use tty::{Access, Caller, Flush, HungUp, Owner, Read, Refused, Taken, Termios, Tty, Use, Winsize};
 
 /// Most bytes that are worked on in one hold of a terminal's lock.
 const PIECE: usize = 256;
@@ -418,18 +416,6 @@ impl End {
             }
         }
         Ok(typed.taken)
-    }
-
-    /// What could be done now without waiting; takes nothing.
-    pub fn ready(&self) -> Ready {
-        without_irq(|| {
-            let s = self.shared.state.lock();
-            if self.master {
-                s.tty.ready_master()
-            } else {
-                s.tty.ready_slave()
-            }
-        })
     }
 
     /// SYS_TTY_CONTROL with a handle that carries `rights`.
