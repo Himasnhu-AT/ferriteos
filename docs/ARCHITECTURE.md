@@ -30,6 +30,17 @@ first password (at least 8 bytes) and stores it with a random salt, which needs 
 it, such an image refuses sign-in: it does not fall back to a fresh system in memory. An image with `dev-accounts` goes on in memory at the desktop; the
 console login does not start on such a disk in either image.
 
+Root adds and deletes accounts in the shell with `useradd NAME` and `userdel NAME`. They are built into the shell because they need the session's capability for
+`authd`, which the shell gets from `login` or `deskd` (handle 3, send only) and hands to nothing it starts. Its badge is the session's id, so `authd` knows who
+asks and does this only for a live session of root's; for any other request that capability is refused. A new account gets a uid above every one ever given out
+(1000 to 9999), a group of its own and a home directory with mode 0700. An account that is signed in or has programs running cannot be deleted, nor can root or a
+service's account. The files of a deleted account stay, and its name can be used again once its home directory is gone. At most 16 accounts can sign in, which is
+what the login screen has places for.
+
+An account is spread over three files that are only valid together. `authd` therefore writes a change whole to `/var/lib/authd/accounts` first (`libs/authd/src/accounts.rs`).
+From then on it counts, and whoever reads the accounts looks there first. Then it is carried through to `/etc/passwd`, `/etc/group` and `/etc/shadow`; the installer
+finishes that at the next boot if the power went off. If one of the three files was edited by hand since `authd` read it, a change is refused until the next start.
+
 The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id: 19 MiB and 2 passes (OWASP's minimum), and 4 MiB and 2 passes in an
 image with `dev-accounts`, whose passwords are public anyway. A password is checked with the parameters its hash was stored with; if they are weaker than what the
 image gives new passwords, `authd` hashes it again and stores it right after the next successful sign-in. Three wrong attempts
