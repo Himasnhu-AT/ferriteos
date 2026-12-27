@@ -768,7 +768,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   grep -a -q "^authd: the first password is set, hashed with $weak" "$dir/log7" || { echo "seventh boot FAILED: the password was not stored with the weaker parameters"; exit 1; }
   image=$release_image
   console_boot feeder8 "$dir/log8"
-  [ "$(tr -d '\r' <"$dir/log8" | grep -a -cxF "authd: the password of root is now hashed with $production (it was $weak)")" -eq 1 ] || { echo "eighth boot FAILED: a password with a weak hash was not hashed again, once, at the sign-in"; exit 1; }
+  # (the message can land behind the shell's prompt, so it is not looked for as a line)
+  [ "$(tr -d '\r' <"$dir/log8" | grep -a -oF "authd: the password of root is now hashed with $production (it was $weak)" | wc -l)" -eq 1 ] || { echo "eighth boot FAILED: a password with a weak hash was not hashed again, once, at the sign-in"; exit 1; }
   console_boot feeder5 "$dir/log9"
   ! grep -a -q "authd: the password of root" "$dir/log9" || { echo "ninth boot FAILED: the stronger hash was not kept"; exit 1; }
   echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in"
