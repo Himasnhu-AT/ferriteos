@@ -40,8 +40,8 @@
 //! Free bytes are not contiguous bytes. Buffers whose size a caller chooses above 64 KiB (user
 //! memory copied in, program images) are therefore allocated fallibly as well.
 use crate::syscall;
+use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering::AcqRel;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Free heap that only system processes and the kernel may eat into.
 pub const RESERVE: usize = 32 * 1024 * 1024;
@@ -148,7 +148,8 @@ pub fn io_datagram(len: usize, exempt: bool) -> Option<IoPermit> {
 /// Bytes of large I/O buffers that exist now.
 #[cfg(feature = "selftest")]
 pub fn io_in_use() -> usize {
-    IO_LARGE.load(Ordering::Acquire) + IO_DATAGRAM.load(Ordering::Acquire)
+    use core::sync::atomic::Ordering::Acquire;
+    IO_LARGE.load(Acquire) + IO_DATAGRAM.load(Acquire)
 }
 
 /// System calls that leave something new on the heap: endpoints, shared memory and its mappings,
