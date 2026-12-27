@@ -4,7 +4,7 @@ use common::world::World;
 use common::*;
 use net::stack::Completion;
 use net::udp_sock::{Config, MAX_UNFRAGMENTED, Received, Sock, Udp, UdpId};
-use net::{Error, Ipv4, Owner, Stack};
+use net::{Error, Ipv4, Owner, Stack, dns};
 
 const LO: Ipv4 = [127, 0, 0, 1];
 const QUEUE: usize = 4096;
@@ -78,7 +78,7 @@ fn send(
 
 fn recv(w: &mut World, s: UdpId) -> Result<(Vec<u8>, (Ipv4, u16)), Error> {
     let mut b = [0u8; 2048];
-    let r = w.stack.udp().unwrap().recv(s, &mut b, 2048)?;
+    let r = w.stack.udp().unwrap().recv(s, &mut b)?;
     assert_eq!(r.copied, r.len);
     Ok((b[..r.len].to_vec(), r.from))
 }
@@ -270,7 +270,7 @@ fn a_datagram_that_does_not_fit_the_buffer_says_so() {
     send(&mut w, c, Some((LO, 700)), b"0123456789").unwrap();
     send(&mut w, c, Some((LO, 700)), b"next").unwrap();
     let mut b = [0u8; 4];
-    let r = w.stack.udp().unwrap().recv(s, &mut b, 4).unwrap();
+    let r = w.stack.udp().unwrap().recv(s, &mut b).unwrap();
     assert!(matches!(
         r,
         Received {
@@ -284,16 +284,22 @@ fn a_datagram_that_does_not_fit_the_buffer_says_so() {
 }
 
 #[test]
-fn memory_that_is_short_for_a_moment_costs_no_datagram() {
+fn how_much_memory_a_datagram_needs_is_known_before_it_is_taken() {
     let mut w = world();
     let s = bound(&mut w, [0; 4], 700);
     let c = open(&mut w);
+    let next = |w: &mut World, s| w.stack.udp().unwrap().next_len(s);
+    assert_eq!(next(&mut w, c), Err(Error::InvalidState));
+    assert_eq!(next(&mut w, s), Err(Error::WouldBlock));
     send(&mut w, c, Some((LO, 700)), b"0123456789").unwrap();
-    // the caller has room for 100 bytes, but only 4 could be set aside to carry them there
-    let mut b = [0u8; 4];
-    let u = w.stack.udp().unwrap();
-    assert_eq!(u.recv(s, &mut b, 100), Err(Error::NoSpace));
+    send(&mut w, c, Some((LO, 700)), b"").unwrap();
+    for _ in 0..2 {
+        assert_eq!(next(&mut w, s), Ok(10));
+    }
     assert_eq!(recv(&mut w, s).unwrap().0, b"0123456789");
+    assert_eq!(next(&mut w, s), Ok(0));
+    assert_eq!(recv(&mut w, s).unwrap().0, b"");
+    assert_eq!(next(&mut w, s), Err(Error::WouldBlock));
 }
 
 #[test]
@@ -320,7 +326,7 @@ fn a_table_has_limits_and_a_reserve() {
     let b = u.open(owner(6, 5, true)).unwrap();
     assert_eq!(b.slot, a.slot);
     assert_eq!(u.bind(a, [0; 4], 5), Err(Error::BadSocket));
-    assert_eq!(u.recv(a, &mut [], 0), Err(Error::BadSocket));
+    assert_eq!(u.recv(a, &mut []), Err(Error::BadSocket));
     assert_eq!(u.in_use(), 6);
 }
 
@@ -359,6 +365,115 @@ fn a_program_that_asks_the_dns_server_itself_does_not_disturb_a_lookup() {
     from_wire(&mut w, (DNS, 53), (IP, port_of(&q)), &answer);
     assert!(matches!(w.stack.take_dns(t), Completion::Done(Ok(a)) if a.addr == [10, 0, 0, 1]));
     assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+    // a second copy, as after a question that was sent again, shows the program nothing
+    from_wire(&mut w, (DNS, 53), (IP, port_of(&q)), &answer);
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+}
+
+/// Starts a lookup that is not answered, and has a program bind to its port. Returns the ticket, the
+/// socket, the port and the answer.
+fn lookup(w: &mut World, name: &str, owner: Owner) -> (u64, UdpId, u16, Vec<u8>) {
+    let t = w.stack.resolve_for(w.now, name, owner).unwrap();
+    w.run(50); // the address of the server is asked for first
+    let q = w.sent.last().unwrap().clone();
+    let id = u16::from_be_bytes([q[42], q[43]]);
+    let answer = dns_response(id, 0x8180, name, &[(PTR_Q, 1, vec![10, 0, 0, 1])]);
+    (t, bound(w, [0; 4], port_of(&q)), port_of(&q), answer)
+}
+
+#[test]
+fn an_answer_that_comes_too_late_is_shown_to_nobody() {
+    let mut w = world();
+    w.dns_answer = None;
+    // while it runs: from a server that is not asked any more
+    let (t, s, port, answer) = lookup(&mut w, "a.test", owner(1, 1, false));
+    from_wire(&mut w, (GW, 53), (IP, port), &answer);
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+    // after the caller gave up
+    w.stack.cancel_resolve(w.now, t);
+    from_wire(&mut w, (DNS, 53), (IP, port), &answer);
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+    // after it timed out
+    let (t, s, port, answer) = lookup(&mut w, "b.test", owner(1, 1, false));
+    w.run(7_500);
+    assert_eq!(w.stack.take_dns(t), Completion::Done(Err(Error::Timeout)));
+    w.run(dns::LATE_MS - 1_000);
+    from_wire(&mut w, (DNS, 53), (IP, port), &answer);
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+    // another id is no answer to it, and it is not remembered for ever
+    let mut other = answer.clone();
+    other[0] ^= 1;
+    from_wire(&mut w, (DNS, 53), (IP, port), &other);
+    assert_eq!(recv(&mut w, s), Ok((other, (DNS, 53))));
+    w.run(1_000);
+    from_wire(&mut w, (DNS, 53), (IP, port), &answer);
+    assert_eq!(recv(&mut w, s), Ok((answer, (DNS, 53))));
+}
+
+#[test]
+fn a_job_that_asks_a_lot_does_not_make_the_lookups_of_others_forgotten() {
+    let mut w = world();
+    w.dns_answer = None;
+    let (t, s, port, answer) = lookup(&mut w, "a.test", owner(1, 1, false));
+    w.stack.cancel_resolve(w.now, t);
+    let mut last = None;
+    for _ in 0..600 {
+        let t = w
+            .stack
+            .resolve_for(w.now, "b.test", owner(2, 2, false))
+            .unwrap();
+        let mut out = vec![];
+        w.stack.poll(w.now, &mut |f| out.push(f.to_vec()));
+        w.stack.cancel_resolve(w.now, t);
+        last = out.pop();
+    }
+    from_wire(&mut w, (DNS, 53), (IP, port), &answer);
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+    // and its own latest one is known too
+    let q = last.unwrap();
+    let (port, id) = (port_of(&q), u16::from_be_bytes([q[42], q[43]]));
+    let s = bound(&mut w, [0; 4], port);
+    let answer = dns_response(id, 0x8180, "b.test", &[(PTR_Q, 1, vec![10, 0, 0, 1])]);
+    from_wire(&mut w, (DNS, 53), (IP, port), &answer);
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+}
+
+#[test]
+fn connecting_drops_what_others_sent_before() {
+    let mut w = world();
+    let (a, b) = (([192, 0, 2, 7], 53), ([192, 0, 2, 7], 54));
+    for round in 0..60usize {
+        let s = bound(&mut w, [0; 4], 700);
+        // the queue starts somewhere else each time, so that its end falls into every part of a record
+        for len in [1000, 1000, 1000, 300 + 13 * round] {
+            from_wire(&mut w, b, (IP, 700), &vec![1; len]);
+            assert_eq!(recv(&mut w, s).unwrap().0.len(), len);
+        }
+        let data = |i: usize| vec![(round ^ i) as u8; 100 + 61 * i];
+        for (i, from) in [b, a, b, b, a, a, b].into_iter().enumerate() {
+            from_wire(&mut w, from, (IP, 700), &data(i));
+        }
+        connect(&mut w, s, a);
+        for i in [1, 4, 5] {
+            assert_eq!(recv(&mut w, s), Ok((data(i), a)), "round {round}");
+        }
+        assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+        // the space of the others is free again
+        for i in 0..3 {
+            from_wire(&mut w, a, (IP, 700), &vec![i; 1300]);
+        }
+        for i in 0..3 {
+            assert_eq!(recv(&mut w, s), Ok((vec![i; 1300], a)));
+        }
+        // with another peer, the first one is a stranger
+        from_wire(&mut w, a, (IP, 700), b"old");
+        connect(&mut w, s, b);
+        assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+        from_wire(&mut w, a, (IP, 700), b"stranger");
+        from_wire(&mut w, b, (IP, 700), b"new");
+        assert_eq!(recv(&mut w, s), Ok((b"new".to_vec(), b)));
+        w.stack.udp().unwrap().close(s).unwrap();
+    }
 }
 
 #[test]

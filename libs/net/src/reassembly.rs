@@ -2,8 +2,9 @@
 //!
 //! - Memory: a fixed number of packets is put together at a time, in buffers from the caller. A sender
 //!   can hold [`PER_SOURCE`] of them; its next packet replaces its own oldest one. When all places are
-//!   taken the oldest of all is given up, so packets that never become complete, from however many
-//!   (made-up) senders, cost others a retransmission at most, and nothing that is not fragmented.
+//!   taken the oldest of all is given up. So somebody who makes up two sender addresses can keep the
+//!   kernel's 8 places full, and packets of others that come in fragments are then lost: TCP sends them
+//!   again, a UDP datagram is gone. What does not come in fragments is not affected.
 //! - Time: a packet that is not complete [`TIMEOUT_MS`] after its first part is forgotten. No part
 //!   that comes later makes it live longer.
 //! - Overlaps: parts of a packet never overlap unless somebody forges one, to get data past a filter

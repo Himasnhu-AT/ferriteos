@@ -388,9 +388,10 @@ pub fn net_udp() -> i64 {
     syscall(SYS_SOCKET, 1, 0, 0)
 }
 
-/// Sends one datagram from a UDP socket to ip:port (with sock_send: to its peer). Needs the connect
-/// right, like sock_connect. Returns its length; -EMSGSIZE: more than 65507 bytes. More than 1472
-/// bytes go out in fragments.
+/// Sends one datagram from a UDP socket to ip:port (with sock_send: to its peer). Needs what
+/// sock_connect needs: the connect right, network access and SYS_CONNECT in the syscall filter.
+/// Returns its length; -EMSGSIZE: more than 65507 bytes. More than 1472 bytes go out in fragments, and
+/// for more than 4096 the kernel may be short of memory: -ENOBUFS if it still is after timeout_ms.
 pub fn sock_send_to(h: u64, ip: [u8; 4], port: u16, data: &[u8], timeout_ms: u64) -> i64 {
     let to = u64::from(u32::from_be_bytes(ip)) << 16 | u64::from(port);
     syscall5(
@@ -411,7 +412,8 @@ pub struct Datagram {
     pub port: u16,
 }
 
-/// Receives one datagram, or a negative error.
+/// Receives one datagram, or a negative error. -ENOBUFS: there is one, but the kernel had no memory for
+/// more than 4096 bytes of it before timeout_ms was up; it can be received later.
 pub fn sock_recv_from(h: u64, buf: &mut [u8], timeout_ms: u64) -> Result<Datagram, i64> {
     let mut b = [0u8; 12];
     let r = syscall5(
@@ -436,7 +438,8 @@ pub fn sock_recv_from(h: u64, buf: &mut [u8], timeout_ms: u64) -> Result<Datagra
     })
 }
 
-/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit).
+/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit). A UDP
+/// socket notes its peer at once, and what others sent it before is dropped.
 pub fn sock_connect(h: u64, ip: [u8; 4], port: u16, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_CONNECT,
