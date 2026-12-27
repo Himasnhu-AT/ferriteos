@@ -19,6 +19,8 @@ Enforced today:
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
+- **Process groups and sessions** (`libs/jobctl`) give no authority over a process that its parent did not have already: a signal to a group (`SYS_KILL_GROUP`) reaches the members the caller
+  could signal one by one, and only a child that has not called exec can be moved. The first process of a job starts a session, so no session spans two jobs. A stopped process is ended by SIGKILL and by the end of its job like any other.
 - **Resource limits**: per-job page quota (images, stacks, page tables, shared memory), and a kernel heap reserve: with less than 32 MiB free, calls that create
   endpoints, shared memory, mappings, processes, pipes or sockets return `ENOMEM` for non-system processes (`kernel/src/mm/heap.rs`). The kernel's own allocations
   still panic when they fail.
