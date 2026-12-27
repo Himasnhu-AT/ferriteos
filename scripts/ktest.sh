@@ -550,6 +550,7 @@ fi
 # SYS_GETRANDOM: seeded from virtio-rng, or explicitly disabled (netcheck checks ENOTSUP in that case)
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM disabled: no entropy source"
+  sh_line "linux: no entropy source: the stack guards of Linux programs can be guessed"
 else
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM seeded from virtio-rng"
 fi

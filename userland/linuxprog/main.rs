@@ -142,6 +142,10 @@ impl Line {
         }
         self
     }
+    fn number(self, n: u64) -> Line {
+        let line = if n > 9 { self.number(n / 10) } else { self };
+        line.put(&[b'0' + (n % 10) as u8])
+    }
     fn print(self) -> i64 {
         sys3(WRITE, 1, at(&self.buf), self.len as u64)
     }
@@ -286,6 +290,7 @@ extern "C" fn start(sp: u64, x0: u64, base: u64) -> ! {
             check(anon(0, PAGE, RW, PRIVATE) > 0, "a private mapping");
             check(anon(0, PAGE, RW, SHARED) == EPERM, "a shared mapping");
         }
+        b"no-rest" => refused(),
         b"sleep" => loop {
             sys2(NANOSLEEP, at(&[1000u64, 0]), 0);
         },
@@ -317,6 +322,59 @@ fn hello(s: &Start) {
     let line = line.put(b"\n");
     let len = line.len as i64;
     check(line.print() == len, "write returned another length");
+}
+
+/// Every other call that does what a Ferrite call does, in a process whose filter has none of those.
+fn refused() {
+    let mut out = [0u64; 2];
+    let out = at_mut(&mut out);
+    let now = at(&[0u64, 0]);
+    let page = anon(0, PAGE, RW, PRIVATE);
+    check(page > 0, "a mapping");
+    let page = page as u64;
+    store(page, 3);
+    for (n, a) in [
+        (SET_TID_ADDRESS, [0; 4]),
+        (NANOSLEEP, [now, 0, 0, 0]),
+        (CLOCK_GETTIME, [0, out, 0, 0]),
+        (CLOCK_GETTIME, [1, out, 0, 0]),
+        (CLOCK_GETTIME, [2, out, 0, 0]),
+        (CLOCK_NANOSLEEP, [1, 0, now, 0]),
+        (CLOCK_NANOSLEEP, [1, 1, now, 0]),
+        (SCHED_YIELD, [0; 4]),
+        (GETTIMEOFDAY, [out, 0, 0, 0]),
+        (GETPID, [0; 4]),
+        (GETPPID, [0; 4]),
+        (GETUID, [0; 4]),
+        (GETEUID, [0; 4]),
+        (GETTID, [0; 4]),
+        (MUNMAP, [page, PAGE, 0, 0]),
+        (MPROTECT, [page, PAGE, 1, 0]),
+        (GETRANDOM, [out, 8, 0, 0]),
+    ] {
+        if sys4(n, a[0], a[1], a[2], a[3]) != EPERM {
+            Line::new()
+                .put(b"linuxprog: FAILED: not refused: call ")
+                .number(n)
+                .put(b"\n")
+                .print();
+            exit(1)
+        }
+    }
+    check(
+        load(out) == 0 && load(out + 8) == 0,
+        "a refused call answered",
+    );
+    store(page, load(page) + 1);
+    let b = sys1(BRK, 0) as u64;
+    check(
+        sys1(BRK, b + PAGE) as u64 == b + PAGE,
+        "the break did not move",
+    );
+    check(
+        sys1(BRK, b) as u64 == b + PAGE,
+        "the break gave memory back",
+    );
 }
 
 /// Accesses that must end the program.
@@ -527,6 +585,12 @@ fn memory() {
         anon(0x1_0000_0000 - PAGE, 2 * PAGE, RW, PRIVATE | FIXED) == ENOMEM,
         "into the window",
     );
+    let near = anon(0x1_0000_0000, PAGE, RW, PRIVATE) as u64;
+    check(
+        near as i64 > 0 && !(0x1_0000_0000..0x1_4000_0000).contains(&near),
+        "a hint into the window",
+    );
+    check(brk(0x1_0000_1000) != 0x1_0000_1000, "a break in the window");
     check(anon(0, PAGE, RW, PRIVATE | FIXED) == EPERM, "the null page");
     check(
         anon(0, 1 << 40, RW, PRIVATE) == ENOMEM,

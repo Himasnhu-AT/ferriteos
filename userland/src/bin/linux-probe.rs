@@ -221,6 +221,22 @@ fn as_user() {
         expect(PIE, &["no-shm"], OK);
     });
 
+    in_child("a program without the other calls", || {
+        let none = [
+            SYS_YIELD,
+            SYS_GETPID,
+            SYS_UPTIME,
+            SYS_SLEEP,
+            SYS_SANDBOX_INFO,
+            SYS_MUNMAP,
+            SYS_MPROTECT,
+            SYS_GETRANDOM,
+            SYS_CLOCK,
+        ];
+        filter(!none.iter().fold(0, |all, n| all | 1 << n), FILTER_CHILDREN);
+        expect(FIXED, &["no-rest"], OK);
+    });
+
     // a Ferrite program can turn into a Linux one, and what it was is gone
     for image in [FIXED, PIE] {
         let pid = fork();
