@@ -7,6 +7,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 
 ### Added
 - Network: 256 TCP sockets at once for programs (it was 8 for the whole system), and 32 more that only system processes can take. A process may have 48 (`SYS_SOCKET` and `SYS_ACCEPT` then return EMFILE) and a job 128; a connection counts until it is finished, not only until it is closed. A listener's backlog can be 16 ([#86](https://github.com/Himasnhu-AT/ferriteos/issues/86)).
+- Network: names are looked up at the same time, 32 in the system and 16 per job (it was one; a second lookup failed with EBUSY). One more waits for a place until its timeout.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
   - **fork and exec** (`SYS_FORK` 53, `SYS_EXEC` 54): fork shares every private page copy-on-write; exec replaces the image (an embedded program or bytes in memory) and keeps pid, job and capabilities.
