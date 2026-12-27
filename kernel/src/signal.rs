@@ -181,10 +181,8 @@ pub fn raise(pid: u32, sig: u64) {
     let Some(space) = sched::space_of(pid) else {
         return;
     };
-    let (default, drop_it) = (
-        space.lock().sig[sig as usize].handler == SIG_DFL,
-        ignored(&space, sig),
-    );
+    let default = space.lock().sig[sig as usize].handler == SIG_DFL;
+    let drop_it = ignored(&space, sig);
     drop(space);
     if default && jobctl::stops(sig) {
         return tell_parent(sched::stop_process(pid, sig));
