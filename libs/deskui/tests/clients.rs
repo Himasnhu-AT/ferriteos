@@ -91,7 +91,7 @@ impl World {
     }
 
     fn launch(&mut self, app: &str) -> Program {
-        self.host.launch(&self.desk, app);
+        self.host.launch(&self.desk, app, self.now);
         self.turn();
         let id = self.orders.iter().rev().find_map(|o| match o {
             Order::Start { client, app: a } if a == app => Some(*client),
@@ -265,6 +265,18 @@ fn a_program_is_started_from_the_dock_and_gets_the_focus() {
 }
 
 #[test]
+fn a_program_has_its_time_to_open_a_window_from_its_start_on() {
+    let mut w = World::new(1);
+    // a server that is asked for a program before it has ever run, late in the machine's life
+    w.host = Host::new(&w.desk);
+    w.now = 3_600_000;
+    let mut p = w.launch("sketch");
+    assert_eq!(w.stopped(&p), None);
+    p.show(&mut w, 400, 300);
+    assert!(w.win(&p).is_some());
+}
+
+#[test]
 fn a_program_that_is_on_its_way_is_not_started_twice() {
     let mut w = World::new(1);
     let mut p = w.launch("sketch");
@@ -272,13 +284,13 @@ fn a_program_that_is_on_its_way_is_not_started_twice() {
         let start = |o: &&Order| matches!(o, Order::Start { .. });
         w.orders.iter().filter(start).count()
     };
-    w.host.launch(&w.desk, "sketch");
+    w.host.launch(&w.desk, "sketch", w.now);
     w.turn();
     assert_eq!(starts(&w), 1);
     w.launch("other");
     assert_eq!(starts(&w), 2);
     p.show(&mut w, 300, 200);
-    w.host.launch(&w.desk, "sketch");
+    w.host.launch(&w.desk, "sketch", w.now);
     w.turn();
     assert_eq!(
         starts(&w),

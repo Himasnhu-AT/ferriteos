@@ -125,7 +125,9 @@ impl Rig {
 
     /// Starts `sketch` as the dock does and waits for its page. Returns its client number.
     fn sketch(&mut self) -> ClientId {
-        self.windows.host.launch(&self.desk, "sketch");
+        self.windows
+            .host
+            .launch(&self.desk, "sketch", desktop::uptime_ms());
         self.until(30_000, "the window of sketch", |r| {
             r.pixel(5, 5) == Some(PAPER)
         });
@@ -157,7 +159,9 @@ impl Rig {
 
     fn hostile(&mut self, mode: &str) -> ClientId {
         let image = crate::proc::find_program("winhostile").expect("embedded for the tests");
-        self.windows.host.launch(&self.desk, mode);
+        self.windows
+            .host
+            .launch(&self.desk, mode, desktop::uptime_ms());
         // the order is not for the daemon: this test starts the program itself, with an argument
         let orders = self.windows.poll(&mut self.desk, desktop::uptime_ms());
         let mut client = None;
@@ -262,7 +266,9 @@ pub fn run() {
     assert!(r.window("sketch").is_none());
 
     // a program that does not exist
-    r.windows.host.launch(&r.desk, "no-such-program");
+    r.windows
+        .host
+        .launch(&r.desk, "no-such-program", desktop::uptime_ms());
     r.until(10_000, "a refusal", |r| {
         r.ended.iter().any(|e| e.1 < 0) && r.windows.host.clients() == 0
     });

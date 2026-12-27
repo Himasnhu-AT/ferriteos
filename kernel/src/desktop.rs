@@ -506,7 +506,7 @@ impl Desktop {
                 deskui::Event::Launch(app) => {
                     // without a session there is nobody to run it as
                     if self.gate.live() {
-                        self.windows.host.launch(&self.desk, &app);
+                        self.windows.host.launch(&self.desk, &app, uptime_ms());
                     }
                 }
                 deskui::Event::Locked => say("locked"),

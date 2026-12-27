@@ -50,7 +50,6 @@ pub struct Host<S, O> {
     damage: Vec<(WindowId, Rect)>,
     /// Programs' changes are painted from this time on.
     paint_at: u64,
-    now: u64,
 }
 
 fn screen_of(desk: &Desk) -> Screen {
@@ -95,12 +94,12 @@ impl<S: Surface, O: Sink> Host<S, O> {
             orders: Vec::new(),
             damage: Vec::new(),
             paint_at: 0,
-            now: 0,
         }
     }
 
-    /// The user asks for the program `app`. It is started unless it is on its way already.
-    pub fn launch(&mut self, desk: &Desk, app: &str) {
+    /// The user asks for the program `app`, at `now` milliseconds. It is started unless it is on its
+    /// way already.
+    pub fn launch(&mut self, desk: &Desk, app: &str, now: u64) {
         let coming = |s: &&mut Started| {
             !s.shown && (self.server.names()).any(|(id, name)| id == s.client && name == app)
         };
@@ -109,7 +108,7 @@ impl<S: Surface, O: Sink> Host<S, O> {
             return;
         }
         let client = self.next;
-        if !self.server.add_client(client, app, self.now) {
+        if !self.server.add_client(client, app, now) {
             self.orders.push(Order::Full { app: app.into() });
             return;
         }
@@ -156,7 +155,6 @@ impl<S: Surface, O: Sink> Host<S, O> {
     /// Call regularly, after the messages of clients were handed in: passes on what the user did,
     /// shows what the programs did, and says what the owner has to do. `now` is in milliseconds.
     pub fn pump(&mut self, desk: &mut Desk, now: u64) -> Vec<Order> {
-        self.now = now;
         self.server.set_screen(screen_of(desk));
         self.apply(desk);
         for input in desk.take_win_input() {
