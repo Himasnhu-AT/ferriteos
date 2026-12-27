@@ -7,7 +7,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 
 ### Added
 - Kernel: process groups, sessions, and stopping and continuing processes ([#85](https://github.com/Himasnhu-AT/ferriteos/issues/85)). `SYS_PROCESS_GROUP` (120) and `SYS_KILL_GROUP` (121) are new; `SYS_KILL` accepts SIGSTOP; SIGTSTP, SIGTTIN and SIGTTOU stop a process by default (they ended it). `SYS_WAIT` takes flags (stopped and continued children too) and which child or group to wait for. `SA_NOCLDSTOP` is accepted. `ps` shows a stopped process as `T`.
-- `SYS_CALL` (122) sends a request and waits for the answer in one call; the file-service client uses it. A filter allows it to whoever may make `SYS_SEND` and `SYS_RECV_REPLY`.
+- `SYS_CALL` (122) sends a request and waits for the answer in one call; the file-service client uses it. A filter that takes `SYS_SEND` or `SYS_RECV_REPLY` away takes it away too.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
   - **fork and exec** (`SYS_FORK` 53, `SYS_EXEC` 54): fork shares every private page copy-on-write; exec replaces the image (an embedded program or bytes in memory) and keeps pid, job and capabilities.

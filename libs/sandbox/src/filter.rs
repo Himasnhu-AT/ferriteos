@@ -64,11 +64,11 @@ const ALWAYS: u128 = mask(&[EXIT, FILTER]);
 /// May a process with `filter` make system call `n`? Numbers from [LIMIT] up are not filtered: they
 /// name no call (see there), and the dispatcher answers them with ENOSYS.
 ///
-/// [CALL] is [SEND] and then [RECV_REPLY] in one: whoever may make both may make it, and nobody else.
-/// It has no bit of its own (bit 122 means nothing), so a mask that names the two is complete.
+/// [CALL] is [SEND] and then [RECV_REPLY] in one, so a filter that takes one of them away takes it
+/// away too, besides its own bit.
 pub const fn allows(filter: u128, n: u64) -> bool {
-    if n == CALL {
-        return allows(filter, SEND) && allows(filter, RECV_REPLY);
+    if n == CALL && !(allows(filter, SEND) && allows(filter, RECV_REPLY)) {
+        return false;
     }
     n >= LIMIT || (filter | ALWAYS) & (1 << n) != 0
 }
@@ -84,6 +84,7 @@ const UTILITY: u128 = ALWAYS
         SEND,
         RECV,
         RECV_REPLY,
+        CALL,
         SHM_CREATE,
         SHM_MAP,
         SHM_UNMAP,
@@ -131,13 +132,12 @@ mod tests {
 
     #[test]
     fn a_request_and_its_answer_need_both_halves_of_the_exchange() {
-        let both = 1 << SEND | 1 << RECV_REPLY;
-        assert!(allows(both, CALL) && allows(ALL, CALL));
-        assert!(!allows(ALL & !(1 << SEND), CALL));
-        assert!(!allows(ALL & !(1 << RECV_REPLY), CALL));
-        // its own bit neither gives nor takes anything
-        assert!(!allows(1 << CALL, CALL));
-        assert!(allows(ALL & !(1 << CALL), CALL));
+        let all_three = 1 << SEND | 1 << RECV_REPLY | 1 << CALL;
+        assert!(allows(all_three, CALL) && allows(ALL, CALL));
+        for one in [SEND, RECV_REPLY, CALL] {
+            assert!(!allows(all_three & !(1 << one), CALL), "{one}");
+            assert!(!allows(ALL & !(1 << one), CALL), "{one}");
+        }
     }
 
     #[test]
@@ -154,9 +154,10 @@ mod tests {
     }
 
     #[test]
-    fn no_utility_makes_a_call_from_64_up() {
+    fn a_request_is_the_only_call_from_64_up_that_a_utility_makes() {
         for name in ["cat", "ps", "kill", "sleep", "date"] {
-            assert_eq!(halves(for_utility(name)).1, 0, "{name}");
+            assert_eq!(halves(for_utility(name)).1, 1 << (CALL - 64), "{name}");
+            assert!(allows(for_utility(name), CALL), "{name}");
         }
     }
 

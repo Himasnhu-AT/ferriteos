@@ -524,7 +524,7 @@ fn syscall_filters() {
     if status != 0
         || mask & needed != needed
         || denied.iter().any(|&n| mask & bit(n) != 0)
-        || sandbox::filter::halves(mask).1 != 0
+        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64)
     {
         fail(254, "a utility was not started with its syscall filter");
     }
