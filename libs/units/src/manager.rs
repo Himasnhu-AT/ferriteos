@@ -359,6 +359,14 @@ impl Manager {
 
     /// The next thing to do, if there is one now. It counts as done from here on.
     pub fn next(&mut self, now: u64) -> Option<Action> {
+        // work that was done is to be done again when what it was done for has gone and come back; what
+        // needs that work finds out below, so this goes from the front
+        for i in 0..self.list.len() {
+            let e = &self.list[i];
+            if e.state == State::Finished && !e.needs.iter().all(|n| self.list[*n].serves()) {
+                self.list[i].state = State::Down;
+            }
+        }
         // stopping goes from the end, so that whatever needs a unit has been looked at before it
         for i in (0..self.list.len()).rev() {
             let e = &self.list[i];
@@ -408,8 +416,6 @@ impl Manager {
                     return Some(Action::Kill(i));
                 }
                 State::Pausing(until) if now >= until => e.state = State::Down,
-                // its work is to be done again when what it was done for has gone and come back
-                State::Finished if !served => e.state = State::Down,
                 _ => {}
             }
         }

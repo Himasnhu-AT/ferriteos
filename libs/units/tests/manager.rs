@@ -532,13 +532,10 @@ fn random_events_never_break_the_rules() {
             act(&mut m, &mut runs, now);
             now += 1000;
             act(&mut m, &mut runs, now);
-            for i in 0..n {
-                if core::mem::take(&mut runs[i]) {
-                    if matches!(m.state(i), State::Stopping { .. }) {
-                        m.ended(i, 137, now);
-                    } else {
-                        runs[i] = true;
-                    }
+            for (i, run) in runs.iter_mut().enumerate() {
+                if *run && matches!(m.state(i), State::Stopping { .. }) {
+                    *run = false;
+                    m.ended(i, 137, now);
                 }
             }
         }
