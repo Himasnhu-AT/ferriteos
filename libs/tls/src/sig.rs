@@ -154,7 +154,7 @@ impl<'a> Key<'a> {
 
     /// Verifies a certificate signature.
     pub fn verify(&self, alg: SigAlg, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let ok = match (self, alg) {
+        let ok = match (*self, alg) {
             (Key::Unsupported(why), _) | (_, SigAlg::Unsupported(why)) => {
                 return Err(Error::UnsupportedCertificateAlgorithm(why));
             }
@@ -166,7 +166,7 @@ impl<'a> Key<'a> {
                 let (mut r, mut s) = ([0; 48], [0; 48]);
                 let n = curve.scalar_len();
                 ecdsa_halves(sig, &mut r[..n], &mut s[..n]).is_ok()
-                    && ecdsa::verify(*curve, hash, point, msg, &r[..n], &s[..n]).is_ok()
+                    && ecdsa::verify(curve, hash, point, msg, &r[..n], &s[..n]).is_ok()
             }
             (Key::Rsa(k), SigAlg::RsaPkcs1(hash)) => k.verify_pkcs1(hash, msg, sig).is_ok(),
             (Key::Rsa(k), SigAlg::RsaPss(hash)) => k.verify_pss(hash, msg, sig).is_ok(),
@@ -183,7 +183,7 @@ impl<'a> Key<'a> {
     /// Verifies a CertificateVerify signature. The scheme has to be one we offered for handshakes and
     /// the one that belongs to this key: in TLS 1.3 an ECDSA scheme names its curve.
     pub fn verify_handshake(&self, scheme: u16, msg: &[u8], sig: &[u8]) -> Result<(), Error> {
-        let alg = match (self, scheme) {
+        let alg = match (*self, scheme) {
             (Key::Unsupported(why), _) => return Err(Error::UnsupportedCertificateAlgorithm(why)),
             (Key::Ed25519(_), SIG_ED25519) => SigAlg::Ed25519,
             (Key::Ec(EcCurve::P256, _), SIG_ECDSA_SECP256R1_SHA256) => SigAlg::Ecdsa(Sha256),
