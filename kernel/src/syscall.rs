@@ -1186,8 +1186,9 @@ fn dispatch(f: &mut Frame) {
         SYS_FORK => fork_current(f),
         SYS_EXEC => exec_current(f),
         SYS_CAP_CLOSE => {
-            // the capability is dropped here, after the scheduler lock is released
-            if sched::with_process(|t| t.caps.remove(a0)).is_some() {
+            // the capability is dropped here, after the scheduler lock is released. One that was taken back
+            // names nothing from that moment on, also while it is still on its way out of this table
+            if sched::with_process(|t| t.caps.remove(a0)).is_some_and(|c| !c.is_dead()) {
                 0
             } else {
                 EBADF
