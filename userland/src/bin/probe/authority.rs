@@ -991,7 +991,7 @@ pub fn provider_parent() -> ! {
     let ep = ep_create() as u64;
     let child = fork();
     if child == 0 {
-        let got = recv_timeout(ep, &mut [0u8; 8], 30_000).0;
+        let got = recv_timeout(ep, &mut [0u8; 256], 30_000).0;
         exit(if got == 1 { HELD } else { 1 })
     }
     sleep_ms(200); // for the child to come and receive
