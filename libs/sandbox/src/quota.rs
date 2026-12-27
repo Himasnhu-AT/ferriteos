@@ -30,6 +30,24 @@ pub const PROCESS_SEND_BURST: u32 = 20;
 /// Free frames that unprivileged jobs can never take: they stay for system services.
 pub const FRAME_RESERVE: usize = 512;
 
+/// Kernel objects one process that is not a system process may have made and not yet be rid of: endpoints,
+/// pipes and loans of capabilities. They live in the kernel's heap until the last capability for them is
+/// gone, whoever holds it, and count against who made them for as long: twice what a table of 64
+/// capabilities can name, for those that were handed on.
+pub const PROCESS_OBJECTS: usize = 128;
+/// The same for all processes of a job together.
+pub const JOB_OBJECTS: usize = 512;
+/// The same for one system process.
+pub const SYSTEM_OBJECTS: usize = 4096;
+
+/// How many kernel objects (a process, a job) of this class may have.
+pub fn object_limits(class: Class) -> (usize, usize) {
+    match class {
+        Class::System => (SYSTEM_OBJECTS, SYSTEM_OBJECTS),
+        Class::Session | Class::App | Class::Helper => (PROCESS_OBJECTS, JOB_OBJECTS),
+    }
+}
+
 /// The page limit of a job of this class.
 pub fn page_limit(class: Class) -> usize {
     match class {
@@ -45,6 +63,73 @@ pub enum Refused {
     JobLimit,
     /// Fewer than [FRAME_RESERVE] free frames would be left after the charge.
     FrameReserve,
+    /// The process would have more kernel objects than its limit.
+    ProcessObjects,
+    /// The job would.
+    JobObjects,
+}
+
+/// How many of something there are, against a fixed limit.
+#[derive(Debug)]
+pub struct Count {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl Count {
+    pub const fn new(limit: usize) -> Count {
+        Count {
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// One more, unless that is over the limit. Exact under concurrency.
+    fn take(&self) -> bool {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < self.limit).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    fn give_back(&self) {
+        let prev = self.used.fetch_sub(1, Ordering::AcqRel);
+        assert!(prev > 0, "an object was given back twice");
+    }
+}
+
+/// A kernel object's place in the counts of the process that made it and of that one's job. The object
+/// holds it, so that handing it to somebody else does not make room for another. Dropping it takes no
+/// lock.
+#[derive(Debug)]
+pub struct ObjectCharge<C: Deref<Target = Count>, M: Deref<Target = Meter>> {
+    process: C,
+    job: M,
+}
+
+impl<C: Deref<Target = Count>, M: Deref<Target = Meter>> ObjectCharge<C, M> {
+    pub fn new(process: C, job: M) -> Result<ObjectCharge<C, M>, Refused> {
+        if !process.take() {
+            return Err(Refused::ProcessObjects);
+        }
+        if !job.objects.take() {
+            process.give_back();
+            return Err(Refused::JobObjects);
+        }
+        Ok(ObjectCharge { process, job })
+    }
+}
+
+impl<C: Deref<Target = Count>, M: Deref<Target = Meter>> Drop for ObjectCharge<C, M> {
+    fn drop(&mut self) {
+        self.job.objects.give_back();
+        self.process.give_back();
+    }
 }
 
 /// A charge held against a [Meter] until it is dropped (a process image, a shared-memory object):
@@ -78,11 +163,12 @@ impl<M: Deref<Target = Meter>> Drop for Charge<M> {
     }
 }
 
-/// What one job uses: pages against a fixed limit, messages against a rate, and lines in the audit log.
+/// What one job uses: pages and kernel objects against fixed limits, messages against a rate, and lines in the audit log.
 #[derive(Debug)]
 pub struct Meter {
     used: AtomicUsize,
     limit: usize,
+    objects: Count,
     sends: Bucket,
     audit: Gates,
 }
@@ -92,11 +178,26 @@ pub const fn process_sends() -> Bucket {
     Bucket::new(PROCESS_SENDS_PER_SEC, PROCESS_SEND_BURST)
 }
 
+/// The count of the kernel objects of a new process.
+pub fn process_objects(class: Class) -> Count {
+    Count::new(object_limits(class).0)
+}
+
 impl Meter {
+    /// The meter of a new job of this class.
+    pub fn of(class: Class) -> Meter {
+        Meter {
+            objects: Count::new(object_limits(class).1),
+            ..Meter::new(page_limit(class))
+        }
+    }
+
+    /// One that allows `limit` pages, and the kernel objects of an unprivileged job.
     pub const fn new(limit: usize) -> Meter {
         Meter {
             used: AtomicUsize::new(0),
             limit,
+            objects: Count::new(JOB_OBJECTS),
             sends: Bucket::new(JOB_SENDS_PER_SEC, JOB_SEND_BURST),
             audit: Gates::new(),
         }
@@ -116,6 +217,11 @@ impl Meter {
 
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+
+    /// Kernel objects the processes of the job have made that still exist.
+    pub fn objects(&self) -> usize {
+        self.objects.used()
     }
 
     pub fn limit(&self) -> usize {

@@ -5,6 +5,7 @@ const LOAD: Load = Load {
     total: 10,
     max_total: 128,
     job_live: 1,
+    user_live: 1,
 };
 
 fn session(depth: u8) -> Identity {
@@ -149,11 +150,43 @@ fn job_limit_boundaries() {
 }
 
 #[test]
+fn user_limit_boundaries() {
+    let at = |n| Load {
+        user_live: n,
+        ..LOAD
+    };
+    assert!(spawn_check(&session(1), "hello", &at(MAX_USER_PROCS - 1)).is_ok());
+    for n in [MAX_USER_PROCS, usize::MAX] {
+        assert_eq!(
+            spawn_check(&session(1), "hello", &at(n)),
+            Err(Deny::UserFull)
+        );
+        // whoever starts it: a user at the limit gets no further session either
+        assert_eq!(
+            spawn_check_as(&SYS, "sh", &at(n), 1000),
+            Err(Deny::UserFull)
+        );
+        // neither root nor a service is held to it
+        assert!(spawn_check_as(&SYS, "sh", &at(n), 0).is_ok());
+        assert!(spawn_check(&SYS, "login", &at(n)).is_ok());
+    }
+}
+
+#[test]
+fn one_user_leaves_room_for_another() {
+    // the kernel has room for 128 unprivileged processes and 1024 threads in all
+    assert!(MAX_USER_PROCS + MAX_JOB_PROCS <= 128);
+    assert!(MAX_USER_THREADS >= MAX_JOB_THREADS);
+    assert!(MAX_USER_THREADS + 256 <= 1024 - SYSTEM_RESERVE);
+}
+
+#[test]
 fn reserve_boundaries() {
     let at = |n| Load {
         total: n,
         max_total: 128,
         job_live: 1,
+        user_live: 1,
     };
     assert!(spawn_check(&session(1), "hello", &at(128 - SYSTEM_RESERVE - 1)).is_ok());
     assert_eq!(
@@ -168,6 +201,7 @@ fn reserve_boundaries() {
         total: 0,
         max_total: 3,
         job_live: 0,
+        user_live: 1,
     };
     assert_eq!(spawn_check(&SYS, "hello", &tiny), Err(Deny::Reserve));
 }

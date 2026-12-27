@@ -540,11 +540,7 @@ fn confinement_selftest() {
     let image = proc::find_program("sandbox-probe").expect("embedded test program");
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
-    let cap = ipc::Cap {
-        obj: ipc::Obj::Pipe(write),
-        rights: ipc::R_SEND,
-        badge: 0,
-    };
+    let cap = ipc::Cap::new(ipc::Obj::Pipe(write), ipc::R_SEND);
     proc::spawn_elf(
         "true",
         image,
@@ -678,11 +674,7 @@ fn exec_selftest() {
     let image = proc::find_program("exec-probe").expect("embedded test program");
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
-    let cap = ipc::Cap {
-        obj: ipc::Obj::Pipe(write),
-        rights: ipc::R_SEND,
-        badge: 0,
-    };
+    let cap = ipc::Cap::new(ipc::Obj::Pipe(write), ipc::R_SEND);
     proc::spawn_elf(
         "true",
         image,

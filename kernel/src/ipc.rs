@@ -61,6 +61,7 @@ pub struct Ep {
     send_refs: AtomicUsize,
     /// Threads waiting for an answer on the endpoint, which want to know when `send_refs` drops.
     reply_waiters: AtomicUsize,
+    _charge: ObjectCharge,
 }
 
 impl Ep {
@@ -265,7 +266,17 @@ pub enum Obj {
     Registry(sandbox::services::Scope),
     /// A TCP socket: dropping the last reference schedules its close (see netdev).
     Socket(Arc<crate::netdev::SockHandle>),
+    /// The right to take back what was lent (SYS_LEND).
+    Loan(Arc<Loan>),
 }
+
+/// An endpoint's, pipe's or loan's place in the limits of the process that made it.
+pub type ObjectCharge =
+    sandbox::quota::ObjectCharge<Arc<sandbox::quota::Count>, Arc<sandbox::quota::Meter>>;
+
+/// One lending of a capability. It is an object with a charge of its own, because it can outlast both
+/// the copy that was lent and the right to take it back.
+pub type Loan = loans::Loan<ObjectCharge>;
 
 /// Which side of the console a capability gives access to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -283,21 +294,41 @@ pub struct Cap {
     /// Identity stamped by whoever minted this capability; a receiver sees the badge of the
     /// capability a message was sent through, so one endpoint can serve many distinguishable clients.
     pub badge: u64,
+    /// The loan this copy is out on, if it was lent. Every copy of it is on the same loan.
+    pub loan: Option<Arc<Loan>>,
 }
 
 impl Cap {
-    pub fn new_endpoint() -> Cap {
+    /// The capability for a new object, for whoever made it.
+    pub fn new(obj: Obj, rights: u8) -> Cap {
+        Cap {
+            obj,
+            rights,
+            badge: 0,
+            loan: None,
+        }
+    }
+    /// Whether it was taken back: then it is good for nothing, wherever it still is.
+    fn is_dead(&self) -> bool {
+        self.loan.as_ref().is_some_and(|l| l.is_over())
+    }
+    fn is_out_on(&self, loan: &Loan) -> bool {
+        self.loan.as_ref().is_some_and(|l| l.ends_with(loan))
+    }
+    pub fn new_endpoint(charge: ObjectCharge) -> Cap {
         Cap {
             obj: Obj::Endpoint(EpRef::new(
                 Arc::new(Ep {
                     state: Mutex::new(Endpoint::new()),
                     send_refs: AtomicUsize::new(0),
                     reply_waiters: AtomicUsize::new(0),
+                    _charge: charge,
                 }),
                 true,
             )),
             rights: R_SEND | R_RECV | R_GRANT,
             badge: 0,
+            loan: None,
         }
     }
     /// Console output with every right it can have. Only the kernel makes one from nothing, for the
@@ -307,6 +338,7 @@ impl Cap {
             obj: Obj::Console(Console::Out),
             rights: R_SEND | R_GRANT,
             badge: 0,
+            loan: None,
         }
     }
     /// A copy with at most the given rights (never more than this capability has) and, if requested,
@@ -323,7 +355,12 @@ impl Cap {
             Obj::Endpoint(r) => Obj::Endpoint(EpRef::new(r.ep.clone(), rights & R_SEND != 0)),
             o => o.clone(),
         };
-        Ok(Cap { obj, rights, badge })
+        Ok(Cap {
+            obj,
+            rights,
+            badge,
+            loan: self.loan.clone(),
+        })
     }
 }
 
@@ -339,6 +376,13 @@ pub struct Msg {
     pub data: Vec<u8>,
     pub cap: Option<Cap>,
     pub badge: u64,
+}
+
+/// Why a capability was not stored; it is in here, to be dropped outside the scheduler lock.
+pub enum NoPlace {
+    Full(Cap),
+    /// It was taken back meanwhile.
+    Dead(Cap),
 }
 
 #[derive(Default)]
@@ -361,7 +405,9 @@ impl CapTable {
     }
     /// The process's console output, if it carries all of the rights `need`.
     pub fn console_output(&self, need: u8) -> Option<&Cap> {
-        self.stdout.as_ref().filter(|c| c.rights & need == need)
+        self.stdout
+            .as_ref()
+            .filter(|c| c.rights & need == need && !c.is_dead())
     }
     /// Sets where SYS_WRITE goes. Anything but console output leaves the process without.
     pub fn set_console_output(&mut self, cap: Option<Cap>) {
@@ -371,15 +417,60 @@ impl CapTable {
         self.slots.free() > 0
     }
     /// Stores a capability; a full table hands it back (it must not be dropped under the
-    /// scheduler lock, see [crate::pipe]).
-    pub fn insert(&mut self, cap: Cap) -> Result<u64, Cap> {
+    /// scheduler lock, see [crate::pipe]), and so does any table one that was taken back.
+    pub fn insert(&mut self, cap: Cap) -> Result<u64, NoPlace> {
+        if cap.is_dead() {
+            return Err(NoPlace::Dead(cap));
+        }
+        self.slots.insert(cap).map_err(NoPlace::Full)
+    }
+    /// Stores a capability a new process is given, also one that was taken back: the handles of those after
+    /// it are what the parent counted on.
+    pub fn give(&mut self, cap: Cap) -> Result<u64, Cap> {
         self.slots.insert(cap)
+    }
+    /// Stores two capabilities, or neither: (their handles).
+    pub fn insert_both(&mut self, a: Cap, b: Cap) -> Result<(u64, u64), (Cap, Cap)> {
+        if self.slots.free() < 2 {
+            return Err((a, b));
+        }
+        let first = match self.slots.insert(a) {
+            Ok(h) => h,
+            Err(a) => return Err((a, b)),
+        };
+        match self.slots.insert(b) {
+            Ok(second) => Ok((first, second)),
+            Err(b) => match self.slots.remove(first) {
+                Some(a) => Err((a, b)),
+                None => unreachable!("the capability stored a moment ago is gone"),
+            },
+        }
+    }
+    /// Takes one capability out that is on `loan` or on one under it.
+    pub fn take_lent(&mut self, loan: &Loan) -> Option<Cap> {
+        self.take_first(|c| c.is_out_on(loan))
+    }
+    /// Takes one out that was taken back: a table that is new to the scheduler may have some.
+    pub fn take_dead(&mut self) -> Option<Cap> {
+        self.take_first(Cap::is_dead)
+    }
+    fn take_first(&mut self, which: impl Fn(&Cap) -> bool) -> Option<Cap> {
+        self.stdout
+            .take_if(|c| which(c))
+            .or_else(|| self.slots.remove_first(which))
+    }
+    /// How many handles of the table can end `loan`.
+    pub fn handles_to_end(&self, loan: &Arc<Loan>) -> usize {
+        self.slots
+            .iter()
+            .filter(|c| matches!(&c.obj, Obj::Loan(l) if Arc::ptr_eq(l, loan)))
+            .count()
     }
     /// A capability in the table for console input that carries all of the rights `need`.
     pub fn console_input(&self, need: u8) -> Option<&Cap> {
-        self.slots
-            .iter()
-            .find(|c| matches!(c.obj, Obj::Console(Console::In)) && c.rights & need == need)
+        self.slots.iter().find(|c| {
+            matches!(c.obj, Obj::Console(Console::In)) && c.rights & need == need && !c.is_dead()
+        })
     }
     /// Removes `rights` from every socket capability in the table.
     pub fn strip_socket_rights(&mut self, rights: u8) {
@@ -401,7 +492,7 @@ impl CapTable {
         self.slots.free()
     }
     pub fn get(&self, h: u64) -> Option<&Cap> {
-        self.slots.get(h)
+        self.slots.get(h).filter(|c| !c.is_dead())
     }
     /// Takes a capability out of the table and gives it to the caller, who drops it outside any lock.
     pub fn remove(&mut self, h: u64) -> Option<Cap> {

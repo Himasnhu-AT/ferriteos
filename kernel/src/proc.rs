@@ -553,11 +553,10 @@ fn kernel_caps(which: &str) -> Vec<crate::ipc::Cap> {
     let test = cfg!(feature = "selftest");
     let mut caps = Vec::new();
     if which == "login-demo" || (test && matches!(which, "contest" | "blocker-console")) {
-        caps.push(crate::ipc::Cap {
-            obj: crate::ipc::Obj::Console(crate::ipc::Console::In),
-            rights: crate::ipc::R_RECV | crate::ipc::R_GRANT,
-            badge: 0,
-        });
+        caps.push(crate::ipc::Cap::new(
+            crate::ipc::Obj::Console(crate::ipc::Console::In),
+            crate::ipc::R_RECV | crate::ipc::R_GRANT,
+        ));
     }
     if which == "login-demo" || (test && which == "sandbox-probe") {
         caps.push(crate::service::root_cap());

@@ -106,7 +106,11 @@ mod tests {
         let second = Loan::new(Some(first.clone()), charge.clone()).unwrap();
         first.end();
         drop(first);
-        assert_eq!(Arc::strong_count(&charge), 3, "the one under it still asks it");
+        assert_eq!(
+            Arc::strong_count(&charge),
+            3,
+            "the one under it still asks it"
+        );
         drop(second);
         assert_eq!(Arc::strong_count(&charge), 1);
     }

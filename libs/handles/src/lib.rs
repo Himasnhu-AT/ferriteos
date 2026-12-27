@@ -190,7 +190,10 @@ mod tests {
         assert_eq!(t.remove_first(|n| n % 2 == 1), None);
         let again = t.insert(9).unwrap();
         assert!(!h.contains(&again));
-        assert_eq!(h.iter().map(|h| t.get(*h)).collect::<Vec<_>>(), [Some(&0), None, Some(&2), None]);
+        assert_eq!(
+            h.iter().map(|h| t.get(*h)).collect::<Vec<_>>(),
+            [Some(&0), None, Some(&2), None]
+        );
     }
 
     #[test]

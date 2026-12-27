@@ -48,9 +48,8 @@ pub fn owner_gone(owner: u32) {
 
 /// The capability for the whole registry, which the kernel gives the programs that start services.
 pub fn root_cap() -> Cap {
-    Cap {
-        obj: Obj::Registry(Scope::Any),
-        rights: crate::ipc::R_RECV | R_SEND | R_GRANT,
-        badge: 0,
-    }
+    Cap::new(
+        Obj::Registry(Scope::Any),
+        crate::ipc::R_RECV | R_SEND | R_GRANT,
+    )
 }

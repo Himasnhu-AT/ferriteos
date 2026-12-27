@@ -11,7 +11,10 @@
 //! - an unprivileged process may be at most [MAX_SPAWN_DEPTH] spawns below a system process, its job
 //!   (the process it descends from that a system process started, with all its descendants) may hold
 //!   at most [MAX_JOB_PROCS] live processes, and unprivileged spawns stop [SYSTEM_RESERVE] slots
-//!   before the global process limit so system services can always still start.
+//!   before the global process limit so system services can always still start;
+//! - all jobs of one user together may hold at most [MAX_USER_PROCS] processes and [MAX_USER_THREADS]
+//!   threads, so that nobody signed in several times can keep the others from starting anything. Root
+//!   is not held to it: it can end whatever is in the way.
 #![no_std]
 #![forbid(unsafe_code)]
 /// Privilege order: a class can only start processes of its own or a lower class.
@@ -50,6 +53,11 @@ pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "lo
 pub const MAX_JOB_PROCS: usize = 32;
 /// Live processes and threads together that one job may hold (the limit on new threads).
 pub const MAX_JOB_THREADS: usize = 512;
+/// Live unprivileged processes one user other than root may have in all jobs together: three full jobs, a
+/// quarter less than the kernel has room for.
+pub const MAX_USER_PROCS: usize = 96;
+/// Live processes and threads together that one user other than root may have (the limit on new threads).
+pub const MAX_USER_THREADS: usize = 640;
 /// Spawns an unprivileged process may be below the system process that started its job.
 pub const MAX_SPAWN_DEPTH: u8 = 4;
 /// Process slots that unprivileged spawns can never take.
@@ -87,6 +95,8 @@ pub struct Load {
     pub max_total: usize,
     /// Live processes in the parent's job (ignored when the parent is a system process).
     pub job_live: usize,
+    /// Live unprivileged processes of the user the child will run as.
+    pub user_live: usize,
 }
 
 /// Why a spawn is refused.
@@ -104,6 +114,13 @@ pub enum Deny {
     SetUid = 4,
     /// The uid asked for is not an account id ([NO_UID]).
     BadUid = 5,
+    /// The user the child would run as already has [MAX_USER_PROCS] processes.
+    UserFull = 6,
+}
+
+impl Deny {
+    /// They are numbered from 0 up.
+    pub const COUNT: usize = 7;
 }
 
 impl core::fmt::Display for Deny {
@@ -115,6 +132,7 @@ impl core::fmt::Display for Deny {
             Deny::Reserve => "system reserve",
             Deny::SetUid => "only a system process may choose the uid of a child",
             Deny::BadUid => "not a valid uid",
+            Deny::UserFull => "user process limit",
         })
     }
 }
@@ -181,14 +199,14 @@ fn spawn_check_inner(
     if parent.class != Class::System && load.job_live >= MAX_JOB_PROCS {
         return Err(Deny::JobFull);
     }
+    let uid = uid.unwrap_or(parent.uid);
+    if uid != 0 && load.user_live >= MAX_USER_PROCS {
+        return Err(Deny::UserFull);
+    }
     if load.total >= load.max_total.saturating_sub(SYSTEM_RESERVE) {
         return Err(Deny::Reserve);
     }
-    Ok(Identity {
-        class,
-        uid: uid.unwrap_or(parent.uid),
-        depth,
-    })
+    Ok(Identity { class, uid, depth })
 }
 
 /// May `viewer` see `target` in the process list? A system process sees every process; any other
