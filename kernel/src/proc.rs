@@ -556,19 +556,23 @@ fn blob(start: *const u8, end: *const u8) -> &'static [u8] {
 
 /// The capabilities a program starts with when the kernel itself starts it. Console input exists
 /// nowhere else: the login scenario gets it to hand to `login` (which passes it on to the session's
-/// shell), and the two boot tests of the console read get it to read with. A program of the same
-/// name that a process starts gets nothing from here.
+/// shell), and the two boot tests of the console read get it to read with. The same goes for the
+/// service registry: the programs that start the system's services have it (the other one is `deskd`),
+/// and a boot test. A program of the same name that a process starts gets nothing from here.
 fn kernel_caps(which: &str) -> Vec<crate::ipc::Cap> {
-    let console = which == "login-demo"
-        || (cfg!(feature = "selftest") && matches!(which, "contest" | "blocker-console"));
-    if !console {
-        return Vec::new();
+    let test = cfg!(feature = "selftest");
+    let mut caps = Vec::new();
+    if which == "login-demo" || (test && matches!(which, "contest" | "blocker-console")) {
+        caps.push(crate::ipc::Cap {
+            obj: crate::ipc::Obj::Console(crate::ipc::Console::In),
+            rights: crate::ipc::R_RECV | crate::ipc::R_GRANT,
+            badge: 0,
+        });
     }
-    alloc::vec![crate::ipc::Cap {
-        obj: crate::ipc::Obj::Console(crate::ipc::Console::In),
-        rights: crate::ipc::R_RECV | crate::ipc::R_GRANT,
-        badge: 0,
-    }]
+    if which == "login-demo" || (test && which == "sandbox-probe") {
+        caps.push(crate::service::root_cap());
+    }
+    caps
 }
 
 /// Starts an embedded ELF program with arguments.

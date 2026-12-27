@@ -43,6 +43,7 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+pub const SYS_SERVICE: u64 = 104;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
@@ -237,7 +238,8 @@ pub fn yield_now() {
 }
 
 /// 1 if every process that received on the endpoint behind `h` (held with the send right) has
-/// exited, 0 if not, or a negative error.
+/// exited, or the provider that offered it as a service has and nobody else came to receive on it; 0 if
+/// not, or a negative error.
 pub fn peer_dead(h: u64) -> i64 {
     syscall(SYS_PEER_DEAD, h, 0, 0)
 }
@@ -304,14 +306,41 @@ pub const EOVERFLOW: i64 = -75;
 pub const EPIPE: i64 = -32;
 
 /// Sends a message (and optionally transfers a capability); blocks until received. EPIPE: processes
-/// have received on the endpoint and all of them have exited (an endpoint nobody has received on
+/// have received on the endpoint and all of them have exited, or the provider that offered it as a
+/// service has ended and nobody else came to receive on it (any other endpoint nobody has received on
 /// yet is waited for).
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
 }
 
-/// Like send, but gives up with ETIMEDOUT after timeout_ms.
+/// Like send, but gives up with ETIMEDOUT after timeout_ms; with 0 it does not wait at all, and only a
+/// receiver that is waiting already gets the message. A job that is over its rate waits for its
+/// turn within that time, and gets EAGAIN if the time is over first.
 pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
+    in_turn(timeout_ms, |left| (send_now(ep, msg, xfer, left), 0)).0
+}
+
+/// Makes the call that sends a message until the job is not over its rate any more, or the time is up.
+/// The call is given the time that is left.
+fn in_turn(timeout_ms: u64, mut call: impl FnMut(u64) -> (i64, u64)) -> (i64, u64) {
+    let mut left = timeout_ms;
+    loop {
+        let t0 = uptime_ms();
+        let r = call(left);
+        if r.0 != errno::EAGAIN || left == 0 {
+            return r;
+        }
+        // a process whose filter has no SYS_SLEEP asks again at once: the kernel refuses cheaply
+        sleep_ms(1);
+        yield_now();
+        if left != FOREVER {
+            left = left.saturating_sub((uptime_ms() - t0).max(1));
+        }
+    }
+}
+
+/// The bare call behind [send_timeout]: a job that is over its rate gets EAGAIN at once.
+pub fn send_now(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_SEND,
         [ep, msg.as_ptr() as u64, msg.len() as u64, xfer, timeout_ms],
@@ -325,6 +354,8 @@ pub fn recv(ep: u64, buf: &mut [u8]) -> (i64, i64) {
     recv_timeout(ep, buf, FOREVER)
 }
 
+/// Like recv, but gives up with ETIMEDOUT after timeout_ms. With 0 that is at the next clock tick, or when
+/// somebody whom a send of the caller with a timeout of 0 has missed comes to receive.
 pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
     let (n, h, _) = recv_full(ep, buf, timeout_ms);
     (n, h)
@@ -367,19 +398,23 @@ pub fn call(
     answer: &mut [u8; 256],
     timeout_ms: u64,
 ) -> (i64, i64) {
-    let (n, cap, _) = syscall8(
-        SYS_CALL,
-        [
-            ep,
-            msg.as_ptr() as u64,
-            msg.len() as u64,
-            xfer,
-            timeout_ms,
-            reply,
-            answer.as_mut_ptr() as u64,
-            timeout_ms,
-        ],
-    );
+    let buf = answer.as_mut_ptr() as u64;
+    let (n, cap) = in_turn(timeout_ms, |left| {
+        let (n, cap, _) = syscall8(
+            SYS_CALL,
+            [
+                ep,
+                msg.as_ptr() as u64,
+                msg.len() as u64,
+                xfer,
+                left,
+                reply,
+                buf,
+                timeout_ms,
+            ],
+        );
+        (n, cap)
+    });
     (n, cap as i64)
 }
 
@@ -479,12 +514,15 @@ pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
     syscall(SYS_NET_PING, u32::from_be_bytes(ip) as u64, timeout_ms, 0)
 }
 
-/// Error numbers of the socket calls (negative results). A module of its own: the file-system
+/// Error numbers of the socket calls and of a refused send (negative results). A module of its own: the file-system
 /// protocol has same-named constants of another type.
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
+    pub const EINTR: i64 = -4;
     pub const EBADF: i64 = -9;
+    /// The job has sent more messages lately than it may (sandbox::rate): the message was not sent.
+    pub const EAGAIN: i64 = -11;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
     pub const ENOTSUP: i64 = -95;
@@ -974,6 +1012,30 @@ pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
 }
 
+fn service(op: u64, registry: u64, name: &str, offer: u64) -> i64 {
+    let (at, n) = (name.as_ptr() as u64, name.len() as u64);
+    syscall5(SYS_SERVICE, [op, registry, at, n, offer]).0
+}
+
+/// Registers this process as the provider of the service `name`, until it ends: whoever connects gets
+/// a copy of `offer` to send with; it is an endpoint held with the send, receive and grant rights. `registry` is a
+/// capability for the service registry with R_RECV. EEXIST if the name is taken, EPERM if the
+/// capability is not good for it or it is a reserved name and this is not a system process.
+pub fn service_register(registry: u64, name: &str, offer: u64) -> i64 {
+    service(0, registry, name, offer)
+}
+
+/// A capability to send to the service `name` (ENOENT if nobody provides it); needs R_SEND on
+/// `registry`.
+pub fn service_connect(registry: u64, name: &str) -> i64 {
+    service(1, registry, name, 0)
+}
+
+/// A copy of `registry` that is good for `name` only, to hand to one provider or client.
+pub fn service_narrow(registry: u64, name: &str) -> i64 {
+    service(2, registry, name, 0)
+}
+
 /// Is this process confined, as a utility and what it starts are? Asks for a console there is none of:
 /// a confined caller is refused (EPERM) before the kernel looks at that, any other is told EINVAL,
 /// whether it holds the console or not. For tests; a syscall filter without the call says EPERM too.
@@ -1067,6 +1129,7 @@ fn spawn_caps_call(n_sys: u64, name: &str, args: &[&str], caps: &[(u64, u64)], h
     r as i64
 }
 
+/// A copy of a capability with only the rights in `mask`; EPERM if it does not have all of them.
 pub fn cap_derive(h: u64, mask: u64) -> i64 {
     syscall(SYS_CAP_DERIVE, h, mask, NO_CAP)
 }

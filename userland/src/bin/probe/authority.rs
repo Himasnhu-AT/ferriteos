@@ -15,6 +15,7 @@ pub const HELD: u64 = 42;
 pub fn run() {
     console_input();
     console_output();
+    services();
     process_list();
     syscall_filters();
     utility_scope();
@@ -57,7 +58,13 @@ const FUZZ_MS: u64 = 20_000;
 /// test; the other half is the boot test's frame count around this whole probe.
 fn syscall_fuzz() {
     // with console output, or SYS_WRITE would be refused before it looks at the buffer
-    let pid = spawn_user_printing("sandbox-probe", &["fuzz"], UID);
+    let console = console_cap(true);
+    let caps = [
+        (REGISTRY, R_RECV | R_SEND | R_GRANT),
+        (console as u64, R_SEND),
+    ];
+    let pid = spawn_caps_user("sandbox-probe", &["fuzz"], &caps, UID);
+    cap_close(console as u64);
     if pid < 0 {
         fail(260, "cannot start the syscall fuzzer");
     }
@@ -98,6 +105,20 @@ const MAP_STRIDE: u64 = 0x1_0000;
 
 /// xorshift64*: deterministic, and good enough to pick arguments.
 struct Rng(u64);
+
+/// The last handle each slot of the capability table was seen to have (their numbers change with
+/// every use), so that random calls hit something and everything can be closed again.
+struct Held([u64; 64]);
+
+impl Held {
+    fn learn(&mut self, handle: u64) {
+        if let Some(slot) = self.0.get_mut((handle & 0xff) as usize)
+            && (handle as i64) >= 0
+        {
+            *slot = handle;
+        }
+    }
+}
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -141,9 +162,9 @@ impl Rng {
         }
     }
     /// Any argument: a handle, a length, a pointer or noise.
-    fn arg(&mut self) -> u64 {
+    fn arg(&mut self, held: &Held) -> u64 {
         match self.below(8) {
-            0 | 1 => self.below(8),
+            0 | 1 => held.0[self.below(8) as usize],
             2 => self.below(70),
             3 => self.pick(&[
                 15, 16, 17, 31, 32, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 65535, 65536,
@@ -180,20 +201,29 @@ impl Rng {
 }
 
 /// Empties the capability table and the mappings, then puts one object of each kind into the first
-/// handles so that random small handles hit something.
-fn fuzz_reset() {
-    for h in 0..64 {
-        cap_close(h);
+/// slots so that random calls hit something. The service registry, handle 0, stays.
+fn fuzz_reset(held: &mut Held) {
+    for h in held.0 {
+        if h != REGISTRY {
+            cap_close(h);
+        }
     }
     for slot in 0..MAP_SLOTS {
         shm_unmap(MAPS + slot * MAP_STRIDE);
     }
-    let _ = ep_create();
-    let _ = pipe();
-    let _ = shm_create(2);
-    let _ = userland::tty::open(80, 24);
-    let _ = net_socket();
-    cap_derive_badged(0, R_SEND | R_GRANT, 7);
+    let ep = ep_create();
+    held.learn(ep as u64);
+    if let Ok((r, w)) = pipe() {
+        held.learn(r);
+        held.learn(w);
+    }
+    held.learn(shm_create(2) as u64);
+    if let Ok((master, slave)) = userland::tty::open(80, 24) {
+        held.learn(master);
+        held.learn(slave);
+    }
+    held.learn(net_socket() as u64);
+    held.learn(cap_derive_badged(ep as u64, R_SEND | R_GRANT, 7) as u64);
     while wait_timeout(0).0 >= 0 {}
 }
 
@@ -201,6 +231,70 @@ fn fuzz_reset() {
 /// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
 /// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
 /// program's own data to write to.
+/// SYS_CALL with somebody at the other end, who answers with noise too: only then its second half runs.
+fn fuzz_answered_calls(rng: &mut Rng) {
+    let (ask, reply) = (ep_create() as u64, ep_create() as u64);
+    let pid = fork();
+    if pid < 0 {
+        exit(3);
+    }
+    if pid == 0 {
+        rng.next();
+        fuzz_answers(rng, ask, reply)
+    }
+    let end = SCRATCH + SCRATCH_PAGES * 4096;
+    let mut answers = 0;
+    for _ in 0..600 {
+        let len = [0, 1, 8, 255, 256, 257, 4096, u64::MAX];
+        let mut a = [
+            ask,
+            SCRATCH,
+            rng.pick(&len),
+            rng.pick(&[NO_CAP, NO_CAP, ask, reply, 63, 64, NO_CAP - 1]),
+            20,
+            reply,
+            rng.pick(&[SCRATCH, SCRATCH + 1, end - 257, end - 256, end - 255]),
+            rng.pick(&[0, 1, 20, 20, 20, 60_001]),
+        ];
+        if rng.below(8) == 0 {
+            a[rng.pick(&[1, 6]) as usize] = rng.bad_ptr();
+        }
+        // the kernel writes into the scratch mapping, which holds no Rust value, or nowhere
+        let (n, cap, _) = syscall8(SYS_CALL, a);
+        if n >= 0 {
+            answers += 1;
+            cap_close(cap);
+        }
+    }
+    if kill(pid) != 0 || wait().0 != pid || answers < 50 {
+        exit(4);
+    }
+    cap_close(ask);
+    cap_close(reply);
+}
+
+fn fuzz_answers(rng: &mut Rng, ask: u64, reply: u64) -> ! {
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, cap) = recv(ask, &mut buf);
+        if n < 0 {
+            exit(0);
+        }
+        cap_close(cap as u64);
+        let at = buf.as_ptr() as u64;
+        for _ in 0..rng.below(3) {
+            let ptr = rng.pick(&[at, at, 0, 0xffff_ff80_4008_0000]);
+            let len = rng.pick(&[0, 1, 256, 257, u64::MAX]);
+            let xfer = rng.pick(&[NO_CAP, ask, reply, 63, 64, NO_CAP - 1]);
+            syscall5(SYS_SEND, [reply, ptr, len, xfer, 0]);
+        }
+        if rng.below(16) != 0 {
+            let xfer = rng.pick(&[NO_CAP, NO_CAP, ask, reply]);
+            send_timeout(reply, &buf[..rng.below(257) as usize], xfer, 20);
+        }
+    }
+}
+
 pub fn fuzz() -> ! {
     let h = shm_create(SCRATCH_PAGES);
     if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
@@ -210,6 +304,8 @@ pub fn fuzz() -> ! {
         exit(2); // the console write calls below would not get as far as their buffer
     }
     let mut rng = Rng(0x00fe_4417_e5ee_d001);
+    fuzz_answered_calls(&mut rng);
+    let mut held = Held(core::array::from_fn(|i| i as u64));
     let calls: &[u64] = &[
         SYS_WRITE,
         SYS_YIELD,
@@ -258,6 +354,7 @@ pub fn fuzz() -> ! {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_SERVICE,
     ];
     let spawns = [
         SYS_SPAWN,
@@ -268,7 +365,7 @@ pub fn fuzz() -> ! {
     ];
     for i in 0..FUZZ_CALLS {
         if i % 256 == 0 {
-            fuzz_reset();
+            fuzz_reset(&mut held);
         }
         let mut n = match rng.below(16) {
             0 => rng.below(136),
@@ -295,12 +392,12 @@ pub fn fuzz() -> ! {
             n = SYS_GETPID;
         }
         let mut a = [
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
         ];
         let mut last = [0; 2]; // the seventh and the eighth, for the one call that has them
         match n {
@@ -341,6 +438,17 @@ pub fn fuzz() -> ! {
             SYS_NET_PING => a[1] = rng.pick(&[0, 10_001, u64::MAX]),
             // output capabilities for the console are not made: the noise would reach the log
             SYS_CONSOLE_CAP if a[0] == 1 => a[0] = 2,
+            // mostly a name, and mostly with the registry, which is not given away
+            SYS_CAP_CLOSE if a[0] == REGISTRY => a[0] = 1,
+            SYS_SERVICE => {
+                let names = ["probe-fuzz", "probe-fuzz-2", "authd", "Not-a-name"];
+                a[0] = rng.below(4);
+                if rng.below(8) != 0 {
+                    a[1] = REGISTRY;
+                    let name = names[rng.below(names.len() as u64) as usize];
+                    (a[2], a[3]) = (name.as_ptr() as u64, name.len() as u64);
+                }
+            }
             // everything, in both halves
             SYS_FILTER => (a[0], a[2]) = (u64::MAX, u64::MAX),
             SYS_SHM_MAP | SYS_SHM_MAP_EXACT => a[1] = rng.address(),
@@ -361,9 +469,20 @@ pub fn fuzz() -> ! {
         }
         // the pointers in `a` that the kernel may write through are invalid or inside the scratch
         // mapping, which holds no Rust value
-        syscall8(n, [a[0], a[1], a[2], a[3], a[4], a[5], last[0], last[1]]);
+        let args = [a[0], a[1], a[2], a[3], a[4], a[5], last[0], last[1]];
+        let (r0, r1, _) = syscall8(n, args);
+        match n {
+            SYS_EP_CREATE | SYS_SHM_CREATE | SYS_CAP_DERIVE | SYS_CONSOLE_CAP | SYS_SOCKET
+            | SYS_ACCEPT | SYS_SERVICE => held.learn(r0 as u64),
+            SYS_PIPE | SYS_TTY_OPEN if r0 >= 0 => {
+                held.learn(r0 as u64);
+                held.learn(r1);
+            }
+            SYS_RECV | SYS_RECV_REPLY | SYS_CALL if r0 >= 0 => held.learn(r1),
+            _ => {}
+        }
     }
-    fuzz_reset();
+    fuzz_reset(&mut held);
     // the process and the calls it lives on still work
     exit(u64::from(getpid() == 0 || ep_create() < 0))
 }
@@ -636,9 +755,9 @@ pub fn filter_self() -> ! {
     expect(15, getpid() as i64 == EPERM);
     expect(16, cap_close(0) == EPERM);
     expect(17, syscall(UPPER, 0, 0, 0) == EPERM);
-    // the first number past the mask, and one far from it, name no call
-    expect(18, syscall(sandbox::filter::LIMIT, 0, 0, 0) == ENOSYS);
-    expect(19, syscall(9999, 0, 0, 0) == ENOSYS);
+    // the first number past the mask, and one far from it, are not allowed either
+    expect(18, syscall(sandbox::filter::LIMIT, 0, 0, 0) == EPERM);
+    expect(19, syscall(9999, 0, 0, 0) == EPERM);
     expect(20, filter(ALL, FILTER_SELF) == (0, 0));
     exit(0)
 }
@@ -697,6 +816,419 @@ fn without_console() -> bool {
     console_read(&mut b, 0) == EPERM
         && console_cap(false) == EPERM
         && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// The service registry, which the kernel gives the `kernel` mode of this program.
+const REGISTRY: u64 = 0;
+const ENOENT: i64 = -2;
+const EBADF: i64 = -9;
+const EEXIST: i64 = -17;
+const ENOMEM: i64 = -12;
+
+/// Registering a service and finding one each need a capability, and a reserved name also a system
+/// process.
+fn services() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(290, "no endpoint");
+    }
+    let ep = ep as u64;
+    if service_connect(REGISTRY, "probe-echo") != ENOENT
+        || service_register(REGISTRY, "probe-echo", ep) != 0
+        || service_register(REGISTRY, "probe-echo", ep) != EEXIST
+    {
+        fail(
+            291,
+            "a name was not free, or not taken once it was registered",
+        );
+    }
+    // what a client gets leads to the endpoint, carries nothing but the right to send, and may be
+    // passed on because the registry capability may
+    let client = service_connect(REGISTRY, "probe-echo");
+    if client < 0
+        || send_timeout(client as u64, b"x", NO_CAP, 0) != ETIMEDOUT
+        || recv_timeout(client as u64, &mut [0u8; 256], 0).0 != EPERM
+        // it has the send and the grant right, and serves nobody
+        || service_register(REGISTRY, "probe-again", client as u64) != EPERM
+        || cap_derive(client as u64, R_SEND | R_GRANT) < 0
+    {
+        fail(
+            292,
+            "a client did not get a capability to send to the service",
+        );
+    }
+    let send_only = cap_derive(ep, R_SEND);
+    for (name, offer, want) in [
+        ("probe-other", send_only as u64, EPERM),
+        ("probe-other", REGISTRY, EBADF),
+        ("probe-other", 63, EBADF),
+        ("", ep, EINVAL),
+        ("Probe", ep, EINVAL),
+        ("a-name-that-is-longer-than-32-bytes", ep, EINVAL),
+    ] {
+        if service_register(REGISTRY, name, offer) != want {
+            fail(293, "a bad registration was not refused as it should be");
+        }
+    }
+    // one that may only connect does not register, nor narrow what it has
+    let connect_only = cap_derive(REGISTRY, R_SEND);
+    let there = service_connect(connect_only as u64, "probe-echo");
+    if connect_only < 0
+        || there < 0
+        || service_register(connect_only as u64, "probe-other", ep) != EPERM
+        || service_narrow(connect_only as u64, "probe-echo") != EPERM
+    {
+        fail(
+            300,
+            "a capability to connect could do more, or less, than that",
+        );
+    }
+    cap_close(there as u64);
+    cap_close(connect_only as u64);
+    // a program that was given nothing: a random program cannot register as a system service
+    if spawn_user("sandbox-probe", &["no-registry"], NO_CAP, 0, UID) < 0 || reap() != HELD as i64 {
+        fail(
+            294,
+            "a program without the capability used the service registry",
+        );
+    }
+    // one that may provide a single service
+    let one = service_narrow(REGISTRY, "probe-notes");
+    if one < 0
+        || spawn_user(
+            "sandbox-probe",
+            &["provider"],
+            one as u64,
+            R_SEND | R_RECV,
+            UID,
+        ) < 0
+        || reap() != HELD as i64
+    {
+        fail(
+            295,
+            "a provider of one service could do more, or less, than that",
+        );
+    }
+    if service_connect(REGISTRY, "probe-notes") != ENOENT {
+        fail(296, "a service outlived its provider");
+    }
+    // the same when it is killed: its name is free, and the endpoint it offered is gone. It has never
+    // received anything: whoever waits for it is told all the same, and whoever comes later
+    let stays = spawn_user(
+        "sandbox-probe",
+        &["provider-stays"],
+        one as u64,
+        R_RECV,
+        UID,
+    );
+    let give_up = uptime_ms() + 10_000;
+    let offered = loop {
+        match service_connect(REGISTRY, "probe-notes") {
+            ENOENT if stays >= 0 && uptime_ms() < give_up => sleep_ms(1),
+            got => break got,
+        }
+    };
+    if offered < 0 || peer_dead(offered as u64) != 0 {
+        fail(298, "a provider that stays was not found");
+    }
+    let client = spawn_user("sandbox-probe", &["client"], offered as u64, R_SEND, UID);
+    sleep_ms(100); // for the client to send; if it is late, it is one that comes later
+    if client < 0 || kill(stays) != 0 {
+        fail(
+            298,
+            "a provider that stays has no client, or was not killed",
+        );
+    }
+    for _ in 0..2 {
+        let (pid, code) = wait();
+        if (pid, code) != (stays, 137) && (pid, code) != (client, HELD as i64) {
+            fail(301, "a client was not told that its provider is gone");
+        }
+    }
+    if send_timeout(offered as u64, b"x", NO_CAP, 5000) != EPIPE || peer_dead(offered as u64) != 1 {
+        fail(302, "a provider that is gone looks alive");
+    }
+    if service_connect(REGISTRY, "probe-notes") != ENOENT
+        || service_register(REGISTRY, "probe-notes", ep) != 0
+    {
+        fail(299, "a service outlived its killed provider");
+    }
+    cap_close(offered as u64);
+    // one whose child has come to receive when it ends: the child goes on serving
+    let life = service_narrow(REGISTRY, "probe-life");
+    let rights = R_SEND | R_RECV;
+    let parent = spawn_user(
+        "sandbox-probe",
+        &["provider-parent"],
+        life as u64,
+        rights,
+        UID,
+    );
+    cap_close(life as u64);
+    let give_up = uptime_ms() + 10_000;
+    let kept = loop {
+        match service_connect(REGISTRY, "probe-life") {
+            ENOENT if parent >= 0 && uptime_ms() < give_up => sleep_ms(1),
+            got => break got,
+        }
+    };
+    if kept < 0 || kill(parent) != 0 || reap() != 137 {
+        fail(305, "a provider with a child was not found, or not killed");
+    }
+    if send_timeout(kept as u64, b"x", NO_CAP, 5000) != 0 {
+        fail(306, "a service ended although another process serves it");
+    }
+    if send_timeout(kept as u64, b"x", NO_CAP, 5000) != EPIPE {
+        fail(307, "a service whose last server has ended looks alive");
+    }
+    cap_close(kept as u64);
+    for (mode, why) in [
+        (
+            "provider-forks",
+            "a name did not stay with the process that registered it",
+        ),
+        ("provider-execs", "a provider lost its name by exec"),
+        ("provider-threads", "a thread could not register a service"),
+    ] {
+        let threads = mode == "provider-threads";
+        for _ in 0..if threads { 20 } else { 1 } {
+            let name = service_narrow(REGISTRY, "probe-life");
+            let Ok((wait_end, go)) = pipe() else {
+                fail(303, "no pipe")
+            };
+            let caps = [(name as u64, R_SEND | R_RECV), (wait_end, R_RECV)];
+            let pid = spawn_caps_user("sandbox-probe", &[mode], &caps, UID);
+            cap_close(name as u64);
+            cap_close(wait_end);
+            if pid < 0 {
+                fail(303, why);
+            }
+            if threads {
+                client_of_a_provider_that_ends(pid, go);
+            } else if reap() != HELD as i64 {
+                fail(303, why);
+            }
+            cap_close(go);
+            // whatever else of it still runs, and however it raced with the end
+            let give_up = uptime_ms() + 5000;
+            loop {
+                match service_connect(REGISTRY, "probe-life") {
+                    ENOENT => break,
+                    c if uptime_ms() < give_up => {
+                        cap_close(c as u64);
+                        sleep_ms(1);
+                    }
+                    _ => fail(304, "a name outlived the process that registered it"),
+                }
+            }
+            kill_job(pid);
+        }
+    }
+    // one that may register any name but is not a system process
+    if spawn_user("sandbox-probe", &["impostor"], REGISTRY, R_RECV, UID) < 0
+        || reap() != HELD as i64
+    {
+        fail(297, "a user's program registered as a system service");
+    }
+    for h in [client, send_only, one, ep as i64] {
+        cap_close(h as u64);
+    }
+}
+
+/// The provider `pid` registers probe-life again and again, and is refused, until `go` is closed. A client
+/// that waits for it then is told that it is gone, also when the last thing that happened to the endpoint
+/// was a refusal.
+fn client_of_a_provider_that_ends(pid: i64, go: u64) {
+    let give_up = uptime_ms() + 10_000;
+    let offered = loop {
+        match service_connect(REGISTRY, "probe-life") {
+            ENOENT if uptime_ms() < give_up => sleep_ms(1),
+            got => break got,
+        }
+    };
+    if offered < 0 {
+        fail(308, "a provider with threads was not found");
+    }
+    let client = spawn_user("sandbox-probe", &["client"], offered as u64, R_SEND, UID);
+    cap_close(offered as u64);
+    sleep_ms(20); // for the client to send; if it is late, it is refused at once
+    cap_close(go);
+    if client < 0 {
+        fail(308, "cannot start a client");
+    }
+    for _ in 0..2 {
+        let (p, code) = wait();
+        if (p != pid && p != client) || code != HELD as i64 {
+            fail(
+                308,
+                "a client was left waiting for a provider that ended while it was refused a name",
+            );
+        }
+    }
+}
+
+/// Mode `no-registry`: no handle this process has is the registry.
+pub fn no_registry() -> ! {
+    let ep = ep_create();
+    let ok = ep >= 0
+        && (0..64).chain([u64::MAX]).all(|h| {
+            ["authd", "vfsd", "probe-echo", "probe-mine"]
+                .iter()
+                .all(|name| {
+                    service_register(h, name, ep as u64) == EBADF
+                        && service_connect(h, name) == EBADF
+                        && service_narrow(h, name) == EBADF
+                })
+        });
+    exit(if ok { HELD } else { 1 })
+}
+
+/// Mode `provider`: handle 0 is the registry for the name probe-notes, not to be passed on.
+pub fn provider() -> ! {
+    let ep = ep_create() as u64;
+    let ok = service_register(0, "probe-notes", ep) == 0
+        && service_connect(0, "probe-notes") >= 0
+        && service_register(0, "probe-mail", ep) == EPERM
+        && service_connect(0, "probe-echo") == EPERM
+        && service_register(0, "authd", ep) == EPERM
+        && service_narrow(0, "probe-notes") == EPERM;
+    exit(if ok { HELD } else { 1 })
+}
+
+/// Mode `provider-stays`: registers probe-notes and waits to be killed.
+pub fn provider_stays() -> ! {
+    if service_register(0, "probe-notes", ep_create() as u64) != 0 {
+        exit(1)
+    }
+    loop {
+        sleep_ms(1000);
+    }
+}
+
+/// Mode `client`: handle 0 leads to a service that will never answer; its end must end the wait.
+pub fn client() -> ! {
+    let got = send_timeout(0, b"x", NO_CAP, 30_000);
+    exit(if got == EPIPE { HELD } else { 1 })
+}
+
+/// Is probe-life registered, and by a process that is alive?
+fn life_is_taken() -> bool {
+    let c = service_connect(0, "probe-life");
+    cap_close(c as u64);
+    c >= 0 && service_register(0, "probe-life", ep_create() as u64) == EEXIST
+}
+
+/// Mode `provider-forks`: a child that ends leaves the name alone, and one that lives does not keep it.
+pub fn provider_forks() -> ! {
+    if service_register(0, "probe-life", ep_create() as u64) != 0 {
+        exit(1)
+    }
+    match fork() {
+        0 => exit(if life_is_taken() { HELD } else { 1 }),
+        pid if pid < 0 || reap() != HELD as i64 || !life_is_taken() => exit(2),
+        _ => {}
+    }
+    match fork() {
+        0 => loop {
+            sleep_ms(1000);
+        },
+        pid => exit(if pid > 0 { HELD } else { 3 }),
+    }
+}
+
+/// Mode `provider-parent`: a child is waiting for a message when the name appears.
+pub fn provider_parent() -> ! {
+    let ep = ep_create() as u64;
+    let Ok((r, w)) = pipe() else { exit(1) };
+    let child = fork();
+    if child == 0 {
+        // the first receive is what makes it a server, and it is over before the parent goes on
+        let mut buf = [0u8; 256];
+        if recv_timeout(ep, &mut buf, 1).0 != ETIMEDOUT || stream_write(w, b"r", 10_000) != 1 {
+            exit(1)
+        }
+        let got = recv_timeout(ep, &mut buf, 30_000).0;
+        exit(if got == 1 { HELD } else { 2 })
+    }
+    if child < 0
+        || stream_read(r, &mut [0u8; 1], 10_000) != 1
+        || service_register(0, "probe-life", ep) != 0
+    {
+        exit(1)
+    }
+    loop {
+        sleep_ms(1000);
+    }
+}
+
+/// Mode `provider-execs`: the name stays with the process when it runs another program.
+pub fn provider_execs() -> ! {
+    if service_register(0, "probe-life", ep_create() as u64) != 0 {
+        exit(1)
+    }
+    exec_embedded("sandbox-probe", &["provider-after-exec"]);
+    exit(2)
+}
+
+pub fn provider_after_exec() -> ! {
+    exit(if life_is_taken() { HELD } else { 3 })
+}
+
+/// Mode `provider-threads`: a second thread registers the name again and again while the first ends the
+/// process, so that one of its registrations can come after the kernel first freed the names. The end
+/// comes when the pipe at handle 1 is closed.
+pub fn provider_threads() -> ! {
+    extern "C" fn registers(ep: usize) -> ! {
+        loop {
+            service_register(0, "probe-life", ep as u64);
+        }
+    }
+    const STACK: u64 = 16 * 1024;
+    let stack = mmap_anon(STACK, PROT_READ | PROT_WRITE);
+    let ep = ep_create();
+    if stack <= 0 || ep < 0 {
+        exit(1)
+    }
+    let top = stack as u64 + STACK;
+    if thread_create(registers, top, ep as usize, core::ptr::null_mut()) < 0 {
+        exit(2)
+    }
+    let give_up = uptime_ms() + 5000;
+    while !life_is_taken() {
+        if uptime_ms() > give_up {
+            exit(3)
+        }
+    }
+    exit(if stream_read(1, &mut [0u8; 1], 30_000) == 0 {
+        HELD
+    } else {
+        4
+    })
+}
+
+/// Mode `impostor`: handle 0 is the registry for every name, to register only.
+pub fn impostor() -> ! {
+    let ep = ep_create() as u64;
+    let ok = sandbox::services::RESERVED_SERVICES
+        .iter()
+        .all(|name| service_register(0, name, ep) == EPERM)
+        && service_connect(0, "probe-echo") == EPERM
+        && (0..sandbox::services::MAX_PER_JOB).all(|i| {
+            let name = ["probe-mine", "probe-mine-2", "probe-mine-3", "probe-mine-4"][i];
+            service_register(0, name, ep) == 0
+        })
+        && service_register(0, "probe-mine-5", ep) == ENOMEM;
+    // the limit is the job's: another process of it gets no more
+    let child = if ok { fork() } else { -1 };
+    if child == 0 {
+        let more = service_register(0, "probe-mine-5", ep);
+        exit(if more == ENOMEM { HELD } else { 1 })
+    }
+    exit(if child > 0 && reap() == HELD as i64 {
+        HELD
+    } else {
+        1
+    })
 }
 
 /// Printed by a process that must not be able to; the boot test looks for it.

@@ -376,8 +376,9 @@ fn perm(mode: u16) -> String {
 }
 
 fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
-    let (flags, rest) = parse_opts!(cx, "ls", args, "l");
+    let (flags, rest) = parse_opts!(cx, "ls", args, "la");
     let long = flags.contains(&'l');
+    let all = flags.contains(&'a');
     let dot = [String::from(".")];
     let targets = if rest.is_empty() { &dot[..] } else { rest };
     let mut status = 0;
@@ -437,6 +438,10 @@ fn ls<S: Sys>(cx: &mut Cx<'_, S>, args: &[String]) -> i32 {
                         break;
                     }
                 };
+                // hidden, as for wildcards and completion
+                if n.starts_with('.') && !all {
+                    continue;
+                }
                 let line = if long {
                     let child = join(&p, &n).and_then(|c| {
                         let s = cx.sys.lstat(&c)?;
