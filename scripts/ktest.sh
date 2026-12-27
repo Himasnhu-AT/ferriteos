@@ -196,6 +196,11 @@ feeder() {
   await '$ ' && feed 'run sandbox-probe deaf\n'
   await 'does not listen' && feed "$(printf '%07000d' 0)\n\003"
   await '$ ' && feed 'echo deaf-status=$?\n'
+  # and a utility, which runs with a filter
+  await '$ ' && feed 'sleep 600\n'
+  sleep 1
+  feed '\003'
+  await '$ ' && feed 'echo utility-status=$?\n'
   # ^Z stops what runs, and the keys are the shell's again; fg gives them back to the program
   await '$ ' && feed 'cat\n'
   sleep 1
@@ -481,6 +486,7 @@ sh_line "after-z=148"
 sh_line "bg-status=0"
 sh_line "flood-status=130"
 sh_line "deaf-status=130"
+sh_line "utility-status=130"
 ! printf '%s\n' "$clean" | grep -qxF "not-reached" || { echo "boot test FAILED: ^C did not end the command line"; exit 1; }
 sh_line "diskprog: running as uid 1000 class 2, arguments [piped]"
 sh_line "viaconsole"

@@ -53,6 +53,7 @@ pub fn terminal() -> ! {
         getpgid(0) == getpid() as i64,
         "the program is not a job of its own",
     );
+    children();
     check(
         tty::control(stdio::STDOUT, TIOCSTI, b"x".as_ptr() as u64) == ENOTTY,
         "a program can type",
@@ -96,6 +97,31 @@ pub fn terminal() -> ! {
         );
     }
     exit(0)
+}
+
+/// A program that a shell started can do with its own children what the shell does with it.
+fn children() {
+    let child = fork();
+    if child == 0 {
+        loop {
+            sleep_ms(1000);
+        }
+    }
+    check(child > 0, "a program cannot start a child");
+    check(
+        setpgid(child, child) == 0 && getpgid(child) == child,
+        "a program cannot give its child a group",
+    );
+    for (sig, flags, event) in [
+        (SIGTSTP, WUNTRACED, ChildEvent::Stopped(SIGTSTP)),
+        (SIGCONT, WCONTINUED, ChildEvent::Continued),
+        (SIGINT, 0, ChildEvent::Ended(128 + SIGINT as i64)),
+    ] {
+        check(
+            kill_group(child, sig) >= 0 && wait_for(child, flags, 20_000) == Ok((child, event)),
+            "a program has no hold on the group of its child",
+        );
+    }
 }
 
 /// Prints without end.
