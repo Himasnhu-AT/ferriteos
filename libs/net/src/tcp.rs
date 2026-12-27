@@ -532,6 +532,14 @@ impl Tcp {
         &self.cfg
     }
 
+    /// The job of `owner` has a socket that was closed and is not finished: an owner at a limit may
+    /// have room when it is.
+    pub fn closing(&self, owner: Owner) -> bool {
+        self.socks
+            .iter()
+            .any(|s| s.used && s.orphan && s.owner.job == owner.job)
+    }
+
     /// Sockets currently allocated (including connections that are closing).
     pub fn in_use(&self) -> usize {
         self.socks.iter().filter(|s| s.used).count()
@@ -633,6 +641,16 @@ impl Tcp {
         Ok(())
     }
 
+    /// Makes sure at least `free` sockets are free.
+    fn make_room(&mut self, free: usize) -> Result<(), Error> {
+        while self.socks.iter().filter(|s| !s.used).count() < free {
+            if !self.evict(|_| true) {
+                return Err(Error::TooManySockets);
+            }
+        }
+        Ok(())
+    }
+
     /// A free slot, charged to `owner`.
     fn alloc_slot(&mut self, owner: Owner) -> Result<usize, Error> {
         self.check_quota(owner, None)?;
@@ -641,11 +659,7 @@ impl Tcp {
         } else {
             self.cfg.system_reserve
         };
-        while self.socks.iter().filter(|s| !s.used).count() <= reserve {
-            if !self.evict(|_| true) {
-                return Err(Error::TooManySockets);
-            }
-        }
+        self.make_room(reserve.saturating_add(1))?;
         let i = self
             .socks
             .iter()
@@ -833,7 +847,9 @@ impl Tcp {
     }
 
     /// Like [`Tcp::accept`], but the connection is charged to `owner` from now on. An owner at its
-    /// limit gets `SocketQuota`, and the connection goes on waiting.
+    /// limit gets `SocketQuota`, and one that is not a system process gets `TooManySockets` when it
+    /// would take over a system process's socket while less than the reserve is free. In both cases
+    /// the connection goes on waiting.
     pub fn accept_for(&mut self, id: SockId, owner: Owner) -> Result<(SockId, (Ipv4, u16)), Error> {
         let l = self.idx(id)?;
         if self.socks[l].state != State::Listen {
@@ -847,7 +863,12 @@ impl Tcp {
             .min_by_key(|&j| self.socks[j].seqno)
             .ok_or(Error::WouldBlock)?;
         // room is made only among closed connections, so `c` stays where it is
-        self.check_quota(owner, Some(self.socks[c].owner))?;
+        let had = self.socks[c].owner;
+        self.check_quota(owner, Some(had))?;
+        if had.system && !owner.system {
+            // the slot was taken without regard to the reserve, which must be whole without it
+            self.make_room(self.cfg.system_reserve)?;
+        }
         let s = &mut self.socks[c];
         s.owner = owner;
         s.accepted = true;
@@ -1114,7 +1135,10 @@ impl Tcp {
         self.stats.segs_in = self.stats.segs_in.wrapping_add(1);
         if let Some(i) = self.find_conn(dst, h.dst_port, src, h.src_port) {
             let s = &self.socks[i];
+            // not while somebody holds the socket (it was shut down, not closed): its slot is not
+            // ours to give away, and the SYN gets a challenge ACK like on any other connection
             let reopen = s.state == State::TimeWait
+                && s.orphan
                 && h.has(SYN)
                 && !h.has(ACK)
                 && gt(h.seq, s.rcv_nxt)

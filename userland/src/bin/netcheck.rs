@@ -11,6 +11,11 @@ use userland::*;
 ///   crowd         256 sockets at once: programs that fill the socket table up to the system reserve
 ///   crowd-member PORT COUNT quota|table
 ///                 opens COUNT sockets, most of them connected pairs, and holds them (run by "crowd")
+///   shares        runs the next two, each in a job of its own
+///   crew          a program and its forks hold as many sockets as a job may, each far below its own
+///                 quota (run by "shares")
+///   heir          a fork accepts a connection on the listener it inherited, and it counts for the
+///                 fork, not for the listener's owner (run by "shares")
 ///   disabled      TCP is off in the kernel (no entropy): socket() must fail with ENOTSUP
 /// Exits 0 only if everything behaved as specified.
 const LO: [u8; 4] = [127, 0, 0, 1];
@@ -264,6 +269,9 @@ fn errors() {
 /// kernel's table of 288 less the reserve of 32 (sandbox::quota).
 const PROCESS_SOCKETS: usize = 48;
 const OPEN_TO_ALL: usize = 256;
+/// Sockets the processes of a job may have together, and the processes "crew" shares them among.
+const JOB_SOCKETS: usize = 128;
+const CREW: usize = 4;
 
 /// Programs take their full quota until the table has only the reserve left, and all of it is held
 /// at the same time; this process, a system process, can still open a socket. Each program is its own
@@ -354,6 +362,131 @@ fn crowd_member(port: u16, count: usize, refused: i64) -> ! {
         expect("recv back", sock_recv(*c, &mut got, 5000), 3);
         check(got[..3] == [!(i as u8); 3], "data of another connection");
     }
+    exit(0)
+}
+
+/// Runs "crew" and "heir" one after the other. This is a system process, so each gets a new job.
+fn shares() {
+    for who in ["crew", "heir"] {
+        let p = spawn_args("netcheck", &[who], NO_CAP, 0);
+        check(p >= 0, "spawn a program that shares its job's sockets");
+        let (pid, code) = wait();
+        check(pid == p, "wait returned another child");
+        expect(who, code, 0);
+    }
+    uprintln!(
+        "netcheck: {JOB_SOCKETS} sockets per job, and an accepted one counts for who accepts"
+    );
+}
+
+fn open_socket(what: &str) -> u64 {
+    let s = net_socket();
+    if s < 0 {
+        expect(what, s, 0);
+    }
+    s as u64
+}
+
+fn endpoint() -> u64 {
+    let ep = ep_create();
+    check(ep >= 0, "endpoint");
+    ep as u64
+}
+
+/// In a fork: tells the parent that everything is in place, and ends when the parent says so.
+fn hold(ready: u64, go: u64) -> ! {
+    expect("report", send_timeout(ready, b"r", NO_CAP, 20_000), 0);
+    let mut msg = [0u8; 256];
+    expect(
+        "wait for the parent",
+        recv_timeout(go, &mut msg, 60_000).0,
+        1,
+    );
+    exit(0)
+}
+
+/// Waits until a fork is in [hold].
+fn holding(ready: u64) {
+    let mut msg = [0u8; 256];
+    expect(
+        "a fork's report",
+        recv_timeout(ready, &mut msg, 20_000).0,
+        1,
+    );
+}
+
+/// Ends a fork that is in [hold].
+fn release(go: u64) {
+    expect("let a fork go", send_timeout(go, b"g", NO_CAP, 5000), 0);
+    let (pid, code) = wait_timeout(20_000);
+    check(pid >= 0, "wait for a fork");
+    expect("a fork's exit status", code, 0);
+}
+
+fn crew() -> ! {
+    const EACH: usize = JOB_SOCKETS / CREW;
+    const { assert!(EACH < PROCESS_SOCKETS && EACH * CREW == JOB_SOCKETS) };
+    let ready = endpoint();
+    let mut go = [0u64; CREW - 1];
+    // every process opens its sockets after the forks, so none has a capability for another's
+    for g in &mut go {
+        *g = endpoint();
+        let pid = fork();
+        check(pid >= 0, "fork");
+        if pid == 0 {
+            for _ in 0..EACH {
+                open_socket("a fork's socket within the job's quota");
+            }
+            hold(ready, *g);
+        }
+        holding(ready);
+    }
+    for _ in 0..EACH {
+        open_socket("a socket within the job's quota");
+    }
+    expect("a socket over the job's quota", net_socket(), EMFILE);
+    for g in go {
+        release(g);
+    }
+    exit(0)
+}
+
+fn heir() -> ! {
+    const PORT: u16 = 7200;
+    let ln = open_socket("listener");
+    expect("bind", sock_bind(ln, LO, PORT), 0);
+    expect("listen", sock_listen(ln, 1), 0);
+    let c = open_socket("client");
+    expect("connect", sock_connect(c, LO, PORT, 5000), 0);
+    // the connection that waits to be accepted is the third
+    let mut rest = [0u64; PROCESS_SOCKETS - 3];
+    for s in &mut rest {
+        *s = open_socket("a socket within the quota");
+    }
+    expect("quota with a waiting connection", net_socket(), EMFILE);
+    let (ready, go) = (endpoint(), endpoint());
+    let pid = fork();
+    check(pid >= 0, "fork");
+    if pid == 0 {
+        // the parent keeps these sockets; here their capabilities would only fill the table
+        for h in rest.into_iter().chain([c]) {
+            expect("close an inherited capability", cap_close(h), 0);
+        }
+        check(
+            sock_accept(ln, 5000).0 >= 0,
+            "accept on an inherited listener",
+        );
+        for _ in 1..PROCESS_SOCKETS {
+            open_socket("a fork's socket besides the accepted one");
+        }
+        expect("quota with an accepted connection", net_socket(), EMFILE);
+        hold(ready, go);
+    }
+    holding(ready);
+    // the connection does not count here any more: there is room for one, and only one
+    open_socket("a socket in place of the connection a fork accepted");
+    expect("quota without the connection", net_socket(), EMFILE);
+    release(go);
     exit(0)
 }
 
@@ -476,6 +609,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             crowd();
             exit(0)
         }
+        "shares" => {
+            shares();
+            exit(0)
+        }
+        "crew" => crew(),
+        "heir" => heir(),
         "crowd-member" => {
             let port = a.get(1).and_then(parse_port);
             let count = a.get(2).and_then(parse_port).map(usize::from);

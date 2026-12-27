@@ -126,6 +126,13 @@ fn tcp_selftest() {
         crate::irq::wait();
     }
     assert_eq!(live_sockets(), 0, "socket capabilities leaked by the crowd");
+    // the parent, a program with three forks and one with a single fork
+    run_programs(&[("netcheck", &["shares"])], 7, 60_000);
+    let t3 = uptime_ms();
+    while uptime_ms() < t3 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(live_sockets(), 0, "socket capabilities leaked by the forks");
     let open = with_net(|g| g.as_ref().map_or(0, |n| n.in_use()));
     // connections of the earlier tests may still be in TIME-WAIT (4 s); a killed process must
     // leave nothing of its own: the listener was in Listen state, which frees at once

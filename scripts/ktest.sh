@@ -519,6 +519,8 @@ else
   echo "$out" | grep -q "netcheck: all socket checks passed"
   # six programs hold every socket that is not reserved for the system, each up to its quota
   echo "$out" | grep -q "^netcheck: 256 sockets at once in 6 programs"
+  # four processes of one job share its quota; a fork that accepts on its parent's listener is charged
+  echo "$out" | grep -q "^netcheck: 128 sockets per job, and an accepted one counts for who accepts"
   echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"
   if [ -n "$http_port" ]; then
     crc=$(cat "$dir/crc")
