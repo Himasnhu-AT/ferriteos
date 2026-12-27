@@ -27,7 +27,7 @@ extern crate alloc;
 use alloc::{string::String, vec, vec::Vec};
 use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
-use authd::defaults::{DEV_POLICY, PARAMS};
+use authd::defaults::{PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
 use authd::phc::NEW_SALT_LEN;
 use authd::sysfs::{SHADOW, Stored, settled, swap_shadow};
@@ -470,7 +470,7 @@ pub extern "C" fn _start() -> ! {
     #[cfg(not(feature = "dev-accounts"))]
     firstboot::lock_development_hashes(&mut db);
     drop((passwd, group));
-    let auth = Authenticator::new(db, DEV_POLICY, PARAMS)
+    let auth = Authenticator::new(db, POLICY, PARAMS)
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
     let blocks = auth.scratch_blocks();
     if blocks > SCRATCH_LIMIT_BLOCKS {

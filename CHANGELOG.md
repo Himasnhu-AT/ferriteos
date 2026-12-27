@@ -54,6 +54,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
+- Production lockout policy in every image without the development accounts: the 4th wrong password for a name locks it for 30 s (it was 3 s), then for 1, 2, 4, 8 and at most 15 minutes; a day without a wrong attempt clears the count.
 - Passwords are hashed with production parameters (Argon2id, 19 MiB, 2 passes) in every image without the development accounts; until now all images used 4 MiB. A password that is stored with weaker parameters is hashed again at its next successful sign-in. A development image from before this change cannot use a disk whose password was set by a newer release image: its login service does not have the memory.
 - Console input is a capability: the login passes it to the session's shell, and a program that was not handed it cannot read what is typed.
 - `ps` lists only the processes of the caller's uid (system processes see all).

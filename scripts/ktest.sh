@@ -778,9 +778,24 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   console_boot feeder8 "$dir/log8"
   # (the message can land behind the shell's prompt, so it is not looked for as a line)
   [ "$(tr -d '\r' <"$dir/log8" | grep -a -oF "authd: the password of root is now hashed with $production (it was $weak)" | wc -l)" -eq 1 ] || { echo "eighth boot FAILED: a password with a weak hash was not hashed again, once, at the sign-in"; exit 1; }
-  console_boot feeder5 "$dir/log9"
+  # and four wrong passwords lock the account as the production policy says: for 30 s
+  feeder9() {
+    feeder5
+    for pw in wrongone wrongtwo wrongthree wrongfour; do
+      await "login: " && feed 'root\n'
+      await "Password: " && feed "$pw\n"
+      await "Login incorrect" 90
+    done
+    await "login: " && feed 'root\n'
+    await "Password: " && feed 'correct horse\n'
+    await "Login locked: too many failed attempts, try again in " 30
+    await " seconds"
+  }
+  console_boot feeder9 "$dir/log9"
+  # more than the 3 s of an image with the development accounts, whatever the time the test took
+  tr -d '\r' <"$dir/log9" | grep -a -qE "try again in ([1-2][0-9]|30) seconds$" || { echo "ninth boot FAILED: the lock is not the one of the production policy"; exit 1; }
   ! grep -a -q "authd: the password of root" "$dir/log9" || { echo "ninth boot FAILED: the stronger hash was not kept"; exit 1; }
   stored_with "$production" "$dir/log9" || { echo "ninth boot FAILED: /etc/shadow does not hold the stronger hash"; exit 1; }
-  echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in"
+  echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in, and the production lockout holds"
 fi
 echo "boot test passed"

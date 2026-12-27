@@ -32,8 +32,11 @@ console login does not start on such a disk in either image.
 
 The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id: 19 MiB and 2 passes (OWASP's minimum), and 4 MiB and 2 passes in an
 image with `dev-accounts`, whose passwords are public anyway. A password is checked with the parameters its hash was stored with; if they are weaker than what the
-image gives new passwords, `authd` hashes it again and stores it right after the next successful sign-in. The 4th wrong attempt locks the
-name for 3 s, then 6 s, 12 s, ...
+image gives new passwords, `authd` hashes it again and stores it right after the next successful sign-in. Three wrong attempts
+for a name are free. The 4th locks the name for 30 s, and each further one for twice as long as the one before, up to 15 minutes; while it is locked no
+password is checked. A successful sign-in clears the count, and so does a day without a wrong attempt. Somebody at the keyboard can so try 9 passwords in the
+first 16 minutes and 96 a day after that. One wrong attempt shuts the owner out for at most 15 minutes, but somebody who tries again each time a lock ends keeps them
+out for as long as they go on. An image with `dev-accounts` starts at 3 s instead of 30.
 
 ### Running a release image
 
