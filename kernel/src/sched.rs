@@ -1657,11 +1657,13 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
 /// Live user processes that run as `uid`.
 pub fn live_with_uid(uid: u32) -> usize {
     without_irq(|| {
-        let s = SCHED.lock();
-        let live = |t: &&Box<Thread>| {
-            t.space.is_some() && t.state != State::Dead && !t.is_thread && t.ident.uid == uid
-        };
-        s.threads.iter().filter(live).count()
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .filter(|t| t.space.is_some() && t.state != State::Dead && !t.is_thread)
+            .filter(|t| t.ident.uid == uid)
+            .count()
     })
 }
 
