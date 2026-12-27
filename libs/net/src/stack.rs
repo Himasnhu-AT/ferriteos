@@ -273,9 +273,8 @@ impl Stack {
     }
 
     fn push_event(&mut self, e: Event) {
-        match e {
-            Event::Ping { seq, result } => self.ping_done.put(seq, result),
-            _ => {}
+        if let Event::Ping { seq, result } = e {
+            self.ping_done.put(seq, result);
         }
         if self.ev_len == EVENT_QUEUE {
             // the consumer is not reading: keep the newest, count the loss
