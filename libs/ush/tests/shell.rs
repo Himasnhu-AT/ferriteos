@@ -571,7 +571,7 @@ fn history_is_kept_across_sessions() {
     const FILE: &str = "/home/.sh_history";
     let mut t = T::new();
     t.out("mkdir /home");
-    let open = |t: &mut T| History::open(&mut t.sys, "/home").unwrap();
+    let open = |t: &mut T| History::open(&mut t.sys, "/home", 0).unwrap();
     // none yet: it is made, for its owner only
     let (mut h, lines) = open(&mut t);
     assert!(lines.is_empty());
@@ -637,6 +637,22 @@ fn history_is_kept_across_sessions() {
         assert_eq!(left, if cut { read } else { size }, "{size}");
         assert_eq!(open(&mut t).1.last(), lines.last());
     }
+    // one without the end of a line in the part that is read has nothing to offer, but the next line
+    // stands by itself and is there the next time
+    for (size, cut) in [(TAIL + 1, false), (MAX - 1, false), (MAX + 1, true)] {
+        let text = "z".repeat(size as usize);
+        t.put(FILE, text.as_bytes());
+        let (mut h, lines) = open(&mut t);
+        assert!(lines.is_empty(), "{size}");
+        h.add(&mut t.sys, "after").unwrap();
+        let want = if cut {
+            "after\n".into()
+        } else {
+            text + "\nafter\n"
+        };
+        assert!(t.file(FILE) == want.as_bytes(), "{size}");
+        assert_eq!(open(&mut t).1, ["after"], "{size}");
+    }
     // also while a shell runs
     let (mut h, _) = open(&mut t);
     t.put(FILE, "0123456\n".repeat(MAX as usize / 8 + 1).as_bytes());
@@ -654,18 +670,18 @@ fn history_is_kept_across_sessions() {
     h.add(&mut t.sys, "lost").unwrap();
     assert_eq!(t.file(FILE), b"kept\nlost\n");
     t.sys.fail_read_after = Some(0);
-    assert!(History::open(&mut t.sys, "/home").is_err());
+    assert!(History::open(&mut t.sys, "/home", 0).is_err());
     t.sys.fail_read_after = None;
-    assert_eq!(History::open(&mut t.sys, "/none").err(), Some(ENOENT));
+    assert_eq!(History::open(&mut t.sys, "/none", 0).err(), Some(ENOENT));
     t.out("mkdir /other /other/.sh_history");
-    assert_eq!(History::open(&mut t.sys, "/other").err(), Some(EISDIR));
+    assert_eq!(History::open(&mut t.sys, "/other", 0).err(), Some(EISDIR));
     // a link is not followed, neither at the start nor later, whether it leads somewhere or not
     t.out("mkdir /linked; echo mine > /victim");
     for to in ["/victim", "/nowhere"] {
         t.sys.symlink(to, "/linked/.sh_history").unwrap();
-        assert_eq!(History::open(&mut t.sys, "/linked").err(), Some(ELOOP));
+        assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(ELOOP));
         t.out("rm /linked/.sh_history");
-        let (mut h, _) = History::open(&mut t.sys, "/linked").unwrap();
+        let (mut h, _) = History::open(&mut t.sys, "/linked", 0).unwrap();
         t.out("rm /linked/.sh_history");
         t.sys.symlink(to, "/linked/.sh_history").unwrap();
         assert_eq!(h.add(&mut t.sys, "lost"), Err(ELOOP));
@@ -673,6 +689,22 @@ fn history_is_kept_across_sessions() {
     }
     assert_eq!(t.file("/victim"), b"mine\n");
     assert!(t.sys.stat("/nowhere").is_err());
+    // nor is a file that has a second name, or that belongs to somebody else
+    t.out("ln /victim /linked/.sh_history");
+    assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(EPERM));
+    t.out("rm /linked/.sh_history");
+    let (mut h, _) = History::open(&mut t.sys, "/linked", 0).unwrap();
+    t.out("ln /linked/.sh_history /second");
+    assert_eq!(h.add(&mut t.sys, "lost"), Err(EPERM));
+    t.out("rm /second");
+    h.add(&mut t.sys, "kept").unwrap();
+    t.chown("/linked/.sh_history", 1000, 100);
+    assert_eq!(h.add(&mut t.sys, "lost"), Err(EPERM));
+    assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(EPERM));
+    assert!(History::open(&mut t.sys, "/linked", 1000).is_ok());
+    assert_eq!(t.file("/linked/.sh_history"), b"kept\n");
+    assert_eq!(t.sys.stat("/victim").unwrap().mode, 0o644);
+    assert_eq!(t.file("/victim"), b"mine\n");
 }
 
 #[test]

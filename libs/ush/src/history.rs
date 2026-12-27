@@ -26,16 +26,19 @@ pub const RECALL: usize = 64;
 /// The history file of one user.
 pub struct History {
     path: String,
+    /// The user whose lines they are.
+    uid: u32,
     /// The last line written; a line that is typed twice in a row is kept once.
     last: String,
 }
 
 impl History {
-    /// Opens the history in the directory `home`, or starts one. Returns it with the last lines in it,
+    /// Opens the history of the user `uid` in the directory `home`, or starts one. Returns it with the last lines in it,
     /// at most [RECALL], the oldest first.
-    pub fn open<S: Sys>(sys: &mut S, home: &str) -> Res<(History, Vec<String>)> {
+    pub fn open<S: Sys>(sys: &mut S, home: &str, uid: u32) -> Res<(History, Vec<String>)> {
         let mut history = History {
             path: path::resolve(home, FILE)?,
+            uid,
             last: String::new(),
         };
         let Some(size) = history.size(sys)? else {
@@ -71,8 +74,9 @@ impl History {
         Ok(())
     }
 
-    /// The length of the file, None if there is none. A link is refused, wherever it leads, and a
-    /// file that others may read is made private.
+    /// The length of the file, None if there is none. A link is refused, wherever it leads, and so is a
+    /// file of somebody else or with a second name, under which others may know it. One that others
+    /// may read is made private.
     fn size<S: Sys>(&self, sys: &mut S) -> Res<Option<u64>> {
         let st = match sys.lstat(&self.path) {
             Ok(st) => st,
@@ -80,6 +84,7 @@ impl History {
             Err(e) => return Err(e),
         };
         match st.kind {
+            b'-' if st.nlink > 1 || sys.owner(&self.path)?.0 != self.uid => return Err(EPERM),
             b'-' if st.mode & 0o777 != 0o600 => sys.chmod(&self.path, 0o600)?,
             b'-' => {}
             b'l' => return Err(ELOOP),
@@ -93,14 +98,14 @@ impl History {
     fn tail<S: Sys>(&self, sys: &mut S, size: u64) -> Res<Vec<u8>> {
         let from = size.saturating_sub(TAIL);
         let mut data = self.read(sys, from)?;
+        // something else wrote the file, and the next line must not be added to its last one
+        let open_end = data.last().is_some_and(|&b| b != b'\n');
         if from > 0 {
             // the first line is there in part only
             let cut = data.iter().position(|&b| b == b'\n');
             data.drain(..cut.map_or(data.len(), |i| i + 1));
         }
-        // something else wrote the file, and the next line must not be added to its last one
-        let open_end = data.last().is_some_and(|&b| b != b'\n');
-        if open_end {
+        if open_end && !data.is_empty() {
             data.push(b'\n');
         }
         if size > MAX {

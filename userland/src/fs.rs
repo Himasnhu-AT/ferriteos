@@ -1,8 +1,10 @@
 //! Client of the file service: connects over IPC and moves bulk data through shared memory.
 //!
 //! One request is in flight at a time per client. Every call has a timeout, so a dead or stuck
-//! server surfaces as an error instead of hanging the caller.
+//! server surfaces as an error instead of hanging the caller. An answer that comes after that is not
+//! taken for the answer to the next request: see [Fs::reattach], which that request begins with.
 use crate::*;
+use core::cell::Cell;
 use fsproto::wire::*;
 
 /// A negative status from the server or the kernel.
@@ -16,9 +18,14 @@ const E_ENCODE: i32 = EINVAL;
 
 pub struct Fs {
     ep: u64,
-    reply: u64,
+    reply: Cell<u64>,
     /// The transfer buffer, kept to attach it again should the service drop the session.
     shm: u64,
+    /// The last request got no answer in time: the service can still be busy with it, and with the
+    /// buffer.
+    owed: Cell<bool>,
+    /// Counts the sessions the service had for this client: a file is open in one of them.
+    session: Cell<u16>,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -38,11 +45,13 @@ impl Fs {
         }
         let mut fs = Fs {
             ep,
-            reply: reply as u64,
+            reply: Cell::new(reply as u64),
             shm: NO_CAP,
+            owed: Cell::new(false),
+            session: Cell::new(0),
         };
         // 1. give the server a send-only endpoint to answer on
-        let tx = cap_derive(fs.reply, R_SEND | R_GRANT);
+        let tx = cap_derive(fs.reply.get(), R_SEND | R_GRANT);
         if tx < 0 {
             return Err(FsError(tx as i32));
         }
@@ -81,28 +90,57 @@ impl Fs {
     /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
     /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
     /// The service takes requests in order, so once this has succeeded it is done with the earlier
-    /// call. The identity and the buffer stay. The session may not have: the service drops one that
-    /// sends anything else while an answer is owed (the Close of a [File] dropped on the timeout,
-    /// say), and makes a new one here, which is given the buffer again. Files that were open in the
-    /// old one are closed then.
-    pub fn reattach(&mut self) -> Res<()> {
+    /// call. Every request does this first when it is needed: the service drops a session that sends
+    /// anything else while an answer is owed. It also drops one that lets an answer wait for as long
+    /// as a call can take, and makes a new one here, which is given the buffer again; the files that
+    /// were open in the old one are closed then, and using one is EBADF.
+    pub fn reattach(&self) -> Res<()> {
         let reply = ep_create();
         if reply < 0 {
             return Err(FsError(reply as i32));
         }
-        cap_close(self.reply);
-        self.reply = reply as u64;
-        let tx = cap_derive(self.reply, R_SEND | R_GRANT);
+        let reply = reply as u64;
+        let attached = self.attach_reply(reply);
+        if attached.is_err() {
+            cap_close(reply);
+            return attached;
+        }
+        // only now: a service that finds nobody at the old one gives the session up
+        cap_close(self.reply.replace(reply));
+        self.owed.set(false);
+        match self.attach_buffer() {
+            // EBUSY: the session is the old one and still has it
+            Err(FsError(EBUSY)) => Ok(()),
+            r => {
+                self.session.set(self.session.get().wrapping_add(1));
+                // without the buffer the session is of no use: the next request starts over
+                self.owed.set(r.is_err());
+                r
+            }
+        }
+    }
+
+    fn attach_reply(&self, reply: u64) -> Res<()> {
+        let tx = cap_derive(reply, R_SEND | R_GRANT);
         if tx < 0 {
             return Err(FsError(tx as i32));
         }
-        let r = self.call_with(Request::AttachReply, tx as u64);
+        let mut m = [0u8; MAX_MSG];
+        let r = Request::AttachReply
+            .encode(&mut m)
+            .map_err(wire)
+            .and_then(|n| exchange(self.ep, reply, &m[..n], tx as u64));
         cap_close(tx as u64);
-        r?;
-        match self.attach_buffer() {
-            // EBUSY: the session is the old one and still has it
-            Ok(()) | Err(FsError(EBUSY)) => Ok(()),
-            Err(e) => Err(e),
+        r.map(|_| ())
+    }
+
+    /// Makes sure that the service is done with the last request, before the buffer is used for the
+    /// next one.
+    fn ready(&self) -> Res<()> {
+        if self.owed.get() {
+            self.reattach()
+        } else {
+            Ok(())
         }
     }
 
@@ -112,7 +150,7 @@ impl Fs {
     pub fn close(self) {
         shm_unmap(SHM_BASE);
         cap_close(self.shm);
-        cap_close(self.reply);
+        cap_close(self.reply.get());
     }
 
     fn call(&self, req: Request) -> Res<Reply> {
@@ -133,13 +171,18 @@ impl Fs {
         let mut m = [0u8; MAX_MSG];
         let mut spill = [0u8; 2 * MAX_PATH];
         let (n, spilled) = req.encode_with(&mut m, &mut spill).map_err(wire)?;
+        self.ready()?;
         if spilled > 0 {
             if self.shm == NO_CAP {
                 return Err(FsError(EPROTO));
             }
             fill_buffer(&spill[..spilled]);
         }
-        exchange(self.ep, self.reply, &m[..n], xfer)
+        let r = exchange(self.ep, self.reply.get(), &m[..n], xfer);
+        if matches!(r, Err(FsError(e)) if i64::from(e) == ETIMEDOUT) {
+            self.owed.set(true);
+        }
+        r
     }
 
     /// Asks the service for a session of its own for a child process, with this session's identity.
@@ -168,9 +211,10 @@ impl Fs {
 
     pub fn open(&self, path: &str, flags: u32) -> Res<File<'_>> {
         let r = self.call(Request::Open { flags, path })?;
+        let h = u16::try_from(r.a).map_err(|_| FsError(EPROTO))?;
         Ok(File {
             fs: self,
-            h: r.a as u32,
+            h: u32::from(self.session.get()) << 16 | u32::from(h),
         })
     }
     pub fn mkdir(&self, path: &str) -> Res<()> {
@@ -531,6 +575,7 @@ impl<'f> File<'f> {
 /// call `close` to see them.
 pub struct File<'a> {
     fs: &'a Fs,
+    /// The service's handle, below the count of the session it is open in.
     h: u32,
 }
 
@@ -543,11 +588,26 @@ impl File<'_> {
         self.h
     }
 
+    /// The service's handle for the next request, once the service is done with the last one. EBADF if
+    /// the session that the file was open in is gone.
+    fn ready(&self) -> Res<u32> {
+        self.fs.ready()?;
+        if self.h >> 16 != u32::from(self.fs.session.get()) {
+            return Err(FsError(EBADF));
+        }
+        Ok(self.h & 0xffff)
+    }
+
+    fn request_close(&self) -> Res<()> {
+        let handle = self.ready()?;
+        self.fs.call(Request::Close { handle }).map(|_| ())
+    }
+
     /// Takes an advisory lock on the file, shared or exclusive, if it can be had now. False while
     /// another open file holds a lock that conflicts. Closing the file gives the lock up, and so
     /// does the death of the process.
     pub fn try_lock(&self, exclusive: bool) -> Res<bool> {
-        let handle = self.h;
+        let handle = self.ready()?;
         match self.fs.call(Request::Lock { handle, exclusive }) {
             Ok(_) => Ok(true),
             Err(FsError(EAGAIN)) => Ok(false),
@@ -569,7 +629,8 @@ impl File<'_> {
 
     /// Gives up the lock taken through this file, if there is one.
     pub fn unlock(&self) -> Res<()> {
-        self.fs.call(Request::Unlock { handle: self.h }).map(|_| ())
+        let handle = self.ready()?;
+        self.fs.call(Request::Unlock { handle }).map(|_| ())
     }
 
     /// Keeps the file open beyond this value, for a caller that holds it across other uses of the
@@ -582,18 +643,20 @@ impl File<'_> {
 
     /// [Fs::ident] of the file that is open, whatever its name stands for by now.
     pub fn ident(&self) -> Res<(u64, u32)> {
-        let r = self.fs.call(Request::Fident { handle: self.h })?;
+        let handle = self.ready()?;
+        let r = self.fs.call(Request::Fident { handle })?;
         Ok((r.a, r.b as u32))
     }
 
     /// Reads at offset; returns the number of bytes (0 at end of file). Large reads are chunked
     /// through the shared buffer.
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> Res<usize> {
+        let handle = self.ready()?;
         let mut done = 0;
         while done < buf.len() {
             let want = (buf.len() - done).min(BUF_SIZE);
             let r = self.fs.call(Request::Read {
-                handle: self.h,
+                handle,
                 offset: offset + done as u64,
                 len: want as u32,
             })?;
@@ -612,12 +675,13 @@ impl File<'_> {
 
     /// Writes all of data at offset (chunked through the shared buffer).
     pub fn write(&self, offset: u64, data: &[u8]) -> Res<usize> {
+        let handle = self.ready()?;
         let mut done = 0;
         while done < data.len() {
             let n = (data.len() - done).min(BUF_SIZE);
             fill_buffer(&data[done..done + n]);
             let r = self.fs.call(Request::Write {
-                handle: self.h,
+                handle,
                 offset: offset + done as u64,
                 len: n as u32,
             })?;
@@ -635,30 +699,28 @@ impl File<'_> {
         if data.len() > BUF_SIZE {
             return Err(FsError(EINVAL));
         }
+        let handle = self.ready()?;
         fill_buffer(data);
         self.fs
             .call(Request::Replace {
-                handle: self.h,
+                handle,
                 len: data.len() as u32,
             })
             .map(|_| ())
     }
 
     pub fn truncate(&self, len: u64) -> Res<()> {
-        self.fs
-            .call(Request::Truncate {
-                handle: self.h,
-                len,
-            })
-            .map(|_| ())
+        let handle = self.ready()?;
+        self.fs.call(Request::Truncate { handle, len }).map(|_| ())
     }
     pub fn stat(&self) -> Res<StatInfo> {
+        let handle = self.ready()?;
         Ok(StatInfo::from_reply(
-            &self.fs.call(Request::Fstat { handle: self.h })?,
+            &self.fs.call(Request::Fstat { handle })?,
         ))
     }
     pub fn close(self) -> Res<()> {
-        let r = self.fs.call(Request::Close { handle: self.h }).map(|_| ());
+        let r = self.request_close();
         core::mem::forget(self);
         r
     }
@@ -666,7 +728,7 @@ impl File<'_> {
 
 impl Drop for File<'_> {
     fn drop(&mut self) {
-        let _ = self.fs.call(Request::Close { handle: self.h });
+        let _ = self.request_close();
     }
 }
 

@@ -392,8 +392,8 @@ impl Completer for ShellCompleter<'_, '_> {
 
 /// Takes over the lines typed in earlier sessions. None, with a message, if there is no file to keep
 /// them in.
-fn open_history(sys: &mut UserSys, home: &str, rd: &mut LineReader) -> Option<History> {
-    let (history, lines) = match History::open(sys, home) {
+fn open_history(sys: &mut UserSys, home: &str, uid: u32, rd: &mut LineReader) -> Option<History> {
+    let (history, lines) = match History::open(sys, home, uid) {
         Ok(h) => h,
         Err(e) => {
             history_lost(e);
@@ -445,19 +445,19 @@ fn interactive_on<C: lineedit::Console>(
     if let Err(why) = shell.set_var("HOME", home) {
         say(&alloc::format!("sh: HOME is not set: {why}\n"));
     }
-    let prompt = match fs.whoami() {
-        Ok((0, _)) => "# ",
-        Ok(_) => "$ ",
+    let uid = match fs.whoami() {
+        Ok((uid, _)) => uid,
         Err(_) => {
             say("sh: cannot ask the file service who this is\n");
             exit(1)
         }
     };
+    let prompt = if uid == 0 { "# " } else { "$ " };
     let mut rd = LineReader::with_history(MAX_LINE);
     // "/" is what a shell without a home directory is given
     let mut history = match home {
         "/" => None,
-        _ => open_history(&mut sys, home, &mut rd),
+        _ => open_history(&mut sys, home, uid, &mut rd),
     };
     loop {
         say(prompt);
