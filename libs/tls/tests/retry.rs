@@ -6,10 +6,11 @@ use common::*;
 use tls::Error;
 use tls::client::Authentication;
 
-/// Runs a handshake with a server that asks for a retry; `check` sees both sides afterwards.
+/// Runs a handshake with a server that asks for these retries, one after the other; `check` sees both
+/// sides afterwards.
 fn run(
     suite: Suite,
-    retry: Option<Retry>,
+    retry: impl IntoIterator<Item = Retry>,
     faults: Faults,
     check: impl FnOnce(&mut tls::client::Client, &mut Server, Result<(), Error>),
 ) {
@@ -18,13 +19,13 @@ fn run(
     let mut mem = Mem::new();
     let mut c = new_client(verify_cfg(&ALL_SUITES, &anchors), &mut mem);
     let mut srv = default_server(suite);
-    srv.retry = retry;
+    srv.retry = retry.into_iter().collect();
     srv.faults = faults;
     let r = handshake(&mut c, &mut srv);
     check(&mut c, &mut srv, r);
 }
 
-fn error(retry: Option<Retry>, faults: Faults) -> Option<Error> {
+fn error(retry: impl IntoIterator<Item = Retry>, faults: Faults) -> Option<Error> {
     let mut e = None;
     run(Suite::Chacha, retry, faults, |_, _, r| e = r.err());
     e
@@ -98,7 +99,7 @@ fn flights_in_pieces_and_without_compatibility_records() {
     let mut mem = Mem::new();
     let mut c = new_client(verify_cfg(&ALL_SUITES, &anchors), &mut mem);
     let mut srv = default_server(Suite::Aes256);
-    srv.retry = p256();
+    srv.retry = p256().into_iter().collect();
     let mut sent = pump(&mut c, &[]).unwrap().sent;
     for _ in 0..2 {
         let flight = srv.on_client_hello(&sent);
@@ -126,12 +127,13 @@ fn cookie_that_needs_two_records() {
 
 #[test]
 fn second_retry_is_refused() {
-    let retry = Retry {
-        group: Some(P256),
-        times: 2,
+    let cookie = Retry {
+        cookie: Some(vec![1]),
         ..Default::default()
     };
-    run(Suite::Chacha, Some(retry), Faults::default(), |c, _, r| {
+    let group = p256().unwrap();
+    let twice = [group.clone(), group.clone()];
+    run(Suite::Chacha, twice, Faults::default(), |c, _, r| {
         assert_eq!(r, Err(Error::SecondHelloRetry));
         let mut out = [0; 64];
         // fatal unexpected_message, still in plaintext
@@ -140,15 +142,12 @@ fn second_retry_is_refused() {
         assert_eq!(c.poll(&mut out), Err(Error::Failed));
     });
     // Also when the second one asks for something new.
-    let retry = Retry {
-        cookie: Some(vec![1]),
-        times: 2,
-        ..Default::default()
-    };
-    assert_eq!(
-        error(Some(retry), Faults::default()),
-        Some(Error::SecondHelloRetry)
-    );
+    for requests in [[cookie.clone(), group.clone()], [group, cookie]] {
+        assert_eq!(
+            error(requests, Faults::default()),
+            Some(Error::SecondHelloRetry)
+        );
+    }
 }
 
 #[test]
@@ -231,6 +230,38 @@ fn nothing_may_follow_the_request_in_its_record() {
 }
 
 #[test]
+fn request_split_across_records() {
+    let retry = |split, trailing| Retry {
+        group: Some(P256),
+        cookie: Some((0..200).collect()),
+        split: Some(split),
+        trailing,
+        ..Default::default()
+    };
+    // The request is 294 bytes long: 294 records to a single one, also with the header or the cookie cut.
+    for split in [1, 3, 4, 5, 90, 147, 293, 294] {
+        for suite in Suite::all() {
+            run(
+                suite,
+                [retry(split, vec![])],
+                Faults::default(),
+                |c, _, r| {
+                    assert_eq!(r, Ok(()), "{suite:?} {split}");
+                    assert!(c.was_retried());
+                },
+            );
+        }
+        for trailing in [vec![2], hs_msg(2, &[0; 40])] {
+            assert_eq!(
+                error([retry(split, trailing)], Faults::default()),
+                Some(Error::FragmentedAcrossKeys),
+                "{split}"
+            );
+        }
+    }
+}
+
+#[test]
 fn change_cipher_spec_once_after_each_hello() {
     const CCS: &[u8] = &[20, 3, 3, 0, 1, 1];
     let root = root_cert();
@@ -239,7 +270,7 @@ fn change_cipher_spec_once_after_each_hello() {
     let mut mem = Mem::new();
     let mut c = new_client(verify_cfg(&ALL_SUITES, &anchors), &mut mem);
     let mut srv = default_server(Suite::Chacha);
-    srv.retry = p256();
+    srv.retry = p256().into_iter().collect();
     let hello = pump(&mut c, &[]).unwrap().sent;
     let request = srv.on_client_hello(&hello);
     assert!(request.ends_with(CCS));
@@ -255,7 +286,7 @@ fn output_buffer_too_small_for_the_second_hello() {
         let mut mem = Mem::new();
         let mut c = new_client(verify_cfg(&ALL_SUITES, &anchors), &mut mem);
         let mut srv = default_server(Suite::Chacha);
-        srv.retry = p256();
+        srv.retry = p256().into_iter().collect();
         let hello = pump(&mut c, &[]).unwrap().sent;
         let request = srv.on_client_hello(&hello);
         c.feed(&request);
