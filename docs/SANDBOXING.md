@@ -8,9 +8,10 @@ first written against and have drifted, and section 3 describes that commit exce
 Enforced today:
 - **Process identity and spawn policy** (`libs/sandbox`): class, uid, spawn depth and job per process, system programs that only system processes may start by
   name, 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
-- **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 64-bit mask of the call numbers it may make, checked first in `dispatch`; a refused call
-  is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only narrows; a child inherits it, and the
-  utilities the shell starts get a small allowlist. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
+- **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 128-bit mask of the call numbers it may make (0 to 127, all there can be), checked
+  first in `dispatch`; a refused call is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only
+  narrows; a child inherits it, and the utilities the shell starts get a small allowlist. The mask is passed as two halves (x0 = calls 0 to 63, x2 = calls 64
+  to 127, x1 = the scope), and an upper half left at zero is closed, not open. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
 - **Declared authority per system call** (`libs/sandbox/src/authority.rs`): one table entry per call number states what the call requires of its caller; the part
   that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
 - **Console input is a capability.** The kernel gives it to the program that runs the login, which passes it on to the session's shell. **Console output is still

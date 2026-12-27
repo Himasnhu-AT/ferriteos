@@ -259,9 +259,21 @@ pub fn fuzz() -> ! {
             fuzz_reset();
         }
         let mut n = match rng.below(16) {
-            0 => rng.below(72),
+            0 => rng.below(136),
             1 => rng.next(),
-            2 => rng.pick(&[0, 63, 64, 9999, 1 << 32, 1 << 32 | 2, 1 << 63, u64::MAX]),
+            2 => rng.pick(&[
+                0,
+                63,
+                64,
+                127,
+                128,
+                129,
+                9999,
+                1 << 32,
+                1 << 32 | 2,
+                1 << 63,
+                u64::MAX,
+            ]),
             _ => calls[rng.below(calls.len() as u64) as usize],
         };
         // starting a process is slow and a refusal is logged, so it is tried now and then
@@ -300,7 +312,8 @@ pub fn fuzz() -> ! {
             SYS_NET_PING => a[1] = rng.pick(&[0, 10_001, u64::MAX]),
             // output capabilities for the console are not made: the noise would reach the log
             SYS_CONSOLE_CAP if a[0] == 1 => a[0] = 2,
-            SYS_FILTER => a[0] = u64::MAX,
+            // everything, in both halves
+            SYS_FILTER => (a[0], a[2]) = (u64::MAX, u64::MAX),
             SYS_SHM_MAP | SYS_SHM_MAP_EXACT => a[1] = rng.address(),
             SYS_SHM_UNMAP => a[0] = rng.address(),
             SYS_SPAWN | SYS_SPAWN_CAPS | SYS_SPAWN_USER | SYS_SPAWN_CAPS_USER => {
@@ -421,8 +434,39 @@ const ESRCH: i64 = -3;
 const EINVAL: i64 = -22;
 const ENOSYS: i64 = -38;
 
-const fn bit(n: u64) -> u64 {
+const fn bit(n: u64) -> u128 {
     1 << n
+}
+
+/// Two numbers in the upper half of a filter that name no call, the first and the last there are. The
+/// filter is looked at before the number, so such a call is EPERM when it is filtered and ENOSYS when
+/// it is not, whatever calls are added.
+const UPPER: u64 = undeclared(64, true);
+const UPPER_OTHER: u64 = undeclared(127, false);
+const _: () = assert!(64 <= UPPER && UPPER < UPPER_OTHER && UPPER_OTHER < 128);
+
+const fn undeclared(from: u64, up: bool) -> u64 {
+    let mut n = from;
+    while sandbox::authority::lookup(n).is_some() {
+        n = if up { n + 1 } else { n - 1 };
+    }
+    n
+}
+
+/// The filter the `filter-*` modes work under: one call of each half is taken away.
+const NARROWED: u128 = !(bit(SYS_PS) | bit(UPPER));
+
+/// Is exactly what [NARROWED] takes away refused, in both halves?
+fn narrowed() -> bool {
+    can_list() == EPERM
+        && syscall(UPPER, 0, 0, 0) == EPERM
+        && syscall(UPPER_OTHER, 0, 0, 0) == ENOSYS
+        && getpid() as i64 > 0
+}
+
+/// Is nothing [NARROWED] takes away refused?
+fn unfiltered() -> bool {
+    can_list() > 0 && syscall(UPPER, 0, 0, 0) == ENOSYS && syscall(UPPER_OTHER, 0, 0, 0) == ENOSYS
 }
 
 fn can_list() -> i64 {
@@ -452,8 +496,7 @@ fn syscall_filters() {
     if pid < 0 {
         fail(253, "cannot start a utility");
     }
-    let (status, mask) = syscall2(SYS_SANDBOX_INFO, 2, pid as u64, 0);
-    let mask = mask as u64;
+    let (status, mask) = filter_of_child(pid as u64);
     let needed = bit(SYS_EXIT) | bit(SYS_SLEEP) | bit(SYS_STREAM_WRITE) | bit(SYS_CAP_CLOSE);
     let denied = [
         SYS_SPAWN,
@@ -474,7 +517,11 @@ fn syscall_filters() {
         SYS_NET_PING,
         SYS_BLK_OPEN,
     ];
-    if status != 0 || mask & needed != needed || denied.iter().any(|&n| mask & bit(n) != 0) {
+    if status != 0
+        || mask & needed != needed
+        || denied.iter().any(|&n| mask & bit(n) != 0)
+        || sandbox::filter::halves(mask).1 != 0
+    {
         fail(254, "a utility was not started with its syscall filter");
     }
     if kill(pid) != 0 || reap() != 137 {
@@ -483,7 +530,7 @@ fn syscall_filters() {
     cap_close(r);
     cap_close(w);
     let pid = spawn_args("sandbox-probe", &["nap"], NO_CAP, 0);
-    if syscall2(SYS_SANDBOX_INFO, 2, pid as u64, 0) != (0, -1) {
+    if filter_of_child(pid as u64) != (0, sandbox::filter::ALL) {
         fail(
             246,
             "a program that is no utility was started with a filter",
@@ -492,7 +539,7 @@ fn syscall_filters() {
     if kill(pid) != 0 || reap() != 137 {
         fail(247, "cannot end the unfiltered child");
     }
-    if syscall2(SYS_SANDBOX_INFO, 2, getpid(), 0).0 != ESRCH {
+    if filter_of_child(getpid()).0 != ESRCH {
         fail(
             248,
             "the filter of a process that is no child was disclosed",
@@ -525,56 +572,72 @@ fn expect(n: u64, holds: bool) {
 
 /// Mode `filter-self`: narrows its own filter step by step.
 pub fn filter_self() -> ! {
-    expect(1, filter(u64::MAX, FILTER_SELF) == (0, u64::MAX));
-    expect(2, can_list() > 0);
-    expect(3, filter(!bit(SYS_PS), FILTER_SELF) == (0, !bit(SYS_PS)));
-    expect(4, can_list() == EPERM);
-    expect(5, getpid() as i64 > 0);
+    const ALL: u128 = sandbox::filter::ALL;
+    expect(1, filter(ALL, FILTER_SELF) == (0, ALL));
+    expect(2, unfiltered());
+    expect(3, filter(NARROWED, FILTER_SELF) == (0, NARROWED));
+    expect(4, narrowed());
     // asking for everything again gives nothing back
-    expect(6, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
-    expect(7, can_list() == EPERM);
-    expect(8, filter(u64::MAX, FILTER_CHILDREN) == (0, !bit(SYS_PS)));
-    expect(9, filter(u64::MAX, 2).0 == EINVAL);
+    expect(5, filter(ALL, FILTER_SELF) == (0, NARROWED));
+    expect(6, narrowed());
+    expect(7, filter(ALL, FILTER_CHILDREN) == (0, NARROWED));
+    // a scope there is none of changes nothing
+    expect(8, filter(0, 2).0 == EINVAL);
+    expect(9, narrowed());
     // nor does a child get it back, or a child of the child
     expect(
         10,
         spawn_args("sandbox-probe", &["filter-child"], NO_CAP, 0) >= 0 && reap() == HELD as i64,
     );
+    // a caller that gives only the lower half has given up the upper one
+    let (low, _) = sandbox::filter::halves(NARROWED);
+    expect(
+        11,
+        syscall_ret3(SYS_FILTER, [u64::MAX, FILTER_SELF, 0, 0]) == (0, low, 0),
+    );
+    expect(12, syscall(UPPER_OTHER, 0, 0, 0) == EPERM);
+    expect(13, getpid() as i64 > 0);
     // down to nothing: every call is refused except narrowing further and exiting
-    expect(11, filter(0, FILTER_SELF) == (0, 0));
-    expect(12, getpid() as i64 == EPERM);
-    expect(13, cap_close(0) == EPERM);
-    expect(14, syscall(9999, 0, 0, 0) == ENOSYS);
-    expect(15, filter(u64::MAX, FILTER_SELF) == (0, 0));
+    expect(14, filter(0, FILTER_SELF) == (0, 0));
+    expect(15, getpid() as i64 == EPERM);
+    expect(16, cap_close(0) == EPERM);
+    expect(17, syscall(UPPER, 0, 0, 0) == EPERM);
+    // the first number past the mask, and one far from it, name no call
+    expect(18, syscall(sandbox::filter::LIMIT, 0, 0, 0) == ENOSYS);
+    expect(19, syscall(9999, 0, 0, 0) == ENOSYS);
+    expect(20, filter(ALL, FILTER_SELF) == (0, 0));
     exit(0)
 }
 
 /// Mode `filter-children`: narrows what it starts and keeps its own calls.
 pub fn filter_children() -> ! {
-    expect(
-        21,
-        filter(!bit(SYS_PS), FILTER_CHILDREN) == (0, !bit(SYS_PS)),
-    );
-    expect(22, can_list() > 0);
+    expect(21, filter(NARROWED, FILTER_CHILDREN) == (0, NARROWED));
+    expect(22, unfiltered());
     expect(
         23,
         spawn_args("sandbox-probe", &["filter-grandchild"], NO_CAP, 0) >= 0
             && reap() == HELD as i64,
     );
-    expect(24, filter(u64::MAX, FILTER_CHILDREN) == (0, !bit(SYS_PS)));
+    expect(
+        24,
+        filter(sandbox::filter::ALL, FILTER_CHILDREN) == (0, NARROWED),
+    );
     expect(
         25,
         spawn_caps("sandbox-probe", &["filter-grandchild"], &[]) >= 0 && reap() == HELD as i64,
     );
-    expect(26, can_list() > 0);
+    expect(26, unfiltered());
     exit(0)
 }
 
-/// Mode `filter-child`: started by a process that may not list processes.
+/// Mode `filter-child`: started by a process that runs under [NARROWED].
 pub fn filter_child() -> ! {
-    expect(31, can_list() == EPERM);
-    expect(32, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
-    expect(33, can_list() == EPERM);
+    expect(31, narrowed());
+    expect(
+        32,
+        filter(sandbox::filter::ALL, FILTER_SELF) == (0, NARROWED),
+    );
+    expect(33, narrowed());
     expect(
         34,
         spawn_args("sandbox-probe", &["filter-grandchild"], NO_CAP, 0) >= 0
@@ -584,9 +647,12 @@ pub fn filter_child() -> ! {
 }
 
 pub fn filter_grandchild() -> ! {
-    expect(41, can_list() == EPERM);
-    expect(42, filter(u64::MAX, FILTER_SELF) == (0, !bit(SYS_PS)));
-    expect(43, can_list() == EPERM);
+    expect(41, narrowed());
+    expect(
+        42,
+        filter(sandbox::filter::ALL, FILTER_SELF) == (0, NARROWED),
+    );
+    expect(43, narrowed());
     exit(HELD)
 }
 

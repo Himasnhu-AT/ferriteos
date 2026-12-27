@@ -28,7 +28,9 @@ pub const SYS_PS: u64 = 17;
 pub const SYS_CONSOLE_READ: u64 = 18;
 pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
-/// Returns the caller's sandbox identity: x0 = class (sandbox::Class number), x1 = uid | spawn depth << 32.
+/// a0 = 0: the caller's sandbox identity, x0 = class (sandbox::Class number), x1 = uid | spawn depth
+/// << 32. a0 = 1: x0 = pages the caller's job holds, x1 = the job's limit. a0 = 2: the syscall filter
+/// of the caller's child with pid a1, x0 = 0, x1 = calls 0 to 63, x2 = calls 64 to 127.
 pub const SYS_SANDBOX_INFO: u64 = 21;
 pub const SYS_PIPE: u64 = 22;
 pub const SYS_STREAM_READ: u64 = 23;
@@ -67,10 +69,12 @@ pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 /// also ends, with EPIPE, as soon as no process but the caller holds a capability to send on the
 /// endpoint, because then no answer can come.
 pub const SYS_RECV_REPLY: u64 = 32;
-/// Narrows the system calls the caller may make (see [sandbox::filter]). a0 = mask (bit n allows
-/// call n), a1 = 0 for the caller and what it starts from now on, 1 for only what it starts. The
-/// mask is intersected with the one in force; returns 0, and the mask now in force for that scope
-/// in x1. Allowed whatever the filter says, like SYS_EXIT.
+/// Narrows the system calls the caller may make (see [sandbox::filter]). a0 = mask of
+/// calls 0 to 63 (bit n allows call n), a1 = 0 for the caller and what it starts from now on, 1 for
+/// only what it starts, a2 = mask of calls 64 to 127 (bit n allows call 64 + n; a caller that passes
+/// none, 0, gives all of them up). The mask is intersected with the one in force; returns 0, and the
+/// mask now in force for that scope in x1 (low half) and x2 (high half). Any other a1 is EINVAL and
+/// changes nothing. Allowed whatever the filter says, like SYS_EXIT.
 pub const SYS_FILTER: u64 = 33;
 /// Starts a program from an executable in the caller's memory (a file it has read). a0/a1 = the ELF
 /// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
@@ -149,7 +153,7 @@ pub const SYS_CLOCK: u64 = 51;
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
-// the numbers the filter rules are written in, and the range a filter mask can cover
+// the numbers the filter rules are written in
 const _: () = {
     use sandbox::filter as f;
     assert!(f::EXIT == SYS_EXIT && f::YIELD == SYS_YIELD && f::GETPID == SYS_GETPID);
@@ -162,16 +166,17 @@ const _: () = {
     assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK);
-    // the highest call number there is; a number past the mask would not be filtered
-    assert!(SYS_BLK_FLUSH < f::LIMIT);
 };
 
 // every call is declared in the authority table, under its name: an undeclared number is never
-// dispatched
+// dispatched. And every call is one a filter covers: a number past the mask would not be filtered
 const _: () = {
     macro_rules! declared {
         ($($call:ident),* $(,)?) => {
-            $(assert!(sandbox::authority::declares($call, stringify!($call)));)*
+            $(
+                assert!(sandbox::authority::declares($call, stringify!($call)));
+                assert!($call < sandbox::filter::LIMIT);
+            )*
         };
     }
     declared!(
@@ -675,21 +680,22 @@ fn dispatch(f: &mut Frame) {
     }
     f.x[0] = match f.x[8] {
         SYS_FILTER => {
+            let given = sandbox::filter::from_halves(a0, a2);
             let mask = sched::with_process(|t| match a1 {
                 0 => {
-                    t.filter &= a0;
+                    t.filter &= given;
                     t.child_filter &= t.filter;
                     Some(t.filter)
                 }
                 1 => {
-                    t.child_filter &= a0;
+                    t.child_filter &= given;
                     Some(t.child_filter)
                 }
                 _ => None,
             });
             match mask {
                 Some(m) => {
-                    f.x[1] = m;
+                    (f.x[1], f.x[2]) = sandbox::filter::halves(m);
                     0
                 }
                 None => EINVAL,
@@ -1440,7 +1446,8 @@ fn dispatch(f: &mut Frame) {
                 f.x[1] = limit as u64;
                 used as u64
             }
-            // the syscall filter of a child of the caller: a1 = its pid, the mask comes back in x1
+            // the syscall filter of a child of the caller: a1 = its pid, the mask comes back in
+            // x1 (calls 0 to 63) and x2 (64 to 127)
             2 => {
                 let mask = a1
                     .checked_sub(500)
@@ -1448,7 +1455,7 @@ fn dispatch(f: &mut Frame) {
                     .and_then(|id| sched::filter_of_child(sched::current_pid(), id));
                 match mask {
                     Some(m) => {
-                        f.x[1] = m;
+                        (f.x[1], f.x[2]) = sandbox::filter::halves(m);
                         0
                     }
                     None => ESRCH,
