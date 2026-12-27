@@ -2,7 +2,7 @@
 //! own, and a page of counters they have in common.
 #![allow(dead_code)] // each program uses a part of it
 
-use core::sync::atomic::{AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use userland::*;
 
 pub const OK: u64 = 50;
@@ -63,6 +63,15 @@ pub fn end_job(head: i64) {
         check(uptime_ms() < t0 + SOON, "a process of a job does not end");
         sleep_ms(5);
     }
+}
+
+pub fn start(entry: extern "C" fn(usize) -> !, arg: usize) {
+    const STACK: u64 = 64 * 1024;
+    static ENDED: AtomicU32 = AtomicU32::new(0);
+    let at = mmap_anon(STACK, PROT_READ | PROT_WRITE);
+    check(at > 0, "cannot map a stack");
+    let r = thread_create(entry, at as u64 + STACK, arg, ENDED.as_ptr());
+    check(r > 0, "cannot start a thread");
 }
 
 pub fn child(f: fn() -> !) -> i64 {

@@ -4,16 +4,17 @@
 //! module has the waiting, the signals and the limits.
 //!
 //! - Bytes are moved with SYS_STREAM_READ and SYS_STREAM_WRITE, everything else is SYS_TTY_CONTROL.
-//! - Work under the lock of a terminal (interrupts are off then) is done in pieces of [PIECE] bytes; a
-//!   read by a program copies at most the 4 KiB that can wait there.
-//!   Signals are sent, and waiting threads woken, when the lock is free again.
+//! - Work under the lock of a terminal (interrupts are off then) is done in pieces of [PIECE] bytes, and
+//!   between two of them interrupts are let in; a read by a program copies at most the 4 KiB that can wait
+//!   there. Signals are sent, and waiting threads woken, when the lock is free again.
 //! - The order of the locks: [SESSIONS], then a terminal, then the scheduler's or that of an address
 //!   space.
 //! - A wait can be ended by a signal, by a kill, and by the other side closing. A process that was
 //!   stopped while it waited takes nothing and leaves nothing behind: it asks again when it continues.
 //! - A side is closed when the last capability for it is gone. Without a master the programs read the end
 //!   of the input and cannot write (EIO), and the first process of the session gets SIGHUP. When that
-//!   process ends, the group in the foreground gets SIGHUP.
+//!   process ends, the group in the foreground gets SIGHUP and what was typed and not read is thrown away.
+//!   The settings stay as they are, so who starts sessions makes a new terminal for each.
 use crate::ipc::{R_CONTROL, R_RECV, R_SEND};
 use crate::sched::{self, irq_restore, irq_save, without_irq};
 use crate::signal;
@@ -201,9 +202,7 @@ impl Drop for End {
                 s.tty.close_slave();
                 None
             };
-            let mut woken = s.slaves.take_all();
-            woken.extend(s.masters.take_all());
-            (woken, first)
+            (everybody(&mut s), first)
         });
         for id in woken {
             sched::wake(id);
@@ -226,17 +225,40 @@ pub fn session_ended(session: u32) {
     let Some(shared) = shared else {
         return;
     };
-    let group = without_irq(|| shared.state.lock().owner.leave(session));
-    if let Some(group) = group {
+    let left = without_irq(|| {
+        let mut s = shared.state.lock();
+        let group = s.owner.leave(session)?;
+        // it was typed for this session
+        s.tty.flush(Flush::Input);
+        Some((group, everybody(&mut s)))
+    });
+    if let Some((group, woken)) = left {
+        for id in woken {
+            sched::wake(id);
+        }
         signal_group(session, group, signal::SIGHUP);
         signal_group(session, group, jobctl::SIGCONT);
     }
 }
 
+/// Takes the threads that wait on either side.
+fn everybody(s: &mut State) -> Vec<u32> {
+    let mut all = s.slaves.take_all();
+    all.extend(s.masters.take_all());
+    all
+}
+
+/// Lets interrupts in between two pieces of a long call. False: the caller was killed.
+fn next_piece() -> bool {
+    sched::preempt_point();
+    !sched::killed_user()
+}
+
 impl End {
     /// Does `step` until it is done or the wait is over. For the slave side `what` says what the call
-    /// needs; a process in the background may be stopped instead. A call that is done wakes the other
-    /// side, and its own if `own` is set.
+    /// needs; a process in the background may be stopped instead. A call that is done wakes whoever waits,
+    /// on its own side too: what is typed is echoed to a reader of the master, ^Q lets it go on, and input
+    /// that is thrown away makes room for another one who types.
     fn run<T>(
         &self,
         what: Option<Use>,
@@ -264,7 +286,7 @@ impl End {
             };
             let until = match looked {
                 Ok(Step::Done(t)) => {
-                    let woken = self.other(&mut s).take_all();
+                    let woken = everybody(&mut s);
                     drop(s);
                     for id in woken {
                         sched::wake(id);
@@ -305,14 +327,6 @@ impl End {
             &mut s.masters
         } else {
             &mut s.slaves
-        }
-    }
-
-    fn other<'a>(&self, s: &'a mut State) -> &'a mut WaitList {
-        if self.master {
-            &mut s.slaves
-        } else {
-            &mut s.masters
         }
     }
 
@@ -365,7 +379,7 @@ impl End {
                 Ok(k) => {
                     n += k;
                     // the next bytes belong right behind these, not into the next piece
-                    if k < part.len() {
+                    if k < part.len() || !next_piece() {
                         break;
                     }
                 }
@@ -394,7 +408,7 @@ impl End {
             match r {
                 Ok(k) => {
                     n += k;
-                    if k < part.len() {
+                    if k < part.len() || !next_piece() {
                         break;
                     }
                 }
@@ -415,7 +429,7 @@ impl End {
                 Err(e) => return Err(e),
             };
             n += k;
-            if k < part.len() {
+            if k < part.len() || !next_piece() {
                 break;
             }
         }
@@ -428,6 +442,7 @@ impl End {
         for part in data[n..].chunks(PIECE) {
             let step = |tty: &mut Tty| tty.type_behind(part, &mut literal, now_ms());
             match self.type_piece(false, None, step) {
+                Ok(0) if !next_piece() => break,
                 Ok(0) => at += part.len(),
                 Ok(k) => return Ok(at + k),
                 Err(_) if n > 0 => break,
@@ -516,14 +531,14 @@ impl End {
             }
             Request::SetSize => {
                 let size = Winsize::decode(&fetch(arg)?);
-                let to = without_irq(|| {
-                    let mut s = self.shared.state.lock();
+                let set = |s: &mut State| {
                     let changed = s.tty.set_size(size);
-                    s.owner
-                        .session()
-                        .zip(s.owner.foreground())
-                        .filter(|_| changed)
-                });
+                    let to = s.owner.session().zip(s.owner.foreground());
+                    Step::Done(to.filter(|_| changed))
+                };
+                let to = self
+                    .run(Some(Use::Resize), None, |s| Ok(set(s)))
+                    .map_err(Error::code)?;
                 if let Some((session, group)) = to {
                     signal_group(session, group, SIGWINCH);
                 }
@@ -586,14 +601,7 @@ impl End {
     /// Changes the terminal, as a program in the background may not.
     fn change(&self, mut step: impl FnMut(&mut State) -> Step<()>) -> Result<u64, u64> {
         self.run(Some(Use::Change), None, |s| Ok(step(s)))
-            .map(|()| {
-                // room for output that was thrown away, or input that is now there to be read
-                let woken = without_irq(|| self.shared.state.lock().slaves.take_all());
-                for id in woken {
-                    sched::wake(id);
-                }
-                0
-            })
+            .map(|()| 0)
             .map_err(Error::code)
     }
 
@@ -602,14 +610,19 @@ impl End {
         without_irq(|| {
             let mut all = SESSIONS.lock();
             let here = Arc::as_ptr(&self.shared);
-            let has_one = all.iter().any(|(session, t)| {
-                *session == me.session && !core::ptr::eq(t.as_ptr(), here) && t.strong_count() > 0
-            });
+            all.retain(|(_, t)| t.strong_count() > 0);
+            let has_one = all
+                .iter()
+                .any(|(session, t)| *session == me.session && !core::ptr::eq(t.as_ptr(), here));
+            // another thread may ask while the first process ends. [session_ended] comes after that end and
+            // takes the same lock, so it finds what is entered here before
+            if !sched::is_alive(me.session) {
+                return Err(EPERM);
+            }
             let mut s = self.shared.state.lock();
             let had = s.owner.session();
             s.owner.take(&me, has_one).map_err(|_| EPERM)?;
             if had.is_none() {
-                all.retain(|(session, _)| *session != me.session);
                 all.push((me.session, Arc::downgrade(&self.shared)));
             }
             Ok(0)
