@@ -1824,7 +1824,7 @@ fn processes() {
         n + 2,
         "the refused ones started nothing"
     );
-    t.fails("bg", 2, "usage");
+    t.fails("bg", 1, "no job to continue");
     // a background process: visible in ps, killable, status 137 from wait
     let o = t.out("bg spin");
     assert!(o.starts_with("[") && o.ends_with("] spin\n"), "{o}");
@@ -2028,6 +2028,30 @@ fn scripts() {
     // too big
     t.put("/long.sh", "echo x\n".repeat(10_000).as_bytes());
     t.fails("sh /long.sh", 1, "larger than the 65536-byte limit");
+}
+
+#[test]
+fn a_line_with_too_many_words_is_not_run() {
+    let mut t = T::new();
+    let many = ["echo first\n", &"a;".repeat(32_750), "\necho last\n"].concat();
+    t.put("/many.sh", many.as_bytes());
+    let (s, o) = t.run("sh /many.sh");
+    let why = "sh: /many.sh:2: syntax error: more than 1500 words and operators";
+    assert!(o.starts_with(&format!("first\n{why}")), "{o}");
+    assert!(o.ends_with("\nlast\n"), "{o}");
+    assert_eq!((s, o.lines().count()), (0, 3), "{o}");
+    // the lines that wait for a script to end count too, and no longer
+    let long = ["false && echo", &" a".repeat(1200), "\n"].concat();
+    t.put("/inner.sh", long.as_bytes());
+    t.put("/outer.sh", ["sh /inner.sh; ", &long].concat().as_bytes());
+    for _ in 0..2 {
+        assert_eq!(t.run("sh /inner.sh"), (1, String::new()));
+        let o = t.run("sh /outer.sh").1;
+        assert!(
+            o.starts_with("sh: /inner.sh:1: syntax error: more than"),
+            "{o}"
+        );
+    }
 }
 
 #[test]

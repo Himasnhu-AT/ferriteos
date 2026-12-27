@@ -260,7 +260,7 @@ pub const TABLE: &[Rule] = &[
         "TTY_CONTROL",
         Open,
         &[
-            Held("terminal; send to change it"),
+            Held("terminal; control to change it"),
             Relation("the caller's session, for its foreground group"),
         ],
     ),

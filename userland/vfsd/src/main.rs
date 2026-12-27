@@ -365,8 +365,18 @@ struct Owed {
     /// The capability handed over with the reply (Delegate), closed once the answer is settled.
     xfer: u64,
     badge: u64,
-    /// The session this answer delegates, revoked if the answer is never taken.
-    delegated: Option<u64>,
+    gave: Gave,
+}
+
+/// What a request left behind that its client can only learn of from the answer. It is undone if the
+/// answer is never taken: nobody else knows of it.
+#[derive(Clone, Copy)]
+enum Gave {
+    Nothing,
+    /// The file that Open opened.
+    File(u32),
+    /// The badge that Delegate made.
+    Session(u64),
 }
 
 /// Answers on the control channel, waiting for the (trusted) client to take it.
@@ -413,10 +423,27 @@ fn settle(
         } else {
             "vfsd: client unresponsive, dropping session\n"
         });
-        if let Some(child) = o.delegated {
+        // the session's files are closed with it
+        if let Gave::Session(child) = o.gave {
             let _ = server.revoke(o.badge, child);
         }
         release(server, links, outbox, key, o.badge);
+    }
+    if o.xfer != NO_CAP {
+        cap_close(o.xfer);
+    }
+}
+
+/// The client attaches a new reply endpoint while an answer is owed to it: it will never take that
+/// one, and goes on with its session.
+fn withdraw(server: &mut Server, slot: usize, o: Owed) {
+    let undone = match o.gave {
+        Gave::Nothing => true,
+        Gave::File(handle) => server.close_handle(slot, handle),
+        Gave::Session(child) => server.revoke(o.badge, child).is_ok(),
+    };
+    if !undone {
+        print("vfsd: cannot undo a request whose answer was not taken\n");
     }
     if o.xfer != NO_CAP {
         cap_close(o.xfer);
@@ -459,7 +486,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     }
     // what clients know files by (Ident) is not saved, and a client can outlive this process: the
     // numbers of this run start above anything an earlier run of this boot can have handed out
-    server.vfs_mut().set_id_base((uptime_ms() + 1) << 32);
+    let base = (uptime_ms() + 1) << 32;
+    server.vfs_mut().set_id_base(base);
+    server.set_session_base(base); // the same goes for the numbers of sessions
     let mut links = [Link {
         reply: -1,
         base: None,
@@ -534,7 +563,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                         reply: Reply::err(EPROTO),
                         xfer: NO_CAP,
                         badge,
-                        delegated: None,
+                        gave: Gave::Nothing,
                     };
                     match try_reply(&o) {
                         Sent::Waiting => outbox.park(slot, uptime_ms() + REPLY_TIMEOUT_MS, o),
@@ -547,10 +576,17 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         if let Some(old) = outbox.take(slot) {
             // a client waits for each answer before it asks again. One that did not has given up
             // on the answer: attaching a new reply endpoint is fine, anything else ends the session.
-            let reattach = matches!(req, Request::AttachReply);
-            let outcome = if reattach { Sent::Taken } else { Sent::Waiting };
-            settle(&mut server, &mut links, &mut outbox, slot, old, outcome);
-            if !reattach {
+            if matches!(req, Request::AttachReply) && cap >= 0 {
+                withdraw(&mut server, slot, old);
+            } else {
+                settle(
+                    &mut server,
+                    &mut links,
+                    &mut outbox,
+                    slot,
+                    old,
+                    Sent::Waiting,
+                );
                 if cap >= 0 {
                     cap_close(cap as u64);
                 }
@@ -578,7 +614,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         let link = &mut links[slot];
         // the capability to hand over with the reply (Delegate), closed here once sent
         let mut xfer = NO_CAP;
-        let mut delegated = None;
+        let mut gave = Gave::Nothing;
         let reply = match req {
             Request::Delegate => {
                 if cap >= 0 {
@@ -596,7 +632,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                             Reply::err(EMFILE)
                         } else {
                             xfer = c as u64;
-                            delegated = Some(child);
+                            gave = Gave::Session(child);
                             Reply::new(OK, child, 0)
                         }
                     }
@@ -629,7 +665,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     cap_close(link.reply as u64);
                 }
                 link.reply = cap;
-                Reply::new(OK, 0, 0)
+                match server.session_number(slot) {
+                    Some(n) => Reply::new(OK, n, 0),
+                    None => Reply::err(EPROTO),
+                }
             }
             Request::AttachShm { pages } => {
                 if cap < 0 || link.reply < 0 {
@@ -663,6 +702,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     (true, Some(base)) => {
                         let r = server.handle(slot, other, &mut ShmBuf { base });
                         match other {
+                            Request::Open { .. } if r.status == OK => {
+                                gave = Gave::File(r.a as u32);
+                                r
+                            }
                             Request::Lock { handle, exclusive }
                                 if r.status == EAGAIN
                                     && release_dead_holders(
@@ -689,7 +732,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             reply,
             xfer,
             badge,
-            delegated,
+            gave,
         };
         if o.to < 0 {
             if xfer != NO_CAP {
@@ -771,7 +814,7 @@ fn refuse(outbox: &mut Outbox<Owed>, msg: &[u8], cap: i64, badge: u64) {
             reply: Reply::err(EACCES),
             xfer: NO_CAP,
             badge,
-            delegated: None,
+            gave: Gave::Nothing,
         };
         if try_reply(&o) == Sent::Waiting
             && let Some(key) = outbox.free_key(MAX_SESSIONS..MAX_SESSIONS + MAX_REFUSALS)

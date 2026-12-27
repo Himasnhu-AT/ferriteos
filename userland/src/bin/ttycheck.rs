@@ -29,6 +29,7 @@ pub extern "C" fn _start(_: usize, _: usize) -> ! {
     scenario("the master is closed", hang_up);
     scenario("the first process of the session ends", session_ends);
     scenario("whose terminal it is", owners);
+    scenario("a terminal that no session took", nobodys);
     scenario("the rights of a handle", rights);
     scenario("the limit of a job", limit_of_a_job);
     limit_of_all();
@@ -350,6 +351,14 @@ fn flood() -> ! {
     check(n >= 200, "there is not much room");
     types(b"\x03");
     expect(pid, 0, ChildEvent::Ended(130), "^C behind unread input");
+    back_to_the_shell();
+    // the same in one long write, with a ^V ^C on the way that is no key
+    let pid = foreground_job(naps);
+    while stream_write(MASTER, b"typed for nobody\n", 0) > 0 {}
+    let mut long = [b'x'; 1500];
+    (long[255], long[256], long[1499]) = (0x16, 0x03, 0x03);
+    types(&long);
+    expect(pid, 0, ChildEvent::Ended(130), "^C far behind unread input");
     exit(OK)
 }
 
@@ -830,10 +839,50 @@ fn owners() -> ! {
     exit(OK)
 }
 
+/// Reading a terminal, and having inherited it, does not make it the terminal of a session.
+fn nobodys() -> ! {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    check(tty::open(80, 24) == Ok((MASTER, SLAVE)), "no terminal");
+    let pid = child(|| {
+        check(setsid() > 0, "setsid failed");
+        word(1).store(1, SeqCst);
+        reads(b"a line\n", "the line is not read");
+        check(tty::session(SLAVE) == ENOTTY, "reading took the terminal");
+        word(2).store(1, SeqCst);
+        // the terminal of a session that is over is of no use to a process that left the session
+        let mut b = [0u8; 8];
+        check(stream_read(SLAVE, &mut b, SOON) == 0, "no end of input");
+        check(stream_write(SLAVE, b"x", SOON) == EIO, "wrote for nobody");
+        word(3).store(1, SeqCst);
+        naps()
+    });
+    passes(word(1), 0, "the reader does not start");
+    types(b"a line\n");
+    passes(word(2), 0, "the reader does not read");
+    types(b"\x03\x1c\x1a");
+    check(
+        tty::set_size(MASTER, Winsize::default()) == 0,
+        "cannot set the size",
+    );
+    cap_close(MASTER);
+    passes(word(3), 0, "the end does not reach the reader");
+    check(
+        wait_for(pid, WUNTRACED, 100) == Err(ETIMEDOUT),
+        "the keys reach a session that did not take the terminal",
+    );
+    send_to(pid, SIGKILL);
+    exit(OK)
+}
+
 fn rights() -> ! {
     terminal();
     let look = cap_derive(SLAVE, R_RECV) as u64;
     let write = cap_derive(SLAVE, R_SEND) as u64;
+    // what a program has that is given the terminal as its streams and no more
+    let streams = cap_derive(SLAVE, R_SEND | R_RECV | R_GRANT) as u64;
+    let control = cap_derive(SLAVE, R_CONTROL) as u64;
     let mut b = [0u8; 8];
     let set = Termios::default();
     check(tty::settings(look) == Ok(set), "cannot look");
@@ -846,23 +895,31 @@ fn rights() -> ! {
         "wrote with a handle to read",
     );
     let me = getpgid(0);
-    for (r, what) in [
-        (tty::set(look, &set, When::Now), "TCSETS"),
-        (tty::set(look, &set, When::Flushed), "TCSETSF"),
-        (tty::flush(look, 0), "TCFLSH"),
-        (tty::set_size(look, Winsize::default()), "TIOCSWINSZ"),
-        (tty::set_foreground(look, me), "TIOCSPGRP"),
-        (tty::take_session(look), "TIOCSCTTY"),
-        (tty::leave_session(look), "TIOCNOTTY"),
-        (tty::take_session(write), "TIOCSCTTY to write"),
-    ] {
-        check(r == EPERM, what);
+    for h in [look, write, streams] {
+        for (r, what) in [
+            (tty::set(h, &set, When::Now), "TCSETS"),
+            (tty::set(h, &set, When::Flushed), "TCSETSF"),
+            (tty::flush(h, 0), "TCFLSH"),
+            (tty::set_size(h, Winsize::default()), "TIOCSWINSZ"),
+            (tty::set_foreground(h, me), "TIOCSPGRP"),
+            (tty::take_session(h), "TIOCSCTTY"),
+            (tty::leave_session(h), "TIOCNOTTY"),
+        ] {
+            check(r == EPERM, what);
+        }
     }
+    check(tty::take_session(control) == EPERM, "TIOCSCTTY to control");
+    check(
+        stream_write(control, b"x", 0) == EPERM && stream_read(control, &mut b, 0) == EPERM,
+        "a handle to control moves bytes",
+    );
+    let more = cap_derive(streams, R_SEND | R_RECV | R_CONTROL) as u64;
+    check(tty::flush(more, 0) == EPERM, "a right came back");
     check(
         stream_read(write, &mut b, 0) == EPERM,
         "read with a handle to write",
     );
-    check(tty::set(write, &set, When::Now) == 0, "cannot change");
+    check(tty::set(control, &set, When::Now) == 0, "cannot change");
     // what the master is not for, typing for the user, and what is no terminal
     check(
         tty::set(MASTER, &set, When::Now) == ENOTTY,
@@ -953,6 +1010,9 @@ fn limit_of_all() {
         check(false, "a system process is refused");
         exit(1)
     };
+    // but it takes no terminal, first process of a session though it is: no key signals a service
+    check(getsid(0) == getpid() as i64, "not the first of a session");
+    check(tty::take_session(s) == EPERM, "a system process took one");
     cap_close(m);
     cap_close(s);
     for pid in pids {

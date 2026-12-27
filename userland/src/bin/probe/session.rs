@@ -79,7 +79,13 @@ pub fn terminal() -> ! {
         ..set
     };
     check(
-        tty::set(stdio::STDOUT, &silent, When::Drained) == 0,
+        tty::set(stdio::STDOUT, &silent, When::Now) == EPERM
+            && tty::set_foreground(stdio::STDERR, getpgid(0)) == EPERM
+            && tty::flush(stdio::STDERR, 0) == EPERM,
+        "output is enough to change the terminal",
+    );
+    check(
+        tty::set(stdio::STDIN, &silent, When::Drained) == 0,
         "cannot change the settings",
     );
     if let Ok(s) = tty::size(stdio::STDOUT) {

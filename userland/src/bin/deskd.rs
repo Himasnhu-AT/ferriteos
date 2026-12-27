@@ -605,7 +605,10 @@ impl Daemon {
             &["-t", &home],
             // the shell passes its stream capabilities on to the programs it starts, so it needs the
             // right to grant them (as the shell of a console session has for the console, from login)
-            &[(theirs, R_SEND), (slave, R_SEND | R_RECV | R_GRANT)],
+            &[
+                (theirs, R_SEND),
+                (slave, R_SEND | R_RECV | R_GRANT | R_CONTROL),
+            ],
             uid,
         );
         // the shell has its own copy now: ours must go, or the terminal never reports the end

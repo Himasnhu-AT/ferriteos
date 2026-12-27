@@ -6,6 +6,7 @@
 //! program, to exhaust its job with a spawn bomb and to dig too deep with a chain of spawns. Every
 //! attempt must fail with the exact error; the exit status names the failing check.
 
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use sandbox::{Class, MAX_JOB_PROCS, MAX_SPAWN_DEPTH, SYSTEM_PROGRAMS};
 use userland::*;
 
@@ -51,7 +52,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             sleep_ms(1000);
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
-        (Some("kernel"), _) => kernel(),
+        (Some("kernel"), slow) => kernel(slow == Some("slow")),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
         (Some("terminal"), _) => session::terminal(),
@@ -284,13 +285,13 @@ fn nonet_child() -> ! {
 }
 
 /// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
-/// exit status names the failing check.
-fn kernel() -> ! {
+/// exit status names the failing check. With `slow` also those that have to wait out timeouts.
+fn kernel(slow: bool) -> ! {
     poller_is_not_a_server();
     poller_that_dies_with_a_client_waiting();
     poller_that_dies_after_the_server_looked();
     poller_that_outlives_the_last_one();
-    file_session_after_an_abandoned_answer();
+    file_session_after_an_abandoned_answer(slow);
     dead_server();
     dead_reply_server();
     map_exact();
@@ -1037,26 +1038,35 @@ fn poller_that_outlives_the_last_one() {
 const LATE_MS: u64 = 3000;
 
 /// Stands between a client and the file service, whose capability the first message brings, and
-/// passes the requests on. A message without a badge delays the next one, so that its answer comes
-/// too late.
+/// passes the requests on. A message without a badge delays the next one: until its answer comes too
+/// late, or, if the message brings an endpoint, until two messages were taken there, the first of
+/// which says that the request has left its client.
 fn relay() -> ! {
     let mut buf = [0u8; 256];
     let (n, service) = recv(0, &mut buf);
     if n < 0 || service < 0 {
         fail(251, "the relay was not given the file service");
     }
-    let mut late = false;
+    let mut late = None;
     loop {
         let (n, cap, badge) = recv_full(0, &mut buf, FOREVER);
         if n < 0 {
             exit(0)
         }
         if badge == 0 {
-            late = true;
+            late = Some(cap);
             continue;
         }
-        if core::mem::take(&mut late) {
-            sleep_ms(LATE_MS);
+        match late.take() {
+            None => {}
+            Some(-1) => sleep_ms(LATE_MS),
+            Some(bell) => {
+                let bell = bell as u64;
+                if send(bell, b"sent", NO_CAP) != 0 || send(bell, b"go on", NO_CAP) != 0 {
+                    fail(252, "nobody hears the relay");
+                }
+                cap_close(bell);
+            }
         }
         let xfer = if cap < 0 { NO_CAP } else { cap as u64 };
         if send(service as u64, &buf[..n as usize], xfer) != 0 {
@@ -1115,6 +1125,25 @@ fn file_service_that_answers_late(session: u64) {
         fail(258, "a late answer cost the client its open file");
     }
 
+    // a signal does not end the wait for an answer: its handler runs when the time is up
+    let Ok(f) = fs.open("/late", O_READ) else {
+        fail(258, "a late answer cost the client its session")
+    };
+    let bell = ep_create();
+    if bell < 0 || send(ep, b"late", bell as u64) != 0 {
+        fail(255, "the relay did not take its order");
+    }
+    if interrupted(bell as u64, || fs.stat("/late").err()) != Some(FsError(TIMED_OUT)) {
+        fail(263, "a signal ended the wait for an answer");
+    }
+    if SIGNALS.load(SeqCst) == 0 {
+        fail(263, "the signal is lost");
+    }
+    if !is_text(&f) || f.close().is_err() {
+        fail(264, "a signal cost the client its open file");
+    }
+    cap_close(bell as u64);
+
     let Ok(old) = fs.open("/late", O_READ) else {
         fail(259, "a late answer cost the client its session")
     };
@@ -1146,10 +1175,59 @@ fn file_service_that_answers_late(session: u64) {
     cap_close(ep);
 }
 
-/// The file service drops a session that sends a request while an answer is owed to it. After a
-/// reattach the session serves requests again, data included (the login service reads /etc/shadow
-/// back so).
-fn file_session_after_an_abandoned_answer() {
+extern "C" fn on_signal(_: u64, _: u64) {
+    SIGNALS.fetch_add(1, SeqCst);
+}
+
+static SIGNALS: AtomicU32 = AtomicU32::new(0);
+
+static ANSWERED: AtomicU32 = AtomicU32::new(0);
+static WAITER: AtomicU64 = AtomicU64::new(0);
+
+/// Waits for word on the endpoint, then signals the thread [WAITER] until [ANSWERED]: a signal that
+/// comes before that thread is inside its call ends nothing.
+extern "C" fn signal_the_waiter(bell: usize) -> ! {
+    let mut buf = [0u8; 256];
+    recv(bell as u64, &mut buf);
+    while ANSWERED.load(SeqCst) == 0 {
+        thread_kill(WAITER.load(SeqCst), SIGUSR1);
+        sleep_ms(20);
+    }
+    recv(bell as u64, &mut buf);
+    thread_exit()
+}
+
+/// Runs `request`, which the relay was told to announce at `bell`, and sends signals while it waits for
+/// the answer.
+fn interrupted<T>(bell: u64, request: impl FnOnce() -> T) -> T {
+    const STACK: u64 = 16 * 1024;
+    WAITER.store(gettid(), SeqCst);
+    ANSWERED.store(0, SeqCst);
+    let stack = mmap_anon(STACK, PROT_READ | PROT_WRITE);
+    if stack <= 0 || sigaction(SIGUSR1, on_signal as *const () as usize, 0) < 0 {
+        fail(265, "no stack or no signal handler");
+    }
+    let tid = AtomicU32::new(u32::MAX);
+    let top = stack as u64 + STACK;
+    let id = thread_create(signal_the_waiter, top, bell as usize, tid.as_ptr());
+    if id <= 0 {
+        fail(265, "cannot start a thread");
+    }
+    // the thread may already be over, and the word cleared
+    let _ = tid.compare_exchange(u32::MAX, id as u32, SeqCst, SeqCst);
+    let r = request();
+    ANSWERED.store(1, SeqCst);
+    thread_join(&tid, id as u32);
+    if munmap(stack as u64, STACK) != 0 || sigaction(SIGUSR1, SIG_DFL, 0) < 0 {
+        fail(265, "cannot give the stack or the handler back");
+    }
+    r
+}
+
+/// The file service drops a session that sends a request while an answer is owed to it, which is
+/// what the Close of a file does when the answer before it came too late. After a reattach the
+/// session serves requests again, data included (the login service reads /etc/shadow back so).
+fn file_session_after_an_abandoned_answer(slow: bool) {
     use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
     use userland::fs::{Control, Fs};
     const BADGE: u64 = 7;
@@ -1201,8 +1279,8 @@ fn file_session_after_an_abandoned_answer() {
         fail(246, "cannot reattach to a live session");
     }
     read_back(&fs, 247, "a reattached session does not read");
-    // a request whose answer is never waited for, and a Close behind it
-    for r in [Request::Stat { path: "/f" }, Request::Close { handle: 15 }] {
+    // a request whose answer is never waited for
+    let send_only = |r: Request| {
         let mut m = [0u8; MAX_MSG];
         let Ok(n) = r.encode(&mut m) else {
             fail(248, "cannot encode a request")
@@ -1210,7 +1288,40 @@ fn file_session_after_an_abandoned_answer() {
         if send_timeout(cap, &m[..n], NO_CAP, 5000) != 0 {
             fail(248, "the file service did not take a request");
         }
+    };
+    // what only that answer tells of is undone: more files than a session can have open, and more
+    // sessions than the service has
+    let Ok(kept) = fs.open("/f", O_READ) else {
+        fail(266, "cannot open a file")
+    };
+    let open = Request::Open {
+        flags: O_READ,
+        path: "/f",
+    };
+    for (r, code) in [(open, 267), (Request::Delegate, 268)] {
+        for _ in 0..17 {
+            send_only(r);
+            if fs.reattach().is_err() {
+                fail(code, "cannot reattach after an abandoned answer");
+            }
+        }
     }
+    read_back(&fs, 267, "files nobody knows of are still open");
+    match fs.delegate() {
+        Ok((session, badge)) => {
+            cap_close(session);
+            if fs.revoke(badge).is_err() {
+                fail(268, "cannot revoke a session");
+            }
+        }
+        Err(_) => fail(268, "sessions nobody knows of are still there"),
+    }
+    if !matches!(kept.read(0, &mut [0u8; 64]), Ok(n) if n == text.len()) || kept.close().is_err() {
+        fail(269, "the session was replaced");
+    }
+    // the same with a Close behind it: that ends the session
+    send_only(Request::Stat { path: "/f" });
+    send_only(Request::Close { handle: 15 });
     if fs.reattach().is_err() {
         fail(249, "cannot reattach after the session was dropped");
     }
@@ -1219,6 +1330,42 @@ fn file_session_after_an_abandoned_answer() {
         250,
         "a session that was dropped does not read after a reattach",
     );
+    if slow {
+        stopped_clients(&fs, &control, ep);
+        for sig in [SIGSTOP, SIGTSTP] {
+            let sent = kill_signal(service, sig) == 0;
+            if !sent || wait_for(service, WUNTRACED, 100) != Err(ETIMEDOUT) {
+                fail(289, "a system process was stopped");
+            }
+        }
+        if fs.stat("/f").is_err() {
+            fail(289, "a stop signal keeps the file service from answering");
+        }
+    }
+    fs.close();
+    if control.bind(BADGE + 1, 0, 0, &[]).is_err() {
+        fail(243, "cannot bind a session");
+    }
+    let through = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE + 1);
+    if through < 0 {
+        fail(243, "cannot derive the session capability");
+    }
+    if slow {
+        file_service_that_answers_late(through as u64);
+        print("sandbox-probe: late answers of the file service OK\n");
+    }
+    drop(control);
+    kill(service);
+    reap();
+    for c in [cap, through as u64, root as u64, ep] {
+        cap_close(c);
+    }
+}
+
+/// Starts clients of the file service behind `ep` and stops them.
+fn stopped_clients(fs: &userland::fs::Fs, control: &userland::fs::Control, ep: u64) {
+    use fsproto::wire::{O_CREATE, O_WRITE};
+    const BADGE: u64 = 20;
     let mut part = [0u8; 4000];
     let big = fs.open(BIG, O_WRITE | O_CREATE);
     for at in (0..BIG_LEN).step_by(part.len()) {
@@ -1242,23 +1389,8 @@ fn file_session_after_an_abandoned_answer() {
         cap_close(cap as u64);
         pid
     };
-    client_that_is_stopped_often(&fs, client(BADGE + 10, "file-reader"));
-    client_that_stops_without_its_answer(&fs, client(BADGE + 11, "mute-client"));
-    fs.close();
-    if control.bind(BADGE + 1, 0, 0, &[]).is_err() {
-        fail(243, "cannot bind a session");
-    }
-    let through = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE + 1);
-    if through < 0 {
-        fail(243, "cannot derive the session capability");
-    }
-    file_service_that_answers_late(through as u64);
-    drop(control);
-    kill(service);
-    reap();
-    for c in [cap, through as u64, root as u64, ep] {
-        cap_close(c);
-    }
+    client_that_is_stopped_often(fs, client(BADGE, "file-reader"));
+    client_that_stops_without_its_answer(fs, client(BADGE + 1, "mute-client"));
 }
 
 const BIG: &str = "/big";
@@ -1321,11 +1453,14 @@ fn client_that_is_stopped_often(fs: &userland::fs::Fs, pid: i64) {
     let t0 = uptime_ms();
     for round in 0..60 {
         stop_client(pid);
-        sleep_ms(if round == 30 { 2500 } else { round % 3 });
+        if round == 30 {
+            sleep_ms(2500);
+        }
         if kill_signal(pid, SIGCONT) != 0 {
             fail(278, "cannot continue the reader");
         }
-        sleep_ms(round % 7);
+        // on one CPU the reader runs only now; a sleep ends at a tick, wherever the reader is then
+        sleep_ms(1);
     }
     if fs.open(ENOUGH, O_WRITE | O_CREATE).is_err() {
         fail(279, "cannot tell the reader to end");

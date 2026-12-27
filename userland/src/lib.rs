@@ -93,6 +93,8 @@ pub const R_MAP: u64 = 8;
 pub const R_WRITE: u64 = 16;
 /// Socket right: connect, bind and listen.
 pub const R_CONNECT: u64 = 32;
+/// Terminal right: change settings, size and foreground group, throw away input, take it for a session.
+pub const R_CONTROL: u64 = 64;
 /// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.

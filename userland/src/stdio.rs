@@ -29,11 +29,12 @@ pub fn start_with(
     stderr: u64,
     start: impl FnOnce(&[(u64, u64)]) -> i64,
 ) -> i64 {
-    // the program can pass its streams on
+    // The program can pass its streams on. Who reads a terminal can change it, as an editor does; who
+    // only prints on it cannot switch the echo on while another program reads a password.
     let out = R_SEND | crate::R_GRANT;
     let run = |input| {
         start(&[
-            (input, R_RECV | crate::R_GRANT),
+            (input, R_RECV | crate::R_GRANT | crate::R_CONTROL),
             (stdout, out),
             (stderr, out),
         ])
