@@ -979,7 +979,7 @@ fn write_protected(mode: &str) -> ! {
 
 /// Sending without end, and waiting for answers that do not come.
 fn messages() {
-    let mut fs = session();
+    let fs = session();
     // to an endpoint whose only server is gone, so that every send is answered at once
     let ep = ep_create() as u64;
     let server = must_start("receive-one", &[(ep, R_RECV)]);
