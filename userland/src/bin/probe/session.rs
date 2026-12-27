@@ -1,0 +1,101 @@
+//! Programs that the boot test starts with `run` in a session, on the serial console and in the
+//! desktop's Terminal.
+use tty::{Termios, When, lflag};
+use userland::*;
+
+const EPERM: i64 = -1;
+const ENOTTY: i64 = -25;
+/// What puts a byte into the input of a terminal on Linux.
+const TIOCSTI: u64 = 0x5412;
+
+fn check(ok: bool, why: &str) {
+    if !ok {
+        uprintln!("sandbox-probe: FAILED: session: {why}");
+        exit(1)
+    }
+}
+
+/// What a program finds in its handles, and that it cannot do more with them than it should. It leaves
+/// the terminal as no program should.
+pub fn terminal() -> ! {
+    if !stdio::attach() {
+        exit(2)
+    }
+    let set = tty::settings(stdio::STDOUT);
+    let cooked = lflag::ISIG | lflag::ICANON | lflag::ECHO;
+    check(
+        matches!(set, Ok(s) if s.local & cooked == cooked),
+        "the terminal does not edit lines",
+    );
+    let set = set.unwrap_or_default();
+    check(
+        tty::settings(stdio::STDIN) == Ok(set) && tty::settings(stdio::STDERR) == Ok(set),
+        "input, output and errors are not one terminal",
+    );
+    check(
+        matches!(tty::size(stdio::STDOUT), Ok(s) if s.rows > 0 && s.columns > 0),
+        "the terminal has no size",
+    );
+    check(
+        tty::session(stdio::STDOUT) == getsid(0) && getsid(0) != getpid() as i64,
+        "it is not the terminal of the session",
+    );
+    check(
+        tty::foreground(stdio::STDOUT) == getpgid(0) && getpgid(0) == getpid() as i64,
+        "the program is not a job in the foreground",
+    );
+    check(
+        tty::control(stdio::STDOUT, TIOCSTI, b"x".as_ptr() as u64) == ENOTTY,
+        "a program can type",
+    );
+    check(
+        tty::take_session(stdio::STDOUT) == EPERM,
+        "a program can take the terminal from its shell",
+    );
+    check(
+        write(1, b"") == EPERM && console_cap(true) == EPERM && console_cap(false) == EPERM,
+        "the console was passed on",
+    );
+    // input can only be read, output only be written
+    let mut b = [0];
+    check(
+        stream_write(stdio::STDIN, b"x", 0) == EPERM
+            && stream_read(stdio::STDOUT, &mut b, 0) == EPERM,
+        "a stream goes both ways",
+    );
+    let silent = Termios {
+        local: 0,
+        input: 0,
+        output: 0,
+        ..set
+    };
+    check(
+        tty::set(stdio::STDOUT, &silent, When::Drained) == 0,
+        "cannot change the settings",
+    );
+    if let Ok(s) = tty::size(stdio::STDOUT) {
+        uprintln!(
+            "sandbox-probe: the terminal of a session OK, {} by {}",
+            s.columns,
+            s.rows
+        );
+    }
+    exit(0)
+}
+
+/// Prints without end.
+pub fn flood() -> ! {
+    stdio::attach();
+    loop {
+        print("flood flood flood flood flood flood flood flood\n");
+    }
+}
+
+/// Never reads what is typed.
+pub fn deaf() -> ! {
+    stdio::attach();
+    uprintln!("sandbox-probe: does not listen");
+    loop {
+        sleep_ms(1000);
+    }
+}

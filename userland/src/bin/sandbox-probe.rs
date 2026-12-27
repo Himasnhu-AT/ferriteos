@@ -11,6 +11,8 @@ use userland::*;
 
 #[path = "probe/authority.rs"]
 mod authority;
+#[path = "probe/session.rs"]
+mod session;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -52,6 +54,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("kernel"), _) => kernel(),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("terminal"), _) => session::terminal(),
+        (Some("flood"), _) => session::flood(),
+        (Some("deaf"), _) => session::deaf(),
         (Some("no-output"), _) => authority::no_output(),
         (Some("no-output-child"), _) => authority::no_output_child(),
         (Some("output-holder"), _) => authority::output_holder(),

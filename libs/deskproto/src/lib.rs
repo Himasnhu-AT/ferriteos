@@ -155,8 +155,14 @@ pub enum ToDeskd {
     Start {
         session: u32,
     },
-    /// Keystrokes for the shell.
+    /// Keystrokes for the session's terminal.
     Input(Vec<u8>),
+    /// The Terminal window has room for this many characters. It holds for the session that runs and for
+    /// those that start later.
+    Size {
+        columns: u16,
+        rows: u16,
+    },
     /// Ends the session: the shell and the user's file-service identity go away.
     Stop,
     Fs {
@@ -641,6 +647,11 @@ impl Message for ToDeskd {
                 w.bytes(password);
                 6
             }
+            ToDeskd::Size { columns, rows } => {
+                w.u16(*columns);
+                w.u16(*rows);
+                7
+            }
         };
         frame(ty, w)
     }
@@ -655,6 +666,10 @@ impl Message for ToDeskd {
                 ToDeskd::Input(b)
             }
             3 => ToDeskd::Stop,
+            7 => ToDeskd::Size {
+                columns: r.u16()?,
+                rows: r.u16()?,
+            },
             4 => ToDeskd::Fs {
                 id: r.u32()?,
                 req: FsReq::get(&mut r)?,
@@ -939,6 +954,10 @@ mod tests {
             },
             ToDeskd::Input(b"ls\n".to_vec()),
             ToDeskd::Stop,
+            ToDeskd::Size {
+                columns: 80,
+                rows: 0x1234,
+            },
             ToDeskd::Fs {
                 id: 7,
                 req: FsReq::Stat { path: p() },

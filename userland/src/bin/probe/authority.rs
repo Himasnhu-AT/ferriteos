@@ -688,7 +688,12 @@ fn without_console() -> bool {
     let mut b = [0u8; 8];
     console_read(&mut b, 0) == EPERM
         && console_cap(false) == EPERM
-        && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+        && (0..64).all(|h| is_terminal(h) || matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// A terminal is not the console, whatever program shows it there.
+fn is_terminal(h: u64) -> bool {
+    tty::settings(h).is_ok()
 }
 
 /// Printed by a process that must not be able to; the boot test looks for it.
@@ -701,7 +706,7 @@ fn without_output() -> bool {
     write(1, text) == EPERM
         && write(2, text) == EPERM
         && console_cap(true) == EPERM
-        && (0..64).all(|h| matches!(stream_write(h, text, 0), -9 | -1))
+        && (0..64).all(|h| is_terminal(h) || matches!(stream_write(h, text, 0), -9 | -1))
 }
 
 /// What a forked child of this process finds: the child ends with [HELD] if `holds` does. With an exec
@@ -876,6 +881,7 @@ pub fn output_child() -> ! {
 /// and a program it starts must both be refused console input. Exits with [HELD] if they are, and
 /// says so unless it was given a second argument.
 pub fn no_console(quiet: bool) -> ! {
+    stdio::attach();
     let ok = without_console()
         && spawn_args("sandbox-probe", &["no-console-child"], NO_CAP, 0) >= 0
         && reap() == HELD as i64;
