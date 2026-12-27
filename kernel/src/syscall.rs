@@ -2180,7 +2180,7 @@ fn audit_refusal(call: u64, a0: u64, result: u64) {
         // a process that is there, but not the caller's to end; one that has ended is no refusal
         ESRCH if matches!(call, SYS_KILL | SYS_KILL_JOB) => {
             let id = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok());
-            if id.is_some_and(sched::is_live) {
+            if id.is_some_and(sched::is_live_process) {
                 crate::audit::record(Kind::Kill, call, a0);
             }
         }

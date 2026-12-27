@@ -1665,7 +1665,7 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
 }
 
 /// Is there a live user process with this id?
-pub fn is_live(id: u32) -> bool {
+pub fn is_live_process(id: u32) -> bool {
     without_irq(|| {
         let s = SCHED.lock();
         s.threads
