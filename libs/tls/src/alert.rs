@@ -71,9 +71,11 @@ pub fn for_error(e: Error) -> u8 {
         Error::VersionNotTls13 => PROTOCOL_VERSION,
         Error::DowngradeDetected => ILLEGAL_PARAMETER,
         Error::CertificateExpired => CERTIFICATE_EXPIRED,
-        Error::UntrustedIssuer | Error::BadChainConstraints => UNKNOWN_CA,
+        Error::UntrustedIssuer | Error::BadChainConstraints | Error::TooManySignatureChecks => {
+            UNKNOWN_CA
+        }
         Error::HostnameMismatch | Error::PinMismatch | Error::NoCertificate => BAD_CERTIFICATE,
-        Error::UnsupportedCertificateAlgorithm => UNSUPPORTED_CERTIFICATE,
+        Error::UnsupportedCertificateAlgorithm(_) => UNSUPPORTED_CERTIFICATE,
         Error::HandshakeTooLarge | Error::BufferFull | Error::OutputTooSmall | Error::Crypto => {
             INTERNAL_ERROR
         }

@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use tls::client_hello::{self, GROUP_SECP256R1, GROUP_X25519, Params};
-use tls::config::SIG_ALGS_VERIFIED;
+use tls::config::SIG_ALGS;
 use tls::der::{self, Der};
 use tls::handshake::{self, HRR_RANDOM, HelloRetryRequest, KeyShare, ServerHello, ServerReply};
 use tls::schedule::{self, Secret};
@@ -141,8 +141,11 @@ fn certificate_fields() {
         })
     );
     assert_eq!(r.key_usage, Some(0x04));
-    c.verify_signed_by(&r).unwrap();
-    assert_eq!(r.verify_signed_by(&c), Err(Error::BadCertificateSignature));
+    c.verify_signed_by(&r.key).unwrap();
+    assert_eq!(
+        r.verify_signed_by(&c.key),
+        Err(Error::BadCertificateSignature)
+    );
 }
 
 #[test]
@@ -173,7 +176,7 @@ fn certificate_bit_flips_never_panic_and_never_verify() {
                     || c.signature != Certificate::parse(&der).unwrap().signature
                 {
                     assert!(
-                        c.verify_signed_by(&r).is_err(),
+                        c.verify_signed_by(&r.key).is_err(),
                         "mutant at byte {i} bit {bit} verifies"
                     );
                 }
@@ -197,7 +200,7 @@ fn client_hello_layout_and_output_bounds() {
             CipherSuite::Chacha20Poly1305Sha256,
             CipherSuite::Aes128GcmSha256,
         ],
-        sig_algs: SIG_ALGS_VERIFIED,
+        sig_algs: SIG_ALGS,
     };
     let mut out = [0u8; 512];
     let n = client_hello::build(&p, &mut out).unwrap();
@@ -212,7 +215,7 @@ fn client_hello_layout_and_output_bounds() {
     assert_eq!(m[38], 32);
     assert_eq!(&m[39..71], &sid);
     assert_eq!(&m[71..79], &[0, 4, 0x13, 0x03, 0x13, 0x01, 1, 0]);
-    // Extensions: exactly SNI, supported_versions(1.3 only), groups(x25519, P-256), sigalgs(ed25519),
+    // Extensions: exactly SNI, supported_versions(1.3 only), groups(x25519, P-256), sigalgs,
     // key_share.
     let extensions = |m: &[u8]| {
         let tail = &m[79..];
@@ -232,7 +235,8 @@ fn client_hello_layout_and_output_bounds() {
     assert_eq!(ids, vec![0, 43, 10, 13, 51]);
     assert_eq!(types[1].1, vec![2, 3, 4]);
     assert_eq!(types[2].1, vec![0, 4, 0, 0x1d, 0, 0x17]);
-    assert_eq!(types[3].1, vec![0, 2, 8, 7]);
+    let schemes: Vec<u8> = SIG_ALGS.iter().flat_map(|s| s.to_be_bytes()).collect();
+    assert_eq!(types[3].1, [&[0, 18][..], &schemes].concat());
     assert_eq!(types[4].1, [&[0, 36, 0, 0x1d, 0, 32][..], &key].concat());
     // The second hello after a retry: another share and the cookie, nothing else.
     let point = [4u8; 65];
@@ -624,9 +628,10 @@ fn encrypted_extensions_certificate_and_friends() {
         handshake::parse_certificate(&msg(&[], &entry(&[1], &[0, 5, 0, 0]))).err(),
         Some(Error::UnsupportedExtension)
     );
-    let six = vec![entry(&[1], &[]); 6].concat();
+    let many = |n| msg(&[], &vec![entry(&[1], &[]); n].concat());
+    assert_eq!(handshake::parse_certificate(&many(8)).unwrap().len(), 8);
     assert_eq!(
-        handshake::parse_certificate(&msg(&[], &six)).err(),
+        handshake::parse_certificate(&many(9)).err(),
         Some(Error::ChainTooLong)
     );
     let ok = msg(&[], &entry(&[1], &[]));

@@ -15,7 +15,7 @@ use crypto::sha2::Sha256;
 
 use crate::alert;
 use crate::client_hello::{self, GROUP_SECP256R1, GROUP_X25519, Params};
-use crate::config::{Config, SIG_ALGS_INSECURE, SIG_ALGS_VERIFIED, SIG_ED25519, VerifyPolicy};
+use crate::config::{Config, HANDSHAKE_SIG_ALGS, SIG_ALGS, VerifyPolicy};
 use crate::handshake::{self, HelloRetryRequest, KeyShare, ServerHello, ServerReply};
 use crate::handshake::{HS_CERTIFICATE, HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY};
 use crate::handshake::{
@@ -26,7 +26,8 @@ use crate::record::{
     MAX_PLAINTEXT, PROTECTED_OVERHEAD,
 };
 use crate::schedule::{self, Secret, TrafficKeys, Transcript};
-use crate::x509::{self, Algorithm};
+use crate::sig::StoredKey;
+use crate::x509;
 use crate::{CipherSuite, Error, IV_LEN, TAG_LEN};
 
 /// Randomness the caller supplies (from a CSPRNG; the engine has no entropy source of its own).
@@ -232,7 +233,7 @@ struct Core {
     /// The message just handled must be the last one in its record: the keys change after it, or
     /// (HelloRetryRequest) the server has to wait for our answer.
     ends_record: bool,
-    leaf_key: Option<[u8; 32]>,
+    leaf_key: Option<StoredKey>,
     auth: Authentication,
     key_updates: u32,
     empty_records: u32,
@@ -515,10 +516,7 @@ impl Core {
             share: (group, public),
             cookie,
             suites: cfg.suites,
-            sig_algs: match cfg.policy {
-                VerifyPolicy::InsecureNoAuthentication => SIG_ALGS_INSECURE,
-                _ => SIG_ALGS_VERIFIED,
-            },
+            sig_algs: SIG_ALGS,
         };
         let msg = out.get_mut(HEADER_LEN..).ok_or(Error::OutputTooSmall)?;
         let n = client_hello::build(&params, msg)?;
@@ -810,16 +808,13 @@ impl Core {
                 let cv = handshake::parse_certificate_verify(body)?;
                 match cfg.policy {
                     VerifyPolicy::InsecureNoAuthentication => {
-                        if !SIG_ALGS_INSECURE.contains(&cv.scheme) {
+                        if !SIG_ALGS[..HANDSHAKE_SIG_ALGS].contains(&cv.scheme) {
                             return Err(Error::UnsupportedSignatureScheme);
                         }
                         self.auth = Authentication::Unauthenticated;
                     }
                     _ => {
-                        if cv.scheme != SIG_ED25519 {
-                            return Err(Error::UnsupportedSignatureScheme);
-                        }
-                        let key = self.leaf_key.ok_or(Error::WrongState)?;
+                        let key = self.leaf_key.as_ref().ok_or(Error::WrongState)?;
                         let th = self.transcript.hash()?;
                         let mut content = [0u8; 64 + 33 + 1 + crate::MAX_HASH];
                         content[..64].fill(0x20);
@@ -827,10 +822,9 @@ impl Core {
                         content[97] = 0;
                         let t = th.as_slice();
                         content[98..98 + t.len()].copy_from_slice(t);
-                        if !crate::sig::ed25519_verify(&key, &content[..98 + t.len()], cv.signature)
-                        {
-                            return Err(Error::BadCertificateVerify);
-                        }
+                        let content = &content[..98 + t.len()];
+                        key.key()?
+                            .verify_handshake(cv.scheme, content, cv.signature)?;
                     }
                 }
                 self.transcript.update(raw);
@@ -856,12 +850,7 @@ impl Core {
             VerifyPolicy::Verify { anchors, time } => {
                 let leaf = x509::verify_chain(list.iter(), anchors, time)?;
                 leaf.matches_hostname(cfg.server_name)?;
-                if leaf.key_alg != Algorithm::Ed25519 {
-                    return Err(Error::UnsupportedCertificateAlgorithm);
-                }
-                let mut k = [0u8; 32];
-                k.copy_from_slice(leaf.public_key);
-                self.leaf_key = Some(k);
+                self.leaf_key = Some(StoredKey::new(leaf.spki)?);
                 self.auth = Authentication::CertificateChain;
             }
             VerifyPolicy::PinSha256 { fingerprint } => {
@@ -870,12 +859,7 @@ impl Core {
                     return Err(Error::PinMismatch);
                 }
                 let leaf = x509::Certificate::parse(der)?;
-                if leaf.key_alg != Algorithm::Ed25519 {
-                    return Err(Error::UnsupportedCertificateAlgorithm);
-                }
-                let mut k = [0u8; 32];
-                k.copy_from_slice(leaf.public_key);
-                self.leaf_key = Some(k);
+                self.leaf_key = Some(StoredKey::new(leaf.spki)?);
                 self.auth = Authentication::Pinned;
             }
             VerifyPolicy::InsecureNoAuthentication => {}

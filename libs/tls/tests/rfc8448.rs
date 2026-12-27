@@ -3,14 +3,15 @@
 //! values copied from the RFC text by a script (see rfc8448_data.rs).
 //!
 //! What this does not cover: our own ClientHello differs from the RFC's, so the client engine
-//! cannot replay this trace end to end; and the server's CertificateVerify is RSA-PSS, which this
-//! crate does not verify.
+//! cannot replay this trace end to end; and the server's key is RSA with 1024 bits, which this crate
+//! refuses, so its CertificateVerify is not checked.
 
 mod common;
 mod rfc8448_data;
 use common::*;
 use rfc8448_data as d;
 use tls::schedule::{self, Secret, Transcript};
+use tls::sig::{Key, SigAlg};
 use tls::{CipherSuite, Error, handshake};
 
 fn h(s: &str) -> Vec<u8> {
@@ -184,13 +185,13 @@ fn parsers_on_the_rfc_messages() {
     assert_eq!(certs.len(), 1);
     let der = certs.iter().next().unwrap();
     let c = tls::x509::Certificate::parse(der).unwrap();
-    // An RSA certificate signed with RSA: parsed, but not verifiable here.
-    assert_eq!(c.key_alg, tls::x509::Algorithm::Unsupported);
-    assert_eq!(c.sig_alg, tls::x509::Algorithm::Unsupported);
-    assert_eq!(
-        c.verify_signed_by(&c),
-        Err(Error::UnsupportedCertificateAlgorithm)
-    );
+    // An RSA certificate signed with RSA, but with 1024 bits: parsed, and refused where it is used.
+    assert_eq!(c.sig_alg, SigAlg::RsaPkcs1(crypto::HashAlg::Sha256));
+    assert!(matches!(c.key, Key::Unsupported(why) if why.contains("2048")));
+    assert!(matches!(
+        c.verify_signed_by(&c.key),
+        Err(Error::UnsupportedCertificateAlgorithm(_))
+    ));
     let cv = handshake::parse_certificate_verify(&bodies[2]).unwrap();
     assert_eq!(cv.scheme, 0x0804); // rsa_pss_rsae_sha256
     assert_eq!(cv.signature.len(), 128);

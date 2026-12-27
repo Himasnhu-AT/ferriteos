@@ -4,7 +4,12 @@ mod common;
 use common::*;
 use tls::Error;
 use tls::client::Authentication;
-use tls::config::{Config, TimeSource, VerifyPolicy};
+use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
+
+/// Offered under every policy: Ed25519, ECDSA, RSA-PSS and, for certificates only, RSA PKCS#1 v1.5.
+const SCHEMES: [u16; 9] = [
+    0x0807, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
+];
 
 #[test]
 fn every_suite_with_chain_verification() {
@@ -21,7 +26,7 @@ fn every_suite_with_chain_verification() {
         assert_eq!(srv.sni.as_deref(), Some(HOST));
         assert!(srv.got_client_ccs);
         // Only Ed25519 was offered as a signature scheme.
-        assert_eq!(srv.sig_algs, vec![0x0807]);
+        assert_eq!(srv.sig_algs, SCHEMES);
         // Offered suites in our order.
         assert_eq!(srv.offered_suites, vec![0x1303, 0x1301, 0x1302]);
     }
@@ -101,7 +106,7 @@ fn pin_policy_every_suite() {
         let mut srv = default_server(s);
         handshake(&mut c, &mut srv).unwrap();
         assert_eq!(c.authentication(), Authentication::Pinned);
-        assert_eq!(srv.sig_algs, vec![0x0807]);
+        assert_eq!(srv.sig_algs, SCHEMES);
     }
 }
 
@@ -120,7 +125,7 @@ fn insecure_policy_accepts_anything_and_says_so() {
         srv.faults.cv_scheme = Some(0x0403);
         handshake(&mut c, &mut srv).unwrap();
         assert_eq!(c.authentication(), Authentication::Unauthenticated);
-        assert_eq!(srv.sig_algs, vec![0x0807, 0x0403, 0x0503, 0x0804, 0x0805]);
+        assert_eq!(srv.sig_algs, SCHEMES);
     }
 }
 
@@ -295,7 +300,7 @@ fn no_clock_skips_validity_explicitly() {
         server_name: HOST,
         suites: &ALL_SUITES,
         policy: VerifyPolicy::Verify {
-            anchors: &anchors,
+            anchors: Anchors::Certificates(&anchors),
             time: TimeSource::NoTrustedClockSkipValidity,
         },
     };

@@ -257,7 +257,7 @@ pub fn parse_encrypted_extensions(body: &[u8]) -> Result<EncryptedExtensions, Er
 }
 
 /// Maximum certificates in the server's chain that we accept.
-pub const MAX_CHAIN: usize = 5;
+pub const MAX_CHAIN: usize = 8;
 
 /// A validated Certificate message: its entries are walked with [`CertList::iter`].
 #[derive(Debug, Clone, Copy)]

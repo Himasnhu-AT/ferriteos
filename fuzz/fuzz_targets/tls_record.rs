@@ -3,7 +3,7 @@
 //! error must leave the connection failed.
 use libfuzzer_sys::fuzz_target;
 use tls::client::{Buffers, Client, Event, Seed};
-use tls::config::{Config, TimeSource, VerifyPolicy};
+use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
 use tls::{CipherSuite, record};
 
 fuzz_target!(|data: &[u8]| {
@@ -23,7 +23,7 @@ fuzz_target!(|data: &[u8]| {
     let policy = match mode % 3 {
         0 => VerifyPolicy::InsecureNoAuthentication,
         1 => VerifyPolicy::PinSha256 { fingerprint: [0; 32] },
-        _ => VerifyPolicy::Verify { anchors: &anchors, time: TimeSource::Unix(1_800_000_000) },
+        _ => VerifyPolicy::Verify { anchors: Anchors::Certificates(&anchors), time: TimeSource::Unix(1_800_000_000) },
     };
     let cfg = Config { server_name: "example.test", suites: &suites, policy };
     let seed = Seed { random: [1; 32], session_id: [2; 32], x25519_secret: [3; 32], p256_random: [4; 48] };

@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use tls::Error;
 use tls::client::Event;
-use tls::config::{Config, TimeSource, VerifyPolicy};
+use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
 
 fn run(faults: Faults) -> Result<(), Error> {
     let root = root_cert();
@@ -30,7 +30,7 @@ fn run_with(
         server_name: host,
         suites: &ALL_SUITES,
         policy: VerifyPolicy::Verify {
-            anchors: &anchors,
+            anchors: Anchors::Certificates(&anchors),
             time: cfg_time,
         },
     };
@@ -264,7 +264,7 @@ fn name_constraints_are_refused_whatever_their_criticality() {
     let leaf = leaf_cert();
     let r = tls::x509::verify_chain(
         [leaf.as_slice()].into_iter(),
-        &[root.as_slice()],
+        Anchors::Certificates(&[root.as_slice()]),
         TimeSource::Unix(NOW),
     );
     assert!(matches!(r, Err(Error::BadCertificate(_))));
@@ -835,7 +835,7 @@ fn bad_configuration_is_refused_up_front() {
             server_name: name,
             suites,
             policy: VerifyPolicy::Verify {
-                anchors,
+                anchors: Anchors::Certificates(anchors),
                 time: TimeSource::Unix(NOW),
             },
         };

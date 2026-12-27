@@ -1,25 +1,26 @@
-//! Minimal strict X.509 (RFC 5280) parser and Ed25519-only chain validation.
+//! Strict X.509 (RFC 5280): certificate parsing, chain building and the root store.
 //!
 //! Parsed: version (v3 required), serial, signature algorithm, issuer and subject (as raw DER),
 //! validity, subject public key, and the extensions basicConstraints, keyUsage, extendedKeyUsage and
 //! subjectAltName. Other extensions are skipped when non-critical; an unknown **critical**
 //! extension (for example policyConstraints) is an error because we cannot enforce it.
 //! nameConstraints is an error whether it is marked critical or not: ignoring it would accept
-//! names the issuing CA was never allowed to vouch for. Only Ed25519 signatures and keys are verified; any other algorithm yields
-//! [`Error::UnsupportedCertificateAlgorithm`] at the point where it would have to be used. No
-//! revocation checking is done (no CRL/OCSP).
+//! names the issuing CA was never allowed to vouch for.
+//!
+//! Signatures: Ed25519, ECDSA on P-256 and P-384 and RSA PKCS#1 v1.5 with 2048, 3072 or 4096 bits,
+//! the last two with SHA-256, SHA-384 or SHA-512 (see [`crate::sig`]). No revocation checking is
+//! done (no CRL/OCSP).
 
 use crate::Error;
-use crate::config::TimeSource;
+use crate::config::{Anchors, TimeSource};
 use crate::der::{self, Der, TAG_BIT_STRING, TAG_OCTET_STRING, TAG_OID, TAG_SEQUENCE};
 use crate::handshake::MAX_CHAIN;
+use crate::sig::{Key, SigAlg};
 
 fn bad(rule: &'static str) -> Error {
     Error::BadCertificate(rule)
 }
 
-/// id-Ed25519, 1.3.101.112 (RFC 8410).
-const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
@@ -34,14 +35,6 @@ const SKIPPABLE: &[&[u8]] = &[
     &[0x55, 0x1d, 0x20],
     &[0x55, 0x1d, 0x1f],
 ];
-
-/// Algorithm of a key or signature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Algorithm {
-    Ed25519,
-    /// Anything else (ECDSA, RSA, ...): parsed but not verifiable here.
-    Unsupported,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BasicConstraints {
@@ -60,10 +53,10 @@ pub struct Certificate<'a> {
     pub subject: &'a [u8],
     pub not_before: i64,
     pub not_after: i64,
-    pub key_alg: Algorithm,
-    /// The subject public key bits (32 bytes for Ed25519).
-    pub public_key: &'a [u8],
-    pub sig_alg: Algorithm,
+    /// Raw DER of the SubjectPublicKeyInfo, and the key in it.
+    pub spki: &'a [u8],
+    pub key: Key<'a>,
+    pub sig_alg: SigAlg,
     pub signature: &'a [u8],
     pub basic_constraints: Option<BasicConstraints>,
     /// keyUsage first byte (digitalSignature = 0x80, keyCertSign = 0x04), if present.
@@ -71,21 +64,6 @@ pub struct Certificate<'a> {
     /// extendedKeyUsage lists serverAuth or anyExtendedKeyUsage; true when the extension is absent.
     pub server_auth_ok: bool,
     san: Option<&'a [u8]>,
-}
-
-fn algorithm_identifier<'a>(seq: der::Tlv<'a>) -> Result<(Algorithm, &'a [u8]), Error> {
-    if seq.tag != TAG_SEQUENCE {
-        return Err(bad("AlgorithmIdentifier is not a SEQUENCE"));
-    }
-    let mut d = Der::new(seq.value);
-    let oid = d.expect(TAG_OID, "algorithm OID")?;
-    // Ed25519 must have absent parameters (RFC 8410 section 3); other algorithms are opaque.
-    if oid.value == OID_ED25519 {
-        d.finish("Ed25519 parameters must be absent")?;
-        Ok((Algorithm::Ed25519, seq.raw))
-    } else {
-        Ok((Algorithm::Unsupported, seq.raw))
-    }
 }
 
 impl<'a> Certificate<'a> {
@@ -99,7 +77,7 @@ impl<'a> Certificate<'a> {
         let outer_alg = c.expect(TAG_SEQUENCE, "signatureAlgorithm")?;
         let sig = c.expect(TAG_BIT_STRING, "signatureValue")?;
         c.finish("data after signatureValue")?;
-        let (sig_alg, outer_raw) = algorithm_identifier(outer_alg)?;
+        let sig_alg = SigAlg::parse(outer_alg)?;
         let signature = der::bit_string_whole_bytes(sig)?;
 
         let mut t = Der::new(tbs.value);
@@ -115,8 +93,7 @@ impl<'a> Certificate<'a> {
         if serial[0] & 0x80 != 0 || serial.len() > 20 {
             return Err(bad("serialNumber negative or longer than 20 octets"));
         }
-        let (_, inner_raw) = algorithm_identifier(t.expect(TAG_SEQUENCE, "signature")?)?;
-        if inner_raw != outer_raw {
+        if t.expect(TAG_SEQUENCE, "signature")?.raw != outer_alg.raw {
             return Err(bad(
                 "signature algorithm differs inside and outside tbsCertificate",
             ));
@@ -126,21 +103,7 @@ impl<'a> Certificate<'a> {
         let subject = t.expect(TAG_SEQUENCE, "subject")?;
         let spki = t.expect(TAG_SEQUENCE, "subjectPublicKeyInfo")?;
 
-        let mut vd = Der::new(validity.value);
-        let not_before = der::time(vd.next()?)?;
-        let not_after = der::time(vd.next()?)?;
-        vd.finish("data in validity")?;
-        if not_before > not_after {
-            return Err(bad("notBefore after notAfter"));
-        }
-
-        let mut sd = Der::new(spki.value);
-        let (key_alg, _) = algorithm_identifier(sd.expect(TAG_SEQUENCE, "SPKI algorithm")?)?;
-        let public_key = der::bit_string_whole_bytes(sd.expect(TAG_BIT_STRING, "SPKI key")?)?;
-        sd.finish("data in SPKI")?;
-        if key_alg == Algorithm::Ed25519 && public_key.len() != 32 {
-            return Err(bad("Ed25519 public key is not 32 bytes"));
-        }
+        let (not_before, not_after) = parse_validity(validity)?;
 
         let mut out = Certificate {
             der: der_bytes,
@@ -149,8 +112,8 @@ impl<'a> Certificate<'a> {
             subject: subject.raw,
             not_before,
             not_after,
-            key_alg,
-            public_key,
+            spki: spki.raw,
+            key: Key::parse(spki)?,
             sig_alg,
             signature,
             basic_constraints: None,
@@ -259,29 +222,12 @@ impl<'a> Certificate<'a> {
 
     /// Checks the validity period against `time`. `NoTrustedClockSkipValidity` skips the check.
     pub fn check_validity(&self, time: TimeSource) -> Result<(), Error> {
-        match time {
-            TimeSource::NoTrustedClockSkipValidity => Ok(()),
-            TimeSource::Unix(now) => {
-                let now = i64::try_from(now).map_err(|_| Error::CertificateExpired)?;
-                if now < self.not_before || now > self.not_after {
-                    Err(Error::CertificateExpired)
-                } else {
-                    Ok(())
-                }
-            }
-        }
+        check_validity((self.not_before, self.not_after), time)
     }
 
-    /// Verifies that `issuer` signed this certificate (Ed25519 only).
-    pub fn verify_signed_by(&self, issuer: &Certificate) -> Result<(), Error> {
-        if self.sig_alg != Algorithm::Ed25519 || issuer.key_alg != Algorithm::Ed25519 {
-            return Err(Error::UnsupportedCertificateAlgorithm);
-        }
-        if verify_ed25519(issuer.public_key, self.tbs, self.signature) {
-            Ok(())
-        } else {
-            Err(Error::BadCertificateSignature)
-        }
+    /// Verifies that `key` signed this certificate.
+    pub fn verify_signed_by(&self, key: &Key) -> Result<(), Error> {
+        key.verify(self.sig_alg, self.tbs, self.signature)
     }
 
     /// Matches `host` against the dNSName entries of subjectAltName (the Common Name is never
@@ -297,6 +243,27 @@ impl<'a> Certificate<'a> {
             }
         }
         Err(Error::HostnameMismatch)
+    }
+}
+
+/// (notBefore, notAfter) in Unix seconds.
+fn parse_validity(t: der::Tlv) -> Result<(i64, i64), Error> {
+    let mut d = Der::new(t.value);
+    let (not_before, not_after) = (der::time(d.next()?)?, der::time(d.next()?)?);
+    d.finish("data in validity")?;
+    if not_before > not_after {
+        return Err(bad("notBefore after notAfter"));
+    }
+    Ok((not_before, not_after))
+}
+
+fn check_validity((from, to): (i64, i64), time: TimeSource) -> Result<(), Error> {
+    match time {
+        TimeSource::NoTrustedClockSkipValidity => Ok(()),
+        TimeSource::Unix(now) => match i64::try_from(now) {
+            Ok(now) if (from..=to).contains(&now) => Ok(()),
+            _ => Err(Error::CertificateExpired),
+        },
     }
 }
 
@@ -372,98 +339,217 @@ fn eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
 }
 
-/// Ed25519 verification (implemented by the sibling crypto crate).
-pub fn verify_ed25519(public_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    crate::sig::ed25519_verify(public_key, msg, sig)
+/// Signature checks spent on one chain at most. A path of [`MAX_CHAIN`] certificates needs one each;
+/// the rest is for issuers that share a name. Without a limit a server could make us try every order
+/// of certificates that all have the same name.
+pub const MAX_SIGNATURE_CHECKS: u32 = 24;
+
+/// One root of a [`RootStore`]: a name and a key trusted to issue certificates. The path length is the
+/// only constraint it can have; the script that writes the store refuses roots with others.
+#[derive(Debug, Clone, Copy)]
+pub struct Root<'a> {
+    /// Raw DER of the Name.
+    pub subject: &'a [u8],
+    pub not_before: i64,
+    pub not_after: i64,
+    pub key: Key<'a>,
+    pub path_len: Option<u32>,
 }
 
-/// Validates `chain` (DER certificates, leaf first) against `anchors` and returns the parsed
-/// leaf. Every chain certificate must be inside its validity period (per `time`), every signature
-/// must be Ed25519, intermediates must be CAs with keyCertSign (when keyUsage is present) and
-/// respect pathLenConstraint, and the leaf must be usable for server authentication and digital
-/// signatures. Validation stops at the first certificate that is byte-identical to an anchor or
-/// whose issuer is an anchor that verifies its signature.
+/// Trusted roots in a compact form: one after the other, each a DER SEQUENCE of the certificate's
+/// subject, validity and subjectPublicKeyInfo as they are in the certificate, and its
+/// pathLenConstraint if it has one.
+#[derive(Debug, Clone, Copy)]
+pub struct RootStore<'a>(pub &'a [u8]);
+
+impl<'a> RootStore<'a> {
+    /// The roots called `subject` (raw DER), or all of them. The keys of others are not looked at.
+    pub fn roots(
+        &self,
+        subject: Option<&'a [u8]>,
+    ) -> impl Iterator<Item = Result<Root<'a>, Error>> + use<'a> {
+        let mut d = Der::new(self.0);
+        let mut next = move || {
+            while !d.is_empty() {
+                let mut r = Der::new(d.expect(TAG_SEQUENCE, "root store entry")?.value);
+                let name = r.expect(TAG_SEQUENCE, "name of a root")?.raw;
+                if subject.is_some_and(|s| s != name) {
+                    continue;
+                }
+                let (not_before, not_after) =
+                    parse_validity(r.expect(TAG_SEQUENCE, "validity of a root")?)?;
+                let key = Key::parse(r.expect(TAG_SEQUENCE, "key of a root")?)?;
+                let path_len = match r.is_empty() {
+                    true => None,
+                    false => Some(der::small_uint(r.next()?)?),
+                };
+                r.finish("data in a root store entry")?;
+                return Ok(Some(Root {
+                    subject: name,
+                    not_before,
+                    not_after,
+                    key,
+                    path_len,
+                }));
+            }
+            Ok(None)
+        };
+        let mut failed = false;
+        core::iter::from_fn(move || {
+            if failed {
+                return None;
+            }
+            let r = next().transpose();
+            failed = matches!(r, Some(Err(_)));
+            r
+        })
+    }
+}
+
+/// Validates `chain` (DER certificates as the server sent them, its own first) and returns the
+/// parsed leaf. The host name is not checked here.
+///
+/// The leaf must be inside its validity period and usable for server authentication and digital
+/// signatures. A path is then searched from it to an anchor: the issuer of a certificate is an anchor
+/// or, failing that, any other certificate of the chain, whatever its position, that has the right
+/// name, is inside its validity period, is a CA that may sign certificates for servers
+/// (basicConstraints, keyUsage and extendedKeyUsage when present, pathLenConstraint) and verifies the
+/// signature. Certificates that are not on the path that was found do not matter: servers send
+/// expired cross-signed ones and roots that nobody needs.
 pub fn verify_chain<'a>(
     chain: impl Iterator<Item = &'a [u8]>,
-    anchors: &[&[u8]],
+    anchors: Anchors,
     time: TimeSource,
 ) -> Result<Certificate<'a>, Error> {
-    let mut certs: [Option<Certificate<'a>>; MAX_CHAIN] = [None; MAX_CHAIN];
+    let mut chain = chain;
+    let leaf = Certificate::parse(chain.next().ok_or(Error::NoCertificate)?)?;
+    let mut search = Search {
+        others: [None; MAX_CHAIN - 1],
+        anchors,
+        time,
+        checks: 0,
+        why: None,
+    };
     let mut n = 0;
     for der_bytes in chain {
-        if n == MAX_CHAIN {
-            return Err(Error::ChainTooLong);
-        }
-        certs[n] = Some(Certificate::parse(der_bytes)?);
+        *search.others.get_mut(n).ok_or(Error::ChainTooLong)? = Certificate::parse(der_bytes)
+            .map_err(|e| search.why.get_or_insert(e))
+            .ok();
         n += 1;
     }
-    if n == 0 {
-        return Err(Error::NoCertificate);
-    }
-    let leaf = certs[0].ok_or(Error::NoCertificate)?;
-    if !leaf.server_auth_ok {
+    if !leaf.server_auth_ok || leaf.key_usage.is_some_and(|ku| ku & 0x80 == 0) {
         return Err(Error::BadChainConstraints);
     }
-    if let Some(ku) = leaf.key_usage
-        && ku & 0x80 == 0
+    leaf.check_validity(time)?;
+    if let Anchors::Certificates(list) = anchors
+        && list.contains(&leaf.der)
     {
-        return Err(Error::BadChainConstraints);
+        return Ok(leaf);
     }
-    for i in 0..n {
-        let c = certs[i].ok_or(Error::NoCertificate)?;
-        c.check_validity(time)?;
-        if i > 0 {
-            check_ca(&c, i - 1)?;
-        }
-        // Anchored here: byte-identical to an anchor.
-        if anchors.contains(&c.der) {
-            return Ok(leaf);
-        }
-        // Anchored one step up: an anchor that issued this certificate.
-        let mut tried = false;
-        let mut last_err = Error::UntrustedIssuer;
-        for a in anchors {
-            let ac = Certificate::parse(a)?;
-            if ac.subject != c.issuer {
-                continue;
-            }
-            tried = true;
-            match check_ca(&ac, i).and_then(|_| c.verify_signed_by(&ac)) {
-                Ok(()) => return Ok(leaf),
-                Err(e) => last_err = e,
-            }
-        }
-        if tried && i + 1 == n {
-            return Err(last_err);
-        }
-        // Otherwise the next chain certificate must have issued this one.
-        if i + 1 < n {
-            let up = certs[i + 1].ok_or(Error::NoCertificate)?;
-            if up.subject != c.issuer {
-                return Err(Error::UntrustedIssuer);
-            }
-            c.verify_signed_by(&up)?;
-        }
+    if search.climb(&leaf, 0, 0)? {
+        Ok(leaf)
+    } else {
+        Err(search.why.unwrap_or(Error::UntrustedIssuer))
     }
-    Err(Error::UntrustedIssuer)
 }
 
-/// A certificate that signs another must be a CA, may sign certificates (keyUsage), and its
-/// pathLenConstraint must admit `below` intermediate certificates between it and the leaf.
+struct Search<'a, 't> {
+    /// The certificates after the leaf that could be parsed.
+    others: [Option<Certificate<'a>>; MAX_CHAIN - 1],
+    anchors: Anchors<'t>,
+    time: TimeSource,
+    checks: u32,
+    /// The first reason why something that could have been on the path was not. It is reported when
+    /// there is no path.
+    why: Option<Error>,
+}
+
+impl Search<'_, '_> {
+    /// Looks for a path from `c` to an anchor. `used` has a bit for each of `others` that is on the
+    /// path so far, and `below` counts the CA certificates on it that a pathLenConstraint counts.
+    /// An error ends the search.
+    fn climb(&mut self, c: &Certificate, used: u32, below: usize) -> Result<bool, Error> {
+        match self.anchors {
+            Anchors::Certificates(list) => {
+                for der_bytes in list {
+                    let a = Certificate::parse(der_bytes)?;
+                    if a.subject == c.issuer && self.issued(c, &a, below)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Anchors::Store(bytes) => {
+                for root in RootStore(bytes).roots(Some(c.issuer)) {
+                    let root = root?;
+                    let allowed = check_path_len(root.path_len, below).and_then(|()| {
+                        check_validity((root.not_before, root.not_after), self.time)
+                    });
+                    if self.signed(c, &root.key, allowed)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        for i in 0..self.others.len() {
+            let Some(up) = self.others[i] else { continue };
+            if used >> i & 1 == 1 || up.subject != c.issuer || !self.issued(c, &up, below)? {
+                continue;
+            }
+            let below = below + usize::from(!up.is_self_issued());
+            if self.climb(&up, used | 1 << i, below)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn issued(&mut self, c: &Certificate, by: &Certificate, below: usize) -> Result<bool, Error> {
+        let allowed = check_ca(by, below).and_then(|()| by.check_validity(self.time));
+        self.signed(c, &by.key, allowed)
+    }
+
+    /// Whether `key` signed `c`, provided its owner is `allowed` to.
+    fn signed(
+        &mut self,
+        c: &Certificate,
+        key: &Key,
+        allowed: Result<(), Error>,
+    ) -> Result<bool, Error> {
+        let r = allowed.and_then(|()| {
+            self.checks += 1;
+            if self.checks > MAX_SIGNATURE_CHECKS {
+                return Err(Error::TooManySignatureChecks);
+            }
+            c.verify_signed_by(key)
+        });
+        match r {
+            Ok(()) => Ok(true),
+            Err(Error::TooManySignatureChecks) => Err(Error::TooManySignatureChecks),
+            Err(e) => {
+                self.why.get_or_insert(e);
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// A certificate that signs another must be a CA, may sign certificates (keyUsage) and vouch for
+/// servers (extendedKeyUsage), and its pathLenConstraint must admit the `below` intermediate
+/// certificates between it and the leaf that are not self-issued.
 fn check_ca(c: &Certificate, below: usize) -> Result<(), Error> {
-    let bc = c.basic_constraints.ok_or(Error::BadChainConstraints)?;
-    if !bc.ca {
-        return Err(Error::BadChainConstraints);
+    match c.basic_constraints {
+        Some(BasicConstraints { ca: true, path_len })
+            if c.key_usage.is_none_or(|ku| ku & 0x04 != 0) && c.server_auth_ok =>
+        {
+            check_path_len(path_len, below)
+        }
+        _ => Err(Error::BadChainConstraints),
     }
-    if let Some(ku) = c.key_usage
-        && ku & 0x04 == 0
-    {
-        return Err(Error::BadChainConstraints);
+}
+
+fn check_path_len(limit: Option<u32>, below: usize) -> Result<(), Error> {
+    match limit {
+        Some(n) if (n as usize) < below => Err(Error::BadChainConstraints),
+        _ => Ok(()),
     }
-    if let Some(p) = bc.path_len
-        && (p as usize) < below
-    {
-        return Err(Error::BadChainConstraints);
-    }
-    Ok(())
 }

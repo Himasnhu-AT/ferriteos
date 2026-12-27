@@ -813,7 +813,7 @@ impl Server {
 // ---------------------------------------------------------------- harness
 
 use tls::client::{Authentication, Buffers, Client, Event, Seed};
-use tls::config::{Config, TimeSource, VerifyPolicy};
+use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
 use tls::{CipherSuite, Error};
 
 pub const NOW: u64 = 1_800_000_000;
@@ -938,7 +938,7 @@ pub fn verify_cfg<'a>(suites: &'a [CipherSuite], anchors: &'a [&'a [u8]]) -> Con
         server_name: HOST,
         suites,
         policy: VerifyPolicy::Verify {
-            anchors,
+            anchors: Anchors::Certificates(anchors),
             time: TimeSource::Unix(NOW),
         },
     }

@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tls::client::{Authentication, Client, Event};
-use tls::config::{Config, TimeSource, VerifyPolicy};
+use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
 use tls::{CipherSuite, Error};
 
 fn sh(dir: &Path, args: &[&str]) -> bool {
@@ -29,7 +29,6 @@ struct Pki {
     dir: PathBuf,
     ca_der: Vec<u8>,
     leaf_der: Vec<u8>,
-    ec_der: Vec<u8>,
 }
 
 /// The test PKI, or `None` (after saying so) when this machine cannot make one.
@@ -58,18 +57,13 @@ fn try_make_pki(tag: &str) -> Option<Pki> {
         && sh(&dir, &["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
             "-days", "30", "-extfile", "ext.cnf", "-out", "leaf.pem"])
         && sh(&dir, &["x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der"])
-        && sh(&dir, &["x509", "-in", "leaf.pem", "-outform", "DER", "-out", "leaf.der"])
-        && sh(&dir, &["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
-            "-keyout", "ec.key", "-subj", "/CN=example.test", "-days", "30", "-addext",
-            "subjectAltName=DNS:example.test", "-out", "ec.pem"])
-        && sh(&dir, &["x509", "-in", "ec.pem", "-outform", "DER", "-out", "ec.der"]);
+        && sh(&dir, &["x509", "-in", "leaf.pem", "-outform", "DER", "-out", "leaf.der"]);
     if !ok {
         return None;
     }
     Some(Pki {
         ca_der: std::fs::read(dir.join("ca.der")).ok()?,
         leaf_der: std::fs::read(dir.join("leaf.der")).ok()?,
-        ec_der: std::fs::read(dir.join("ec.der")).ok()?,
         dir,
     })
 }
@@ -234,7 +228,7 @@ fn openssl_s_server_every_suite_and_policy() {
         let only = [suite];
         let policies = [
             VerifyPolicy::Verify {
-                anchors: &anchors,
+                anchors: Anchors::Certificates(&anchors),
                 time: TimeSource::Unix(unix_now()),
             },
             VerifyPolicy::PinSha256 { fingerprint: pin },
@@ -267,7 +261,7 @@ fn openssl_s_server_every_suite_and_policy() {
             server_name: "other.test",
             suites: &only,
             policy: VerifyPolicy::Verify {
-                anchors: &anchors,
+                anchors: Anchors::Certificates(&anchors),
                 time: TimeSource::Unix(unix_now()),
             },
         };
@@ -277,7 +271,7 @@ fn openssl_s_server_every_suite_and_policy() {
             server_name: HOST,
             suites: &only,
             policy: VerifyPolicy::Verify {
-                anchors: &anchors,
+                anchors: Anchors::Certificates(&anchors),
                 time: TimeSource::Unix(unix_now() + 400 * 86400),
             },
         };
@@ -297,45 +291,92 @@ fn openssl_s_server_every_suite_and_policy() {
 }
 
 #[test]
-fn openssl_ecdsa_certificate_policies() {
-    let Some(pki) = make_pki("ecdsa") else {
+fn openssl_with_every_kind_of_key() {
+    let Some(pki) = make_pki("keys") else {
         return;
     };
-    let mut srv = start_server(&pki, "ec.pem", "ec.key", "TLS_AES_128_GCM_SHA256");
-    let port = port_of(&pki);
     let suites = [CipherSuite::Aes128GcmSha256];
-    // Insecure: the server signs with ECDSA (we offered it), nothing is verified, data flows.
-    let cfg = Config {
-        server_name: HOST,
-        suites: &suites,
-        policy: VerifyPolicy::InsecureNoAuthentication,
-    };
-    let (resp, auth, _) = session(cfg, port).unwrap();
-    assert!(resp.starts_with(b"HTTP/1.0 200 ok"));
-    assert_eq!(auth, Authentication::Unauthenticated);
-    // Verify: only Ed25519 is offered, so a server that only has an ECDSA certificate refuses
-    // (handshake_failure, alert 40): the policy never silently downgrades.
-    let anchors = [pki.ec_der.as_slice()];
-    let cfg = Config {
-        server_name: HOST,
-        suites: &suites,
-        policy: VerifyPolicy::Verify {
-            anchors: &anchors,
-            time: TimeSource::Unix(unix_now()),
-        },
-    };
-    assert_eq!(session(cfg, port).err(), Some(Error::PeerAlert(40)));
-    // A pin does not make ECDSA servers usable either: without a verifiable CertificateVerify a
-    // pin would authenticate nothing, so only Ed25519 is offered and this server refuses too.
-    let pin = { crypto::sha2::Sha256::digest(&pki.ec_der) };
-    let cfg = Config {
-        server_name: HOST,
-        suites: &suites,
-        policy: VerifyPolicy::PinSha256 { fingerprint: pin },
-    };
-    assert_eq!(session(cfg, port).err(), Some(Error::PeerAlert(40)));
-    srv.kill().unwrap();
-    srv.wait().unwrap();
+    let kinds = [
+        ("ed25519", vec!["ed25519"]),
+        ("P-256", vec!["ec", "-pkeyopt", "ec_paramgen_curve:P-256"]),
+        ("P-384", vec!["ec", "-pkeyopt", "ec_paramgen_curve:P-384"]),
+        ("RSA 2048", vec!["rsa:2048"]),
+        ("RSA 3072", vec!["rsa:3072"]),
+        ("RSA 4096", vec!["rsa:4096"]),
+    ];
+    for (kind, key) in kinds {
+        let more = [
+            "-nodes",
+            "-keyout",
+            "any.key",
+            "-subj",
+            "/CN=example.test",
+            "-days",
+            "30",
+        ];
+        let san = [
+            "-addext",
+            "subjectAltName=DNS:example.test",
+            "-out",
+            "any.crt",
+        ];
+        let args = [&["req", "-x509", "-newkey"], &key[..], &more, &san].concat();
+        assert!(sh(&pki.dir, &args), "{kind}");
+        let args = [
+            "x509", "-in", "any.crt", "-outform", "DER", "-out", "any.der",
+        ];
+        assert!(sh(&pki.dir, &args), "{kind}");
+        let der = std::fs::read(pki.dir.join("any.der")).unwrap();
+        // RSA servers sign with PSS and the hash we prefer; ask for each in turn.
+        let schemes: &[&str] = if kind.starts_with("RSA") {
+            &[
+                "rsa_pss_rsae_sha256",
+                "rsa_pss_rsae_sha384",
+                "rsa_pss_rsae_sha512",
+            ]
+        } else {
+            &[""]
+        };
+        for scheme in schemes {
+            let mut args = vec![];
+            if !scheme.is_empty() {
+                args.extend(["-sigalgs", scheme]);
+            }
+            let suite = "TLS_AES_128_GCM_SHA256";
+            let mut srv = start_server_with(&pki, "any.crt", "any.key", suite, &args);
+            let port = port_of(&pki);
+            let run = |policy| {
+                let cfg = Config {
+                    server_name: HOST,
+                    suites: &suites,
+                    policy,
+                };
+                session(cfg, port).map(|(page, auth, _)| {
+                    assert!(page.starts_with(b"HTTP/1.0 200 ok"), "{kind} {scheme}");
+                    auth
+                })
+            };
+            let trust = |anchor| VerifyPolicy::Verify {
+                anchors: Anchors::Certificates(anchor),
+                time: TimeSource::Unix(unix_now()),
+            };
+            let pin = |der| VerifyPolicy::PinSha256 {
+                fingerprint: crypto::sha2::Sha256::digest(der),
+            };
+            let what = format!("{kind} {scheme}");
+            let chain = Ok(Authentication::CertificateChain);
+            assert_eq!(run(trust(&[&der])), chain, "{what}");
+            assert_eq!(run(pin(&der)), Ok(Authentication::Pinned), "{what}");
+            let none = Ok(Authentication::Unauthenticated);
+            assert_eq!(run(VerifyPolicy::InsecureNoAuthentication), none, "{what}");
+            // The policy is never lowered: another anchor and another pin are refused.
+            let other = Err(Error::UntrustedIssuer);
+            assert_eq!(run(trust(&[&pki.ca_der])), other, "{what}");
+            assert_eq!(run(pin(&pki.ca_der)), Err(Error::PinMismatch), "{what}");
+            srv.kill().unwrap();
+            srv.wait().unwrap();
+        }
+    }
 }
 
 /// OpenSSL asks for a retry when it has no key share for a group it takes: we send x25519 only at
@@ -356,7 +397,7 @@ fn openssl_forces_a_hello_retry() {
                 server_name: HOST,
                 suites: &only,
                 policy: VerifyPolicy::Verify {
-                    anchors: &anchors,
+                    anchors: Anchors::Certificates(&anchors),
                     time: TimeSource::Unix(unix_now()),
                 },
             };

@@ -10,9 +10,8 @@
 //! Scope: TLS 1.3 only (no 1.2 fallback), key exchange over x25519 or, when the server asks for it with
 //! a HelloRetryRequest, NIST P-256; no client certificates, no PSK or 0-RTT (NewSessionTicket is parsed
 //! and ignored).
-//! Certificate signatures are verified for Ed25519 only: ECDSA and RSA verification is not
-//! implemented, see [`config::VerifyPolicy`] for what that means for servers with such
-//! certificates.
+//! Servers are authenticated by a certificate chain or a pin, with Ed25519, ECDSA (P-256, P-384) and
+//! RSA keys: see [`config::VerifyPolicy`], [`x509`] and [`sig`].
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -102,16 +101,18 @@ pub enum Error {
     ChainTooLong,
     /// A certificate failed DER or X.509 parsing; the string names the exact rule.
     BadCertificate(&'static str),
-    /// A certificate uses a signature or key algorithm we cannot verify.
-    UnsupportedCertificateAlgorithm,
+    /// A certificate uses a signature or key algorithm we cannot verify; the string names it.
+    UnsupportedCertificateAlgorithm(&'static str),
     /// A certificate or chain signature does not verify.
     BadCertificateSignature,
     /// A certificate is outside its validity period (or not yet valid).
     CertificateExpired,
     /// The chain does not end at a trust anchor.
     UntrustedIssuer,
+    /// The search for a path through the chain took more signature checks than any honest chain needs.
+    TooManySignatureChecks,
     /// An intermediate or anchor is not a CA, a path length constraint is violated, or key usage
-    /// forbids the use.
+    /// or extended key usage forbids the use.
     BadChainConstraints,
     /// The certificate does not match the requested host name.
     HostnameMismatch,
