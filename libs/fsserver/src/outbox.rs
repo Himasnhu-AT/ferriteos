@@ -36,6 +36,8 @@ pub struct Outbox<T> {
     parked: Vec<Parked<T>>,
     /// Whose turn it is.
     next: usize,
+    /// The last answer was parked just now, after an attempt that failed.
+    fresh: bool,
 }
 
 impl<T> Outbox<T> {
@@ -43,6 +45,7 @@ impl<T> Outbox<T> {
         Outbox {
             parked: Vec::new(),
             next: 0,
+            fresh: false,
         }
     }
 
@@ -52,6 +55,13 @@ impl<T> Outbox<T> {
 
     pub fn len(&self) -> usize {
         self.parked.len()
+    }
+
+    /// How many answers to try before the next request, 0 or 1: the only one there is need not be tried
+    /// when that has just been done.
+    pub fn due(&mut self) -> usize {
+        let fresh = core::mem::take(&mut self.fresh);
+        usize::from(self.parked.len() > usize::from(fresh))
     }
 
     /// Hands `item` to the client of `key`, which must not have an answer parked. `try_send` is called once and
@@ -67,6 +77,7 @@ impl<T> Outbox<T> {
         match try_send(&item) {
             Sent::Waiting => {
                 self.park(key, deadline, item);
+                self.fresh = true;
                 None
             }
             sent => Some((item, sent)),
@@ -153,6 +164,12 @@ mod tests {
         assert!(o.is_empty());
         assert!(o.offer(4, 100, 'x', |_| Sent::Waiting).is_none());
         assert_eq!(o.len(), 1);
+        // it has just been tried, so not again before the next request, but before the one after that
+        assert_eq!((o.due(), o.due()), (0, 1));
+        // with others waiting there is always one to try
+        assert!(o.offer(5, 100, 'y', |_| Sent::Waiting).is_none());
+        assert_eq!(o.due(), 1);
+        assert_eq!(o.take(5), Some('y'));
         // the client comes a moment later
         assert_eq!(o.turn(0, |_| Sent::Taken), Some((4, 'x', true)));
         assert!(o.is_empty());

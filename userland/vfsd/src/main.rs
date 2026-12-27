@@ -49,6 +49,8 @@ const EBUSY_BLK: i64 = -16;
 /// waits for it, so one that is alive but slow to get to its receive is not dropped. Nobody waits
 /// for a session's client in the meantime (see [Outbox]).
 const REPLY_TIMEOUT_MS: u64 = CALL_TIMEOUT_MS;
+/// The clock tick of the kernel.
+const TICK_MS: u64 = 10;
 /// Refusals of unbound badges that can be waiting to be taken at once; further ones are dropped.
 const MAX_REFUSALS: usize = 4;
 /// The place in the [Outbox] of the answer to the holder of the applications' control channel.
@@ -553,6 +555,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut buf = [0u8; 256];
     // the storage may have work it put off (freeing the blocks of a large removed file)
     let mut work = true;
+    // when that was last done
+    let mut worked = 0;
     // the last look for a request found none
     let mut quiet = false;
     loop {
@@ -561,7 +565,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         // what a session that ended let go of
         commit(&mut server);
         // one answer is tried again between two requests, and all of them when nobody asks anything
-        for _ in 0..if quiet { outbox.len() } else { 1 } {
+        for _ in 0..if quiet { outbox.len() } else { outbox.due() } {
             let mut outcome = Sent::Waiting;
             let settled = outbox.turn(uptime_ms(), |o| {
                 outcome = try_reply(o);
@@ -570,7 +574,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             let Some((key, o, _)) = settled else {
                 continue;
             };
-            work = true; // a session may have ended here
+            work |= outcome != Sent::Taken; // a session may have ended here
             if key == APPS_ANSWER {
                 let reply = &mut apps_reply;
                 apps_answered(&mut server, &mut links, &mut outbox, reply, o, outcome);
@@ -588,7 +592,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         let (n, cap, badge) = recv_full(0, &mut buf, wait);
         quiet = n == ETIMEDOUT;
         if quiet {
-            work = work && server.vfs_mut().idle();
+            // not for every client that comes for its answer: once per clock tick is often enough
+            let now = uptime_ms();
+            if work && (outbox.is_empty() || now >= worked + TICK_MS) {
+                work = server.vfs_mut().idle();
+                worked = now;
+            }
             continue;
         }
         if n < 0 {
