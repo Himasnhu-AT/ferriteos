@@ -81,7 +81,7 @@ pub struct Reply {
 /// A 64-bit time in ms since 1970. Its seconds begin again in 2036: of the times it can mean, this is
 /// the first after [`MIN_UNIX_MS`].
 fn unix_ms(t: u64) -> Option<u64> {
-    let fraction = (t & 0xffff_ffff) * 1000 >> 32;
+    let fraction = ((t & 0xffff_ffff) * 1000) >> 32;
     let mut s = t >> 32;
     if s < UNIX_IN_NTP + MIN_UNIX_MS / 1000 {
         s += 1 << 32;

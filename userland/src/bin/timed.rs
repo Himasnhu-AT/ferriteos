@@ -122,7 +122,7 @@ fn sync(named: Option<(Host<'_>, u16)>) -> Result<Reading, Failure> {
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let named = match args(ptr, len) {
-        Ok(a) if a.len() == 0 => None,
+        Ok(a) if a.is_empty() => None,
         Ok(a) if a.len() == 1 => match a.get(0).and_then(ntp::parse_server) {
             Some(s) => Some(s),
             None => {
