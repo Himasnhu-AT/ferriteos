@@ -818,7 +818,7 @@ fn other_job_is_not_continued() {
 /// Stopped processes are processes of the job like any others: they count for its limit, and can be
 /// ended to make room.
 fn stopped_processes_count() -> ! {
-    // with this one the job is full
+    // 32 is the limit (sandbox::MAX_JOB_PROCS): with this process the job is full
     let mut pids = [0; 31];
     for pid in &mut pids {
         *pid = child(naps);

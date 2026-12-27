@@ -518,6 +518,9 @@ fn confined_killer(sibling: &str) -> ! {
         exit(3)
     };
     // SIGCONT reaches a whole session, but not for a confined process
+    if getsid(0) <= 0 || getsid(sibling) != getsid(0) {
+        exit(3)
+    }
     if kill(sibling) != ESRCH || kill_signal(sibling, SIGCONT) != ESRCH {
         exit(2)
     }
