@@ -450,7 +450,7 @@ The manifest crate and the first kernel enforcement step (`libs/sandbox`: class,
 | Per-process (not per-job) limits; handle quota beyond the fixed table; a quota on heap objects such as capability tables, pipes and sockets | P |
 | Spawn bomb leaves a reserve so `init` and `login` still start | T (boot: `escape bomb` holds its job at the limit and keeps trying during a whole login session and a run of `init`) |
 | IPC flood is rate-limited; a forwarded service capability is refused | T (host: `libs/sandbox/src/rate.rs`; boot: `escape`, with the file service answering another client during the flood). The rate is one constant for every job |
-| Stale handle after slot reuse is `EBADF` | T (host: `libs/sandbox/src/handles.rs`; boot: `escape`, the system-call fuzzer) |
+| Stale handle after slot reuse is `EBADF` | T (host: `libs/handles/src/lib.rs`; boot: `escape`, the system-call fuzzer) |
 | File service: confined session cannot leave its root by `..`, absolute path or absolute symlink; hard links across roots refused | T (`libs/vfs/tests/beneath.rs`, `libs/fsserver/tests/confined.rs`; boot test `escape` for what can be asked over the wire) |
 | File service: control channel binds only uids in the delegate's range | T for applications (host: `libs/fsserver/tests/confined.rs`; boot: `login-demo`); authd's channel is unrestricted (P) |
 | File service: session slots are reusable (shm unmap); one app cannot starve the session table | T (host: `libs/fsserver/tests/confined.rs`; boot: `escape` is stopped at 3 further sessions) |

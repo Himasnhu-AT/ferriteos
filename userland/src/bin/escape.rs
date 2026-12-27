@@ -884,9 +884,9 @@ fn messages() {
     };
     sys_refused(end, EAGAIN, 81, "the end of the flood");
     let took = uptime_ms() - t0;
-    let most = sandbox::rate::JOB_SEND_BURST as u64
-        + (took + 1) * sandbox::rate::JOB_SENDS_PER_SEC as u64 / 1000;
-    if sent > most || sent < sandbox::rate::JOB_SEND_BURST as u64 / 2 {
+    let most = sandbox::quota::JOB_SEND_BURST as u64
+        + (took + 1) * sandbox::quota::JOB_SENDS_PER_SEC as u64 / 1000;
+    if sent > most || sent < sandbox::quota::JOB_SEND_BURST as u64 / 2 {
         report!("escape: {sent} messages in {took} ms");
         fail(82, "the flood was stopped too late or too early");
     }

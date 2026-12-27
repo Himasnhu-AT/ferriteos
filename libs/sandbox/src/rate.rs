@@ -4,12 +4,6 @@
 //! Atomics only, so that the processes of a job share one without a lock.
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Messages per second a job that is not a system process may send. A file operation is one message
-/// for up to 64 KiB, so ordinary programs stay far below it; a loop that only sends does not.
-pub const JOB_SENDS_PER_SEC: u32 = 10_000;
-/// Messages it may send at once after being quiet.
-pub const JOB_SEND_BURST: u32 = 2_000;
-
 /// Time is in milliseconds since any fixed moment.
 #[derive(Debug)]
 pub struct Bucket {
@@ -49,6 +43,7 @@ impl Bucket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quota::{JOB_SEND_BURST, JOB_SENDS_PER_SEC};
 
     fn taken(b: &Bucket, now: u64) -> usize {
         let mut n = 0;
