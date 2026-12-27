@@ -1,5 +1,6 @@
 use super::*;
 use std::{string::String, vec, vec::Vec};
+use termios::{KEYS, Keys, RESET};
 
 fn tty() -> Tty {
     Tty::new(Winsize::default())

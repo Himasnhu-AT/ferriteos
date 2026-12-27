@@ -6,6 +6,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod keys;
+pub use keys::{KEYS, Keys, RESET};
+
 pub mod iflag {
     pub const INLCR: u32 = 0o100;
     pub const IGNCR: u32 = 0o200;
