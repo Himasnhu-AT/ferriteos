@@ -332,6 +332,13 @@ fn world() -> World {
         .unwrap();
     w.run(100);
     assert!(w.stack.configured());
+    // the first datagram is refused until the gateway's hardware address is known
+    let s = bound(&mut w, 9);
+    let send = |w: &mut World| w.stack.udp_send(s, w.now, Some((GW, 9)), b"x", &mut |_| {});
+    assert_eq!(send(&mut w), Err(Error::NeedArp));
+    w.run(20);
+    assert_eq!(send(&mut w), Ok(()));
+    w.stack.udp().unwrap().close(s).unwrap();
     w
 }
 
