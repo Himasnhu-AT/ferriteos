@@ -1509,9 +1509,13 @@ pub fn stop_process(pid: u32, sig: u64) -> Option<u32> {
             if jobctl::orphaned(s.threads[l].group, processes(&s)) {
                 return None;
             }
-            let blocks = |t: &Thread| t.sig_blocked >> sig & 1 == 1;
-            let live = |t: &&Box<Thread>| t.tgid == pid && t.state != State::Dead && !t.killed;
-            if s.threads.iter().filter(live).all(|t| blocks(t)) {
+            let takes = |t: &Thread| {
+                t.tgid == pid
+                    && t.state != State::Dead
+                    && !t.killed
+                    && t.sig_blocked >> sig & 1 == 0
+            };
+            if !s.threads.iter().any(|t| takes(t)) {
                 s.threads[l].sig_pending |= 1 << sig;
                 return None;
             }
@@ -1713,14 +1717,14 @@ pub fn post_thread_signal(id: u32, sig: u64) -> bool {
     let found = without_irq(|| {
         let mut s = SCHED.lock();
         let tgid = s.threads[s.current()].tgid;
-        let t = s.threads.iter_mut().find(|t| {
+        let i = s.threads.iter().position(|t| {
             t.id == id && t.tgid == tgid && t.space.is_some() && t.state != State::Dead
         })?;
         if sig == 0 {
             return Some(0);
         }
         take_back(&mut s, tgid, jobctl::cancels(sig));
-        let t = s.threads.iter_mut().find(|t| t.id == id)?;
+        let t = &mut s.threads[i];
         t.sig_direct |= 1 << sig;
         if t.sig_blocked >> sig & 1 != 0 {
             return Some(0);
