@@ -17,8 +17,12 @@ Enforced today:
 - **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the session's shell. Output (`SYS_WRITE`)
   belongs to the programs the kernel starts. A child has it if its parent holds it and may grant it, unless the parent chose a uid for the child: there, where a
   user's session or an application starts, it has to be handed over in the spawn call, or the child has none. The login hands it to the shell of a console
-  session. A desktop session and a sandboxed application get neither, so they cannot print a login prompt (T: boot `sandbox-probe`, `escape`, and the desktop
+  session. A desktop session and a sandboxed application get neither, so neither can write to the console (T: boot `sandbox-probe`, `escape`, and the desktop
   session's shell).
+- **What the kernel prints about a program is the kernel's text** (`libs/sandbox/src/report.rs`). It says on the console when it refuses a spawn or memory and
+  when a program faults. A program's name in such a line is one word of at most 64 printable ASCII characters, with spaces, colons and everything else escaped
+  (`\x20`), and a job gets 16 such lines at once and then one per second; the next line that is printed says how many are missing. So an application can make
+  a line of the kernel appear that contains a word it chose, but not a prompt (T: `libs/sandbox/tests/report.rs`, boot `escape`).
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.

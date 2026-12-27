@@ -9,13 +9,28 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use fsproto::wire::{EACCES, EEXIST, EINVAL, ELOOP, EPERM, O_CREATE, O_EXCL, O_READ, O_WRITE};
-use sandbox::{Class, SYSTEM_PROGRAMS};
+use sandbox::{Class, MAX_JOB_PROCS, SYSTEM_PROGRAMS};
 use userland::fs::{Fs, FsError};
 use userland::*;
 
 const APP_UID: u32 = 10000;
 const EBADF_SYS: i64 = -9;
 const EPERM_SYS: i64 = -1;
+const EAGAIN_SYS: i64 = -11;
+
+/// Names for programs that are never started: the kernel prints the name when it refuses. The second
+/// is padded so that what follows would begin a new row of a terminal 80 characters wide.
+const FAKE_PROMPTS: [&str; 2] = [
+    "/login: ",
+    concat!(
+        "/",
+        "                                        ",
+        "                                        ",
+        "login: "
+    ),
+];
+/// How often it asks for each of them.
+const FAKE_PROMPT_TIMES: usize = 100;
 
 static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
@@ -272,6 +287,34 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         attempt();
         if console_cap(output) != EPERM_SYS {
             fail(37, "an app got the console");
+        }
+    }
+    // 8. nor does the kernel print one for it: a refused spawn is reported with the program's name,
+    // which is the app's to choose. In a full job every spawn is refused. The boot test looks at what
+    // was printed: the names escaped, and not nearly as many lines as there were refusals.
+    let mut children = [0i64; MAX_JOB_PROCS];
+    let mut n = 0;
+    loop {
+        match spawn_args("sandbox-probe", &["nap"], NO_CAP, 0) {
+            EAGAIN_SYS => break,
+            pid if pid >= 0 && n < children.len() => {
+                children[n] = pid;
+                n += 1;
+            }
+            _ => fail(38, "an app cannot fill its job"),
+        }
+    }
+    for _ in 0..FAKE_PROMPT_TIMES {
+        for name in FAKE_PROMPTS {
+            attempt();
+            if spawn_image(&[0; 64], &[name], NO_CAP, 0) != EAGAIN_SYS {
+                fail(39, "a program was started in a full job");
+            }
+        }
+    }
+    for &pid in &children[..n] {
+        if kill(pid) != 0 || wait() != (pid, 137) {
+            fail(40, "an app cannot end its own child");
         }
     }
     let n = ATTEMPTS.load(Ordering::Relaxed);

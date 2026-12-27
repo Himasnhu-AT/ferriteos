@@ -455,6 +455,12 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+# it had the kernel refuse 200 programs called "/login: " and the like: the name is printed as one escaped
+# word that is cut (printf, not echo: the backslashes are part of it), and only some of the lines appear
+login_text 'may not start /login\x3a\x20: job process limit'
+login_text 'may not start /\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20...: job process limit'
+! printf '%s\n' "$clean" | grep -qE 'may not start /.*login: ' || { echo "boot test FAILED: the kernel printed a login prompt for an application"; exit 1; }
+[ "$(printf '%s\n' "$clean" | grep -cE 'may not start /(login)?.x')" -lt 100 ] || { echo "boot test FAILED: every refusal of an application was printed"; exit 1; }
 echo "$out" | grep -q "login-demo: a file was mapped, shared with a fork and written back"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"

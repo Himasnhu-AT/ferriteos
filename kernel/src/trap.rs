@@ -226,7 +226,8 @@ fn report_stack_overflow(esr: u64, far: u64, sp: u64) {
     if hit(far) || hit(sp) {
         let named = crate::sched::with_current_ident(|id, name| {
             crate::println!(
-                "*** kernel stack overflow in thread {id} '{name}' (sp={sp:#x}, fault at {far:#x})"
+                "*** kernel stack overflow in thread {id} '{}' (sp={sp:#x}, fault at {far:#x})",
+                sandbox::report::Shown(name)
             );
         });
         if !named {
