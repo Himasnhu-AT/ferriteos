@@ -1152,6 +1152,17 @@ pub fn pending_teardown() -> usize {
     })
 }
 
+/// Whether the process with this id has not ended yet.
+fn is_live(pid: u32) -> bool {
+    without_irq(|| {
+        SCHED
+            .lock()
+            .threads
+            .iter()
+            .any(|t| t.id == pid && t.state != State::Dead)
+    })
+}
+
 /// Gives up the rest of the time slice.
 pub fn yield_now() {
     without_irq(schedule);
@@ -1187,15 +1198,19 @@ extern "C" fn thread_exit() -> ! {
     LAST_EXIT_TICK.store(crate::irq::ticks(), core::sync::atomic::Ordering::Relaxed);
     // Capabilities and an undelivered message are released here, outside the scheduler lock: dropping
     // the last reference to a pipe end wakes its peer, which takes that lock.
-    let (caps, mail, serving, me) = with_current(|t| {
+    let (caps, mail, serving, me, pid) = with_current(|t| {
         (
             core::mem::take(&mut t.caps),
             t.mailbox.take(),
             core::mem::take(&mut t.serving),
             t.id,
+            t.tgid,
         )
     });
     drop((caps, mail));
+    if me == pid {
+        crate::service::owner_gone(pid);
+    }
     // a thread that is joined: its word is cleared and whoever waits on it is woken
     let (clear, space) = with_current(|t| (core::mem::take(&mut t.clear_tid), t.space.clone()));
     if let (true, Some(space)) = (clear != 0, space) {
@@ -1265,6 +1280,11 @@ extern "C" fn thread_exit() -> ! {
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    // a thread of a process that is ending can have registered a service after the first one let go of
+    // them above: whoever leaves when the process is over looks once more
+    if me == pid || !is_live(pid) {
+        crate::service::owner_gone(pid);
+    }
     // after the memory is back: the parent's handler need not find it still held
     if let Some(p) = ended_child {
         crate::signal::raise(p, crate::signal::SIGCHLD);

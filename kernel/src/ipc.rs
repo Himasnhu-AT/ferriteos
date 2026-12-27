@@ -218,6 +218,9 @@ pub enum Obj {
     Pipe(Arc<crate::pipe::End>),
     /// Standard input or output of the console, as a capability (see [Console]).
     Console(Console),
+    /// The service registry, for the names in the scope: R_RECV to register, R_SEND to connect (see
+    /// [crate::service]).
+    Registry(sandbox::services::Scope),
     /// A TCP socket: dropping the last reference schedules its close (see netdev).
     Socket(Arc<crate::netdev::SockHandle>),
 }

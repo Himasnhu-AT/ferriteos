@@ -19,6 +19,9 @@ Enforced today:
   user's session or an application starts, it has to be handed over in the spawn call, or the child has none. The login hands it to the shell of a console
   session. A desktop session and a sandboxed application get neither, so they cannot print a login prompt (T: boot `sandbox-probe`, `escape`, and the desktop
   session's shell).
+- **Service registry** (`libs/sandbox/src/services.rs`, `SYS_SERVICE` = 104): registering a service under a name and finding one each need a capability for the
+  registry, for every name or for one. The kernel gives it only to the programs that start the system's services (`deskd`, `login-demo`). A reserved name
+  (`authd`, `vfsd`, ...) can be registered only by a system process, whatever it was handed. A name is free again when its provider ends.
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
@@ -108,7 +111,7 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G10 | **The control channel can bind any uid, including 0**, to any badge. Whoever holds it (init, authd) is all-powerful; `appd` would need a *delegated* bind with a bounded uid range. | `fsserver/src/lib.rs:221-` (`control`), `vfsd/src/main.rs` (badge 0 branch) |
 | G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot; the table is still fixed (16 sessions), with no per-app cap.* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
 | G12 | *Closed since: per-uid limits on space and metadata, and the filesystem is as large as its disk (1 MiB in memory when there is none).* **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
-| G13 | **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
+| G13 | *Partly closed since: the registry exists and is a capability (see Status); there is no `appd` that wires applications to it.* **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
 | G14 | *Partly closed since: TCP sockets are capabilities and creating them or resolving names needs a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
 | G15 | **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
 | G16 | **No audit log**; denials print to the console at best. | `syscall.rs:463` (`user fault` println) |
@@ -270,6 +273,7 @@ The kernel does not need to know the uid for file access (the file service deriv
 
 ### 6.9 Services and the registry
 No global name lookup exists for apps; `appd` wires `connect` caps at spawn. A *provider* (a service that registers a name) needs a `Register` capability that only `init`/`appd` hand out, names are prefixed by the provider's app id, and a name on `RESERVED_SERVICES` (`authd`, `vfsd`, `init`, `appd`, `audit`, `netd`, `fs`, `compositor`, `kernel`) can be registered only by its system owner.
+Done in the kernel: `SYS_SERVICE` with a capability that is good for all names or for one, to register, to connect or both, and the reserved names (T: `libs/sandbox/tests/services.rs`; boot: `sandbox-probe`). What a client gets is a copy of the endpoint capability the provider chose to offer, with the send right only (and the grant right if the registry capability has it). Not done: `appd`, and the prefix with the app id, which is for `appd` to choose when it hands out a capability for one name.
 `libs/manifest` already refuses to let an app *request* a reserved service. Manifest version 1 has no `provide` capability: an app cannot publish a system-wide service; two apps cooperate by a parent passing an endpoint to a child it spawned.
 
 ### 6.10 Shared memory

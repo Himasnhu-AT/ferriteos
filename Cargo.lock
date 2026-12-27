@@ -199,6 +199,9 @@ version = "0.1.0"
 [[package]]
 name = "sandbox"
 version = "0.1.0"
+dependencies = [
+ "manifest",
+]
 
 [[package]]
 name = "scopeguard"

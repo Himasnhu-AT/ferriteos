@@ -1,0 +1,52 @@
+//! The service registry behind SYS_SERVICE: names, and the endpoint capability each provider offers
+//! its clients. Who may do what is decided in [sandbox::services].
+//!
+//! Lock order: [REGISTRY] is a leaf. Capabilities are cloned under it (which takes no lock) and only
+//! dropped after it is released, because dropping one can take the endpoint and scheduler locks.
+use crate::ipc::{Cap, Obj, R_GRANT, R_SEND};
+use crate::sched;
+use sandbox::Class;
+use sandbox::services::{Name, Refused, Registry, Scope};
+use spin::Mutex;
+
+static REGISTRY: Mutex<Registry<Cap>> = Mutex::new(Registry::new());
+
+fn locked<R>(f: impl FnOnce(&mut Registry<Cap>) -> R) -> R {
+    let d = sched::irq_save();
+    let r = f(&mut REGISTRY.lock());
+    sched::irq_restore(d);
+    r
+}
+
+/// Registers `name` for the calling process. Its clients get `offer`, a capability to send on an
+/// endpoint, with the badge it has.
+pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(), Refused> {
+    let owner = sched::current_pid();
+    locked(|r| r.register(scope, class, name, owner, offer)).map_err(|(why, offer)| {
+        drop(offer);
+        why
+    })
+}
+
+/// A capability to send to the provider of `name`; `grant`: the caller may pass it on.
+pub fn connect(scope: &Scope, name: &Name, grant: bool) -> Result<Cap, Refused> {
+    let mut cap = locked(|r| r.find(scope, name).cloned())?;
+    cap.rights = if grant { R_SEND | R_GRANT } else { R_SEND };
+    Ok(cap)
+}
+
+/// The process `owner` has ended: its names are free.
+pub fn owner_gone(owner: u32) {
+    while let Some(offer) = locked(|r| r.take_from(owner)) {
+        drop(offer);
+    }
+}
+
+/// The capability for the whole registry, which the kernel gives the programs that start services.
+pub fn root_cap() -> Cap {
+    Cap {
+        obj: Obj::Registry(Scope::Any),
+        rights: crate::ipc::R_RECV | R_SEND | R_GRANT,
+        badge: 0,
+    }
+}

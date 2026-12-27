@@ -33,6 +33,8 @@ const VFSD_START_MS: u64 = 60_000;
 /// The capability for console input the kernel starts this program with. It goes to login and to
 /// nothing else.
 const CONSOLE_IN: u64 = 0;
+/// The service registry, which the kernel gives this program too.
+const REGISTRY: u64 = 1;
 
 const INSTALLER_BADGE: u64 = 1;
 #[cfg(feature = "selftest")]
@@ -637,6 +639,11 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(
         send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
         "authd did not take its bootstrap message",
+    );
+
+    check(
+        service_register(REGISTRY, "authd", auth_ep) == 0,
+        "cannot register the login service",
     );
 
     // login

@@ -209,6 +209,7 @@ pub mod authority;
 pub mod exits;
 pub mod filter;
 pub mod quota;
+pub mod services;
 
 #[cfg(test)]
 mod visibility {

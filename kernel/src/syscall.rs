@@ -44,6 +44,13 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+/// The service registry. a0 = the operation, a1 = a capability for the registry, a2/a3 = a service name.
+/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send and
+/// grant rights, a copy of which clients get (needs R_RECV on a1; EEXIST if a live process has the
+/// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
+/// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
+/// 2 returns a copy of a1 that is good for this name only. EPERM for a name a1 is not good for.
+pub const SYS_SERVICE: u64 = 104;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
 /// bits 32..64. Only a system process may use it (EPERM otherwise).
@@ -242,6 +249,7 @@ const _: () = {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_SERVICE,
     );
 };
 
@@ -624,6 +632,85 @@ fn add_cap_emfile(c: Cap) -> u64 {
             drop(c);
             EMFILE
         }
+    }
+}
+
+/// SYS_SERVICE (see the constant).
+fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
+    use sandbox::services::{MAX_NAME, Name, Refused};
+    let need = match op {
+        0 => ipc::R_RECV,
+        1 => ipc::R_SEND,
+        2 => ipc::R_GRANT,
+        _ => return EINVAL,
+    };
+    let Some(Cap {
+        obj: Obj::Registry(scope),
+        rights,
+        ..
+    }) = cap_of(registry)
+    else {
+        return EBADF;
+    };
+    if rights & need == 0 {
+        return EPERM;
+    }
+    if len > MAX_NAME as u64 {
+        return EINVAL;
+    }
+    let Some(raw) = user_read(ptr, len) else {
+        return EFAULT;
+    };
+    let Some(name) = Name::new(&raw) else {
+        return EINVAL;
+    };
+    let refused = |why| match why {
+        Refused::Scope | Refused::Reserved => EPERM,
+        Refused::Taken => EEXIST,
+        Refused::Full => ENOMEM,
+        Refused::Unknown => ENOENT,
+    };
+    match op {
+        0 => {
+            let Some(cap) = cap_of(offer) else {
+                return EBADF;
+            };
+            if !matches!(cap.obj, Obj::Endpoint(_)) {
+                return EBADF;
+            }
+            if cap.rights & (ipc::R_SEND | ipc::R_GRANT) != ipc::R_SEND | ipc::R_GRANT {
+                return EPERM;
+            }
+            let Ok(offer) = cap.derive(ipc::R_SEND, None) else {
+                return EPERM;
+            };
+            let class = sched::with_process(|t| t.ident.class);
+            match crate::service::register(&scope, class, name, offer) {
+                Ok(()) => 0,
+                Err(why) => {
+                    if why == Refused::Reserved {
+                        crate::println!(
+                            "sandbox: pid {} (class {class:?}) may not register the service {}",
+                            current_id(),
+                            core::str::from_utf8(name.as_bytes()).unwrap_or("?")
+                        );
+                    }
+                    refused(why)
+                }
+            }
+        }
+        1 => match crate::service::connect(&scope, &name, rights & ipc::R_GRANT != 0) {
+            Ok(cap) => add_cap_emfile(cap),
+            Err(why) => refused(why),
+        },
+        _ => match scope.narrowed(name) {
+            Some(scope) => add_cap_emfile(Cap {
+                obj: Obj::Registry(scope),
+                rights,
+                badge: 0,
+            }),
+            None => EPERM,
+        },
     }
 }
 
@@ -1465,6 +1552,7 @@ fn dispatch(f: &mut Frame) {
             }
             Err(e) => e,
         },
+        SYS_SERVICE => service(a0, a1, (a2, a3), f.x[4]),
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
             // a0 = first block, a1 = user buffer of a2 blocks of 4096 bytes, 1 <= a2 <= 16 (flush
             // takes no arguments)

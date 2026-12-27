@@ -14,6 +14,7 @@ pub const HELD: u64 = 42;
 pub fn run() {
     console_input();
     console_output();
+    services();
     process_list();
     syscall_filters();
     utility_scope();
@@ -247,6 +248,7 @@ pub fn fuzz() -> ! {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_SERVICE,
     ];
     let spawns = [
         SYS_SPAWN,
@@ -664,6 +666,132 @@ fn without_console() -> bool {
     console_read(&mut b, 0) == EPERM
         && console_cap(false) == EPERM
         && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// The service registry, which the kernel gives the `kernel` mode of this program.
+const REGISTRY: u64 = 0;
+const ENOENT: i64 = -2;
+const EBADF: i64 = -9;
+const EEXIST: i64 = -17;
+
+/// Registering a service and finding one each need a capability, and a reserved name also a system
+/// process.
+fn services() {
+    let ep = ep_create();
+    if ep < 0 {
+        fail(290, "no endpoint");
+    }
+    let ep = ep as u64;
+    if service_connect(REGISTRY, "probe-echo") != ENOENT
+        || service_register(REGISTRY, "probe-echo", ep) != 0
+        || service_register(REGISTRY, "probe-echo", ep) != EEXIST
+    {
+        fail(
+            291,
+            "a name was not free, or not taken once it was registered",
+        );
+    }
+    // what a client gets leads to the endpoint, carries nothing but the right to send, and may be
+    // passed on because the registry capability may
+    let client = service_connect(REGISTRY, "probe-echo");
+    if client < 0
+        || send_timeout(client as u64, b"x", NO_CAP, 0) != ETIMEDOUT
+        || recv_timeout(client as u64, &mut [0u8; 8], 0).0 != EPERM
+        || service_register(REGISTRY, "probe-again", client as u64) != 0
+    {
+        fail(
+            292,
+            "a client did not get a capability to send to the service",
+        );
+    }
+    let send_only = cap_derive(ep, R_SEND);
+    for (name, offer, want) in [
+        ("probe-other", send_only as u64, EPERM),
+        ("probe-other", REGISTRY, EBADF),
+        ("probe-other", 63, EBADF),
+        ("", ep, EINVAL),
+        ("Probe", ep, EINVAL),
+        ("a-name-that-is-longer-than-32-bytes", ep, EINVAL),
+    ] {
+        if service_register(REGISTRY, name, offer) != want {
+            fail(293, "a bad registration was not refused as it should be");
+        }
+    }
+    // a program that was given nothing: a random program cannot register as a system service
+    if spawn_user("sandbox-probe", &["no-registry"], NO_CAP, 0, UID) < 0 || reap() != HELD as i64 {
+        fail(
+            294,
+            "a program without the capability used the service registry",
+        );
+    }
+    // one that may provide a single service
+    let one = service_narrow(REGISTRY, "probe-notes");
+    if one < 0
+        || spawn_user(
+            "sandbox-probe",
+            &["provider"],
+            one as u64,
+            R_SEND | R_RECV,
+            UID,
+        ) < 0
+        || reap() != HELD as i64
+    {
+        fail(
+            295,
+            "a provider of one service could do more, or less, than that",
+        );
+    }
+    if service_connect(REGISTRY, "probe-notes") != ENOENT {
+        fail(296, "a service outlived its provider");
+    }
+    // one that may register any name but is not a system process
+    if spawn_user("sandbox-probe", &["impostor"], REGISTRY, R_RECV, UID) < 0
+        || reap() != HELD as i64
+    {
+        fail(297, "a user's program registered as a system service");
+    }
+    for h in [client, send_only, one, ep as i64] {
+        cap_close(h as u64);
+    }
+}
+
+/// Mode `no-registry`: no handle this process has is the registry.
+pub fn no_registry() -> ! {
+    let ep = ep_create();
+    let ok = ep >= 0
+        && (0..64).chain([u64::MAX]).all(|h| {
+            ["authd", "vfsd", "probe-echo", "probe-mine"]
+                .iter()
+                .all(|name| {
+                    service_register(h, name, ep as u64) == EBADF
+                        && service_connect(h, name) == EBADF
+                        && service_narrow(h, name) == EBADF
+                })
+        });
+    exit(if ok { HELD } else { 1 })
+}
+
+/// Mode `provider`: handle 0 is the registry for the name probe-notes, not to be passed on.
+pub fn provider() -> ! {
+    let ep = ep_create() as u64;
+    let ok = service_register(0, "probe-notes", ep) == 0
+        && service_connect(0, "probe-notes") >= 0
+        && service_register(0, "probe-mail", ep) == EPERM
+        && service_connect(0, "probe-echo") == EPERM
+        && service_register(0, "authd", ep) == EPERM
+        && service_narrow(0, "probe-notes") == EPERM;
+    exit(if ok { HELD } else { 1 })
+}
+
+/// Mode `impostor`: handle 0 is the registry for every name, to register only.
+pub fn impostor() -> ! {
+    let ep = ep_create() as u64;
+    let ok = sandbox::services::RESERVED_SERVICES
+        .iter()
+        .all(|name| service_register(0, name, ep) == EPERM)
+        && service_connect(0, "probe-echo") == EPERM
+        && service_register(0, "probe-mine", ep) == 0;
+    exit(if ok { HELD } else { 1 })
 }
 
 /// Printed by a process that must not be able to; the boot test looks for it.

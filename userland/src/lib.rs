@@ -42,6 +42,7 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+pub const SYS_SERVICE: u64 = 104;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
@@ -838,6 +839,30 @@ pub fn pipe() -> Result<(u64, u64), i64> {
 /// child. EPERM for a utility and for a caller that does not hold it with R_GRANT.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
+}
+
+fn service(op: u64, registry: u64, name: &str, offer: u64) -> i64 {
+    let (at, n) = (name.as_ptr() as u64, name.len() as u64);
+    syscall5(SYS_SERVICE, [op, registry, at, n, offer]).0
+}
+
+/// Registers this process as the provider of the service `name`, until it ends: whoever connects gets
+/// a copy of `offer`, an endpoint capability held with the send and grant rights. `registry` is a
+/// capability for the service registry with R_RECV. EEXIST if the name is taken, EPERM if the
+/// capability is not good for it or it is a reserved name and this is not a system process.
+pub fn service_register(registry: u64, name: &str, offer: u64) -> i64 {
+    service(0, registry, name, offer)
+}
+
+/// A capability to send to the service `name` (ENOENT if nobody provides it); needs R_SEND on
+/// `registry`.
+pub fn service_connect(registry: u64, name: &str) -> i64 {
+    service(1, registry, name, 0)
+}
+
+/// A copy of `registry` that is good for `name` only, to hand to one provider or client.
+pub fn service_narrow(registry: u64, name: &str) -> i64 {
+    service(2, registry, name, 0)
 }
 
 /// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end

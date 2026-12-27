@@ -1,0 +1,172 @@
+//! The service registry: which process provides a service under which name (SANDBOXING.md 6.9).
+//!
+//! Neither providing nor looking up is ambient. A caller holds a capability for the registry, with the
+//! right to register, to connect or both, and a [Scope]: every name, or one. On top of that the names
+//! in [RESERVED_SERVICES] can be registered only by a system process, whatever it was handed. A name
+//! belongs to the process that registered it until that process ends.
+//!
+//! Pure logic: the kernel owns one [Registry] and passes in who is calling.
+use crate::Class;
+
+/// Names of the trusted base. `manifest` refuses an application that asks to connect to one of them;
+/// its list and this one are compared by a test.
+pub const RESERVED_SERVICES: &[&str] = &[
+    "audit",
+    "authd",
+    "appd",
+    "compositor",
+    "fs",
+    "init",
+    "kernel",
+    "netd",
+    "vfsd",
+];
+
+/// Services registered at once.
+pub const MAX_SERVICES: usize = 32;
+/// Bytes in the longest name.
+pub const MAX_NAME: usize = 32;
+
+/// A valid service name: lower-case letters, digits and '-', starting with a letter and not ending
+/// with '-', at most [MAX_NAME] bytes (what `manifest::ServiceName` accepts, and the reserved ones).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Name {
+    bytes: [u8; MAX_NAME],
+    len: usize,
+}
+
+impl Name {
+    pub fn new(name: &[u8]) -> Option<Name> {
+        let ok = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-';
+        if name.len() > MAX_NAME
+            || !name.first()?.is_ascii_lowercase()
+            || name.ends_with(b"-")
+            || !name.iter().all(ok)
+        {
+            return None;
+        }
+        let mut bytes = [0; MAX_NAME];
+        bytes[..name.len()].copy_from_slice(name);
+        Some(Name {
+            bytes,
+            len: name.len(),
+        })
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    pub fn is_reserved(&self) -> bool {
+        RESERVED_SERVICES
+            .iter()
+            .any(|r| r.as_bytes() == self.as_bytes())
+    }
+}
+
+/// The names a capability for the registry is good for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    Any,
+    Only(Name),
+}
+
+impl Scope {
+    pub fn covers(&self, name: &Name) -> bool {
+        match self {
+            Scope::Any => true,
+            Scope::Only(n) => n == name,
+        }
+    }
+
+    /// The scope of a copy that is good for `name` only; None if this one does not cover it.
+    pub fn narrowed(&self, name: Name) -> Option<Scope> {
+        self.covers(&name).then_some(Scope::Only(name))
+    }
+}
+
+/// Why the registry did not do what it was asked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The capability is for another name.
+    Scope,
+    /// The name is reserved and the caller is not a system process.
+    Reserved,
+    /// A live process provides a service of this name.
+    Taken,
+    /// [MAX_SERVICES] services are registered.
+    Full,
+    /// Nobody provides a service of this name.
+    Unknown,
+}
+
+struct Entry<T> {
+    name: Name,
+    owner: u32,
+    offer: T,
+}
+
+/// The table of services. `T` is what a provider offers its clients (in the kernel, a capability).
+pub struct Registry<T> {
+    entries: [Option<Entry<T>>; MAX_SERVICES],
+}
+
+impl<T> Default for Registry<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Registry<T> {
+    pub const fn new() -> Registry<T> {
+        Registry {
+            entries: [const { None }; MAX_SERVICES],
+        }
+    }
+
+    fn entry(&self, name: &Name) -> Option<&Entry<T>> {
+        self.entries.iter().flatten().find(|e| e.name == *name)
+    }
+
+    /// Registers `offer` under `name` for the process `owner`. A refusal hands the offer back.
+    pub fn register(
+        &mut self,
+        scope: &Scope,
+        class: Class,
+        name: Name,
+        owner: u32,
+        offer: T,
+    ) -> Result<(), (Refused, T)> {
+        if !scope.covers(&name) {
+            return Err((Refused::Scope, offer));
+        }
+        if name.is_reserved() && class != Class::System {
+            return Err((Refused::Reserved, offer));
+        }
+        if self.entry(&name).is_some() {
+            return Err((Refused::Taken, offer));
+        }
+        let Some(free) = self.entries.iter_mut().find(|e| e.is_none()) else {
+            return Err((Refused::Full, offer));
+        };
+        *free = Some(Entry { name, owner, offer });
+        Ok(())
+    }
+
+    /// What the provider of `name` offers.
+    pub fn find(&self, scope: &Scope, name: &Name) -> Result<&T, Refused> {
+        if !scope.covers(name) {
+            return Err(Refused::Scope);
+        }
+        self.entry(name).map(|e| &e.offer).ok_or(Refused::Unknown)
+    }
+
+    /// Takes one service of `owner` out and returns its offer; None when it has none left.
+    pub fn take_from(&mut self, owner: u32) -> Option<T> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.as_ref().is_some_and(|e| e.owner == owner))?
+            .take()
+            .map(|e| e.offer)
+    }
+}
