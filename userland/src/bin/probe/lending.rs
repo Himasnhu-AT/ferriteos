@@ -128,7 +128,8 @@ fn made_from_a_loan() {
     if peer_dead(client) != 0 {
         fail(334, "no service through a lent registry");
     }
-    let (lent, end_lent) = lend(ep, R_SEND | R_GRANT);
+    // with every right a provider needs, so that nothing but the loan speaks against it
+    let (lent, end_lent) = lend(ep, R_SEND | R_RECV | R_GRANT);
     if service_register(REGISTRY, "probe-lent-2", lent) != EINVAL {
         fail(335, "what was lent was offered as a service");
     }
