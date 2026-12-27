@@ -45,6 +45,7 @@ mod cmds;
 pub mod complete;
 pub use cmds::id_of;
 pub mod glob;
+pub mod history;
 pub mod path;
 mod stdio;
 

@@ -219,6 +219,8 @@ feeder() {
   await '$ ' && feed 'echo console-probe=$?\n'
   # ps shows her her own processes and nobody else's
   await '$ ' && feed 'ps\n'
+  # recalled from the history after the restart
+  await '$ ' && feed 'echo typed-before-the-restart\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
   await '$ ' && feed 'exit 0\n'
@@ -577,12 +579,11 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " && feed 'alice\n'
     await "Password: " && feed 'wonderland\n'
     await "login: starting a session for alice" 90
-    # the same file read twice, with the page cache counters before, between and after
-    await '$ ' && feed 'df\n'
-    await '$ ' && feed 'cksum persist-token\n'
-    await '$ ' && feed 'df\n'
-    await '$ ' && feed 'cksum persist-token\n'
-    await '$ ' && feed 'df\n'
+    # the third line from the end of the last session
+    await '$ ' && feed '\033[A\033[A\033[A\n'
+    # the same file read twice, with the page cache counters before, between and after (one line: each
+    # line typed is written to the history file)
+    await '$ ' && feed 'df; cksum persist-token; df; cksum persist-token; df\n'
     await '$ ' && feed 'cat persist-token\n'
     await '$ ' && feed 'cat session-note\n'
     await '$ ' && feed 'readlink soft-link\n'
@@ -622,6 +623,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   ! printf '%s\n' "$clean2" | grep -q "installer: created" || { echo "second boot FAILED: the installer ran again"; exit 1; }
   printf '%s\n' "$clean2" | grep -qxF "persist-$token" || { echo "second boot FAILED: the token written by the first boot did not come back"; exit 1; }
   p2 "^written by alice$"
+  p2 "^typed-before-the-restart$"
   [ "$(printf '%s\n' "$clean2" | grep -cxF "persist-$token")" = 2 ] || { echo "second boot FAILED: the symbolic link does not lead to the token"; exit 1; }
   p2 "^persist-token$"
   p2 "^/home/alice/hard-link: file, [0-9]+ bytes, mode 644, 2 links, modified ($day_before|$(date -u +%Y-%m-%d)) "

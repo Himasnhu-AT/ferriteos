@@ -560,6 +560,86 @@ fn file_name_completion() {
 }
 
 #[test]
+fn history_is_kept_across_sessions() {
+    use ush::history::{History, MAX, TAIL};
+    const FILE: &str = "/home/.sh_history";
+    let mut t = T::new();
+    t.out("mkdir /home");
+    let open = |t: &mut T| History::open(&mut t.sys, "/home").unwrap();
+    // none yet: it is made, for its owner only
+    let (mut h, lines) = open(&mut t);
+    assert!(lines.is_empty());
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    // each line is there as soon as it is added, a repeated one once
+    for line in ["ls", "echo a", "echo a", "", "ls"] {
+        h.add(&mut t.sys, line).unwrap();
+    }
+    assert_eq!(t.file(FILE), b"ls\necho a\nls\n");
+    // a later session adds to it, and so does one at the same time
+    let (mut h2, lines) = open(&mut t);
+    assert_eq!(lines, ["ls", "echo a", "ls"]);
+    h2.add(&mut t.sys, "ls").unwrap();
+    h2.add(&mut t.sys, "pwd").unwrap();
+    h.add(&mut t.sys, "id").unwrap();
+    assert_eq!(open(&mut t).1, ["ls", "echo a", "ls", "pwd", "id"]);
+    // removed under a running shell: it goes on with a new file, as private as the first
+    t.out("rm /home/.sh_history");
+    h.add(&mut t.sys, "df").unwrap();
+    assert_eq!(t.file(FILE), b"df\n");
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    // a last line without a newline does not swallow the next, and bytes that are not text do no harm
+    t.put(FILE, b"one\n\n\xff\ntwo");
+    let (mut h, lines) = open(&mut t);
+    assert_eq!(lines, ["one", "\u{fffd}", "two"]);
+    h.add(&mut t.sys, "three").unwrap();
+    assert_eq!(t.file(FILE), b"one\n\n\xff\ntwo\nthree\n");
+
+    // of a long file the end is read, in whole lines; a very long one is cut down to that
+    for (size, cut) in [
+        (TAIL, false),
+        (TAIL + 1, false),
+        (MAX, false),
+        (MAX + 1, true),
+    ] {
+        let mut text = "\n".repeat(size as usize % 16);
+        for i in 0..size / 16 {
+            text += &format!("line {i:010}\n");
+        }
+        assert_eq!(text.len() as u64, size);
+        t.put(FILE, text.as_bytes());
+        let (_, lines) = open(&mut t);
+        assert_eq!(lines.last().unwrap(), text.lines().last().unwrap());
+        assert!(
+            lines.iter().all(|l| l.len() == 15),
+            "{size}: {:?}",
+            lines[0]
+        );
+        // where the part that is read starts, a line is dropped: it can be the end of one
+        let read = if size == TAIL { size } else { TAIL - 16 };
+        assert_eq!(lines.len() as u64, read / 16, "{size}");
+        let left = t.file(FILE).len() as u64;
+        assert_eq!(left, if cut { read } else { size }, "{size}");
+        assert_eq!(open(&mut t).1.last(), lines.last());
+    }
+    assert_eq!(t.out("ls -a /home"), ".sh_history\n");
+
+    // what goes wrong is an error, and the file is as it was
+    t.put(FILE, b"kept\n");
+    let (mut h, _) = open(&mut t);
+    t.sys.fail_write_after = Some(0);
+    assert_eq!(h.add(&mut t.sys, "lost"), Err(ENOSPC));
+    t.sys.fail_write_after = None;
+    h.add(&mut t.sys, "lost").unwrap();
+    assert_eq!(t.file(FILE), b"kept\nlost\n");
+    t.sys.fail_read_after = Some(0);
+    assert!(History::open(&mut t.sys, "/home").is_err());
+    t.sys.fail_read_after = None;
+    assert_eq!(History::open(&mut t.sys, "/none").err(), Some(ENOENT));
+    t.out("mkdir /other /other/.sh_history");
+    assert_eq!(History::open(&mut t.sys, "/other").err(), Some(EISDIR));
+}
+
+#[test]
 fn command_name_completion() {
     let mut t = T::new();
     t.out("mkdir /d; touch /d/hello /d/upper");
@@ -1141,6 +1221,12 @@ fn ls_variants() {
     assert_eq!(t.out("ls -l b"), "-rw-r--r--        6 b\n");
     assert_eq!(t.out("ls sub"), "");
     assert_eq!(t.out("ls /d/sub /d/b"), "/d/sub:\n/d/b\n");
+    // hidden names only when asked for, or named
+    t.out("touch /d/.dot; cd /d");
+    assert_eq!(t.out("ls"), "a\nb\nsub\n");
+    assert_eq!(t.out("ls -a"), ".dot\na\nb\nsub\n");
+    assert_eq!(t.out("ls -la").lines().count(), 4);
+    assert_eq!(t.out("ls .dot"), ".dot\n");
     t.fails("ls /nope", 1, "ls: /nope: no such file or directory");
     t.fails("ls -z", 2, "invalid option -- 'z'");
     t.fails("ls /d /nope", 1, "no such file");

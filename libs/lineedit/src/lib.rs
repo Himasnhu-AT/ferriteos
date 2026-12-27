@@ -901,6 +901,17 @@ impl LineReader {
         r
     }
 
+    /// Adds a line from an earlier session to the history, as the newest. False if it is not one that
+    /// could have been typed here: empty, longer than the limit or not printable ASCII.
+    pub fn add_history(&mut self, line: &str) -> bool {
+        let printable = line.bytes().all(|b| (b' '..=b'~').contains(&b));
+        let ok = printable && (1..=self.ed.max).contains(&line.len());
+        if ok {
+            self.ed.hist.push(line.as_bytes());
+        }
+        ok
+    }
+
     /// The line after [Outcome::Line].
     pub fn line(&self) -> &str {
         self.ed.line()
@@ -2097,6 +2108,24 @@ mod tests {
         assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "");
+    }
+
+    #[test]
+    fn lines_from_an_earlier_session_can_be_recalled() {
+        let mut r = LineReader::with_history(8);
+        for bad in ["", "123456789", "a\tb", "a\x1b[A", "a\x7f", "na\u{ef}ve"] {
+            assert!(!r.add_history(bad), "{bad:?}");
+        }
+        for good in ["old", "12345678", " ~"] {
+            assert!(r.add_history(good), "{good:?}");
+        }
+        let mut con = Script::new(std::vec![Ok(
+            b"\x1b[A\x1b[A\n\x1b[A\x1b[A\x1b[A\x1b[A\n".to_vec()
+        )]);
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
+        assert_eq!(r.line(), "12345678");
+        assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
+        assert_eq!(r.line(), "old");
     }
 
     #[test]
