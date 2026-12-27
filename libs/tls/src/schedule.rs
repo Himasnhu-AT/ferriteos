@@ -177,6 +177,32 @@ pub fn master_secret(suite: CipherSuite, handshake: &Secret) -> Result<Secret, E
     ))
 }
 
+/// The handshake secret and the traffic secrets for the handshake, client's then server's.
+/// `transcript` covers ClientHello to ServerHello.
+pub fn handshake_traffic(
+    suite: CipherSuite,
+    ecdhe: &[u8; 32],
+    transcript: &Secret,
+) -> Result<(Secret, Secret, Secret), Error> {
+    let hs = handshake_secret(suite, ecdhe)?;
+    let client = derive_secret(suite, &hs, b"c hs traffic", transcript)?;
+    let server = derive_secret(suite, &hs, b"s hs traffic", transcript)?;
+    Ok((hs, client, server))
+}
+
+/// The traffic secrets for application data, client's then server's. `transcript` covers ClientHello
+/// to the server's Finished.
+pub fn application_traffic(
+    suite: CipherSuite,
+    handshake: &Secret,
+    transcript: &Secret,
+) -> Result<(Secret, Secret), Error> {
+    let master = master_secret(suite, handshake)?;
+    let client = derive_secret(suite, &master, b"c ap traffic", transcript)?;
+    let server = derive_secret(suite, &master, b"s ap traffic", transcript)?;
+    Ok((client, server))
+}
+
 /// AEAD key (up to 32 bytes, `key_len` valid) and IV derived from a traffic secret.
 pub struct TrafficKeys {
     pub key: [u8; 32],

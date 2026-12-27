@@ -1,6 +1,6 @@
 //! Record layer framing (RFC 8446 section 5): header parsing, inner plaintext, nonces.
 //!
-//! The AEAD itself lives in [`crate::client`]; everything here is pure and needs no key.
+//! The AEAD itself is applied in `conn.rs`; everything here is pure and needs no key.
 
 use crate::{Error, IV_LEN, TAG_LEN};
 

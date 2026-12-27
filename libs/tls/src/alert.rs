@@ -50,9 +50,11 @@ pub fn parse(body: &[u8]) -> Result<Alert, Error> {
 /// The alert description a local error should be reported with.
 pub fn for_error(e: Error) -> u8 {
     match e {
-        Error::Truncated | Error::TrailingData | Error::BadLength | Error::BadCertificate(_) => {
-            DECODE_ERROR
-        }
+        Error::Truncated
+        | Error::TrailingData
+        | Error::BadLength
+        | Error::TooManyExtensions
+        | Error::BadCertificate(_) => DECODE_ERROR,
         Error::RecordOverflow => RECORD_OVERFLOW,
         Error::BadRecordMac => BAD_RECORD_MAC,
         Error::UnexpectedRecordType
@@ -79,7 +81,10 @@ pub fn for_error(e: Error) -> u8 {
         Error::HandshakeTooLarge | Error::BufferFull | Error::OutputTooSmall | Error::Crypto => {
             INTERNAL_ERROR
         }
-        Error::ClientCertificateRequested => HANDSHAKE_FAILURE,
+        Error::ClientCertificateRequested
+        | Error::NoCommonCipherSuite
+        | Error::NoCommonGroup
+        | Error::NoCommonSignatureScheme => HANDSHAKE_FAILURE,
         _ => ILLEGAL_PARAMETER,
     }
 }

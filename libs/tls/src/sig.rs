@@ -8,6 +8,7 @@ use crypto::{ed25519, rsa};
 use crate::Error;
 use crate::config::*;
 use crate::der::{self, Der, TAG_BIT_STRING, TAG_INTEGER, TAG_NULL, TAG_OID, TAG_SEQUENCE, Tlv};
+use crate::schedule::Secret;
 
 /// Longest SubjectPublicKeyInfo of a [`Key`] that can verify: RSA with 4096 bits and a four-byte
 /// exponent.
@@ -208,6 +209,22 @@ fn ecdsa_halves(sig: &[u8], r: &mut [u8], s: &mut [u8]) -> Result<(), Error> {
         out[at.ok_or(bad("ECDSA signature too long"))?..].copy_from_slice(v);
     }
     seq.finish("data in the ECDSA signature")
+}
+
+/// Room for what a CertificateVerify signs.
+pub const MAX_SIGNED_LEN: usize = 64 + 34 + crate::MAX_HASH;
+
+/// What the server's CertificateVerify signs (RFC 8446 section 4.4.3): 64 spaces, a label, a zero byte
+/// and the hash of the transcript up to its Certificate.
+pub fn server_signed_content<'b>(
+    transcript: &Secret,
+    out: &'b mut [u8; MAX_SIGNED_LEN],
+) -> &'b [u8] {
+    let hash = transcript.as_slice();
+    out[..64].fill(0x20);
+    out[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\0");
+    out[98..98 + hash.len()].copy_from_slice(hash);
+    &out[..98 + hash.len()]
 }
 
 /// A leaf key kept for the CertificateVerify, after the message it came in is gone.

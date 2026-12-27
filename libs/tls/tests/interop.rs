@@ -1,4 +1,5 @@
-//! Interoperability with a real, independent TLS implementation: `openssl s_server`.
+//! Interoperability with a real, independent TLS implementation: `openssl s_server` for our client,
+//! `openssl s_client` for our server.
 //!
 //! Skipped explicitly (printed, test passes) when no `openssl` binary supports TLS 1.3 with
 //! Ed25519, except in CI (the `CI` variable is set), where that is a failure. Certificates are created
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use tls::client::{Authentication, Client, Event};
 use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
+use tls::server::{self, ServerConfig, ServerSeed};
 use tls::{CipherSuite, Error};
 
 fn sh(dir: &Path, args: &[&str]) -> bool {
@@ -411,5 +413,237 @@ fn openssl_forces_a_hello_retry() {
             srv.kill().unwrap();
             srv.wait().unwrap();
         }
+    }
+}
+
+/// How a connection to our server ended.
+#[derive(Debug, PartialEq, Eq)]
+struct Served {
+    request: Vec<u8>,
+    suite: CipherSuite,
+    retried: bool,
+}
+
+/// Accepts one connection with our server, answers its first line and closes.
+fn serve_one(
+    listener: &std::net::TcpListener,
+    chain: &[&[u8]],
+    key: &[u8; 32],
+) -> Result<Served, Error> {
+    let (mut sock, _) = listener.accept().unwrap();
+    let mut mem = Mem::new();
+    let cfg = ServerConfig {
+        chain,
+        key,
+        suites: &ALL_SUITES,
+    };
+    let seed = ServerSeed {
+        random: [1; 32],
+        x25519_secret: [2; 32],
+        p256_random: [3; 48],
+    };
+    let bufs = tls::client::Buffers {
+        rx: &mut mem.rx,
+        hs: &mut mem.hs,
+    };
+    let mut s = server::Server::new(cfg, seed, bufs).unwrap();
+    let mut out = vec![0; 20000];
+    let mut inbuf = vec![0; 20000];
+    let mut request = vec![];
+    while !request.ends_with(b"\n") {
+        match s.poll(&mut out) {
+            Ok(Event::Send(n)) => sock.write_all(&out[..n]).unwrap(),
+            Ok(Event::AppData(d)) => {
+                request.extend(d);
+                assert!(s.is_connected());
+            }
+            Ok(Event::NeedInput) => {
+                let n = sock.read(&mut inbuf).unwrap();
+                assert!(n > 0, "s_client went away without a word");
+                assert_eq!(s.feed(&inbuf[..n]), n);
+            }
+            Ok(Event::Closed) => return Err(Error::Closed),
+            Err(e) => {
+                let n = s.take_alert(&mut out).unwrap();
+                let _ = sock.write_all(&out[..n]);
+                return Err(e);
+            }
+        }
+    }
+    let answer = [b"you said ", &request[..]].concat();
+    let (used, n) = s.send(&answer, &mut out).unwrap();
+    assert_eq!(used, answer.len());
+    sock.write_all(&out[..n]).unwrap();
+    let n = s.close(&mut out).unwrap();
+    sock.write_all(&out[..n]).unwrap();
+    Ok(Served {
+        request,
+        suite: s.cipher_suite().unwrap(),
+        retried: s.was_retried(),
+    })
+}
+
+/// The certificate's private key, out of its PKCS#8 form: a fixed prefix and the 32 bytes.
+fn ed25519_key(pki: &Pki) -> [u8; 32] {
+    let args = [
+        "pkey", "-in", "leaf.key", "-outform", "DER", "-out", "leaf.p8",
+    ];
+    assert!(sh(&pki.dir, &args));
+    let der = std::fs::read(pki.dir.join("leaf.p8")).unwrap();
+    assert_eq!(der.len(), 48);
+    der[16..].try_into().unwrap()
+}
+
+/// Runs `openssl s_client` against our server, with a line to send. Returns what became of the
+/// connection, whether s_client succeeded, and all it printed.
+fn s_client(pki: &Pki, args: &[&str]) -> (Result<Served, Error>, bool, String) {
+    let key = ed25519_key(pki);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut child = Command::new("openssl")
+        .args(["s_client", "-connect", &format!("127.0.0.1:{port}")])
+        .args(["-CAfile", "ca.pem", "-verify_return_error"])
+        .args(["-servername", HOST, "-verify_hostname", HOST, "-ign_eof"])
+        .args(args)
+        .current_dir(&pki.dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn openssl s_client");
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"a line\n").unwrap();
+    let served = serve_one(&listener, &[&pki.leaf_der], &key);
+    let out = child.wait_with_output().unwrap();
+    drop(stdin);
+    let text = [out.stdout, out.stderr].concat();
+    let text = String::from_utf8_lossy(&text).into_owned();
+    (served, out.status.success(), text)
+}
+
+#[test]
+fn openssl_s_client_against_our_server() {
+    let Some(pki) = make_pki("client") else {
+        return;
+    };
+    for (name, suite) in SUITES {
+        // The last two have no key share that we can use, so we ask for another.
+        for (groups, retried) in [
+            ("X25519", false),
+            ("P-256", false),
+            ("X448:P-256", true),
+            ("P-384:X25519", true),
+        ] {
+            let args = ["-tls1_3", "-ciphersuites", name, "-groups", groups];
+            let (served, ok, text) = s_client(&pki, &args);
+            let want = Served {
+                request: b"a line\n".to_vec(),
+                suite,
+                retried,
+            };
+            assert_eq!(served, Ok(want), "{name} {groups}: {text}");
+            assert!(ok, "{name} {groups}: {text}");
+            assert!(
+                text.contains("you said a line\n"),
+                "{name} {groups}: {text}"
+            );
+            assert!(text.contains("Verify return code: 0 (ok)"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn openssl_s_client_is_refused_or_refuses() {
+    let Some(pki) = make_pki("refused") else {
+        return;
+    };
+    let cases = [
+        (
+            ["-tls1_2"].as_slice(),
+            Error::VersionNotTls13,
+            "alert protocol version",
+        ),
+        (
+            &["-sigalgs", "ECDSA+SHA256:RSA-PSS+SHA256"],
+            Error::NoCommonSignatureScheme,
+            "alert handshake failure",
+        ),
+        (
+            &["-groups", "P-384"],
+            Error::NoCommonGroup,
+            "alert handshake failure",
+        ),
+        // It checks our certificate: 42 is bad_certificate.
+        (
+            &["-verify_hostname", "other.test"],
+            Error::PeerAlert(42),
+            "hostname mismatch",
+        ),
+    ];
+    for (args, error, said) in cases {
+        let (served, ok, text) = s_client(&pki, args);
+        assert_eq!(served, Err(error), "{args:?}: {text}");
+        assert!(!ok, "{args:?}: {text}");
+        assert!(text.contains(said), "{args:?}: {text}");
+    }
+}
+
+/// A client may come with a ticket of another server that had our name, and send its data along with
+/// the hello. We skip that data, and the client falls back to a full handshake.
+#[test]
+fn openssl_early_data_meant_for_another_server() {
+    let Some(pki) = make_pki("early") else {
+        return;
+    };
+    let suite = "TLS_AES_128_GCM_SHA256";
+    let more = ["-early_data"];
+    let mut srv = start_server_with(&pki, "leaf.pem", "leaf.key", suite, &more);
+    let port = port_of(&pki);
+    std::fs::write(pki.dir.join("request"), "GET / HTTP/1.0\r\n\r\n").unwrap();
+    let got_ticket = Command::new("openssl")
+        .args(["s_client", "-connect", &format!("127.0.0.1:{port}")])
+        .args(["-servername", HOST, "-sess_out", "ticket", "-ign_eof"])
+        .current_dir(&pki.dir)
+        .stdin(std::fs::File::open(pki.dir.join("request")).unwrap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    srv.kill().unwrap();
+    srv.wait().unwrap();
+    assert!(got_ticket);
+
+    std::fs::write(pki.dir.join("early"), "meant for the other server\n").unwrap();
+    let args = ["-sess_in", "ticket", "-early_data", "early"];
+    let (served, ok, text) = s_client(&pki, &args);
+    assert_eq!(
+        served.map(|s| s.request),
+        Ok(b"a line\n".to_vec()),
+        "{text}"
+    );
+    assert!(ok, "{text}");
+    assert!(text.contains("Early data was rejected"), "{text}");
+}
+
+#[test]
+fn openssl_reads_our_self_signed_certificate() {
+    let Some(pki) = make_pki("self-signed") else {
+        return;
+    };
+    let mut der = [0; tls::self_signed::MAX_LEN];
+    let long = format!("{}.test", "a".repeat(59));
+    for name in ["a", HOST, &long] {
+        let n = tls::self_signed::build(name, &[9; 32], &mut der).unwrap();
+        std::fs::write(pki.dir.join("self.der"), &der[..n]).unwrap();
+        let args = [
+            "x509", "-inform", "DER", "-in", "self.der", "-out", "self.crt",
+        ];
+        assert!(sh(&pki.dir, &args), "{name}");
+        let verify = ["verify", "-check_ss_sig", "-CAfile", "self.crt"];
+        let host = ["-verify_hostname", name, "self.crt"];
+        assert!(sh(&pki.dir, &[&verify[..], &host].concat()), "{name}");
+        let host = ["-verify_hostname", "other.test", "self.crt"];
+        assert!(!sh(&pki.dir, &[&verify[..], &host].concat()), "{name}");
     }
 }

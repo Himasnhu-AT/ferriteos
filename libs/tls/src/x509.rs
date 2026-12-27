@@ -36,6 +36,11 @@ const SKIPPABLE: &[&[u8]] = &[
     &[0x55, 0x1d, 0x1f],
 ];
 
+/// The SHA-256 of a DER certificate, by which a client can pin it.
+pub fn fingerprint(der: &[u8]) -> [u8; 32] {
+    crypto::sha2::Sha256::digest(der)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BasicConstraints {
     pub ca: bool,

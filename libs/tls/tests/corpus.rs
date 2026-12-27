@@ -7,6 +7,7 @@ use std::{fs, path::PathBuf};
 use tls::client::Event;
 use tls::config::{Config, VerifyPolicy};
 use tls::handshake;
+use tls::server::{self, ServerConfig, ServerSeed};
 use tls::x509::Certificate;
 
 fn corpus(target: &str) -> Vec<(String, Vec<u8>)> {
@@ -135,6 +136,94 @@ fn replays_record_corpus() {
             assert_eq!(app, b"helloafter key update", "{name}");
         } else {
             assert!(res.is_err(), "{name} was accepted");
+        }
+    }
+}
+
+/// Runs `f` with the server of the fuzz target `tls_server`.
+fn with_server<R>(f: impl FnOnce(&mut server::Server) -> R) -> R {
+    let mut der = [0; tls::self_signed::MAX_LEN];
+    let n = tls::self_signed::build(HOST, &LEAF_SEED, &mut der).unwrap();
+    let chain = [&der[..n]];
+    let cfg = ServerConfig {
+        chain: &chain,
+        key: &LEAF_SEED,
+        suites: &ALL_SUITES,
+    };
+    let seed = ServerSeed {
+        random: [1; 32],
+        x25519_secret: [3; 32],
+        p256_random: [4; 48],
+    };
+    let mut mem = Mem::new();
+    let bufs = tls::client::Buffers {
+        rx: &mut mem.rx,
+        hs: &mut mem.hs,
+    };
+    f(&mut server::Server::new(cfg, seed, bufs).unwrap())
+}
+
+/// Feeds `data` to the server; returns what it sent and the application data it received.
+fn serve(s: &mut server::Server, mut data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), tls::Error> {
+    let mut out = vec![0u8; 20000];
+    let (mut sent, mut app) = (vec![], vec![]);
+    loop {
+        match s.poll(&mut out)? {
+            Event::NeedInput if data.is_empty() => return Ok((sent, app)),
+            Event::NeedInput => {
+                let n = s.feed(data);
+                data = &data[n..];
+            }
+            Event::Send(n) => sent.extend(&out[..n]),
+            Event::AppData(d) => app.extend(d),
+            Event::Closed => return Ok((sent, app)),
+        }
+    }
+}
+
+/// Rewrites the seeds of `tls_server`, which are bound to the exact messages of our client, once
+/// for every suite:
+/// `cargo test -p tls --test corpus regenerate_server_seeds -- --ignored`
+#[test]
+#[ignore = "writes fuzz/corpus/tls_server"]
+fn regenerate_server_seeds() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/corpus/tls_server");
+    fs::create_dir_all(&dir).unwrap();
+    for suite in ALL_SUITES {
+        let only = [suite];
+        let cfg = Config {
+            server_name: HOST,
+            suites: &only,
+            policy: VerifyPolicy::InsecureNoAuthentication,
+        };
+        let mut mem = Mem::new();
+        let mut c = new_client(cfg, &mut mem);
+        let mut stream = pump(&mut c, &[]).unwrap().sent;
+        let (flight, _) = with_server(|s| serve(s, &stream)).unwrap();
+        stream.extend(pump(&mut c, &flight).unwrap().sent);
+        let mut out = [0; 100];
+        let (_, n) = c.send(b"hello", &mut out).unwrap();
+        stream.extend(&out[..n]);
+        let n = c.close(&mut out).unwrap();
+        stream.extend(&out[..n]);
+        fs::write(dir.join(format!("ok-{suite:?}").to_lowercase()), &stream).unwrap();
+        // The last byte of the hello's x25519 share: the client's Finished is then not readable.
+        if suite == ALL_SUITES[0] {
+            let end = 5 + u16::from_be_bytes([stream[3], stream[4]]) as usize;
+            stream[end - 1] ^= 1;
+            fs::write(dir.join("err-other-share"), &stream).unwrap();
+        }
+    }
+}
+
+#[test]
+fn replays_server_corpus() {
+    for (name, data) in corpus("tls_server") {
+        let result = with_server(|s| serve(s, &data).map(|(_, app)| app));
+        if name.starts_with("ok-") {
+            assert_eq!(result, Ok(b"hello".to_vec()), "{name}");
+        } else {
+            assert_eq!(result, Err(tls::Error::BadRecordMac), "{name}");
         }
     }
 }

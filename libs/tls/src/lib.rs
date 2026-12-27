@@ -1,17 +1,18 @@
-//! TLS 1.3 client engine for Ferrite (RFC 8446), sans-IO and allocation-free (see docs/ROADMAP.md,
+//! TLS 1.3 client and server engines for Ferrite (RFC 8446), sans-IO and allocation-free (see docs/ROADMAP.md,
 //! M18).
 //!
 //! The crate does no I/O and reads no clock. The caller feeds received bytes and a trusted time (or
 //! says explicitly that it has none), and sends the bytes the engine hands back. All buffers are
 //! supplied by the caller. Every parser is strict: a message that is malformed, truncated,
-//! inconsistent, carries an extension we did not offer, or uses a feature this client does not
-//! implement is rejected with a specific [`Error`], never guessed at.
+//! inconsistent, answers with an extension we did not offer, or uses a feature that is not implemented
+//! here is rejected with a specific [`Error`], never guessed at.
 //!
 //! Scope: TLS 1.3 only (no 1.2 fallback), key exchange over x25519 or, when the server asks for it with
 //! a HelloRetryRequest, NIST P-256; no client certificates, no PSK or 0-RTT (NewSessionTicket is parsed
 //! and ignored).
 //! Servers are authenticated by a certificate chain or a pin, with Ed25519, ECDSA (P-256, P-384) and
-//! RSA keys: see [`config::VerifyPolicy`], [`x509`] and [`sig`].
+//! RSA keys: see [`config::VerifyPolicy`], [`x509`] and [`sig`]. Our own [`server`] signs with Ed25519
+//! only, which is the one signature the crypto crate can make in constant time.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -19,11 +20,14 @@ pub mod alert;
 pub mod client;
 pub mod client_hello;
 pub mod config;
+mod conn;
 pub mod der;
 pub mod handshake;
 pub mod reader;
 pub mod record;
 pub mod schedule;
+pub mod self_signed;
+pub mod server;
 pub mod sig;
 pub mod x509;
 
@@ -65,11 +69,12 @@ pub enum Error {
     /// A HelloRetryRequest we have no use for: it names the group we already sent a key share for, or
     /// it has neither a group nor a cookie.
     UselessHelloRetry,
-    /// The ServerHello after a HelloRetryRequest selected another cipher suite than the request did.
+    /// The ServerHello after a HelloRetryRequest selected another cipher suite than the request did, or
+    /// the second ClientHello no longer offers that suite.
     RetrySuiteChanged,
     /// The ServerHello random carries the TLS 1.2 or 1.1 downgrade sentinel (RFC 8446 section 4.1.3).
     DowngradeDetected,
-    /// The server did not select TLS 1.3.
+    /// The server did not select TLS 1.3, or the client does not offer it.
     VersionNotTls13,
     /// The server selected a cipher suite we did not offer.
     UnsupportedCipherSuite,
@@ -81,15 +86,17 @@ pub enum Error {
     UnsupportedExtension,
     /// The same extension appears twice in one message.
     DuplicateExtension,
+    /// A message has more extensions than [`handshake::MAX_EXTENSIONS`].
+    TooManyExtensions,
     /// A required extension is missing.
     MissingExtension,
     /// The server asked for a client certificate; client authentication is not implemented.
     ClientCertificateRequested,
     /// The x25519 shared secret is all zero (small-order peer key).
     LowOrderKeyShare,
-    /// The server's P-256 key share is not a point on the curve.
+    /// The peer's P-256 key share is not a point on the curve.
     InvalidKeyShare,
-    /// The server's Finished message does not verify.
+    /// The peer's Finished message does not verify.
     BadFinished,
     /// The CertificateVerify signature does not verify.
     BadCertificateVerify,
@@ -116,6 +123,14 @@ pub enum Error {
     BadChainConstraints,
     /// The certificate does not match the requested host name.
     HostnameMismatch,
+    /// The client offers no cipher suite that the server is configured with.
+    NoCommonCipherSuite,
+    /// The client can do neither x25519 nor P-256.
+    NoCommonGroup,
+    /// The client does not accept Ed25519 signatures, the only ones the server makes.
+    NoCommonSignatureScheme,
+    /// The private key given to the server does not belong to its certificate.
+    KeyMismatch,
     /// The configured host name is not a valid DNS name.
     BadHostname,
     /// The SHA-256 of the leaf certificate does not equal the configured pin.
@@ -132,7 +147,7 @@ pub enum Error {
     SequenceExhausted,
     /// The peer sent too many KeyUpdate messages without application data in between.
     KeyUpdateFlood,
-    /// The server sent more records without content in a row than the client accepts.
+    /// The peer sent more records without content in a row than we accept.
     EmptyRecordFlood,
     /// The crypto library refused an operation.
     Crypto,

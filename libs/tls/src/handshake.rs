@@ -48,7 +48,7 @@ pub fn split_message(buf: &[u8], max_body: usize) -> Result<Option<Split<'_>>, E
     Ok(Some((buf[0], &buf[4..4 + len], 4 + len)))
 }
 
-/// The server's key share. Only the length is checked here: whether a P-256 point is on the curve is
+/// The peer's key share. Only the length is checked here: whether a P-256 point is on the curve is
 /// for the key exchange to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyShare {
@@ -65,7 +65,7 @@ impl KeyShare {
     }
 
     /// Parses a KeyShareEntry of a group we offered.
-    fn parse(data: &mut Reader) -> Result<KeyShare, Error> {
+    pub(crate) fn parse(data: &mut Reader) -> Result<KeyShare, Error> {
         let group = data.u16()?;
         if !GROUPS.contains(&group) {
             return Err(Error::UnsupportedGroup);
@@ -104,9 +104,13 @@ pub enum ServerReply<'a> {
     Retry(HelloRetryRequest<'a>),
 }
 
+/// Extensions accepted in one message. Real ones have about twenty at most; the limit keeps the search
+/// for duplicates short.
+pub const MAX_EXTENSIONS: usize = 64;
+
 /// Iterates the extensions of an extension block, rejecting truncation and duplicate types.
 /// `f` is called with (type, data); it returns an error for types that are not allowed.
-fn for_each_extension<'a>(
+pub(crate) fn for_each_extension<'a>(
     mut block: Reader<'a>,
     mut f: impl FnMut(u16, Reader<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -115,8 +119,10 @@ fn for_each_extension<'a>(
     while !block.is_empty() {
         let ty = block.u16()?;
         let data = block.vec16()?;
-        // Duplicate check: re-walk the extensions before this one. Quadratic, but a block is at
-        // most 64 KiB and unknown types are rejected by `f` before this matters.
+        // Duplicate check: re-walk the extensions before this one.
+        if walked == MAX_EXTENSIONS {
+            return Err(Error::TooManyExtensions);
+        }
         let mut seen = all;
         for _ in 0..walked {
             let t = seen.u16()?;
