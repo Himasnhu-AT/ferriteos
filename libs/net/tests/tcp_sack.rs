@@ -152,6 +152,14 @@ fn a_loss_at_the_very_end_is_repaired_with_an_earlier_one() {
     // nothing arrives after the last segment, so no report shows that it is missing
     let o = burst(&mut warmed_up(true, true), 20, &[3, 20]);
     assert_eq!(o.timeouts, 0);
+    // many of them: the last one is sent again too, and its report shows the others
+    let lost = [3, 26, 27, 28, 29, 30];
+    let o = burst(&mut warmed_up(true, true), 30, &lost);
+    assert_eq!((o.timeouts, o.recoveries), (0, 1));
+    assert!(o.ms <= 4 * RTT, "{} ms", o.ms);
+    let twice = (1..=30).filter(|n| o.sent[n - 1] != 1);
+    assert_eq!(twice.collect::<Vec<_>>(), lost);
+    assert!(o.sent.iter().all(|&n| n <= 2), "{:?}", o.sent);
     // the same with a FIN
     let mut d = warmed_up(true, true);
     let (c, s) = d.pair.unwrap();
