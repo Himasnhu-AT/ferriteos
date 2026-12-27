@@ -1404,15 +1404,13 @@ pub fn audit_memory() -> ! {
         exit(1)
     }
     for page in (a as u64..a as u64 + len).step_by(4096) {
-        // SAFETY: a page of the mapping above, which nothing else in this program uses.
-        let to = unsafe { core::slice::from_raw_parts_mut(page as *mut u8, 1) };
         if stream_write(w, b"x", 0) != 1 {
             exit(1)
         }
-        match stream_read(r, to, 0) {
+        match syscall5(SYS_STREAM_READ, [r, page, 1, 0, 0]).0 {
             1 => {}
             -14 => {
-                // SAFETY: as above.
+                // SAFETY: a page of the mapping above, which nothing else in this program uses.
                 unsafe { (page as *mut u8).write_volatile(1) };
                 exit(1)
             }

@@ -1365,8 +1365,11 @@ extern "C" fn thread_exit() -> ! {
 /// is over, and only a member could have added one.
 fn job_over(s: &Sched, c: usize) -> Option<(Arc<Meter>, audit::Event)> {
     let t = &s.threads[c];
-    let left = |o: &Thread| o.state != State::Dead && Arc::ptr_eq(&o.meter, &t.meter);
-    (!s.threads.iter().any(left)).then(|| (t.meter.clone(), crate::audit::of(t)))
+    let left = s
+        .threads
+        .iter()
+        .any(|o| o.state != State::Dead && Arc::ptr_eq(&o.meter, &t.meter));
+    (!left).then(|| (t.meter.clone(), crate::audit::of(t)))
 }
 
 /// Index of the record of the first thread of the process that the thread in slot `i` belongs to.
