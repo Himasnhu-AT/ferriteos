@@ -760,12 +760,12 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     // ^Z stops one, and fg continues it
     send(link, &ToDeskd::Input(format!("{deaf}\n").into_bytes()));
     let mut seen = Vec::new();
-    until(link, 60_000, "a program to stop", &mut seen, |s| {
+    until(link, PATIENCE_MS, "a program to stop", &mut seen, |s| {
         text(s).contains("does not listen")
     });
     let mut seen = Vec::new();
     send(link, &ToDeskd::Input(alloc::vec![0x1a]));
-    until(link, 20_000, "the prompt after ^Z", &mut seen, |s| {
+    until(link, PATIENCE_MS, "the prompt after ^Z", &mut seen, |s| {
         at_prompt(&text(s))
     });
     let listed = command(link, "jobs");
