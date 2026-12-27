@@ -1921,7 +1921,7 @@ fn a_line_with_too_many_words_is_not_run() {
     let many = ["echo first\n", &"a;".repeat(32_750), "\necho last\n"].concat();
     t.put("/many.sh", many.as_bytes());
     let (s, o) = t.run("sh /many.sh");
-    let why = "sh: /many.sh:2: syntax error: more than 2000 words and operators";
+    let why = "sh: /many.sh:2: syntax error: more than 1500 words and operators";
     assert!(o.starts_with(&format!("first\n{why}")), "{o}");
     assert!(o.ends_with("\nlast\n"), "{o}");
     assert_eq!((s, o.lines().count()), (0, 3), "{o}");

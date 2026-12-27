@@ -36,9 +36,9 @@ impl Seg {
 pub const SUBST_DEPTH_MAX: usize = 8;
 
 /// Most words, operators and quoted or expanded parts of words that are parsed at a time, those in
-/// `$(...)` included. Each can take some 350 bytes, whatever it says: 64 KiB of `a;` would be 18 MiB.
+/// `$(...)` included. Each can take some 450 bytes, whatever it says: 64 KiB of `a;` would be 18 MiB.
 /// No line has more of them than characters.
-pub const TOKENS_MAX: usize = 2000;
+pub const TOKENS_MAX: usize = 1500;
 
 /// Counts `n` more of what [TOKENS_MAX] limits, before they are kept.
 fn count(left: &mut usize, n: usize) -> Result<(), String> {
@@ -690,7 +690,8 @@ mod tests {
         let commands = &items[0].pipe.cmds[0].words[1].0[0].commands;
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0].pipe.cmds.len(), 2);
-        assert_eq!(commands[1].pipe.cmds[0].words[0].0[0].text, "c");
+        let inner = &commands[1].pipe.cmds[0].words[0].0[0];
+        assert_eq!(inner.commands[0].pipe.cmds[0].words[0].0[0].text, "c");
         // no expansion in single quotes or after a backslash
         assert_eq!(segs("echo '$(a) ${b}'"), one(SegKind::Single, "$(a) ${b}"));
         assert_eq!(
@@ -778,14 +779,14 @@ mod tests {
         ] {
             let line = |n: usize| [before, &unit.repeat(n), after].concat();
             let e = parse_strict(&line((64 << 10) / unit.len())).expect_err(unit);
-            assert!(e.starts_with("more than 2000 words"), "{unit}: {e}");
+            assert!(e.starts_with("more than 1500 words"), "{unit}: {e}");
             // a line of 1000 characters, the most that can be typed, is never too long
             let typed = parse_strict(&line(1000 / unit.len() - 1));
             assert!(typed.is_ok(), "{unit}: {:?}", typed.err());
             // the longest line that is taken fits a heap of 2 MiB well
-            let most = (1..=2000).rev().find_map(|n| parse_strict(&line(n)).ok());
+            let most = (1..=1500).rev().find_map(|n| parse_strict(&line(n)).ok());
             let size = bytes(&most.expect(unit));
-            assert!(size <= 800 << 10, "{unit}: {size}");
+            assert!(size <= 700 << 10, "{unit}: {size}");
         }
         assert!(parse(&"a;".repeat(32 << 10)).is_err());
         // blank lines and empty statements inside a substitution are kept for a while too
