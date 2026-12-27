@@ -1,7 +1,7 @@
-//! The built-ins that change who can sign in, and how: `useradd`, `userdel` and `passwd`. They are not programs of their
-//! own because the capability they need, the session's way to the login service, stays with the shell:
-//! nothing the shell starts gets it. The login service decides; it knows which session asks from the
-//! capability, and refuses everybody's but root's, except for one's own password.
+//! The built-ins that change who can sign in, and how: `useradd`, `userdel` and `passwd`. They are not
+//! programs of their own because the capability they need, the session's way to the login service, stays
+//! with the shell: nothing the shell starts gets it. The login service decides; it knows which session
+//! asks from the capability, and refuses everybody's but root's, except for one's own password.
 use crate::{Procs, Shell, errmsg, say};
 use alloc::{format, string::String};
 use authproto::{MAX_PASSWORD, MAX_USER, Request, Status, wait_seconds};
@@ -70,7 +70,7 @@ fn refusal(status: Status) -> &'static str {
         Status::HomeTaken => "its home directory exists already: move or remove that first",
         Status::SignedIn => "is signed in, or has programs running",
         Status::SystemAccount => "an account of the system cannot be changed",
-        Status::Full => "there is no room for another account",
+        Status::Full => "there is no room for this in the account files",
         Status::TooMany => "as many accounts can sign in as there may be (16)",
         Status::Changed => {
             "the files in /etc were changed by hand; restart before changing accounts"
@@ -227,7 +227,7 @@ fn confirm<P: Procs>(sys: &mut P, user: &str) -> bool {
 }
 
 pub(crate) fn passwd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
-    let user = match args {
+    let user: &str = match args {
         [] => "",
         [name] if !name.is_empty() && name.len() <= MAX_USER => name,
         [name] => {
@@ -264,6 +264,14 @@ pub(crate) fn passwd<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
     let why = match answer {
         Ok((Status::PasswordSet, _)) => {
             say(sys, "passwd: the password is changed\n");
+            return 0;
+        }
+        Ok((Status::AccountUnfinished, _)) => {
+            Shell::err(
+                sys,
+                "passwd",
+                &format!("the new password counts, but {UNFINISHED}"),
+            );
             return 0;
         }
         Ok((Status::ConfirmFirst, _)) => "nothing was changed: that took too long",
