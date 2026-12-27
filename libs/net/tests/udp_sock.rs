@@ -78,7 +78,7 @@ fn send(
 
 fn recv(w: &mut World, s: UdpId) -> Result<(Vec<u8>, (Ipv4, u16)), Error> {
     let mut b = [0u8; 2048];
-    let r = w.stack.udp().unwrap().recv(s, &mut b, 2048)?;
+    let r = w.stack.udp().unwrap().recv(s, &mut b)?;
     assert_eq!(r.copied, r.len);
     Ok((b[..r.len].to_vec(), r.from))
 }
@@ -270,7 +270,7 @@ fn a_datagram_that_does_not_fit_the_buffer_says_so() {
     send(&mut w, c, Some((LO, 700)), b"0123456789").unwrap();
     send(&mut w, c, Some((LO, 700)), b"next").unwrap();
     let mut b = [0u8; 4];
-    let r = w.stack.udp().unwrap().recv(s, &mut b, 4).unwrap();
+    let r = w.stack.udp().unwrap().recv(s, &mut b).unwrap();
     assert!(matches!(
         r,
         Received {
@@ -284,16 +284,22 @@ fn a_datagram_that_does_not_fit_the_buffer_says_so() {
 }
 
 #[test]
-fn memory_that_is_short_for_a_moment_costs_no_datagram() {
+fn how_much_memory_a_datagram_needs_is_known_before_it_is_taken() {
     let mut w = world();
     let s = bound(&mut w, [0; 4], 700);
     let c = open(&mut w);
+    let next = |w: &mut World, s| w.stack.udp().unwrap().next_len(s);
+    assert_eq!(next(&mut w, c), Err(Error::InvalidState));
+    assert_eq!(next(&mut w, s), Err(Error::WouldBlock));
     send(&mut w, c, Some((LO, 700)), b"0123456789").unwrap();
-    // the caller has room for 100 bytes, but only 4 could be set aside to carry them there
-    let mut b = [0u8; 4];
-    let u = w.stack.udp().unwrap();
-    assert_eq!(u.recv(s, &mut b, 100), Err(Error::NoSpace));
+    send(&mut w, c, Some((LO, 700)), b"").unwrap();
+    for _ in 0..2 {
+        assert_eq!(next(&mut w, s), Ok(10));
+    }
     assert_eq!(recv(&mut w, s).unwrap().0, b"0123456789");
+    assert_eq!(next(&mut w, s), Ok(0));
+    assert_eq!(recv(&mut w, s).unwrap().0, b"");
+    assert_eq!(next(&mut w, s), Err(Error::WouldBlock));
 }
 
 #[test]
@@ -320,7 +326,7 @@ fn a_table_has_limits_and_a_reserve() {
     let b = u.open(owner(6, 5, true)).unwrap();
     assert_eq!(b.slot, a.slot);
     assert_eq!(u.bind(a, [0; 4], 5), Err(Error::BadSocket));
-    assert_eq!(u.recv(a, &mut [], 0), Err(Error::BadSocket));
+    assert_eq!(u.recv(a, &mut []), Err(Error::BadSocket));
     assert_eq!(u.in_use(), 6);
 }
 

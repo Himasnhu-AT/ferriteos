@@ -692,6 +692,10 @@ impl Stack {
         whole: bool,
     ) -> Result<(), Error> {
         let (uh, data) = udp::parse(body, ih.src, ih.dst)?;
+        // without a checksum nothing says that the parts belong together
+        if !whole && body[6..8] == [0, 0] {
+            return Err(Error::BadChecksum);
+        }
         if whole && uh.dst_port == dhcp::CLIENT_PORT && uh.src_port == dhcp::SERVER_PORT {
             let before = self.dhcp.state();
             let ev = self.dhcp.handle(now, data)?;
@@ -992,6 +996,37 @@ impl Stack {
         self.udp.as_mut().ok_or(Error::NoEntropy)
     }
 
+    /// Where a datagram of `len` bytes goes, and the hardware address of the next hop if it leaves
+    /// this host.
+    fn udp_route(
+        &mut self,
+        id: UdpId,
+        now: u64,
+        to: Option<(Ipv4, u16)>,
+        len: usize,
+    ) -> Result<(udp_sock::Outgoing, Option<Mac>), Error> {
+        let o = self.udp()?.outgoing(id, to, len)?;
+        if o.local {
+            return Ok((o, None));
+        }
+        if o.dst.0 == self.subnet_broadcast() {
+            return Err(Error::BadAddress);
+        }
+        let mac = self.route(now, o.dst.0)?;
+        Ok((o, Some(mac)))
+    }
+
+    /// Whether [`Stack::udp_start`] would send a datagram of `len` bytes now. The errors are the same.
+    pub fn udp_ready(
+        &mut self,
+        id: UdpId,
+        now: u64,
+        to: Option<(Ipv4, u16)>,
+        len: usize,
+    ) -> Result<(), Error> {
+        self.udp_route(id, now, to, len).map(|_| ())
+    }
+
     /// Sends one datagram to `to`, or to the socket's peer. One to this host goes straight into the
     /// queue of the socket it is for. `NeedArp` and `CacheFull`: nothing was sent because the hardware
     /// address of the next hop is still being looked up; try again after a [`Stack::poll`].
@@ -1003,71 +1038,102 @@ impl Stack {
         data: &[u8],
         tx: &mut dyn FnMut(&[u8]),
     ) -> Result<(), Error> {
-        let o = self.udp()?.outgoing(id, to, data.len())?;
-        if o.local {
-            self.udp()?.deliver(o.src, o.dst, data);
-            return Ok(());
+        if let Some(mut rest) = self.udp_start(id, now, to, data, tx)? {
+            while !self.udp_go_on(&mut rest, data, usize::MAX, tx)? {}
         }
-        if o.dst.0 == self.subnet_broadcast() {
-            return Err(Error::BadAddress);
-        }
-        let mac = self.route(now, o.dst.0)?;
-        if data.len() > udp_sock::MAX_UNFRAGMENTED {
-            return self.send_udp_in_parts(o, mac, data, tx);
-        }
-        self.buf[UDP_DATA..UDP_DATA + data.len()].copy_from_slice(data);
-        let ports = (o.src.1, o.dst.1);
-        self.send_udp_in_place(o.src.0, o.dst.0, mac, ports, data.len(), tx)
+        Ok(())
     }
 
-    fn send_udp_in_parts(
+    /// Like [`Stack::udp_send`], but of a datagram that leaves in fragments only the first one is sent.
+    /// The caller has to send the rest with [`Stack::udp_go_on`], and can do other things in between.
+    pub fn udp_start(
         &mut self,
-        o: udp_sock::Outgoing,
-        mac: Mac,
+        id: UdpId,
+        now: u64,
+        to: Option<(Ipv4, u16)>,
         data: &[u8],
         tx: &mut dyn FnMut(&[u8]),
-    ) -> Result<(), Error> {
+    ) -> Result<Option<InParts>, Error> {
+        let (o, mac) = self.udp_route(id, now, to, data.len())?;
+        let Some(mac) = mac else {
+            self.udp()?.deliver(o.src, o.dst, data);
+            return Ok(None);
+        };
+        if data.len() <= udp_sock::MAX_UNFRAGMENTED {
+            self.buf[UDP_DATA..UDP_DATA + data.len()].copy_from_slice(data);
+            let ports = (o.src.1, o.dst.1);
+            self.send_udp_in_place(o.src.0, o.dst.0, mac, ports, data.len(), tx)?;
+            return Ok(None);
+        }
         let uh = udp::Header {
             src_port: o.src.1,
             dst_port: o.dst.1,
         };
         let head = udp::header(o.src.0, o.dst.0, &uh, data)?;
-        self.ip_id = self.ip_id.wrapping_add(1);
-        let h = ipv4::Header {
-            src: o.src.0,
-            dst: o.dst.0,
-            proto: ipv4::PROTO_UDP,
-            ttl: ipv4::DEFAULT_TTL,
-            id: self.ip_id,
+        let mut parts = InParts {
+            ip: ipv4::Header {
+                src: o.src.0,
+                dst: o.dst.0,
+                proto: ipv4::PROTO_UDP,
+                ttl: ipv4::DEFAULT_TTL,
+                id: self.udp()?.part_id(o.dst.0),
+            },
+            mac,
+            sent: 0,
         };
+        // the first part has the UDP header; what fits after an IP header is a multiple of 8
+        let first = &data[..udp_sock::MAX_UNFRAGMENTED];
+        self.buf[IP_UDP..UDP_DATA].copy_from_slice(&head);
+        self.buf[UDP_DATA..UDP_DATA + first.len()].copy_from_slice(first);
+        self.send_part(&mut parts, udp::HEADER_LEN + first.len(), true, tx)?;
+        Ok(Some(parts))
+    }
+
+    /// Sends up to `count` more parts of a datagram, whose data must be what [`Stack::udp_start`] was
+    /// given. True when it is complete. An error if the address it comes from is not ours any more.
+    pub fn udp_go_on(
+        &mut self,
+        parts: &mut InParts,
+        data: &[u8],
+        count: usize,
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, Error> {
+        if self.ip != parts.ip.src {
+            return Err(Error::NotConfigured);
+        }
+        let rest = data.get(parts.sent - udp::HEADER_LEN..).unwrap_or(&[]);
+        let mut left = rest.len();
+        for c in rest.chunks(ipv4::MTU - ipv4::HEADER_LEN).take(count) {
+            left -= c.len();
+            self.buf[IP_UDP..IP_UDP + c.len()].copy_from_slice(c);
+            self.send_part(parts, c.len(), left > 0, tx)?;
+        }
+        Ok(left == 0)
+    }
+
+    /// Sends the `len` bytes that are in their place in the buffer as the next part.
+    fn send_part(
+        &mut self,
+        parts: &mut InParts,
+        len: usize,
+        more: bool,
+        tx: &mut dyn FnMut(&[u8]),
+    ) -> Result<(), Error> {
         eth::emit(
             &mut self.buf,
             &eth::Header {
-                dst: mac,
+                dst: parts.mac,
                 src: self.mac,
                 ethertype: eth::ETHERTYPE_IPV4,
             },
         )?;
-        // the first part has the UDP header; what fits after an IP header is a multiple of 8
-        let (first, rest) = data.split_at(udp_sock::MAX_UNFRAGMENTED);
-        self.buf[IP_UDP..UDP_DATA].copy_from_slice(&head);
-        self.buf[UDP_DATA..UDP_DATA + first.len()].copy_from_slice(first);
-        let mut part = ipv4::Part {
-            offset: 0,
-            more: true,
+        let part = ipv4::Part {
+            offset: parts.sent,
+            more,
         };
-        let mut len = udp::HEADER_LEN + first.len();
-        ipv4::emit_part(&mut self.buf[ETH_IP..], &h, part, len)?;
+        ipv4::emit_part(&mut self.buf[ETH_IP..], &parts.ip, part, len)?;
         self.transmit(IP_UDP + len, tx);
-        let mut chunks = rest.chunks(ipv4::MTU - ipv4::HEADER_LEN).peekable();
-        while let Some(c) = chunks.next() {
-            part.offset += len;
-            part.more = chunks.peek().is_some();
-            len = c.len();
-            self.buf[IP_UDP..IP_UDP + len].copy_from_slice(c);
-            ipv4::emit_part(&mut self.buf[ETH_IP..], &h, part, len)?;
-            self.transmit(IP_UDP + len, tx);
-        }
+        parts.sent += len;
         Ok(())
     }
 

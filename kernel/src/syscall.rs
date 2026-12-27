@@ -136,12 +136,15 @@ pub const SYS_ACCEPT: u64 = 44;
 /// a0 = socket, a1/a2 = data, a3 = timeout. TCP: returns how many bytes were taken, at least 1. UDP:
 /// one datagram, which may be empty and is sent whole (-EMSGSIZE if it is too long); a4 = where to
 /// (IPv4 address << 16 | port), or 0 for the peer. Naming a destination takes what SYS_CONNECT takes:
-/// the connect right, network access and a syscall filter that allows SYS_CONNECT.
+/// the connect right, network access and a syscall filter that allows SYS_CONNECT. A datagram of more
+/// than 4096 bytes waits when the memory for such ones is in use: -ENOBUFS if it still is when the time
+/// is up (-ETIMEDOUT is for the hardware address of the next hop).
 pub const SYS_SOCK_SEND: u64 = 45;
 /// a0 = socket, a1/a2 = buffer, a3 = timeout; returns the bytes received. TCP: 0 is the end of the
 /// stream. UDP: one datagram; a4 = where to put 12 bytes about it, or 0: the sender's IPv4 address
 /// (4 bytes), its port (u16), 2 zero bytes and the length of the datagram (u32), of which the part
-/// that does not fit in the buffer is lost.
+/// that does not fit in the buffer is lost. -ENOBUFS: there is a datagram, but until the time was up
+/// no memory to copy more than 4096 bytes of it; it is still there.
 pub const SYS_SOCK_RECV: u64 = 46;
 pub const SYS_SHUTDOWN: u64 = 47;
 pub const SYS_RESOLVE: u64 = 48;
@@ -314,7 +317,6 @@ const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
 const EMFILE: u64 = (-24i64) as u64;
 const EMSGSIZE: u64 = (-90i64) as u64;
-const ENOBUFS: u64 = (-105i64) as u64;
 /// Writing to a pipe nobody reads.
 const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.
@@ -535,11 +537,21 @@ fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
 
 /// Whether every page of the range is mapped for the process, which is what [user_read] needs.
 fn user_readable(ptr: u64, len: u64) -> bool {
+    user_accessible(ptr, len, false)
+}
+
+/// Whether every page of the range is mapped writable for the process, which is what [user_write]
+/// needs. Nothing is written.
+fn user_writable(ptr: u64, len: u64) -> bool {
+    user_accessible(ptr, len, true)
+}
+
+fn user_accessible(ptr: u64, len: u64, write: bool) -> bool {
     let (Some(space), Some(end)) = (current_space(), ptr.checked_add(len)) else {
         return false;
     };
     let mut space = space.lock();
-    len == 0 || space.ensure(ptr as usize, len as usize, false) && end > ptr
+    len == 0 || space.ensure(ptr as usize, len as usize, write) && end > ptr
 }
 
 fn user_write(ptr: u64, data: &[u8]) -> bool {
@@ -1634,18 +1646,15 @@ fn dispatch(f: &mut Frame) {
             {
                 return f.x[0] = EPERM;
             }
-            let (len, _io) = crate::mm::heap::io_len(a2);
-            if s.is_udp() && len < a2 {
-                return f.x[0] = ENOBUFS; // a part of a datagram is not sent
-            }
-            let Some(data) = user_read(a1, len) else {
+            if !user_readable(a1, a2) {
                 return f.x[0] = EFAULT;
-            };
+            }
             let deadline = match net_deadline(a3) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            match crate::netdev::sock_send(&s, &data, to, deadline) {
+            let read = |n| user_read(a1, n as u64);
+            match crate::netdev::sock_send(&s, a2 as usize, to, deadline, &read) {
                 Ok(n) => n as u64,
                 Err(e) => e as u64,
             }
@@ -1664,30 +1673,25 @@ fn dispatch(f: &mut Frame) {
             } else {
                 a2
             };
-            let room = a2 as usize;
-            let (a2, _io) = crate::mm::heap::io_len(a2);
             // the buffers must be writable before anything is consumed
             let about = f.x[4];
-            if !user_write(a1, &alloc::vec![0u8; a2 as usize])
-                || (about != 0 && !user_write(about, &[0; 12]))
-            {
+            if !user_writable(a1, a2) || (about != 0 && !user_writable(about, 12)) {
                 return f.x[0] = EFAULT;
             }
             let deadline = match net_deadline(a3) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            let mut buf = alloc::vec![0u8; a2 as usize];
-            match crate::netdev::sock_recv(&s, &mut buf, room, deadline) {
-                Ok((n, r)) => {
+            match crate::netdev::sock_recv(&s, a2 as usize, deadline) {
+                Ok(taken) => {
                     let mut b = [0u8; 12];
-                    if let Some(r) = r {
+                    if let Some(r) = taken.about {
                         b[..4].copy_from_slice(&r.from.0);
                         b[4..6].copy_from_slice(&r.from.1.to_le_bytes());
                         b[8..].copy_from_slice(&(r.len as u32).to_le_bytes());
                     }
-                    if user_write(a1, &buf[..n]) && (about == 0 || user_write(about, &b)) {
-                        n as u64
+                    if user_write(a1, &taken.data) && (about == 0 || user_write(about, &b)) {
+                        taken.data.len() as u64
                     } else {
                         EFAULT // another thread unmapped it meanwhile
                     }

@@ -154,7 +154,7 @@ fn receive(w: &mut World, socks: [UdpId; 2]) -> u32 {
     let mut b = [0u8; 2048];
     let mut n = 0;
     for s in socks {
-        match w.stack.udp().unwrap().recv(s, &mut b, 2048) {
+        match w.stack.udp().unwrap().recv(s, &mut b) {
             Ok(r) => {
                 assert_eq!(r.copied, r.len);
                 n += 1;

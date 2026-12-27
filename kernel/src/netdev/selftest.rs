@@ -32,11 +32,22 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
 /// Runs embedded programs and waits until `exits` more of them (counting the children they spawn)
 /// have exited with status 0 and none faulted.
 fn run_programs(progs: &[(&str, &[&str])], exits: u32, within_ms: u64) {
+    run_programs_and(progs, exits, within_ms, || {});
+}
+
+/// The same; calls `meanwhile` once they are started.
+fn run_programs_and(
+    progs: &[(&str, &[&str])],
+    exits: u32,
+    within_ms: u64,
+    meanwhile: impl FnOnce(),
+) {
     let ok = crate::syscall::EXITS_OK.load(Ordering::Relaxed);
     let faults = crate::syscall::USER_FAULTS.load(Ordering::Relaxed);
     for (name, args) in progs {
         crate::proc::spawn_program_args(name, args).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
     }
+    meanwhile();
     let t0 = uptime_ms();
     while uptime_ms() < t0 + within_ms
         && crate::syscall::EXITS_OK.load(Ordering::Relaxed) < ok + exits
@@ -139,12 +150,56 @@ fn tcp_selftest() {
     crate::println!(
         "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once; {open} slot(s) still lingering)"
     );
+    buffer_selftest();
 }
 
 impl Net {
     fn in_use(&self) -> usize {
         self.stack.tcp_in_use()
     }
+}
+
+/// The memory for I/O that all users share: a program that waits for a socket holds none of it, and one
+/// with a long datagram waits until there is some.
+fn buffer_selftest() {
+    // one for a datagram, a listener and a connection
+    run_programs_and(&[("netcheck", &["idle"])], 4, 30_000, || {
+        let t = uptime_ms();
+        while uptime_ms() < t + 10_000 && live_sockets() != 4 {
+            crate::irq::wait();
+        }
+        assert_eq!(live_sockets(), 4, "netcheck idle did not open its sockets");
+        // they take some while they fill the connection, which is over long before they stop waiting
+        let start = uptime_ms();
+        let mut last_used = start;
+        while uptime_ms() < start + 3000 && uptime_ms() < last_used + 500 {
+            if heap::io_in_use() != 0 {
+                last_used = uptime_ms();
+            }
+            crate::irq::wait();
+        }
+        assert!(
+            uptime_ms() >= last_used + 500,
+            "programs that wait for a socket hold {} bytes of buffers",
+            heap::io_in_use()
+        );
+    });
+    let all = || heap::io_datagram(heap::IO_DATAGRAM_MAX, false).expect("nobody else has any");
+    let held = all();
+    run_programs(&[("netcheck", &["big", "none"])], 2, 30_000);
+    drop(held);
+    let held = all();
+    run_programs_and(&[("netcheck", &["big", "late"])], 2, 30_000, || {
+        let t = uptime_ms();
+        while uptime_ms() < t + 500 {
+            crate::irq::wait();
+        }
+        drop(held);
+    });
+    assert_eq!(heap::io_in_use(), 0, "a buffer's share was not given back");
+    crate::println!(
+        "selftest: net buffers OK (waiting programs hold none, long datagrams wait for theirs)"
+    );
 }
 
 /// Boot self-test: the loopback TCP tests (no NIC needed), then, with a NIC, DHCP, ARP, ICMP echo,

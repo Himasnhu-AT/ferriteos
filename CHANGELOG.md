@@ -7,7 +7,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 
 ### Added
 - Network: 256 TCP sockets at once for programs (it was 8 for the whole system), and 32 more that only system processes can take. A process may have 48 (`SYS_SOCKET` and `SYS_ACCEPT` then return EMFILE) and a job 128; a connection counts until it is finished, not only until it is closed. A listener's backlog can be 16 ([#86](https://github.com/Himasnhu-AT/ferriteos/issues/86)).
-- Network: packets that arrive in fragments are put together, with fixed limits on memory, on time and per sender, and refused when parts overlap. Datagrams of more than 1472 bytes are sent in fragments.
+- Network: packets that arrive in fragments are put together, with fixed limits on memory, on time and per sender, and refused when parts overlap. Datagrams of more than 1472 bytes are sent in fragments. A program that waits for a socket holds no kernel memory for it; a datagram of more than 4096 bytes may have to wait for some (ENOBUFS when its time is up).
 - Network: UDP sockets for programs. `SYS_SOCKET` with argument 1 makes one, and the calls for TCP sockets work on it: `SYS_SOCK_SEND` takes a destination in its fifth argument, `SYS_SOCK_RECV` a place for the sender's address (`net_udp`, `sock_send_to` and `sock_recv_from` in the userland library). 64 in the system, 16 per process.
 - Network: names are looked up at the same time, 32 in the system and 16 per job (it was one; a second lookup failed with EBUSY). One more waits for a place until its timeout; some places are kept for system processes and for jobs that have no lookup.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).

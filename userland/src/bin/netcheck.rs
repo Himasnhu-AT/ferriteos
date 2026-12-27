@@ -27,6 +27,13 @@ use userland::*;
 ///                 quota (run by "shares")
 ///   heir          a fork accepts a connection on the listener it inherited, and it counts for the
 ///                 fork, not for the listener's owner (run by "shares")
+///   idle          starts "idle-user" as a user
+///   idle-user     three processes that wait for 4 seconds, one for a datagram, one for data and one for
+///                 room to send, with buffers of 16 KiB (the kernel test checks that they hold no memory)
+///   big WHEN      starts "big-user WHEN" as a user, with a socket that has a datagram of 60000 bytes
+///   big-user none|late
+///                 receives that and sends one back while the kernel has no memory for long datagrams:
+///                 it never gets any, or it does after a while
 ///   disabled      sockets are off in the kernel (no entropy): socket() must fail with ENOTSUP
 /// Exits 0 only if everything behaved as specified.
 const LO: [u8; 4] = [127, 0, 0, 1];
@@ -810,6 +817,106 @@ fn udp_echo(port: u16) {
     uprintln!("netcheck: datagrams of up to {MOST} bytes went to the host and came back");
 }
 
+/// The user that programs run as whose memory in the kernel is limited.
+const UID: u32 = 1000;
+
+fn idle_user() -> ! {
+    const WAIT: u64 = 4000;
+    let mut buf = [0u8; 16 * 1024];
+    let u = udp_socket();
+    expect("bind", sock_bind(u, LO, 7301), 0);
+    let (_, c, _) = pair(7302);
+    let receiver = fork();
+    if receiver == 0 {
+        expect("no datagram", sock_recv(u, &mut buf, WAIT), ETIMEDOUT);
+        exit(0)
+    }
+    let sender = fork();
+    if sender == 0 {
+        // nobody reads what is sent
+        let mut sent = 0;
+        let r = loop {
+            match sock_send(c, &buf, WAIT) {
+                n if n > 0 => sent += n,
+                e => break e,
+            }
+        };
+        expect("no room to send", r, ETIMEDOUT);
+        check(sent >= buf.len() as i64, "the buffers took too little");
+        exit(0)
+    }
+    check(receiver > 0 && sender > 0, "fork");
+    expect("no data", sock_recv(c, &mut buf, WAIT), ETIMEDOUT);
+    for _ in 0..2 {
+        expect("a process that waited", wait().1, 0);
+    }
+    exit(0)
+}
+
+const BIG: usize = 60_000;
+const BIG_PORT: u16 = 7303;
+
+fn big_user(late: bool) -> ! {
+    const S: u64 = 0;
+    let mut buf = [0u8; BIG];
+    let wait = if late { 20_000 } else { 100 };
+    let r = sock_recv(S, &mut buf, wait);
+    if late {
+        expect("receive a long datagram", r, BIG as i64);
+        check(
+            buf.iter().enumerate().all(|(i, b)| *b == pat(i)),
+            "the long datagram has other bytes",
+        );
+    } else {
+        expect("receive a long datagram without memory", r, ENOBUFS);
+    }
+    expect(
+        "send a long datagram",
+        sock_send_to(S, LO, BIG_PORT, &buf, wait),
+        if late { BIG as i64 } else { ENOBUFS },
+    );
+    // short ones do not need any
+    expect(
+        "send a short datagram",
+        sock_send_to(S, LO, BIG_PORT, b"short", wait),
+        5,
+    );
+    exit(0)
+}
+
+fn big(when: &str) {
+    let s = udp_socket();
+    expect("bind", sock_bind(s, LO, BIG_PORT), 0);
+    let mut buf = [0u8; BIG];
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = pat(i);
+    }
+    // a system process is not limited
+    expect(
+        "send a long datagram as a system process",
+        sock_send_to(s, LO, BIG_PORT, &buf, 1000),
+        BIG as i64,
+    );
+    let caps = [(s, R_SEND | R_RECV | R_CONNECT)];
+    let p = spawn_caps_user("netcheck", &["big-user", when], &caps, UID);
+    check(p >= 0, "spawn a user's program");
+    let (pid, code) = wait();
+    check(pid == p, "wait returned another child");
+    expect("a user's program with a long datagram", code, 0);
+    // the one the program could not receive is still there, or the one it sent
+    buf.fill(0);
+    expect(
+        "the long datagram",
+        sock_recv(s, &mut buf, 1000),
+        BIG as i64,
+    );
+    check(
+        buf.iter().enumerate().all(|(i, b)| *b == pat(i)),
+        "the long datagram has other bytes",
+    );
+    expect_datagram("the short datagram", s, b"short");
+}
+
 struct Saved(core::cell::Cell<(u64, u64, u64)>);
 // SAFETY: a user process here is single-threaded; the cell is only used from _start.
 unsafe impl Sync for Saved {}
@@ -933,6 +1040,20 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             );
             exit(0)
         }
+        "idle" => {
+            let p = spawn_user("netcheck", &["idle-user"], NO_CAP, 0, UID);
+            check(p >= 0, "spawn a user's program");
+            let (pid, code) = wait();
+            check(pid == p, "wait returned another child");
+            expect("a user's program that waits", code, 0);
+            exit(0)
+        }
+        "idle-user" => idle_user(),
+        "big" => {
+            big(a.get(1).unwrap_or("late"));
+            exit(0)
+        }
+        "big-user" => big_user(a.get(1) == Some("late")),
         "child-denied" => denied(),
         "child-peer" => peer_only(),
         "child-filter" => {

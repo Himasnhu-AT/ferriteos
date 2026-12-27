@@ -97,6 +97,31 @@ fn graceful_close_reaches_time_wait_then_frees_the_slot() {
 }
 
 #[test]
+fn how_much_can_be_sent_and_read_is_known_before() {
+    let mut d = Duo::new(fast_cfg(), 8 * 1024, 8 * 1024);
+    let (c, s, l) = d.connect(80);
+    assert_eq!(d.a.room(c), Ok(8 * 1024));
+    assert_eq!((d.a.unread(c), d.b.unread(s)), (Ok(0), Ok(0)));
+    assert_eq!(d.a.send(c, &[7; 3000]), Ok(3000));
+    assert_eq!(d.a.room(c), Ok(8 * 1024 - 3000));
+    assert_eq!(d.a.send(c, &[7; 8 * 1024]), Ok(8 * 1024 - 3000));
+    assert_eq!(d.a.room(c), Err(Error::WouldBlock));
+    assert_eq!(d.a.send(c, b"x"), Err(Error::WouldBlock));
+    assert_eq!(d.a.send(c, b""), Ok(0));
+    d.run(1000);
+    assert_eq!(d.b.unread(s), Ok(8 * 1024));
+    assert_eq!(d.b.recv(s, &mut [0; 192]), Ok(192));
+    assert_eq!(d.b.unread(s), Ok(8000));
+    // the errors are those of sending
+    d.a.shutdown_write(c).unwrap();
+    assert_eq!(d.a.room(c), Err(Error::Closed));
+    assert_eq!(d.a.send(c, b""), Err(Error::Closed));
+    assert_eq!(d.b.room(l), Err(Error::NotConnected));
+    d.a.close(c, d.now).unwrap();
+    assert_eq!(d.a.unread(c), Err(Error::BadSocket));
+}
+
+#[test]
 fn half_close_still_delivers_the_other_direction() {
     let mut d = Duo::new(fast_cfg(), 8 * 1024, 8 * 1024);
     let (c, s, _) = d.connect(80);

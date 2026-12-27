@@ -8,9 +8,10 @@
 //! - a datagram arrives whole or not at all. One that does not fit in the queue any more is dropped,
 //!   and so is one for a port nobody has. UDP tells nobody: not the sender, not the receiver;
 //! - only unicast. Nothing is sent to or accepted for a broadcast or multicast address;
-//! - a connected socket receives only from its peer, also what was queued before it was connected. A socket that sends without having been bound
-//!   gets a random port, so that somebody off the path has to guess where an answer is expected.
-use crate::rng::ChaCha20Rng;
+//! - a connected socket receives only from its peer: what others sent before it was connected is
+//!   dropped. A socket that sends without having been bound gets a random port, so that somebody off
+//!   the path has to guess where an answer is expected.
+use crate::rng::{self, ChaCha20Rng};
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Owner, dhcp, ipv4, udp};
 
 /// Entries of the largest table.
@@ -154,6 +155,9 @@ pub struct Udp {
     cfg: Config,
     local_ip: Ipv4,
     rng: ChaCha20Rng,
+    /// See [`Udp::part_id`].
+    id_key: [u8; 32],
+    parts_sent: u16,
     dropped: u32,
 }
 
@@ -172,11 +176,16 @@ impl Udp {
         {
             return Err(Error::NoSpace);
         }
+        let mut rng = ChaCha20Rng::from_seed(seed);
+        let mut id_key = [0u8; 32];
+        rng.fill(&mut id_key);
         Ok(Udp {
             socks,
             cfg,
             local_ip: IP_ANY,
-            rng: ChaCha20Rng::from_seed(seed),
+            rng,
+            id_key,
+            parts_sent: 0,
             dropped: 0,
         })
     }
@@ -371,9 +380,23 @@ impl Udp {
     }
 
     /// Takes the oldest datagram off the queue (`WouldBlock`: there is none). A socket that is not
-    /// bound cannot receive (`InvalidState`). `room` is the size of the buffer the caller really has:
-    /// a datagram that would fit there but not in `out` stays in the queue (`NoSpace`).
-    pub fn recv(&mut self, id: UdpId, out: &mut [u8], room: usize) -> Result<Received, Error> {
+    /// bound cannot receive (`InvalidState`).
+    pub fn recv(&mut self, id: UdpId, out: &mut [u8]) -> Result<Received, Error> {
+        let (from, len) = self.next(id)?;
+        let s = self.sock(id)?;
+        s.take(&mut [], RECORD);
+        let copied = len.min(out.len());
+        s.take(&mut out[..copied], len);
+        Ok(Received { copied, len, from })
+    }
+
+    /// The length of the datagram that [`Udp::recv`] would take, with the same errors: so much memory
+    /// is needed for it, and none while there is no datagram.
+    pub fn next_len(&mut self, id: UdpId) -> Result<usize, Error> {
+        Ok(self.next(id)?.1)
+    }
+
+    fn next(&mut self, id: UdpId) -> Result<((Ipv4, u16), usize), Error> {
         let s = self.sock(id)?;
         if s.port == 0 {
             return Err(Error::InvalidState);
@@ -383,13 +406,18 @@ impl Udp {
         }
         let mut h = [0u8; RECORD];
         s.take(&mut h, 0);
-        let (from, len) = record(h);
-        if out.len() < len.min(room) {
-            return Err(Error::NoSpace);
-        }
-        s.take(&mut [], RECORD);
-        let copied = len.min(out.len());
-        s.take(&mut out[..copied], len);
-        Ok(Received { copied, len, from })
+        Ok(record(h))
+    }
+
+    /// The IPv4 id of a datagram that leaves in fragments. It must differ from those of the last ones
+    /// to the same address. It also has to say nothing to anybody else: with the id of the answers to
+    /// pings, which anyone can ask for, somebody off the path could forge a fragment that fits. So
+    /// these are counted by themselves, from a start for each address that only we can compute.
+    pub(crate) fn part_id(&mut self, to: Ipv4) -> u16 {
+        self.parts_sent = self.parts_sent.wrapping_add(1);
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&to);
+        let b = rng::block(&self.id_key, 0, &nonce);
+        u16::from_le_bytes([b[0], b[1]]).wrapping_add(self.parts_sent)
     }
 }

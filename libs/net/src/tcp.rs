@@ -18,7 +18,8 @@
 //!
 //! Not implemented (and refused or ignored explicitly): SACK, timestamps, ECN, urgent data,
 //! delayed ACKs (every data segment is acknowledged at once), Nagle (small writes are coalesced
-//! only by the poll interval), keep-alive, IP options and fragments (the IP layer rejects them).
+//! only by the poll interval), keep-alive, IP options (the IP layer rejects them). A segment that comes
+//! in fragments is whole when it gets here (see [`crate::reassembly`]).
 //!
 //! A socket is charged to the [`Owner`] that opened or accepted it, for as long as it is in the table.
 //! That includes the time after its owner closed it, while the connection finishes, so that opening
@@ -876,11 +877,9 @@ impl Tcp {
         ))
     }
 
-    /// Queues data for sending; returns how many bytes were taken (0 is never returned for a
-    /// non-empty buffer: a full buffer is `WouldBlock`).
-    pub fn send(&mut self, id: SockId, data: &[u8]) -> Result<usize, Error> {
-        let i = self.idx(id)?;
-        let s = &mut self.socks[i];
+    /// How many bytes [`Tcp::send`] would take now, at least 1 (`WouldBlock`: none).
+    pub fn room(&self, id: SockId) -> Result<usize, Error> {
+        let s = &self.socks[self.idx(id)?];
         if let Some(e) = s.err {
             return Err(e);
         }
@@ -890,18 +889,31 @@ impl Tcp {
             State::Closed | State::Listen => return Err(Error::NotConnected),
             _ => return Err(Error::Closed),
         }
-        if data.is_empty() {
+        match s.tx.len() - s.tx_len {
+            0 => Err(Error::WouldBlock),
+            free => Ok(free),
+        }
+    }
+
+    /// Queues data for sending; returns how many bytes were taken (0 is never returned for a
+    /// non-empty buffer: a full buffer is `WouldBlock`).
+    pub fn send(&mut self, id: SockId, data: &[u8]) -> Result<usize, Error> {
+        let room = self.room(id);
+        if data.is_empty() && matches!(room, Ok(_) | Err(Error::WouldBlock)) {
             return Ok(0);
         }
-        let free = s.tx.len() - s.tx_len;
-        if free == 0 {
-            return Err(Error::WouldBlock);
-        }
-        let n = free.min(data.len());
+        let n = room?.min(data.len());
+        let i = self.idx(id)?;
+        let s = &mut self.socks[i];
         let at = s.tx_head + s.tx_len;
         ring_write(s.tx, at, &data[..n]);
         s.tx_len += n;
         Ok(n)
+    }
+
+    /// How many bytes were received and not read yet.
+    pub fn unread(&self, id: SockId) -> Result<usize, Error> {
+        Ok(self.socks[self.idx(id)?].rx_len)
     }
 
     /// Reads received data. `Ok(0)` means the peer closed its side and everything was read; a
