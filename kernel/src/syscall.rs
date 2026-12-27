@@ -638,8 +638,9 @@ fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
 
 /// Most bytes one stream write or read moves per call.
 const STREAM_MAX: u64 = 64 * 1024;
-/// Pages of one shared-memory object (4 MiB): its frame list is one allocation in the kernel heap.
-const SHM_MAX_PAGES: u64 = 1024;
+/// Pages of one shared-memory object (32 MiB, enough for the pixels of a 3840 x 2160 window): its
+/// frame list is one allocation in the kernel heap, of 64 KiB at most.
+const SHM_MAX_PAGES: u64 = 8192;
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 ///
@@ -846,7 +847,12 @@ fn dispatch(f: &mut Frame) {
             }
             let (meter, reserve) =
                 sched::with_current(|t| (t.meter.clone(), t.ident.class != sandbox::Class::System));
-            match Shm::new(a0 as usize, &meter, reserve) {
+            // clearing the pages takes a while: interrupts get in, and a caller that is killed stops
+            let mut go_on = || {
+                sched::preempt_point();
+                !sched::killed_user()
+            };
+            match Shm::new(a0 as usize, &meter, reserve, &mut go_on) {
                 Ok(s) => add_cap(Cap {
                     obj: Obj::Shm(Arc::new(s)),
                     rights: ipc::R_MAP | ipc::R_WRITE | ipc::R_GRANT,
@@ -861,7 +867,11 @@ fn dispatch(f: &mut Frame) {
                     );
                     ENOMEM
                 }
-                Err(crate::mm::uspace::ShmError::NoMemory) => ENOMEM,
+                // a killed caller never sees the answer
+                Err(
+                    crate::mm::uspace::ShmError::NoMemory
+                    | crate::mm::uspace::ShmError::Interrupted,
+                ) => ENOMEM,
             }
         }
         SYS_SHM_MAP => {

@@ -1,8 +1,9 @@
 //! The kernel's end of the link to `deskd`, the EL0 session daemon (see `libs/deskproto`).
 //!
 //! The kernel creates two pipes, starts the daemon with their far ends as capabilities 0 (commands
-//! in) and 1 (events out), and keeps the near ends. The desktop loop must never wait for a process,
-//! so everything here uses the pipes' non-blocking calls: frames that do not fit are queued in an
+//! in) and 1 (events out), and keeps the near ends. Capability 2 is the window server's endpoint,
+//! which the daemon makes the capabilities of the programs it starts from. The desktop loop must
+//! never wait for a process, so everything here uses the pipes' non-blocking calls: frames that do not fit are queued in an
 //! outbox (bounded) and sent on the next call.
 use crate::ipc::{self, Cap, Obj};
 use crate::pipe::{self, Poll};
@@ -26,7 +27,7 @@ pub struct Link {
 
 /// Starts the daemon; with `disk` its file service keeps the files on the block device. An error
 /// is a boot-time bug (no memory, program missing).
-pub fn spawn(disk: bool) -> Result<Link, String> {
+pub fn spawn(disk: bool, windows: &Cap) -> Result<Link, String> {
     let args: &[&str] = if disk { &["--disk"] } else { &[] };
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(args, &mut blob).map_err(|_| "cannot encode deskd's arguments")?;
@@ -43,6 +44,7 @@ pub fn spawn(disk: bool) -> Result<Link, String> {
             rights: ipc::R_SEND,
             badge: 0,
         },
+        windows.clone(),
     ];
     let image = crate::proc::find_program("deskd").ok_or("the deskd program is not embedded")?;
     let pid = crate::proc::spawn_elf(
@@ -131,6 +133,8 @@ impl Link {
 /// new daemon is started after a pause that grows with every failure in a row.
 pub struct Supervisor {
     disk: bool,
+    /// Lets programs reach the window server; each daemon gets a copy.
+    windows: Cap,
     phase: Phase,
     restarts: Restarts,
     /// False once a daemon said it has no disk, in an image without the development accounts: the
@@ -150,10 +154,11 @@ enum Phase {
 }
 
 impl Supervisor {
-    pub fn start(disk: bool) -> Result<Supervisor, String> {
-        let link = spawn(disk)?;
+    pub fn start(disk: bool, windows: Cap) -> Result<Supervisor, String> {
+        let link = spawn(disk, &windows)?;
         Ok(Supervisor {
             disk,
+            windows,
             phase: Phase::Up(link),
             restarts: Restarts::default(),
             restartable: true,
@@ -243,7 +248,7 @@ impl Supervisor {
             }
             Phase::Waiting(at) => {
                 if now >= *at {
-                    match spawn(self.disk) {
+                    match spawn(self.disk, &self.windows) {
                         Ok(link) => self.phase = Phase::Up(link),
                         Err(e) => {
                             crate::sys::klog(&e);

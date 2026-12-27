@@ -42,6 +42,9 @@ mod virtio;
 mod virtio_blk;
 mod virtio_net;
 mod virtio_rng;
+mod windows;
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+mod windows_selftest;
 
 use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
@@ -161,9 +164,11 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         }
         desk.tick();
         // repaint only what changed and present just those rectangles
+        let since = desktop::uptime_ms();
         let damaged = desk.render(&mut canvas);
         if !damaged.is_empty() {
             disp.present(&canvas, &damaged);
+            desk.painted(since);
         }
         // block until the next timer tick (10 ms; input is polled), leaving the CPU to other
         // threads: waiting in wfi would keep this System thread runnable
