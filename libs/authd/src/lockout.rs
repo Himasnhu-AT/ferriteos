@@ -407,10 +407,15 @@ impl Table {
         if let Some(s) = self.known(name) {
             s.check(now)?;
         }
-        if !self.map.contains_key(name) && now < self.full_until() {
-            self.overflow.check(now)?;
+        if self.map.contains_key(name) {
+            return Ok(());
         }
-        Ok(())
+        // the lock that all names without a slot share, until there is a slot
+        State {
+            locked_until: self.overflow.locked_until.min(self.full_until()),
+            ..State::default()
+        }
+        .check(now)
     }
 
     /// Until when a name that is not in the table finds no room in it: the end of the first lock, if
@@ -800,6 +805,29 @@ mod tests {
         assert_eq!(t.len(), 4);
         // once a slot can be had again, so can an attempt
         assert!(t.check("never-tried", 8000).is_ok());
+    }
+
+    #[test]
+    fn a_name_without_a_slot_is_told_when_it_can_have_one() {
+        let long = Policy {
+            base_delay_ms: 8000,
+            ..P
+        };
+        let mut t = Table::new();
+        for n in ["a", "b", "c", "d"] {
+            for _ in 0..4 {
+                t.record_failure(n, 0, &long).unwrap(); // locked until 8000
+            }
+        }
+        for _ in 0..4 {
+            // the lock they share would last until 15 000
+            assert_eq!(t.record_failure("new", 7000, &long), Err(TableFull));
+        }
+        let wait = Locked {
+            retry_after_ms: 1000,
+        };
+        assert_eq!(t.check("new", 7000), Err(wait));
+        assert!(t.check("new", 8000).is_ok());
     }
 
     #[test]
