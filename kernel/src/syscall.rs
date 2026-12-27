@@ -45,6 +45,16 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+/// The service registry. a0 = the operation, a1 = a capability for the registry, a2/a3 = a service name.
+/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send,
+/// receive and grant rights, a copy of which clients get, to send only (needs R_RECV on a1; EEXIST if a live process has the
+/// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
+/// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
+/// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
+/// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
+/// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
+/// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
+pub const SYS_SERVICE: u64 = 104;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
 /// bits 32..64. Only a system process may use it (EPERM otherwise).
@@ -87,7 +97,8 @@ pub const SYS_SPAWN_IMAGE: u64 = 35;
 /// a0 = the address (when bit 8 of a2 asks for exactly it; else 0), a1 = length in bytes, a2 =
 /// protection (bit 0 read, 1 write, 2 execute) | [MAP_FIXED] | [MAP_SHARED], a3 = a shared-memory
 /// capability to map pages of (NONE: zeroed memory), a4 = offset into the object in bytes. The pages
-/// get frames when they are first touched. Returns the address, or the negative error.
+/// get frames when they are first touched. Returns the address, or the negative error. Memory that can be
+/// written and run, and shared memory (with [MAP_SHARED]) that can be run, are EINVAL.
 pub const SYS_MMAP: u64 = 34;
 /// a0 = address, a1 = length (both multiples of the page size): unmaps what `mmap` mapped there.
 /// What is not mapped is skipped.
@@ -150,7 +161,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_CLOCK: u64 = 51;
 
 /// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
-/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// endpoint has exited, or the provider that offered it as a service has and nobody else came to receive
+/// on it (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
@@ -243,6 +255,7 @@ const _: () = {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_SERVICE,
     );
 };
 
@@ -628,7 +641,7 @@ fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap 
 fn add_cap(c: Cap) -> u64 {
     // a full table hands the capability back; it is dropped here, outside the scheduler lock
     match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(i) => i as u64,
+        Ok(h) => h,
         Err(c) => {
             drop(c);
             ENOMEM
@@ -639,11 +652,93 @@ fn add_cap(c: Cap) -> u64 {
 /// Like [add_cap], but a full table is EMFILE.
 fn add_cap_emfile(c: Cap) -> u64 {
     match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(i) => i as u64,
+        Ok(h) => h,
         Err(c) => {
             drop(c);
             EMFILE
         }
+    }
+}
+
+/// SYS_SERVICE (see the constant).
+fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
+    use sandbox::services::{MAX_NAME, Name, Refused};
+    let need = match op {
+        0 => ipc::R_RECV,
+        1 => ipc::R_SEND,
+        2 => ipc::R_GRANT,
+        _ => return EINVAL,
+    };
+    let Some(Cap {
+        obj: Obj::Registry(scope),
+        rights,
+        ..
+    }) = cap_of(registry)
+    else {
+        return EBADF;
+    };
+    if rights & need == 0 {
+        return EPERM;
+    }
+    if len > MAX_NAME as u64 {
+        return EINVAL;
+    }
+    let Some(raw) = user_read(ptr, len) else {
+        return EFAULT;
+    };
+    let Some(name) = Name::new(&raw) else {
+        return EINVAL;
+    };
+    let refused = |why| match why {
+        Refused::Scope | Refused::Reserved => EPERM,
+        Refused::Taken => EEXIST,
+        Refused::Full => ENOMEM,
+        Refused::Unknown => ENOENT,
+    };
+    match op {
+        0 => {
+            let Some(cap) = cap_of(offer) else {
+                return EBADF;
+            };
+            if !matches!(cap.obj, Obj::Endpoint(_)) {
+                return EBADF;
+            }
+            // who cannot receive on it serves nobody: a client could register what it connected to, and
+            // keep it from being dead when its provider ends
+            let provider = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT;
+            if cap.rights & provider != provider {
+                return EPERM;
+            }
+            let Ok(offer) = cap.derive(ipc::R_SEND, None) else {
+                return EPERM;
+            };
+            let class = sched::with_process(|t| t.ident.class);
+            match crate::service::register(&scope, class, name, offer) {
+                Ok(()) => 0,
+                Err(why) => {
+                    if why == Refused::Reserved {
+                        report(format_args!(
+                            "sandbox: pid {} (class {class:?}) may not register the service {}",
+                            current_id(),
+                            core::str::from_utf8(name.as_bytes()).unwrap_or("?")
+                        ));
+                    }
+                    refused(why)
+                }
+            }
+        }
+        1 => match crate::service::connect(&scope, &name, rights & ipc::R_GRANT != 0) {
+            Ok(cap) => add_cap_emfile(cap),
+            Err(why) => refused(why),
+        },
+        _ => match scope.narrowed(name) {
+            Some(scope) => add_cap_emfile(Cap {
+                obj: Obj::Registry(scope),
+                rights,
+                badge: 0,
+            }),
+            None => EPERM,
+        },
     }
 }
 
@@ -795,6 +890,11 @@ fn dispatch(f: &mut Frame) {
             if a2 as usize > ipc::MAX_MSG {
                 return f.x[0] = E2BIG;
             }
+            // over the job's rate the send is refused at once, whatever the timeout: it never waits
+            // for its turn, and the receiver is not bothered
+            if !sched::may_send() {
+                return f.x[0] = EAGAIN;
+            }
             let Some(data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;
             };
@@ -807,9 +907,13 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            let deadline = match deadline_arg(f.x[4]) {
-                Ok(d) => d,
-                Err(e) => return f.x[0] = e,
+            let deadline = match f.x[4] {
+                // not even until the next tick: a service answers a client that may never receive
+                0 => Some(0),
+                ms => match deadline_arg(ms) {
+                    Ok(d) => d,
+                    Err(e) => return f.x[0] = e,
+                },
             };
             let msg = ipc::Msg {
                 data,
@@ -855,14 +959,14 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => return f.x[0] = e,
             };
             let reply = f.x[8] == SYS_RECV_REPLY;
-            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply)
-            {
-                Ok(m) => m,
-                Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
-                Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
-                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
-                Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
-            };
+            let ipc::Msg { data, cap, badge } =
+                match ipc::recv(&ep, current_id(), deadline, reply, a3 == 0) {
+                    Ok(m) => m,
+                    Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
+                    Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
+                    Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
+                    Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
+                };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
             }
@@ -987,10 +1091,15 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_CAP_DERIVE => {
-            // a0 = capability, a1 = rights mask, a2 = badge to stamp (NONE = keep the current badge)
+            // a0 = capability, a1 = the rights of the copy, a2 = badge to stamp (NONE = keep the
+            // current badge). Asking for a right the capability does not have is EPERM, not a copy
+            // with fewer rights than asked for.
             let Some(c) = cap_of(a0) else {
                 return f.x[0] = EBADF;
             };
+            if a1 & !u64::from(c.rights) != 0 {
+                return f.x[0] = EPERM;
+            }
             let badge = if a2 == NONE { None } else { Some(a2) };
             match c.derive(a1 as u8, badge) {
                 Ok(d) => add_cap(d),
@@ -1480,6 +1589,14 @@ fn dispatch(f: &mut Frame) {
                     None => ESRCH,
                 }
             }
+            // for the boot test, which compares them around what it runs: x0 = free frames, x1 = live
+            // endpoints, x2 = live shared-memory objects
+            #[cfg(feature = "selftest")]
+            3 if sched::with_current(|t| t.ident.class == sandbox::Class::System) => {
+                let (endpoints, shm) = ipc::live_objects();
+                (f.x[1], f.x[2]) = (endpoints as u64, shm as u64);
+                crate::mm::frame::free_count() as u64
+            }
             _ => EINVAL,
         },
         // x0 = size in blocks, x1 = 1 for a read-only device
@@ -1490,6 +1607,7 @@ fn dispatch(f: &mut Frame) {
             }
             Err(e) => e,
         },
+        SYS_SERVICE => service(a0, a1, (a2, a3), f.x[4]),
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
             // a0 = first block, a1 = user buffer of a2 blocks of 4096 bytes, 1 <= a2 <= 16 (flush
             // takes no arguments)

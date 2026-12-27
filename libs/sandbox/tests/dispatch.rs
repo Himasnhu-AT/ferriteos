@@ -83,3 +83,34 @@ fn every_call_is_dispatched_by_its_constant_and_nothing_else_is() {
     declared.sort_unstable();
     assert_eq!(dispatched, declared);
 }
+
+/// The names, so that a call that is added is looked at here before an application can make it.
+#[test]
+fn an_application_cannot_make_an_ambient_call() {
+    use sandbox::filter::{APP, allows, for_utility};
+    let refused: Vec<&str> = constants()
+        .iter()
+        .filter(|(number, _)| !allows(APP, **number))
+        .map(|(_, name)| *name)
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            "WRITE",
+            "PS",
+            "CONSOLE_READ",
+            "NET_INFO",
+            "NET_PING",
+            "CONSOLE_CAP",
+            "SPAWN_USER",
+            "KILL_JOB",
+            "SPAWN_CAPS_USER",
+            "NET_DROP",
+            "BLK_OPEN",
+            "BLK_READ",
+            "BLK_WRITE",
+            "BLK_FLUSH",
+        ]
+    );
+    assert_eq!(for_utility("cat") & !APP, 0);
+}

@@ -375,7 +375,50 @@ fn shared() {
         53,
         "a read-only shared mapping was made writable",
     );
-    for (m, pages) in [(a, 2), (b, 2), (c, 2), (d as u64, 1), (p as u64, 1)] {
+    // nor can it be run, however it is asked for; a private view can (programs are loaded that way)
+    let rx = PROT_READ | PROT_EXEC;
+    check(
+        mmap(0, PAGE_SIZE, rx | MAP_SHARED, h, 0) == EINVAL
+            && mmap(0, PAGE_SIZE, PROT_EXEC | MAP_SHARED, h, 0) == EINVAL
+            && mprotect(a, PAGE_SIZE, rx) == EINVAL
+            && mprotect(c, PAGE_SIZE, PROT_EXEC) == EINVAL,
+        55,
+        "shared memory can be run",
+    );
+    let x = mmap(0, PAGE_SIZE, rx, h, 0);
+    check(
+        x > 0 && rd(x as u64) == 7 && munmap(x as u64, PAGE_SIZE) == 0,
+        56,
+        "a private view cannot be made to run",
+    );
+    // what a private view runs does not change when the object does: neither in a view made to be run ...
+    let x = mmap(0, PAGE_SIZE, rx, h, 0) as u64;
+    let before = rd(x);
+    wr(a, 10);
+    check(
+        before == 7 && rd(x) == 7 && rd(c) == 10,
+        57,
+        "a write to shared memory changed what another view runs",
+    );
+    // ... nor in one that was read first and is made to run later
+    let y = mmap(0, PAGE_SIZE, PROT_READ, h, 0) as u64;
+    let before = rd(y);
+    check(mprotect(y, PAGE_SIZE, rx) == 0, 58, "mprotect failed");
+    wr(a, 11);
+    check(
+        before == 10 && rd(y) == 10 && rd(c) == 11,
+        58,
+        "a write to shared memory changed what was made to run",
+    );
+    for (m, pages) in [
+        (a, 2),
+        (b, 2),
+        (c, 2),
+        (d as u64, 1),
+        (p as u64, 1),
+        (x, 1),
+        (y, 1),
+    ] {
         check(munmap(m, pages * PAGE_SIZE) == 0, 54, "munmap failed");
     }
     cap_close(h);

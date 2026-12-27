@@ -111,6 +111,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "handles"
+version = "0.1.0"
+
+[[package]]
 name = "kernel"
 version = "0.0.3"
 dependencies = [
@@ -123,6 +127,7 @@ dependencies = [
  "fdt",
  "fsproto",
  "gfx",
+ "handles",
  "kvm",
  "linked_list_allocator",
  "net",
@@ -199,6 +204,9 @@ version = "0.1.0"
 [[package]]
 name = "sandbox"
 version = "0.1.0"
+dependencies = [
+ "manifest",
+]
 
 [[package]]
 name = "scopeguard"

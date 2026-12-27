@@ -585,3 +585,264 @@ fn a_confined_session_sees_no_inode_numbers() {
         assert_eq!(r.status, EPERM, "a guess of {ino} was answered");
     }
 }
+
+/// What the holder of the applications' channel gets: (status, badge of the new session).
+fn apps(t: &mut T, r: Request) -> (i32, Option<u64>) {
+    let (reply, badge) = t.s.control_on(Channel::Apps, via_wire(r));
+    assert_eq!(reply.a, badge.unwrap_or(0));
+    (reply.status, badge)
+}
+
+#[test]
+fn the_applications_channel_binds_applications_only() {
+    let mut t = world();
+    let (status, badge) = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"));
+    assert_eq!(status, OK);
+    let badge = badge.unwrap();
+    assert_eq!(t.st(badge, "a"), OK);
+    assert_eq!(t.st(badge, "/etc/shadow"), EINVAL);
+    // no id of the system or of a person, in any place, and never without a root directory
+    for (uid, gid) in [
+        (0, 0),
+        (0, UID),
+        (UID, 0),
+        (1000, UID),
+        (9_999, 9_999),
+        (50, 50),
+    ] {
+        assert_eq!(
+            apps(&mut t, bind_confined(0, uid, gid, "/apps/a1")),
+            (EPERM, None)
+        );
+        assert_eq!(apps(&mut t, bind(0, uid, gid)), (EPERM, None));
+    }
+    for extra in [0, 100, 9_999] {
+        let (groups, ngroups) = ids(&[UID, extra]);
+        let r = Request::BindConfined {
+            badge: 0,
+            uid: UID,
+            gid: UID,
+            groups,
+            ngroups,
+            root: "/apps/a1",
+        };
+        assert_eq!(apps(&mut t, r), (EPERM, None));
+    }
+    assert_eq!(apps(&mut t, bind(0, UID, UID)), (EPERM, None));
+    assert_eq!(
+        apps(&mut t, bind_confined(0, NO_ID, UID, "/apps/a1")),
+        (EINVAL, None)
+    );
+    assert_eq!(
+        apps(&mut t, bind_confined(0, UID, UID, "/")),
+        (EINVAL, None)
+    );
+    // it does not choose badges: one it names could be about to be somebody else's
+    for b in [1, 77, ROOT, APP, badge, DELEGATE_BASE, CONTROL_APPS] {
+        assert_eq!(
+            apps(&mut t, bind_confined(b, UID, UID, "/apps/a1")),
+            (EINVAL, None)
+        );
+    }
+    for r in [
+        Request::Whoami,
+        Request::Delegate,
+        Request::Stat { path: "/" },
+    ] {
+        assert_eq!(apps(&mut t, r), (EPERM, None));
+    }
+}
+
+#[test]
+fn the_applications_channel_ends_only_what_it_started() {
+    let mut t = world();
+    let badge = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+        .1
+        .unwrap();
+    let child = t.s.delegate(badge).unwrap();
+    // APP has an application's ids too, but was bound over the root channel
+    for b in [ROOT, APP, APP2] {
+        assert_eq!(apps(&mut t, Request::Unbind { badge: b }), (EPERM, None));
+        assert!(t.s.bound(b).is_some());
+    }
+    assert_eq!(apps(&mut t, Request::Unbind { badge: 999 }), (ENOENT, None));
+    assert_eq!(apps(&mut t, Request::Unbind { badge: child }), (OK, None));
+    assert_eq!(apps(&mut t, Request::Unbind { badge }), (OK, None));
+    assert_eq!(t.s.session_for(badge).err(), Some(EACCES));
+    // a badge is not chosen twice, so an old capability never becomes another application's
+    let next = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+        .1
+        .unwrap();
+    assert!(next != badge && next != child);
+    // the root channel may end it
+    assert_eq!(t.ctl(Request::Unbind { badge: next }), OK);
+}
+
+#[test]
+fn a_control_badge_names_no_session() {
+    let mut t = world();
+    for b in [0, CONTROL_APPS] {
+        assert_eq!(t.ctl(bind(b, 0, 0)), EINVAL);
+        assert_eq!(t.ctl(bind_confined(b, UID, UID, "/apps/a1")), EINVAL);
+        assert_eq!(t.s.session_for(b).err(), Some(EACCES));
+        assert!(Channel::of(b).is_some());
+    }
+    for b in [1, APP, DELEGATE_BASE, u64::MAX] {
+        assert_eq!(Channel::of(b), None);
+    }
+    let (reply, badge) = t.s.control_on(Channel::Root, via_wire(bind(9, 0, 0)));
+    assert_eq!((reply.status, badge), (OK, None));
+}
+
+#[test]
+fn one_application_cannot_take_every_session() {
+    let mut t = world();
+    let mut children = Vec::new();
+    for _ in 0..MAX_APP_DELEGATES {
+        children.push(t.s.delegate(APP).unwrap());
+    }
+    assert_eq!(t.s.delegate(APP).err(), Some(EMFILE));
+    // another one still can, and so can this one once a child is gone
+    assert!(t.s.delegate(APP2).is_ok());
+    t.s.revoke(APP, children[0]).unwrap();
+    assert!(t.s.delegate(APP).is_ok());
+    // people are not limited like that
+    for _ in 0..=MAX_APP_DELEGATES {
+        t.s.delegate(ROOT).unwrap();
+    }
+}
+
+#[test]
+fn applications_together_leave_sessions_for_the_system() {
+    let mut t = world();
+    let mut open = 0;
+    loop {
+        // each is another application, with a directory of its own
+        let uid = UID + 10 + open as u32;
+        let root: &'static str = Box::leak(format!("/apps/b{open}").into_boxed_str());
+        app_directory(&mut t, root, uid);
+        let badge = apps(&mut t, bind_confined(0, uid, uid, root)).1.unwrap();
+        match t.s.session_for(badge) {
+            Ok(_) => open += 1,
+            Err(e) => {
+                assert_eq!(e, EMFILE);
+                break;
+            }
+        }
+    }
+    assert_eq!(open, MAX_SESSIONS - SLOTS_KEPT_FROM_APPS);
+    assert_eq!(t.s.delegate(APP).err(), Some(EMFILE));
+    for b in 0..SLOTS_KEPT_FROM_APPS as u64 {
+        assert_eq!(t.ctl(bind(500 + b, 0, 0)), OK);
+        assert!(t.s.session_for(500 + b).is_ok());
+    }
+    assert_eq!(t.s.session_for(ROOT).err(), Some(EMFILE));
+}
+
+fn app_directory(t: &mut T, path: &str, uid: u32) {
+    let v = t.s.vfs_mut();
+    let d = v.mkdir_p("/", path, 0o700).unwrap();
+    v.set_owner(d, uid, uid).unwrap();
+}
+
+/// The root of an application is found without permission checks, so it must be the application's own:
+/// a directory that everybody may read is protected by a closed one above it.
+#[test]
+fn an_application_is_bound_to_its_own_directory_only() {
+    let mut t = world();
+    {
+        let v = t.s.vfs_mut();
+        v.mkdir_p("/", "/vault", 0o700).unwrap();
+        v.mkdir_p("/", "/vault/open", 0o755).unwrap();
+        v.write_file("/", "/vault/open/f", b"secret", false)
+            .unwrap();
+        v.symlink("/vault/open", "/", "/apps/a1/to_vault").unwrap();
+    }
+    for root in [
+        "/vault/open",
+        "/vault",
+        "/etc",
+        "/outside",
+        "/apps",
+        "/apps/a2",
+        "/apps/a1/to_vault",
+    ] {
+        let got = apps(&mut t, bind_confined(0, UID, UID, root));
+        assert_eq!(got, (EPERM, None), "{root}");
+    }
+    // its group does not make a directory its own
+    let d = t.s.vfs_mut().mkdir_p("/", "/apps/shared", 0o770).unwrap();
+    t.s.vfs_mut().set_owner(d, 0, UID).unwrap();
+    let got = apps(&mut t, bind_confined(0, UID, UID, "/apps/shared"));
+    assert_eq!(got, (EPERM, None));
+    assert_eq!(apps(&mut t, bind_confined(0, UID, UID, "/apps/a1/a")).0, OK);
+    // the root channel is trusted with any directory
+    assert_eq!(t.ctl(bind_confined(300, UID, UID, "/vault/open")), OK);
+}
+
+#[test]
+fn applications_leave_bindings_for_the_system() {
+    let mut t = world();
+    assert_eq!(t.s.bound_over(Channel::Root).len(), 3); // ROOT, APP and APP2
+    // delegates count: the first application has one
+    let first = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+        .1
+        .unwrap();
+    let child = t.s.delegate(first).unwrap();
+    for _ in 2..MAX_APP_BINDINGS {
+        assert_eq!(apps(&mut t, bind_confined(0, UID, UID, "/apps/a1")).0, OK);
+    }
+    let full = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"));
+    assert_eq!(full, (EMFILE, None));
+    assert_eq!(t.s.delegate(first).err(), Some(EMFILE));
+    assert_eq!(t.s.bound_over(Channel::Apps).len(), MAX_APP_BINDINGS);
+    // every other place is still there for the root channel, and then the table is full
+    for b in 0..(MAX_BINDINGS - MAX_APP_BINDINGS - 3) as u64 {
+        assert_eq!(t.ctl(bind(500 + b, 1000, 100)), OK);
+    }
+    assert_eq!(t.ctl(bind(999, 1000, 100)), EMFILE);
+    // the holder of the channel is gone: what it bound goes, and nothing else
+    for b in t.s.bound_over(Channel::Apps) {
+        assert!(matches!(t.s.unbind(b), Ok(()) | Err(ENOENT)));
+    }
+    assert!(t.s.bound_over(Channel::Apps).is_empty());
+    assert!(t.s.bound(first).is_none() && t.s.bound(child).is_none());
+    for b in [ROOT, APP, APP2, 500] {
+        assert!(t.s.bound(b).is_some());
+    }
+    assert_eq!(apps(&mut t, bind_confined(0, UID, UID, "/apps/a1")).0, OK);
+}
+
+/// The other side can change a path while it is read: it is copied once, and the copy is what counts.
+#[test]
+fn a_path_in_the_buffer_is_read_once() {
+    struct Changing(core::cell::Cell<usize>, [Vec<u8>; 2]);
+    impl Buf for Changing {
+        fn len(&self) -> usize {
+            BUF_SIZE
+        }
+        fn copy_out(&self, off: usize, dst: &mut [u8]) {
+            let n = self.0.replace(1);
+            dst.copy_from_slice(&self.1[n][off..off + dst.len()]);
+        }
+        fn copy_in(&mut self, _: usize, _: &[u8]) {}
+    }
+    let mut t = world();
+    t.s.vfs_mut()
+        .write_file("/", "/etc/passwd", b"root:x:0:0", false)
+        .unwrap();
+    let long = |end: &str| format!("{}{end}", "./".repeat(300));
+    let own = long(&format!("./{}a", "/".repeat(13)));
+    let outside = long("../../etc/passwd");
+    assert_eq!(own.len(), outside.len());
+    let (mut m, mut spill) = ([0u8; MAX_MSG], [0u8; 2 * MAX_PATH]);
+    let r = Request::Stat { path: &own };
+    let (n, s) = r.encode_with(&mut m, &mut spill).unwrap();
+    assert_eq!(s, own.len());
+    let buf = Changing(0.into(), [own.clone().into(), outside.into()]);
+    let mut scratch = Vec::new();
+    let got = decode_request(&m[..n], Some(&buf), &mut scratch).unwrap();
+    assert_eq!(got, Request::Stat { path: &own });
+    let slot = t.s.session_for(APP).unwrap();
+    assert_eq!(t.s.handle(slot, got, &mut t.buf).status, OK);
+}

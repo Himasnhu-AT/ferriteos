@@ -17,12 +17,12 @@ pub extern "C" fn _start() -> ! {
     if shm_map(0, SHM_BASE) != -9 {
         exit(22); // an endpoint is not shared memory
     }
-    let widened = cap_derive(0, 0xff);
-    if widened < 0 || recv(widened as u64, &mut buf).0 != -1 {
+    let same = cap_derive(0, R_SEND);
+    if cap_derive(0, 0xff) != -1 || same < 0 || recv(same as u64, &mut buf).0 != -1 {
         exit(23); // deriving can never add rights
     }
 
-    if recv(widened as u64, &mut buf[..8]).0 != -1 {
+    if recv(same as u64, &mut buf[..8]).0 != -1 {
         exit(29);
     }
 
