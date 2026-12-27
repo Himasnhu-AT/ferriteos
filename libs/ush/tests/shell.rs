@@ -1870,6 +1870,11 @@ fn passwd_asks_for_the_old_password_and_root_only_for_its_own() {
         typed(&mut t, &["correct horse", "correct horse"]);
         t.fails("passwd bob", 1, words);
     }
+    // it counts, and not all files have it
+    t.sys.answers = [(Status::AccountUnfinished, 0)].into();
+    typed(&mut t, &["correct horse", "correct horse"]);
+    let r = t.out("passwd bob");
+    assert!(r.contains("the new password counts, but") && r.contains("not in all files yet"));
     t.sys.asked.clear();
     typed(&mut t, &["correct horse", "correct house"]);
     t.fails("passwd bob", 1, "passwd: the passwords do not match");

@@ -630,7 +630,10 @@ impl Service {
         let status = match self.new_password(asker, user, password) {
             Ok(name) => {
                 print(&alloc::format!("authd: {name} has a new password\n"));
-                Status::PasswordSet
+                match &self.accounts {
+                    Ok(s) if s.pending.is_some() => Status::AccountUnfinished,
+                    _ => Status::PasswordSet,
+                }
             }
             Err(status) => status,
         };
