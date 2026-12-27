@@ -305,7 +305,7 @@ fn cancelling_a_finished_dns_query_leaves_the_running_one_alone() {
     let first = w.stack.resolve(w.now, "one.example").unwrap();
     w.run(200);
     let second = w.stack.resolve(w.now, "two.example").unwrap();
-    w.stack.cancel_resolve(first);
+    w.stack.cancel_resolve(w.now, first);
     assert_eq!(w.stack.take_dns(first), Completion::Gone);
     assert_eq!(w.stack.take_dns(second), Completion::Pending);
     w.run(200);
