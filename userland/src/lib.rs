@@ -463,7 +463,9 @@ pub fn sock_listen(h: u64, backlog: u64) -> i64 {
     syscall(SYS_LISTEN, h, backlog, 0)
 }
 
-/// Waits for a connection: (new socket handle or negative error, peer address, peer port).
+/// Waits for a connection: (new socket handle or negative error, peer address, peer port). The new
+/// socket counts for the calling process: -EMFILE when it or its job has as many as it may, -ENOBUFS
+/// when only sockets reserved for system processes are left. The connection then goes on waiting.
 pub fn sock_accept(h: u64, timeout_ms: u64) -> (i64, [u8; 4], u16) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates every argument and writes only registers.
