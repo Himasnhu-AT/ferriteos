@@ -136,6 +136,7 @@ dependencies = [
  "handles",
  "kvm",
  "linked_list_allocator",
+ "loans",
  "net",
  "perm",
  "pipe",
@@ -164,6 +165,10 @@ checksum = "2b23ac50abb8261cb38c6e2a7192d3302e0836dac1628f6a93b82b4fad185897"
 dependencies = [
  "spinning_top",
 ]
+
+[[package]]
+name = "loans"
+version = "0.1.0"
 
 [[package]]
 name = "lock_api"
