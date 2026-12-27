@@ -2,13 +2,18 @@
 //!
 //! Every failure a caller can observe about a name or password is the same error (Denied), and
 //! the work done is the same: a name that does not exist, an account with no password and a wrong
-//! password all cost one Argon2id run with the same parameters, so neither the answer nor the
-//! timing reveals which usernames exist. The one thing that differs is Locked, and it is produced
-//! for any syntactically valid name (existing or not) by identical bookkeeping.
+//! password all cost as much as the most expensive hash there is (what a stored hash with cheaper
+//! parameters leaves of that is made up), so neither the answer nor the timing reveals which
+//! usernames exist. The one thing that differs is Locked, and it is produced for any syntactically
+//! valid name (existing or not) by identical bookkeeping.
+//!
+//! The parameters a password is checked with are the ones its hash was stored with. A hash weaker
+//! than what new passwords get is [Authenticator::outdated]; the moment to replace it is right after
+//! a sign-in, when the password is at hand.
 
-use crate::argon2::{self, Block, Params};
+use crate::argon2::{self, Block, MAX_PASSES, Params};
 use crate::lockout::{Locked, Policy, Table};
-use crate::phc::NEW_SALT_LEN;
+use crate::phc::{NEW_SALT_LEN, PasswordHash};
 use crate::userdb::{self, UserDb};
 use perm::{Cred, CredError};
 
@@ -32,26 +37,36 @@ pub struct Authenticator {
     db: UserDb,
     table: Table,
     policy: Policy,
-    /// Parameters of the stand-in hash computed when there is nothing real to check; should equal
-    /// the parameters new passwords are hashed with.
-    dummy_params: Params,
+    /// The parameters new passwords are hashed with, and the stand-in hash that is computed when
+    /// there is nothing real to check.
+    params: Params,
 }
 
 /// The salt of the stand-in hash: fixed, since its result is thrown away.
 const DUMMY_SALT: [u8; NEW_SALT_LEN] = [0x5a; NEW_SALT_LEN];
 
+/// The next stand-in run when `left` KiB of work are to be made up, with at most `m_kib` of memory;
+/// None when what is left is too little for one.
+fn stand_in(left: u64, m_kib: u32) -> Option<Params> {
+    let m = u32::try_from(left).unwrap_or(u32::MAX).min(m_kib);
+    let run = Params {
+        m_kib: m,
+        t: u32::try_from(left / u64::from(m.max(1)))
+            .unwrap_or(u32::MAX)
+            .min(MAX_PASSES),
+        p: 1,
+    };
+    run.validate().is_ok().then_some(run)
+}
+
 impl Authenticator {
-    pub fn new(
-        db: UserDb,
-        policy: Policy,
-        dummy_params: Params,
-    ) -> Result<Authenticator, argon2::Error> {
-        dummy_params.validate()?;
+    pub fn new(db: UserDb, policy: Policy, params: Params) -> Result<Authenticator, argon2::Error> {
+        params.validate()?;
         Ok(Authenticator {
             db,
             table: Table::new(),
             policy,
-            dummy_params,
+            params,
         })
     }
 
@@ -69,9 +84,58 @@ impl Authenticator {
             .users()
             .iter()
             .filter_map(|u| u.hash.as_ref().map(|h| h.params().blocks()))
-            .chain([self.dummy_params.blocks()])
+            .chain([self.params.blocks()])
             .max()
             .unwrap_or(0)
+    }
+
+    /// The work every failed attempt costs: that of the most expensive hash there is.
+    fn work(&self) -> u64 {
+        self.db
+            .users()
+            .iter()
+            .filter_map(|u| u.hash.as_ref().map(|h| h.params().work()))
+            .fold(self.params.work(), u64::max)
+    }
+
+    /// Makes up the difference between the work already `done` for a failed attempt and [Self::work].
+    fn make_up(
+        &self,
+        done: u64,
+        password: &[u8],
+        scratch: &mut [Block],
+    ) -> Result<(), argon2::Error> {
+        let mut left = self.work().saturating_sub(done);
+        while let Some(run) = stand_in(left, self.params.m_kib) {
+            let mut sink = [0u8; 32];
+            argon2::argon2id(&run, password, &DUMMY_SALT, &[], &[], scratch, &mut sink)?;
+            left -= run.work();
+        }
+        Ok(())
+    }
+
+    /// The parameters `name`'s password is stored with, if a new password would get stronger ones.
+    pub fn outdated(&self, name: &str) -> Option<Params> {
+        let stored = *self.db.user(name)?.hash.as_ref()?.params();
+        stored.weaker_than(&self.params).then_some(stored)
+    }
+
+    /// The database with `name`'s password, which must have just been accepted, hashed with the
+    /// parameters for new passwords. The salt stays: it is as good as a new one, needs no entropy
+    /// source, and keeps a public development password recognisable as one (see
+    /// [crate::firstboot::lock_development_hashes]). None if there is no hash to replace.
+    pub fn with_new_hash(
+        &self,
+        name: &str,
+        password: &[u8],
+        scratch: &mut [Block],
+    ) -> Result<Option<UserDb>, argon2::Error> {
+        let Some(old) = self.db.user(name).and_then(|u| u.hash.as_ref()) else {
+            return Ok(None);
+        };
+        let new = PasswordHash::create(self.params, password, old.salt(), scratch)?;
+        let mut db = self.db.clone();
+        Ok(db.set_hash(name, Some(new)).is_ok().then_some(db))
     }
 
     pub fn authenticate(
@@ -93,20 +157,13 @@ impl Authenticator {
             None
         };
         let ok = match real {
-            Some(h) => h.verify(password, scratch),
-            None => {
-                let mut sink = [0u8; 32];
-                argon2::argon2id(
-                    &self.dummy_params,
-                    password,
-                    &DUMMY_SALT,
-                    &[],
-                    &[],
-                    scratch,
-                    &mut sink,
-                )
-                .map(|()| false)
-            }
+            Some(h) => h.verify(password, scratch).and_then(|ok| {
+                if !ok {
+                    self.make_up(h.params().work(), password, scratch)?;
+                }
+                Ok(ok)
+            }),
+            None => self.make_up(0, password, scratch).map(|()| false),
         }
         .map_err(|e| match e {
             argon2::Error::ScratchTooSmall => AuthError::ScratchTooSmall,
@@ -429,6 +486,125 @@ mod tests {
             Err(AuthError::Denied)
         );
         assert!(a.authenticate("alice", b"new pw", 0, &mut s).is_ok());
+    }
+
+    const STRONG: Params = Params {
+        m_kib: 64,
+        t: 2,
+        p: 1,
+    };
+
+    /// root's hash is as new ones are, alice's is from a time of cheaper ones.
+    fn mixed(salt: &[u8]) -> Authenticator {
+        let hash = |p: Params, pw: &[u8], salt: &[u8]| {
+            let mut mem = vec![ZERO_BLOCK; p.blocks()];
+            PasswordHash::create(p, pw, salt, &mut mem)
+                .unwrap()
+                .encode()
+        };
+        let db = UserDb::parse(
+            "root:x:0:0::/root:/bin/sh\nalice:x:1000:0::/home/alice:/bin/sh\n",
+            "root:x:0:\n",
+            &format!(
+                "root:{}\nalice:{}\n",
+                hash(STRONG, b"toor", &[3; 16]),
+                hash(P, b"correct horse", salt)
+            ),
+        )
+        .unwrap();
+        Authenticator::new(db, Policy::DEFAULT, STRONG).unwrap()
+    }
+
+    #[test]
+    fn a_weak_hash_is_checked_as_stored_and_replaced_by_a_strong_one() {
+        let mut a = mixed(&[7; 16]);
+        let mut s = scratch(&a);
+        assert_eq!(a.outdated("alice"), Some(P));
+        assert_eq!(a.outdated("root"), None);
+        assert_eq!(a.outdated("ghost"), None);
+        assert!(a.authenticate("alice", b"correct horse", 0, &mut s).is_ok());
+        let db = a
+            .with_new_hash("alice", b"correct horse", &mut s)
+            .unwrap()
+            .unwrap();
+        // what is stored parses again, and only alice's line is another one
+        let stored = UserDb::parse(&db.to_passwd(), &db.to_group(), &db.to_shadow()).unwrap();
+        assert_eq!(stored, db);
+        assert_eq!(db.user("root"), a.db().user("root"));
+        assert_eq!(
+            db.user("alice").unwrap().hash.as_ref().unwrap().params(),
+            &STRONG
+        );
+        *a.db_mut() = db;
+        assert_eq!(a.outdated("alice"), None);
+        assert!(a.authenticate("alice", b"correct horse", 0, &mut s).is_ok());
+        assert_eq!(
+            a.authenticate("alice", b"correct hors", 0, &mut s),
+            Err(AuthError::Denied)
+        );
+        assert_eq!(a.with_new_hash("ghost", b"x", &mut s), Ok(None));
+    }
+
+    #[test]
+    fn a_public_development_password_stays_recognisable_when_it_is_hashed_again() {
+        let a = mixed(b"ferrite-dev-alic");
+        let mut s = scratch(&a);
+        let mut db = a
+            .with_new_hash("alice", b"correct horse", &mut s)
+            .unwrap()
+            .unwrap();
+        crate::firstboot::lock_development_hashes(&mut db);
+        assert!(db.user("alice").unwrap().hash.is_none());
+        assert!(db.user("root").unwrap().hash.is_some());
+    }
+
+    #[test]
+    fn weaker_means_less_memory_or_less_work() {
+        let p = |m_kib, t| Params { m_kib, t, p: 1 };
+        let wanted = p(64, 2);
+        for (stored, weaker) in [
+            (p(64, 2), false),
+            (p(64, 1), true),
+            (p(32, 16), true),
+            (p(128, 1), false),
+            (p(65, 1), true),
+            (p(256, 3), false),
+        ] {
+            assert_eq!(stored.weaker_than(&wanted), weaker, "{stored}");
+        }
+    }
+
+    #[test]
+    fn every_failure_costs_the_same_work() {
+        let p = |m_kib, t| Params { m_kib, t, p: 1 };
+        // what is made up for a hash of each kind, up to the work of the most expensive one
+        for (done, work, m) in [
+            (0, STRONG.work(), STRONG.m_kib),
+            (P.work(), STRONG.work(), STRONG.m_kib),
+            (p(4096, 2).work(), Params::DEFAULT.work(), 19 * 1024),
+            (0, p(256 * 1024, 16).work(), 19 * 1024),
+            (STRONG.work(), STRONG.work(), STRONG.m_kib),
+        ] {
+            let mut left = work - done;
+            let mut runs = 0;
+            while let Some(run) = stand_in(left, m) {
+                assert!(run.m_kib <= m);
+                left -= run.work();
+                runs += 1;
+            }
+            assert!(left < 8, "{left} KiB of work short");
+            assert!(runs <= 20);
+        }
+        // nothing real to check: exactly the hash a new password gets
+        assert_eq!(
+            stand_in(Params::DEFAULT.work(), Params::DEFAULT.m_kib),
+            Some(Params::DEFAULT)
+        );
+        // one stored hash that is more expensive raises the work for every name
+        let a = mixed(&[7; 16]);
+        assert_eq!(a.work(), STRONG.work());
+        let weak_default = Authenticator::new(a.db().clone(), Policy::DEFAULT, P).unwrap();
+        assert_eq!(weak_default.work(), STRONG.work());
     }
 
     #[test]

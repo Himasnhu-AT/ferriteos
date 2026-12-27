@@ -25,14 +25,25 @@ use crate::lockout::Policy;
 pub use accounts::*;
 use alloc::string::String;
 
-/// Argon2id cost used for the default accounts, and the stand-in cost authd computes for names that
-/// do not exist. 4 MiB, 2 passes, 1 lane: below OWASP's 19 MiB minimum because a user program's
-/// image (code, heap, stack) has an 8 MiB window; documented as a known gap, not hidden.
+/// Argon2id cost of a development build: 4 MiB, 2 passes, 1 lane, below OWASP's 19 MiB minimum. The
+/// passwords it protects are public, and the boot tests sign in many times.
 pub const DEV_PARAMS: Params = Params {
     m_kib: 4 * 1024,
     t: 2,
     p: 1,
 };
+
+/// The parameters new passwords are hashed with: the cheap ones in a build with the development
+/// accounts, the production ones in every other.
+pub const PARAMS: Params = params(cfg!(feature = "dev-accounts"));
+
+const fn params(development: bool) -> Params {
+    if development {
+        DEV_PARAMS
+    } else {
+        Params::DEFAULT
+    }
+}
 
 /// Failed-login policy of the development system: three free attempts, then locks of 3 s, 6 s,
 /// 12 s ... up to 15 minutes. The first lock is longer than [Policy::DEFAULT]'s second so a
@@ -351,6 +362,18 @@ mod tests {
                     && DEV_POLICY.max_delay_ms >= DEV_POLICY.base_delay_ms
             );
         }
+    }
+
+    // (the host tests build this crate with and without the feature, so both are asked for by name)
+    #[test]
+    fn only_a_build_with_the_development_accounts_hashes_cheaply() {
+        assert_eq!(params(true), DEV_PARAMS);
+        let production = params(false);
+        assert_eq!(production.validate(), Ok(()));
+        // OWASP's minimum for Argon2id
+        assert!(production.m_kib >= 19 * 1024 && production.t >= 2);
+        assert!(DEV_PARAMS.weaker_than(&production));
+        assert_eq!(PARAMS, params(cfg!(feature = "dev-accounts")));
     }
 
     #[test]

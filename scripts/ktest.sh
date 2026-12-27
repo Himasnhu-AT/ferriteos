@@ -657,8 +657,13 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await '# ' && feed 'exit 0\n'
     await "login: session ended (status 0)" 30
   }
+  # what a build without the development accounts hashes passwords with (OWASP's minimum or more)
+  production='m=19456,t=2,p=1'
   feeder4() {
-    await "New password: " 180 && feed 'correct horse\n'
+    await "New password: " 180
+    # the system is installed and nobody has a password yet: kept for the seventh boot
+    cp "$fresh" "$dir/unset.img"
+    feed 'correct horse\n'
     await "Again: " && feed 'correct house\n'
     await "login: the passwords do not match"
     await "New password: " && feed 'correct horse\n'
@@ -714,6 +719,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   console_boot feeder4 "$dir/log4"
   grep -a -q "installer: created .* for root (no password yet" "$dir/log4" || { echo "fourth boot FAILED: the installer did not make a system without a password"; exit 1; }
   grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
+  grep -a -q "^authd: the first password is set, hashed with $production" "$dir/log4" || { echo "fourth boot FAILED: a release would not hash passwords with the production parameters"; exit 1; }
   echo "fourth boot passed: an image without development accounts has no password until one is chosen"
   console_boot feeder5 "$dir/log5"
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
@@ -736,5 +742,35 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ "$(cksum <"$fresh")" = "$sum" ] || { echo "sixth boot FAILED: the read-only disk image changed"; exit 1; }
   [ -z "$(find "$fresh" -newer "$dir/fresh.stamp")" ] || { echo "sixth boot FAILED: the read-only disk image was written to"; exit 1; }
   echo "sixth boot passed: a formatted read-only disk is served read-only"
+
+  # Seventh to ninth boot: a disk whose password was hashed with weaker parameters, as every image
+  # did once (here the kernel with the development accounts sets it). The next sign-in on an image
+  # with the production parameters accepts it and stores it with those; after a reboot it still
+  # signs in, and is not hashed again.
+  fresh=$dir/unset.img
+  drive_opts=""
+  weak='m=4096,t=2,p=1'
+  feeder7() {
+    await "New password: " 180 && feed 'correct horse\n'
+    await "Again: " && feed 'correct horse\n'
+    await "login: password set; sign in as root" 90
+  }
+  feeder8() {
+    await "no display device: headless mode" 180
+    await "login: " 120 && feed 'root\n'
+    root_session
+    await "login: " && feed 'root\n'
+    root_session
+  }
+  release_image=$image
+  image=target/aarch64-unknown-none-softfloat/$profile/kernel
+  console_boot feeder7 "$dir/log7"
+  grep -a -q "^authd: the first password is set, hashed with $weak" "$dir/log7" || { echo "seventh boot FAILED: the password was not stored with the weaker parameters"; exit 1; }
+  image=$release_image
+  console_boot feeder8 "$dir/log8"
+  [ "$(tr -d '\r' <"$dir/log8" | grep -a -cxF "authd: the password of root is now hashed with $production (it was $weak)")" -eq 1 ] || { echo "eighth boot FAILED: a password with a weak hash was not hashed again, once, at the sign-in"; exit 1; }
+  console_boot feeder5 "$dir/log9"
+  ! grep -a -q "authd: the password of root" "$dir/log9" || { echo "ninth boot FAILED: the stronger hash was not kept"; exit 1; }
+  echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in"
 fi
 echo "boot test passed"

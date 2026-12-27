@@ -137,10 +137,8 @@ impl PasswordHash {
 
     pub fn encode(&self) -> String {
         alloc::format!(
-            "$argon2id$v=19$m={},t={},p={}${}${}",
-            self.params.m_kib,
-            self.params.t,
-            self.params.p,
+            "$argon2id$v=19${}${}${}",
+            self.params,
             b64_encode(&self.salt),
             b64_encode(&self.hash)
         )

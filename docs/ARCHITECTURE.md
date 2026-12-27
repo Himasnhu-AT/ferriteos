@@ -30,7 +30,9 @@ first password (at least 8 bytes) and stores it with a random salt, which needs 
 it, such an image refuses sign-in: it does not fall back to a fresh system in memory. An image with `dev-accounts` goes on in memory at the desktop; the
 console login does not start on such a disk in either image.
 
-The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id (4 MiB, 2 passes; below the 19 MiB recommendation because the hash was sized when a user image window was 8 MiB). The 4th wrong attempt locks the
+The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id: 19 MiB and 2 passes (OWASP's minimum), and 4 MiB and 2 passes in an
+image with `dev-accounts`, whose passwords are public anyway. A password is checked with the parameters its hash was stored with; if they are weaker than what the
+image gives new passwords, `authd` hashes it again and stores it right after the next successful sign-in. The 4th wrong attempt locks the
 name for 3 s, then 6 s, 12 s, ...
 
 ### Running a release image

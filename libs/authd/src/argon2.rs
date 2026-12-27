@@ -48,8 +48,9 @@ pub enum Error {
 }
 
 impl Params {
-    /// OWASP's minimum for Argon2id (19 MiB, 2 passes, 1 lane): the most a QEMU guest with a
-    /// single-threaded service can reasonably afford per login, and still memory-hard.
+    /// The production parameters: OWASP's minimum for Argon2id (19 MiB, 2 passes, 1 lane), the most
+    /// a QEMU guest with a single-threaded service can reasonably afford per login, and still
+    /// memory-hard.
     pub const DEFAULT: Params = Params {
         m_kib: 19 * 1024,
         t: 2,
@@ -70,8 +71,27 @@ impl Params {
     }
 
     /// Number of 1 KiB blocks actually used (m' in the RFC). Only meaningful after validate().
-    pub fn blocks(&self) -> usize {
+    pub const fn blocks(&self) -> usize {
         (4 * self.p * (self.m_kib / (4 * self.p))) as usize
+    }
+
+    /// The work of one hash: KiB filled, all passes together. The time it takes is proportional to
+    /// this (the lanes are computed one after the other).
+    pub fn work(&self) -> u64 {
+        u64::from(self.m_kib) * u64::from(self.t)
+    }
+
+    /// True if a hash with these parameters costs a guesser less than one with `wanted`: it needs
+    /// less memory, or less work.
+    pub fn weaker_than(&self, wanted: &Params) -> bool {
+        self.m_kib < wanted.m_kib || self.work() < wanted.work()
+    }
+}
+
+/// As in a stored hash: `m=<KiB>,t=<passes>,p=<lanes>`.
+impl core::fmt::Display for Params {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "m={},t={},p={}", self.m_kib, self.t, self.p)
     }
 }
 
