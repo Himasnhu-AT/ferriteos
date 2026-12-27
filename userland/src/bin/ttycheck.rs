@@ -209,10 +209,12 @@ fn long_text() -> ! {
         s.output = 0;
     });
     let writer = child(|| {
+        // short ones too: a read that finds some of them gets the rest of a piece while it runs
         let mut part = [0u8; 9000];
+        let mut lens = [part.len(), 100, 1, 300, 60, 257].into_iter().cycle();
         let mut at = 0;
         while at < LONG {
-            let len = part.len().min(LONG - at);
+            let len = lens.next().unwrap_or(1).min(LONG - at);
             for (i, b) in part[..len].iter_mut().enumerate() {
                 *b = long_byte(at + i);
             }
