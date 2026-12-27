@@ -186,6 +186,7 @@ feeder() {
   await '$ ' && feed 'xcho mid\033[H\033[3~e\033[Fdle\n'
   await '$ ' && feed 'echo down-restores-the-draft\033[A\033[B\n'
   await '$ ' && feed 'cat session-n\t\n'
+  await '$ ' && feed 'ec\tcompleted-a-command\n'
   await '$ ' && feed 'cat /nonexistent5 2>&1\n'
   await '$ ' && feed 'X=viaconsole\n'
   await '$ ' && feed 'echo $X\n'
@@ -412,6 +413,7 @@ sh_line "middle"
 sh_line "down-restores-the-draft"
 [ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
 sh_line "cat: /nonexistent5: no such file or directory"
+sh_line "completed-a-command"
 sh_line "viaconsole"
 # command substitution at the console (the line as typed has a prompt before it)
 sh_re '^today: up [0-9]+ ms$'
