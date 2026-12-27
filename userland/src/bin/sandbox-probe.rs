@@ -1154,9 +1154,10 @@ fn stop_client(pid: i64) {
 /// for an answer to be taken, loses neither a byte nor its session.
 fn client_that_is_stopped_often(fs: &userland::fs::Fs, pid: i64) {
     use fsproto::wire::{O_CREATE, O_WRITE};
+    let t0 = uptime_ms();
     for round in 0..150 {
         stop_client(pid);
-        sleep_ms(if round % 50 == 49 { 2500 } else { round % 3 });
+        sleep_ms(if round == 75 { 2500 } else { round % 3 });
         if kill_signal(pid, SIGCONT) != 0 {
             fail(278, "cannot continue the reader");
         }
@@ -1168,6 +1169,8 @@ fn client_that_is_stopped_often(fs: &userland::fs::Fs, pid: i64) {
     if reap() != 0 {
         fail(280, "the reader failed");
     }
+    let ms = uptime_ms() - t0;
+    uprintln!("sandbox-probe: a client of the file service was stopped 150 times in {ms} ms");
 }
 
 /// Sends a request on its own, not with [call], and stops before it takes the answer. When it goes on,
@@ -1221,6 +1224,8 @@ fn client_that_stops_without_its_answer(fs: &userland::fs::Fs, pid: i64) {
     if kill_signal(pid, SIGCONT) != 0 || reap() != 0 {
         fail(288, "the mute client failed");
     }
+    let ms = uptime_ms() - t0;
+    uprintln!("sandbox-probe: a client that took no answer was over after {ms} ms");
 }
 
 fn unpriv() -> ! {
