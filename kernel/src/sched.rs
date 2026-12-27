@@ -518,6 +518,9 @@ pub enum Origin {
     Kernel,
     /// The calling process, through SYS_SPAWN: the sandbox policy decides class, uid and limits.
     Process,
+    /// The calling process, through SYS_FORK: like [Origin::Process], but the child of an unprivileged
+    /// process keeps its spawn depth ([sandbox::fork_check]).
+    Fork,
     /// The calling process, through SYS_SPAWN_USER: like [Origin::Process], but the child runs as
     /// this uid. Only a system process is allowed to ask (the sandbox policy checks).
     ProcessAs(u32),
@@ -677,6 +680,7 @@ fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, Spa
     };
     match origin {
         Origin::ProcessAs(uid) => sandbox::spawn_check_as(&p.ident, name, &load, uid),
+        Origin::Fork => sandbox::fork_check(&p.ident, name, &load),
         _ => sandbox::spawn_check(&p.ident, name, &load),
     }
     .map_err(SpawnFail::Denied)
@@ -700,6 +704,8 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
 ///   ([Origin::ProcessAs]), and never to a system program ([sandbox::spawn_check_as]).
 /// - **class**: a system program started by a system process is `System`; nothing else starts one.
 ///   Any other child has the parent's class, capped at `Session` ([sandbox::spawn_check]).
+/// - **spawn depth**: one more than the parent's, but the parent's own for a fork by a process that
+///   is not a system process ([sandbox::fork_check]).
 /// - **confinement**: a child is confined if it is a utility ([UserInit::confined]) or its parent is
 ///   confined. Acting for the parent (`acts_for_parent`, see [kill_child]) is not inherited: only a
 ///   utility whose parent is unconfined does.
@@ -816,7 +822,7 @@ fn spawn_inner(
                     p.filter,
                 )
             }
-            Origin::Process | Origin::ProcessAs(_) => {
+            Origin::Process | Origin::ProcessAs(_) | Origin::Fork => {
                 // checked under the lock kill() and kill_job() take: nothing is started behind them
                 let ident = match admit(&s, name, origin) {
                     Ok(i) => i,

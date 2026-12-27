@@ -8,6 +8,8 @@
 //!   root of a new *job*); a process of a lower class can only start processes of its own class;
 //! - the uid is inherited unchanged; only a system process can start a child as another uid
 //!   ([spawn_check_as]);
+//! - a fork is a spawn of the same program, except that it costs an unprivileged process no depth
+//!   ([fork_check]);
 //! - an unprivileged process may be at most [MAX_SPAWN_DEPTH] spawns below a system process, its job
 //!   (the process it descends from that a system process started, with all its descendants) may hold
 //!   at most [MAX_JOB_PROCS] live processes, and unprivileged spawns stop [SYSTEM_RESERVE] slots
@@ -65,7 +67,7 @@ pub fn is_system_program(program: &str) -> bool {
 pub struct Identity {
     pub class: Class,
     pub uid: u32,
-    /// 0 for system processes, parent depth + 1 below.
+    /// 0 for system processes, parent depth + 1 below; a fork keeps its parent's ([fork_check]).
     pub depth: u8,
 }
 
@@ -149,11 +151,36 @@ pub fn spawn_check_as(
     spawn_check_inner(parent, program, load, Some(uid))
 }
 
+/// Decides whether `parent`, which runs `program`, may fork, and what the child is. The rules and
+/// limits are those of a spawn, but the child of an unprivileged process stays at its parent's depth:
+/// it is another process of the same program, and shells and package managers fork before every
+/// program they start. What ends a chain of forks is the job, which limits how many of them live at
+/// once and can be ended as a whole. The fork of a system process is the root of a new job, one level
+/// down like everything else a system process starts, unless it runs a system program.
+pub fn fork_check(parent: &Identity, program: &str, load: &Load) -> Result<Identity, Deny> {
+    let depth = match parent.class {
+        Class::System => 1,
+        _ => parent.depth,
+    };
+    check(parent, program, load, None, depth)
+}
+
 fn spawn_check_inner(
     parent: &Identity,
     program: &str,
     load: &Load,
     uid: Option<u32>,
+) -> Result<Identity, Deny> {
+    check(parent, program, load, uid, parent.depth.saturating_add(1))
+}
+
+/// The rules for a child at `depth` (which does not count if it runs a system program).
+fn check(
+    parent: &Identity,
+    program: &str,
+    load: &Load,
+    uid: Option<u32>,
+    depth: u8,
 ) -> Result<Identity, Deny> {
     if is_system_program(program) {
         if parent.class != Class::System {
@@ -166,7 +193,6 @@ fn spawn_check_inner(
         });
     }
     let class = parent.class.min(Class::Session);
-    let depth = parent.depth.saturating_add(1);
     if depth > MAX_SPAWN_DEPTH {
         return Err(Deny::Depth);
     }

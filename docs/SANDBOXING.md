@@ -7,7 +7,9 @@ first written against and have drifted, and section 3 describes that commit exce
 
 Enforced today:
 - **Process identity and spawn policy** (`libs/sandbox`): class, uid, spawn depth and job per process, system programs that only system processes may start by
-  name, 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
+  name, 32 processes per job, a reserve of thread slots. A process may be at most 4 spawns below the system process that started its job. A fork, and an exec, cost
+  no level (the fork of a system process does), so for a program that starts others with fork and exec the depth is no limit; the job is: at most 32 processes at
+  once, one page quota, and `SYS_KILL_JOB` ends all of them, also a chain in which every process forks and exits. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
 - **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 64-bit mask of the call numbers it may make, checked first in `dispatch`; a refused call
   is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only narrows; a child inherits it, and the
   utilities the shell starts get a small allowlist. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
