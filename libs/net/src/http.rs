@@ -89,6 +89,17 @@ fn valid_hostname(s: &str) -> bool {
     })
 }
 
+/// The host of a URL, or a name or address given alone.
+pub fn parse_host(s: &str) -> Option<Host<'_>> {
+    if let Some(a) = parse_ipv4(s) {
+        return Some(Host::Addr(a));
+    }
+    // a name whose last label is all digits would be read as an address by other parsers
+    let last = s.rsplit('.').next().unwrap_or("");
+    let digits = !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit());
+    (valid_hostname(s) && !digits).then_some(Host::Name(s))
+}
+
 impl<'a> Url<'a> {
     pub fn parse(s: &'a str) -> Result<Url<'a>, UrlError> {
         if s.is_empty() {
@@ -133,18 +144,7 @@ impl<'a> Url<'a> {
             }
             None => (auth, scheme.default_port()),
         };
-        let host = if let Some(a) = parse_ipv4(host_text) {
-            Host::Addr(a)
-        } else {
-            // a name whose last label is all digits would be read as an address by other parsers
-            let last = host_text.rsplit('.').next().unwrap_or("");
-            if !valid_hostname(host_text)
-                || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
-            {
-                return Err(UrlError::BadHost);
-            }
-            Host::Name(host_text)
-        };
+        let host = parse_host(host_text).ok_or(UrlError::BadHost)?;
         Ok(Url {
             scheme,
             host,

@@ -245,6 +245,34 @@ fn bad_leases_are_refused_each_for_its_own_reason() {
 }
 
 #[test]
+fn the_lease_can_name_a_time_server() {
+    let lease = |f: fn(Reply) -> Reply| {
+        let mut c = client();
+        let (m, _) = poll(&mut c, 0).unwrap();
+        assert_eq!(m.msg_type, dhcp::DISCOVER);
+        c.handle(0, &Reply::offer(c.xid()).bytes()).unwrap();
+        poll(&mut c, 0).unwrap();
+        c.handle(0, &f(Reply::ack(c.xid())).bytes())?;
+        Ok(c.lease().unwrap().ntp)
+    };
+    assert_eq!(lease(|r| r), Ok(None));
+    assert_eq!(
+        lease(|r| r.set(42, &[10, 0, 2, 9, 10, 0, 2, 10])),
+        Ok(Some([10, 0, 2, 9]))
+    );
+    // no address of a host: not used
+    assert_eq!(lease(|r| r.set(42, &[255; 4])), Ok(None));
+    assert_eq!(lease(|r| r.set(42, &[10; 5])), Err(Error::BadOption));
+    assert_eq!(lease(|r| r.set(42, &[])), Err(Error::BadOption));
+    // and we ask for it, among the others
+    let mut c = client();
+    let mut b = [0u8; 600];
+    let (n, _) = c.poll(0, &mut b).unwrap().unwrap();
+    let asked = [55, 5, 1, 3, 6, 51, 42];
+    assert!(b[..n].windows(asked.len()).any(|w| w == asked));
+}
+
+#[test]
 fn router_and_dns_are_optional_but_bad_values_are_not_used() {
     let mut c = client();
     poll(&mut c, 0).unwrap();

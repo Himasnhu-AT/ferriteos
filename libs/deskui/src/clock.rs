@@ -1,6 +1,6 @@
 //! Wall-clock time for the top bar: civil dates from Unix seconds, and an honest fallback.
 //!
-//! The kernel reads the PL031 real-time clock; that value is only used when it is plausible (not
+//! The kernel reads the PL031 real-time clock, until a time server has set the time; the value is only used when it is plausible (not
 //! before 2020-01-01: a clock that was never set reads near the epoch). Otherwise the bar shows the
 //! time since boot, labelled as such, and never a made-up date. Times are UTC: the OS has no time
 //! zone database yet, and the bar says so.
@@ -14,24 +14,27 @@ pub const MIN_PLAUSIBLE_UNIX: u64 = 1_577_836_800;
 pub enum Wall {
     /// Seconds since 1970-01-01 UTC from the hardware real-time clock.
     Rtc(u64),
+    /// The same, as a time server said.
+    Network(u64),
     /// Seconds since boot: no usable RTC.
     Uptime(u64),
 }
 
 impl Wall {
-    /// Picks the RTC when its reading (0 = none) is plausible, else the uptime.
-    pub fn pick(rtc_unix: u64, uptime_s: u64) -> Wall {
-        if rtc_unix >= MIN_PLAUSIBLE_UNIX {
-            Wall::Rtc(rtc_unix)
-        } else {
-            Wall::Uptime(uptime_s)
+    /// Picks the system's time (0 = none) when it is plausible, else the uptime. `network`: the time was
+    /// set by a time server.
+    pub fn pick(unix: u64, network: bool, uptime_s: u64) -> Wall {
+        match (unix >= MIN_PLAUSIBLE_UNIX, network) {
+            (true, true) => Wall::Network(unix),
+            (true, false) => Wall::Rtc(unix),
+            (false, _) => Wall::Uptime(uptime_s),
         }
     }
 
     /// The text in the top bar.
     pub fn bar_text(&self) -> String {
         match *self {
-            Wall::Rtc(u) => {
+            Wall::Rtc(u) | Wall::Network(u) => {
                 let c = Civil::from_unix(u);
                 format!(
                     "{} {} {}  {:02}:{:02}",
@@ -50,6 +53,7 @@ impl Wall {
     pub fn source_label(&self) -> &'static str {
         match self {
             Wall::Rtc(_) => "Hardware clock (RTC), UTC",
+            Wall::Network(_) => "Network time (NTP), UTC",
             Wall::Uptime(_) => "No usable RTC: time since boot",
         }
     }
@@ -57,7 +61,7 @@ impl Wall {
     /// Date and time for the lock/login screen: (large time, small date line).
     pub fn big_text(&self) -> (String, String) {
         match *self {
-            Wall::Rtc(u) => {
+            Wall::Rtc(u) | Wall::Network(u) => {
                 let c = Civil::from_unix(u);
                 (
                     format!("{:02}:{:02}", c.hour, c.minute),
@@ -198,12 +202,18 @@ mod tests {
 
     #[test]
     fn an_unset_clock_falls_back_and_says_so() {
-        assert_eq!(Wall::pick(0, 754), Wall::Uptime(754));
-        assert_eq!(Wall::pick(MIN_PLAUSIBLE_UNIX - 1, 5), Wall::Uptime(5));
+        assert_eq!(Wall::pick(0, false, 754), Wall::Uptime(754));
+        assert_eq!(Wall::pick(MIN_PLAUSIBLE_UNIX - 1, true, 5), Wall::Uptime(5));
         assert_eq!(
-            Wall::pick(MIN_PLAUSIBLE_UNIX, 5),
+            Wall::pick(MIN_PLAUSIBLE_UNIX, false, 5),
             Wall::Rtc(MIN_PLAUSIBLE_UNIX)
         );
+        let network = Wall::pick(MIN_PLAUSIBLE_UNIX, true, 5);
+        assert_eq!(network, Wall::Network(MIN_PLAUSIBLE_UNIX));
+        assert_eq!(network.source_label(), "Network time (NTP), UTC");
+        let same = Wall::Rtc(MIN_PLAUSIBLE_UNIX);
+        assert_eq!(network.bar_text(), same.bar_text());
+        assert_eq!(network.big_text(), same.big_text());
         assert_eq!(Wall::Uptime(754).bar_text(), "up 00:12:34 (no RTC)");
         assert!(Wall::Uptime(1).source_label().contains("No usable RTC"));
         assert!(Wall::Uptime(1).big_text().1.contains("no usable RTC"));

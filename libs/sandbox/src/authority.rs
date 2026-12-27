@@ -42,6 +42,8 @@ pub enum Check {
     /// The caller must be a system process. Not a gate: bad arguments, an unknown program and a
     /// full process table are reported first, and the refusal is logged and counted.
     System,
+    /// The caller must be a system process for this part of what the call does. Not a gate either.
+    SystemTo(&'static str),
     /// The spawn policy ([crate::spawn_check]): system programs, depth, job size, reserve.
     SpawnPolicy,
     /// The caller must be the process that has claimed the disk.
@@ -226,7 +228,7 @@ pub const TABLE: &[Rule] = &[
     rule(48, "RESOLVE", Gate::Network, &[]),
     rule(49, "NET_DROP", Open, &[]),
     rule(50, "GETRANDOM", Open, &[]),
-    rule(51, "CLOCK", Open, &[]),
+    rule(51, "CLOCK", Open, &[SystemTo("set the time")]),
     rule(52, "PEER_DEAD", Open, &[Held("endpoint, send")]),
     rule(53, "FORK", Open, &[SpawnPolicy]),
     rule(54, "EXEC", Open, &[SpawnPolicy]),

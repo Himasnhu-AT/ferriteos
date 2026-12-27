@@ -7,7 +7,7 @@ first written against and have drifted, and section 3 describes that commit exce
 
 Enforced today:
 - **Process identity and spawn policy** (`libs/sandbox`): class, uid, spawn depth and job per process, system programs that only system processes may start by
-  name, 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
+  name (also `timed`, because only a system process can set the clock), 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
 - **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 64-bit mask of the call numbers it may make, checked first in `dispatch`; a refused call
   is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only narrows; a child inherits it, and the
   utilities the shell starts get a small allowlist. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.

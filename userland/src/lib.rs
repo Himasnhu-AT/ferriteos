@@ -209,9 +209,16 @@ pub fn peer_dead(h: u64) -> i64 {
     syscall(SYS_PEER_DEAD, h, 0, 0)
 }
 
-/// Wall-clock time: whole seconds since the Unix epoch (UTC), from the real-time clock.
+/// Wall-clock time: whole seconds since the Unix epoch (UTC), from the real-time clock until the time
+/// has been set.
 pub fn clock_secs() -> u64 {
     syscall(SYS_CLOCK, 0, 0, 0) as u64
+}
+
+/// Sets the wall-clock time, in milliseconds since the Unix epoch. EPERM: only a system process may;
+/// EINVAL: not a time between 2025 and 2100.
+pub fn clock_set(unix_ms: u64) -> i64 {
+    syscall(SYS_CLOCK, 1, unix_ms, 0)
 }
 
 pub fn uptime_ms() -> u64 {
@@ -326,9 +333,9 @@ pub fn wait_timeout(timeout_ms: u64) -> (i64, i64) {
     syscall5(SYS_WAIT, [timeout_ms, 0, 0, 0, 0])
 }
 
-/// Size of the buffer `net_info` fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
-/// A zero gateway or dns address means the lease did not name one.
-pub const NET_INFO_LEN: usize = 24;
+/// Size of the buffer `net_info` fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero,
+/// time server (4). A zero gateway, dns or time server means the lease did not name one.
+pub const NET_INFO_LEN: usize = 28;
 pub const ENODEV: i64 = -19;
 pub const ENETDOWN: i64 = -100;
 pub const EHOSTUNREACH: i64 = -113;

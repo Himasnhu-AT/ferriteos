@@ -1,6 +1,7 @@
 //! Boot options from the device tree, the real-time clock and the kernel log.
 use crate::mm;
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// PL031 real-time clock on the QEMU virt machine (seconds since the Unix epoch).
 const RTC: usize = mm::mmio(0x0901_0000);
@@ -21,7 +22,29 @@ fn klog_locked(msg: &str) {
     l.push(alloc::format!("[{:>5}.{:03}] {msg}", t / 1000, t % 1000));
 }
 
+/// The time in ms since the Unix epoch at which the machine was switched on, as it follows from the
+/// time that was last set; 0 = none was, and the real-time clock counts.
+static BOOTED_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the time. The caller has checked that it is a plausible one.
+pub fn set_unix_time_ms(now: u64) {
+    BOOTED_AT_MS.store(now - crate::desktop::uptime_ms(), Ordering::Relaxed);
+}
+
+/// The time was set, so it does not come from the real-time clock.
+pub fn time_was_set() -> bool {
+    BOOTED_AT_MS.load(Ordering::Relaxed) != 0
+}
+
+/// Seconds since the Unix epoch.
 pub fn unix_time() -> u64 {
+    match BOOTED_AT_MS.load(Ordering::Relaxed) {
+        0 => rtc(),
+        booted_at => (booted_at + crate::desktop::uptime_ms()) / 1000,
+    }
+}
+
+fn rtc() -> u64 {
     // SAFETY: the RTC data register is a device MMIO word inside the kernel's mapped device region.
     let v = unsafe { core::ptr::read_volatile(RTC as *const u32) };
     v as u64
@@ -66,6 +89,22 @@ pub fn power_test() -> Option<fdt::PowerTest> {
     }
 }
 
+/// What `ferrite.ntp` was given. It is read before there is a heap.
+static NTP: spin::Mutex<([u8; fdt::MAX_NTP], usize)> = spin::Mutex::new(([0; fdt::MAX_NTP], 0));
+
+/// Starts the program that sets the clock from a time server, unless `ferrite.ntp=off` was given.
+#[cfg(not(feature = "selftest"))]
+pub fn start_time_client() {
+    let (name, len) = *NTP.lock();
+    let server = core::str::from_utf8(&name[..len]).unwrap_or("");
+    if server == "off" {
+        return;
+    }
+    let args = [server];
+    let args = if len > 0 { &args[..] } else { &[] };
+    crate::proc::spawn_program_args("timed", args).unwrap_or_else(|e| panic!("spawn timed: {e}"));
+}
+
 /// `ferrite.login=1` was given: start the interactive login on the console.
 pub fn login() -> bool {
     LOGIN.load(core::sync::atomic::Ordering::Relaxed)
@@ -105,6 +144,11 @@ pub fn probe_dtb(x0: usize) {
     let opts = fdt::BootOptions::parse(bootargs)
         .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
+    if let Some(server) = opts.ntp {
+        let mut ntp = NTP.lock();
+        ntp.0[..server.len()].copy_from_slice(server.as_bytes());
+        ntp.1 = server.len();
+    }
     #[cfg(feature = "selftest")]
     {
         LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);

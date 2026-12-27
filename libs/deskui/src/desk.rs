@@ -211,8 +211,10 @@ pub struct Stats {
     pub screen_w: u32,
     pub screen_h: u32,
     pub scale: u32,
-    /// Seconds since 1970 from the real-time clock; 0 when there is none.
+    /// Seconds since 1970; 0 when there is no clock.
     pub unix_time: u64,
+    /// The time was set by a time server; otherwise it is the real-time clock's.
+    pub network_time: bool,
     pub net: Net,
 }
 
@@ -1632,7 +1634,11 @@ impl Desk {
             let new = shown(&st);
             let net_changed = st.net != self.stats.net;
             self.stats = st;
-            let wall = Wall::pick(self.stats.unix_time, self.stats.uptime_s);
+            let wall = Wall::pick(
+                self.stats.unix_time,
+                self.stats.network_time,
+                self.stats.uptime_s,
+            );
             let power = self.supply.status();
             let power_changed = power != self.power;
             let bar_changed =

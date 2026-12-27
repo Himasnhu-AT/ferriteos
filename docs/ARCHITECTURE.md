@@ -21,6 +21,10 @@ Multi-CPU: the kernel starts the CPUs the device tree lists (PSCI) and schedules
 
 ### Signing in
 
+The clock starts with the real-time clock's time. With a network and an entropy source, `timed` then asks a time server (NTP) and sets it, and
+asks again every hour: the server of `ferrite.ntp=HOST[:PORT]` (QEMU `-append`), else the one the DHCP lease names, else `time.cloudflare.com`.
+`ferrite.ntp=off` turns it off.
+
 The desktop shows a login screen. `ferrite.login=1` (QEMU `-append`) starts the text login on the serial console instead. Both check the same
 `/etc/shadow` through `authd`. With a virtio-blk disk the file service keeps its tree there (a blank disk is formatted on first boot, the accounts are
 installed once); without one it is in memory and is gone at power off.

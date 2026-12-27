@@ -77,8 +77,9 @@ fn gather_stats() -> Stats {
         heap_used_kib: crate::ALLOC.used() / 1024,
         heap_total_kib: mm::HEAP_FRAMES * mm::PAGE / 1024,
         tasks: crate::sched::snapshot().len() + 1,
-        // PL031 real-time clock; the desktop decides whether the value is plausible
+        // the desktop decides whether the value is plausible
         unix_time: crate::sys::unix_time(),
+        network_time: crate::sys::time_was_set(),
         net: net_state(),
         ..Stats::default()
     }

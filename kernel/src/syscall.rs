@@ -150,8 +150,10 @@ pub const SYS_NET_DROP: u64 = 49;
 /// -EINVAL for a bad length, -EFAULT for a bad buffer. Open to every process (it grants no authority).
 pub const SYS_GETRANDOM: u64 = 50;
 
-/// Returns the wall-clock time in whole seconds since the Unix epoch (UTC), from the PL031
-/// real-time clock. Open to every process (it grants no authority).
+/// a0 = 0: returns the wall-clock time in whole seconds since the Unix epoch (UTC): from the PL031
+/// real-time clock until the time has been set. Open to every process (it grants no authority).
+/// a0 = 1: sets the time to a1 milliseconds since the epoch. Only a system process may (EPERM);
+/// EINVAL for a time that is not between 2025 and 2100, and for any other a0.
 pub const SYS_CLOCK: u64 = 51;
 
 /// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
@@ -742,7 +744,19 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_GETPID => 500 + sched::with_current(|t| t.tgid) as u64,
         SYS_UPTIME => crate::desktop::uptime_ms(),
-        SYS_CLOCK => crate::sys::unix_time(),
+        SYS_CLOCK => match a0 {
+            0 => crate::sys::unix_time(),
+            1 if !(net::ntp::MIN_UNIX_MS..net::ntp::MAX_UNIX_MS).contains(&a1) => EINVAL,
+            1 if sched::with_current(|t| t.ident.class) != sandbox::Class::System => {
+                crate::println!("sandbox: pid {} may not set the clock", current_id());
+                EPERM
+            }
+            1 => {
+                crate::sys::set_unix_time_ms(a1);
+                0
+            }
+            _ => EINVAL,
+        },
         SYS_PEER_DEAD => {
             let Some(Cap {
                 obj: Obj::Endpoint(ep),
@@ -1419,7 +1433,8 @@ fn dispatch(f: &mut Frame) {
         SYS_NET_INFO if !net_allowed() => EPERM,
         SYS_NET_PING if !net_allowed() => EPERM,
         SYS_NET_INFO => {
-            // a0 = buffer, a1 = its size (at least net::INFO_LEN): ip, mask, gateway, dns, mac
+            // a0 = buffer, a1 = its size (at least net::INFO_LEN): ip, mask, gateway, dns, mac,
+            // 2 zero, time server
             if a1 < crate::netdev::INFO_LEN as u64 {
                 return f.x[0] = EINVAL;
             }

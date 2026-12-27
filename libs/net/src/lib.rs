@@ -19,6 +19,7 @@ pub mod hex;
 pub mod http;
 pub mod icmp;
 pub mod ipv4;
+pub mod ntp;
 pub mod reassembly;
 pub mod rng;
 pub mod sack;

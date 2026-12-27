@@ -57,7 +57,7 @@ const REASSEMBLY: usize = 8;
 /// Hardware address used when there is no NIC: locally administered, never put on a wire.
 const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
 /// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
-pub const INFO_LEN: usize = 24;
+pub const INFO_LEN: usize = 28;
 
 pub struct Ip(pub Ipv4);
 impl fmt::Display for Ip {
@@ -378,6 +378,8 @@ pub struct Info {
     pub gateway: Option<Ipv4>,
     pub dns: Option<Ipv4>,
     pub mac: [u8; 6],
+    /// The time server the lease names.
+    pub ntp: Option<Ipv4>,
 }
 
 impl Info {
@@ -388,6 +390,7 @@ impl Info {
         b[8..12].copy_from_slice(&self.gateway.unwrap_or([0; 4]));
         b[12..16].copy_from_slice(&self.dns.unwrap_or([0; 4]));
         b[16..22].copy_from_slice(&self.mac);
+        b[24..28].copy_from_slice(&self.ntp.unwrap_or([0; 4]));
         b
     }
 }
@@ -408,6 +411,7 @@ pub fn info() -> Result<Info, i64> {
             gateway: n.stack.gateway(),
             dns: n.stack.dns_server(),
             mac: n.stack.mac(),
+            ntp: n.stack.dhcp_lease().and_then(|l| l.ntp),
         })
     })
 }
