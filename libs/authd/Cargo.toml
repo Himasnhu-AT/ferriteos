@@ -10,7 +10,7 @@ license.workspace = true
 dev-accounts = []
 
 [dependencies]
-audit = { path = "../audit" }
+audit = { path = "../audit", version = "0.1.0" }
 perm = { path = "../perm", version = "0.1.0" }
 authproto = { path = "../authproto", version = "0.1.0" }
 

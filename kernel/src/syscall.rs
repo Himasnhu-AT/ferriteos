@@ -51,7 +51,10 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 /// grant rights, a copy of which clients get (needs R_RECV on a1; EEXIST if a live process has the
 /// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
 /// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
-/// 2 returns a copy of a1 that is good for this name only. EPERM for a name a1 is not good for.
+/// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
+/// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
+/// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
+/// name or the caller provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
 /// Takes records of what was refused (see libs/audit), oldest first. a0 = buffer, a1 = its size in
 /// bytes (room for 1 to [AUDIT_MAX] records), a2 = the longest time to wait for one in milliseconds
@@ -100,7 +103,8 @@ pub const SYS_SPAWN_IMAGE: u64 = 35;
 /// a0 = the address (when bit 8 of a2 asks for exactly it; else 0), a1 = length in bytes, a2 =
 /// protection (bit 0 read, 1 write, 2 execute) | [MAP_FIXED] | [MAP_SHARED], a3 = a shared-memory
 /// capability to map pages of (NONE: zeroed memory), a4 = offset into the object in bytes. The pages
-/// get frames when they are first touched. Returns the address, or the negative error.
+/// get frames when they are first touched. Returns the address, or the negative error. Memory that can be
+/// written and run, and shared memory (with [MAP_SHARED]) that can be run, are EINVAL.
 pub const SYS_MMAP: u64 = 34;
 /// a0 = address, a1 = length (both multiples of the page size): unmaps what `mmap` mapped there.
 /// What is not mapped is skipped.
@@ -886,10 +890,7 @@ fn dispatch(f: &mut Frame) {
             }
             // over the job's rate the send is refused at once, whatever the timeout: it never waits
             // for its turn, and the receiver is not bothered
-            if !sched::with_current(|t| {
-                t.ident.class == sandbox::Class::System
-                    || t.meter.may_send(crate::desktop::uptime_ms())
-            }) {
+            if !sched::may_send() {
                 crate::audit::record(Kind::Rate, SYS_SEND, 0);
                 return f.x[0] = EAGAIN;
             }

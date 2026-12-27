@@ -717,9 +717,11 @@ fn applications_together_leave_sessions_for_the_system() {
     let mut t = world();
     let mut open = 0;
     loop {
-        let badge = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
-            .1
-            .unwrap();
+        // each is another application, with a directory of its own
+        let uid = UID + 10 + open as u32;
+        let root: &'static str = Box::leak(format!("/apps/b{open}").into_boxed_str());
+        app_directory(&mut t, root, uid);
+        let badge = apps(&mut t, bind_confined(0, uid, uid, root)).1.unwrap();
         match t.s.session_for(badge) {
             Ok(_) => open += 1,
             Err(e) => {
@@ -836,4 +838,115 @@ fn an_append_session_only_adds_to_the_end() {
     };
     assert_eq!(t.call(ROOT, read).a, 8);
     assert_eq!(&t.buf[..8], b"one two ");
+}
+
+fn app_directory(t: &mut T, path: &str, uid: u32) {
+    let v = t.s.vfs_mut();
+    let d = v.mkdir_p("/", path, 0o700).unwrap();
+    v.set_owner(d, uid, uid).unwrap();
+}
+
+/// The root of an application is found without permission checks, so it must be the application's own:
+/// a directory that everybody may read is protected by a closed one above it.
+#[test]
+fn an_application_is_bound_to_its_own_directory_only() {
+    let mut t = world();
+    {
+        let v = t.s.vfs_mut();
+        v.mkdir_p("/", "/vault", 0o700).unwrap();
+        v.mkdir_p("/", "/vault/open", 0o755).unwrap();
+        v.write_file("/", "/vault/open/f", b"secret", false)
+            .unwrap();
+        v.symlink("/vault/open", "/", "/apps/a1/to_vault").unwrap();
+    }
+    for root in [
+        "/vault/open",
+        "/vault",
+        "/etc",
+        "/outside",
+        "/apps",
+        "/apps/a2",
+        "/apps/a1/to_vault",
+    ] {
+        let got = apps(&mut t, bind_confined(0, UID, UID, root));
+        assert_eq!(got, (EPERM, None), "{root}");
+    }
+    // its group does not make a directory its own
+    let d = t.s.vfs_mut().mkdir_p("/", "/apps/shared", 0o770).unwrap();
+    t.s.vfs_mut().set_owner(d, 0, UID).unwrap();
+    let got = apps(&mut t, bind_confined(0, UID, UID, "/apps/shared"));
+    assert_eq!(got, (EPERM, None));
+    assert_eq!(apps(&mut t, bind_confined(0, UID, UID, "/apps/a1/a")).0, OK);
+    // the root channel is trusted with any directory
+    assert_eq!(t.ctl(bind_confined(300, UID, UID, "/vault/open")), OK);
+}
+
+#[test]
+fn applications_leave_bindings_for_the_system() {
+    let mut t = world();
+    let before = (0..MAX_BINDINGS as u64)
+        .filter(|b| t.s.bound(*b).is_some())
+        .count();
+    assert_eq!(before, 3); // ROOT, APP and APP2, over the root channel
+    // delegates count: the first application has one
+    let first = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+        .1
+        .unwrap();
+    let child = t.s.delegate(first).unwrap();
+    for _ in 2..MAX_APP_BINDINGS {
+        assert_eq!(apps(&mut t, bind_confined(0, UID, UID, "/apps/a1")).0, OK);
+    }
+    let full = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"));
+    assert_eq!(full, (EMFILE, None));
+    assert_eq!(t.s.delegate(first).err(), Some(EMFILE));
+    assert_eq!(t.s.bound_over(Channel::Apps).len(), MAX_APP_BINDINGS);
+    // every other place is still there for the root channel, and then the table is full
+    for b in 0..(MAX_BINDINGS - MAX_APP_BINDINGS - 3) as u64 {
+        assert_eq!(t.ctl(bind(500 + b, 1000, 100)), OK);
+    }
+    assert_eq!(t.ctl(bind(999, 1000, 100)), EMFILE);
+    // the holder of the channel is gone: what it bound goes, and nothing else
+    for b in t.s.bound_over(Channel::Apps) {
+        assert!(matches!(t.s.unbind(b), Ok(()) | Err(ENOENT)));
+    }
+    assert!(t.s.bound_over(Channel::Apps).is_empty());
+    assert!(t.s.bound(first).is_none() && t.s.bound(child).is_none());
+    for b in [ROOT, APP, APP2, 500] {
+        assert!(t.s.bound(b).is_some());
+    }
+    assert_eq!(apps(&mut t, bind_confined(0, UID, UID, "/apps/a1")).0, OK);
+}
+
+/// The other side can change a path while it is read: it is copied once, and the copy is what counts.
+#[test]
+fn a_path_in_the_buffer_is_read_once() {
+    struct Changing(core::cell::Cell<usize>, [Vec<u8>; 2]);
+    impl Buf for Changing {
+        fn len(&self) -> usize {
+            BUF_SIZE
+        }
+        fn copy_out(&self, off: usize, dst: &mut [u8]) {
+            let n = self.0.replace(1);
+            dst.copy_from_slice(&self.1[n][off..off + dst.len()]);
+        }
+        fn copy_in(&mut self, _: usize, _: &[u8]) {}
+    }
+    let mut t = world();
+    t.s.vfs_mut()
+        .write_file("/", "/etc/passwd", b"root:x:0:0", false)
+        .unwrap();
+    let long = |end: &str| format!("{}{end}", "./".repeat(300));
+    let own = long(&format!("./{}a", "/".repeat(13)));
+    let outside = long("../../etc/passwd");
+    assert_eq!(own.len(), outside.len());
+    let (mut m, mut spill) = ([0u8; MAX_MSG], [0u8; 2 * MAX_PATH]);
+    let r = Request::Stat { path: &own };
+    let (n, s) = r.encode_with(&mut m, &mut spill).unwrap();
+    assert_eq!(s, own.len());
+    let buf = Changing(0.into(), [own.clone().into(), outside.into()]);
+    let mut scratch = Vec::new();
+    let got = decode_request(&m[..n], Some(&buf), &mut scratch).unwrap();
+    assert_eq!(got, Request::Stat { path: &own });
+    let slot = t.s.session_for(APP).unwrap();
+    assert_eq!(t.s.handle(slot, got, &mut t.buf).status, OK);
 }

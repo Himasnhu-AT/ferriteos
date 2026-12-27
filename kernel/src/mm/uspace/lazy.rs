@@ -220,6 +220,10 @@ impl AddrSpace {
         if pages == 0 || prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0 || prot > 7 {
             return Err(VmError::Invalid);
         }
+        // somebody can always write to shared memory, here or in another process, so it never holds code
+        if backing.is_shared() && prot & PROT_EXEC != 0 {
+            return Err(VmError::Invalid);
+        }
         if let Backing::Shm { shm, first, .. } = &backing
             && first
                 .checked_add(pages)
@@ -420,15 +424,14 @@ impl AddrSpace {
             return Err(VmError::Invalid);
         }
         // covered without a gap, and shared-memory mappings may not gain a right the capability
-        // did not give (the right was checked when they were made: writable shared pages only exist
+        // did not give, nor become code (the right was checked when they were made: writable shared pages only exist
         // in a mapping made with it, so a shared region keeps its own ceiling)
         let mut at = start;
         while at < end {
             let i = self.region_index(at).ok_or(VmError::NotMapped)?;
             let r = &self.regions[i];
-            if let Backing::Shm { shared: true, .. } = r.backing
-                && prot & PROT_WRITE != 0
-                && r.prot & PROT_WRITE == 0
+            if r.backing.is_shared()
+                && (prot & PROT_EXEC != 0 || prot & PROT_WRITE != 0 && r.prot & PROT_WRITE == 0)
             {
                 return Err(VmError::Invalid);
             }

@@ -22,8 +22,11 @@ pub const RESERVED_SERVICES: &[&str] = &[
     "vfsd",
 ];
 
-/// Services registered at once.
+/// Services registered at once. As many places as there are reserved names are kept for those, so that a
+/// system service that starts again always finds one, whatever applications have registered.
 pub const MAX_SERVICES: usize = 32;
+/// Services one process that is not a system process can provide.
+pub const MAX_PER_OWNER: usize = 4;
 /// Bytes in the longest name.
 pub const MAX_NAME: usize = 32;
 
@@ -94,11 +97,15 @@ pub enum Refused {
     Reserved,
     /// A live process provides a service of this name.
     Taken,
-    /// [MAX_SERVICES] services are registered.
+    /// There is no place left for the name (see [MAX_SERVICES]), or the caller provides
+    /// [MAX_PER_OWNER] services already.
     Full,
     /// Nobody provides a service of this name.
     Unknown,
 }
+
+// every reserved name fits, and something else too
+const _: () = assert!(RESERVED_SERVICES.len() < MAX_SERVICES);
 
 struct Entry<T> {
     name: Name,
@@ -145,6 +152,16 @@ impl<T> Registry<T> {
         }
         if self.entry(&name).is_some() {
             return Err((Refused::Taken, offer));
+        }
+        let count = |f: &dyn Fn(&Entry<T>) -> bool| {
+            let all = self.entries.iter().flatten();
+            all.filter(|e| f(e)).count()
+        };
+        let others = MAX_SERVICES - RESERVED_SERVICES.len();
+        if !name.is_reserved() && count(&|e| !e.name.is_reserved()) >= others
+            || class != Class::System && count(&|e| e.owner == owner) >= MAX_PER_OWNER
+        {
+            return Err((Refused::Full, offer));
         }
         let Some(free) = self.entries.iter_mut().find(|e| e.is_none()) else {
             return Err((Refused::Full, offer));

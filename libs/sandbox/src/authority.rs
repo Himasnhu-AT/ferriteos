@@ -75,7 +75,7 @@ const fn rule(call: u64, name: &'static str, gate: Gate, checks: &'static [Check
 }
 
 use Check::*;
-use Gate::{FileService, Open};
+use Gate::{AuditService, FileService, Open};
 
 /// Every system call there is, by number. No checks and an open gate mean that the call grants no
 /// authority over anything but the caller itself (or creates something only the caller holds).
@@ -241,7 +241,9 @@ pub const TABLE: &[Rule] = &[
         "SERVICE",
         Open,
         &[
-            Held("service registry, receive to register and send to connect, for the name"),
+            Held(
+                "service registry, receive to register, send to connect and grant to narrow, for the name",
+            ),
             Held("endpoint, send and grant, to offer it"),
             Relation("a system process, to register a reserved name"),
         ],
