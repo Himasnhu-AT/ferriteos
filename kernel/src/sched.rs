@@ -276,6 +276,8 @@ pub struct Thread {
     preemptible: bool,
     /// The job's page meter: shared by every process of an unprivileged job, one per system process.
     pub meter: Arc<Meter>,
+    /// This process's own share of the messages its job may send (see [may_send]).
+    sends: sandbox::rate::Bucket,
     /// This process's image and stack, charged to the meter until the thread is reaped.
     pub _image: Option<Charge<Arc<Meter>>>,
 }
@@ -324,6 +326,7 @@ impl Thread {
             job_owner: None,
             net_ok: false,
             meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+            sends: sandbox::quota::process_sends(),
             _image: None,
             on_cpu: AtomicBool::new(false),
             cpu: 0,
@@ -1314,6 +1317,13 @@ pub fn with_process<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
         let l = leader_of(&s, s.current());
         f(&mut s.threads[l])
     })
+}
+
+/// Counts a message the calling process wants to send now: false if it and its job have sent too many
+/// lately. Every call that sends for a process asks here.
+pub fn may_send() -> bool {
+    with_current(|t| t.ident.class == sandbox::Class::System)
+        || with_process(|t| t.meter.may_send(&t.sends, crate::desktop::uptime_ms()))
 }
 
 /// The id of the calling thread's process.

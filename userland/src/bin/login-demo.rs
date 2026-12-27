@@ -83,6 +83,29 @@ fn connect_control(cap: u64) -> Control {
     }
 }
 
+#[cfg(feature = "selftest")]
+/// Finds the login service by its name, as a client will, and asks it something.
+fn ask_registered_authd() {
+    let authd = service_connect(REGISTRY, "authd");
+    check(authd >= 0, "the login service is not found by its name");
+    let reply = ep_create();
+    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
+    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = authproto::Request::Setup
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let sent = send_timeout(authd as u64, &m[..n], tx as u64, 60_000);
+    cap_close(tx as u64);
+    let (n, _) = recv_reply(reply as u64, &mut m, 60_000);
+    check(
+        sent == 0 && n > 0 && authproto::Reply::decode(&m[..n as usize]).is_ok(),
+        "the login service found by its name does not answer",
+    );
+    cap_close(reply as u64);
+    cap_close(authd as u64);
+}
+
 /// Waits for one particular child; any other child that exits first is a failure of the setup.
 fn wait_for(pid: i64, what: &str) -> i64 {
     let (p, code) = wait();
@@ -144,13 +167,66 @@ fn prepare_app(fs: &Fs, ep: u64) -> Option<AppControl> {
     }
     let cap = cap_derive_badged(ep, R_SEND | R_GRANT, CONTROL_APPS);
     check(cap >= 0, "cannot derive the applications' control channel");
-    Some(channel_test(cap as u64))
+    Some(channel_test(cap as u64, fs))
+}
+
+#[cfg(feature = "selftest")]
+/// A holder of the applications' channel that does not take its answers: nobody waits for it, and what
+/// was started over the channel ends when somebody attaches to it anew.
+fn silent_holder(cap: u64, fs: &Fs) {
+    let first = AppControl::connect(cap)
+        .unwrap_or_else(|_| fail("cannot reach the applications' control channel"));
+    let (session, _) = first
+        .open(APP_UID, APP_UID, &[], APP_ROOT)
+        .unwrap_or_else(|_| fail("cannot start a session for an application"));
+    let works = Fs::connect(session).is_ok();
+    let reply = ep_create() as u64;
+    let tx = cap_derive(reply, R_SEND | R_GRANT) as u64;
+    let mut m = [0u8; MAX_MSG];
+    let ask = |r: Request, m: &mut [u8; MAX_MSG], xfer: u64| {
+        let n = r
+            .encode(m)
+            .unwrap_or_else(|_| fail("cannot encode a request"));
+        check(
+            send_timeout(cap, &m[..n], xfer, CALL_TIMEOUT_MS) == 0,
+            "the applications' control channel takes no request",
+        );
+    };
+    ask(Request::AttachReply, &mut m, tx);
+    let (n, _) = recv_reply(reply, &mut m, CALL_TIMEOUT_MS);
+    check(
+        n > 0 && Reply::decode(&m[..n as usize]).is_ok_and(|r| r.status == OK),
+        "a second holder of the applications' channel is not answered",
+    );
+    check(
+        works && Fs::connect(session).err() == Some(FsError(EACCES)),
+        "a session outlived the holder that started it",
+    );
+    let bind = Request::BindConfined {
+        badge: 0,
+        uid: APP_UID,
+        gid: APP_UID,
+        groups: [0; MAX_GROUPS],
+        ngroups: 0,
+        root: APP_ROOT,
+    };
+    ask(bind, &mut m, NO_CAP);
+    let t0 = uptime_ms();
+    let answered = fs.stat("/etc/canary").is_ok();
+    check(
+        answered && uptime_ms() - t0 < CALL_TIMEOUT_MS / 2,
+        "the file service waits for a holder that does not take its answer",
+    );
+    for c in [session, reply, tx] {
+        cap_close(c);
+    }
 }
 
 #[cfg(feature = "selftest")]
 /// Whoever holds the applications' control channel can start applications and nothing else. Returns
 /// the channel.
-fn channel_test(cap: u64) -> AppControl {
+fn channel_test(cap: u64, fs: &Fs) -> AppControl {
+    silent_holder(cap, fs);
     let mut refused = 0;
     let mut eperm = |r: Result<(), FsError>, what: &str| {
         check(r == Err(FsError(EPERM)), what);
@@ -183,6 +259,12 @@ fn channel_test(cap: u64) -> AppControl {
         let r = apps.open(uid, gid, groups, APP_ROOT).map(|_| ());
         eperm(r, "the applications' channel bound a system identity");
     }
+    // root's directory, although everybody may read it
+    let r = apps.open(APP_UID, APP_UID, &[], "/etc").map(|_| ());
+    eperm(
+        r,
+        "an application was bound to a directory that is not its own",
+    );
     for badge in [CHECKER_BADGE, AUTHD_BADGE] {
         eperm(
             apps.end(badge),
@@ -1043,6 +1125,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         service_register(REGISTRY, "authd", auth_ep) == 0,
         "cannot register the login service",
     );
+    #[cfg(feature = "selftest")]
+    ask_registered_authd();
 
     // the login must work while an application has filled its job and keeps starting processes
     #[cfg(feature = "selftest")]

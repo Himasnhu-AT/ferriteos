@@ -774,12 +774,14 @@ impl Control {
 pub struct AppControl(Control);
 
 impl AppControl {
+    /// Connecting starts anew: sessions that were started over the channel before end.
     pub fn connect(ep: u64) -> Res<AppControl> {
         Control::connect(ep).map(AppControl)
     }
 
     /// A session for an application: its ids and groups (all from 10000 up; EPERM for any other) and
-    /// the directory it cannot leave. Returns (the capability to give it, the badge to end it with).
+    /// the directory it cannot leave, which its uid must own (else EPERM too). EMFILE when half of the
+    /// service's bindings are applications'. Returns (the capability to give it, the badge to end it with).
     pub fn open(&self, uid: u32, gid: u32, groups: &[u32], root: &str) -> Res<(u64, u64)> {
         let (r, cap) = rpc_cap(
             self.0.ep,
@@ -846,7 +848,11 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
 }
 
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Res<(Reply, i64)> {
-    let s = send_timeout(ep, m, xfer, CALL_TIMEOUT_MS);
+    let s = match send_timeout(ep, m, xfer, CALL_TIMEOUT_MS) {
+        // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
+        errno::EAGAIN => ETIMEDOUT,
+        s => s,
+    };
     if s < 0 {
         return Err(FsError(s as i32));
     }

@@ -375,6 +375,22 @@ fn shared() {
         53,
         "a read-only shared mapping was made writable",
     );
+    // nor can it be run, however it is asked for; a private view can (programs are loaded that way)
+    let rx = PROT_READ | PROT_EXEC;
+    check(
+        mmap(0, PAGE_SIZE, rx | MAP_SHARED, h, 0) == EINVAL
+            && mmap(0, PAGE_SIZE, PROT_EXEC | MAP_SHARED, h, 0) == EINVAL
+            && mprotect(a, PAGE_SIZE, rx) == EINVAL
+            && mprotect(c, PAGE_SIZE, PROT_EXEC) == EINVAL,
+        55,
+        "shared memory can be run",
+    );
+    let x = mmap(0, PAGE_SIZE, rx, h, 0);
+    check(
+        x > 0 && rd(x as u64) == 7 && munmap(x as u64, PAGE_SIZE) == 0,
+        56,
+        "a private view cannot be made to run",
+    );
     for (m, pages) in [(a, 2), (b, 2), (c, 2), (d as u64, 1), (p as u64, 1)] {
         check(munmap(m, pages * PAGE_SIZE) == 0, 54, "munmap failed");
     }

@@ -29,6 +29,9 @@ pub const MAX_BINDINGS: usize = 32;
 pub const DELEGATE_BASE: u64 = 1 << 48;
 /// Sessions one application can have besides its own (each is one it delegated, for a child).
 pub const MAX_APP_DELEGATES: usize = 3;
+/// Bindings the applications' channel can have at once, its delegates included. The others are for the
+/// people who sign in and the services, whatever the holder of that channel does.
+pub const MAX_APP_BINDINGS: usize = MAX_BINDINGS / 2;
 /// Session slots that no confined session takes, however many applications run: the sessions of the
 /// system and of the people who use it need them.
 pub const SLOTS_KEPT_FROM_APPS: usize = 4;
@@ -345,8 +348,14 @@ impl Server {
         if ino == 0 {
             return Err(EINVAL);
         }
-        if !matches!(self.vfs.node(ino).map_err(status)?.kind, Kind::Dir { .. }) {
+        let node = self.vfs.node(ino).map_err(status)?;
+        if !matches!(node.kind, Kind::Dir { .. }) {
             return Err(ENOTDIR);
+        }
+        // the path was followed without permission checks: an application gets its own directory and
+        // not one that only the directories above it protect
+        if by == Channel::Apps && node.uid != cred.uid() {
+            return Err(EPERM);
         }
         self.bind_in(badge, cred, Some(ino), by)
     }
@@ -368,6 +377,9 @@ impl Server {
                 Err(EEXIST)
             };
         }
+        if by == Channel::Apps && self.bound_over(by).len() >= MAX_APP_BINDINGS {
+            return Err(EMFILE);
+        }
         let free = self
             .bindings
             .iter()
@@ -387,6 +399,12 @@ impl Server {
 
     fn binding(&self, badge: u64) -> Option<&Binding> {
         self.bindings.iter().flatten().find(|b| b.badge == badge)
+    }
+
+    /// The badges that were bound over a channel, with what they delegated.
+    pub fn bound_over(&self, channel: Channel) -> alloc::vec::Vec<u64> {
+        let all = self.bindings.iter().flatten();
+        all.filter(|b| b.by == channel).map(|b| b.badge).collect()
     }
 
     /// Forgets a binding and ends the badge's session (if it had one). An unbound badge is ENOENT.
@@ -496,7 +514,8 @@ impl Server {
     /// answer goes out with a send capability for it.
     ///
     /// On the applications' channel only BindConfined with badge 0 binds anything, for identities
-    /// [BindPolicy::APP] allows, and Unbind is EPERM for a badge that was bound over another
+    /// [BindPolicy::APP] allows, to a directory that the uid owns (EPERM otherwise) and
+    /// [MAX_APP_BINDINGS] times at most (EMFILE), and Unbind is EPERM for a badge that was bound over another
     /// channel. The holder can so neither become nor end a session of the system, whatever badge
     /// numbers it guesses.
     pub fn control_on(&mut self, channel: Channel, req: Request<'_>) -> (Reply, Option<u64>) {

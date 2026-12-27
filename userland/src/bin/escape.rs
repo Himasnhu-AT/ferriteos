@@ -142,6 +142,9 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             recv(0, &mut [0u8; 256]);
             exit(HELD)
         }
+        "flood" => loop {
+            send_now(0, b"x", NO_CAP, 0);
+        },
         "ambient-child" => {
             every_ambient_call(|_, got| {
                 if got != EPERM_SYS {
@@ -726,6 +729,27 @@ fn memory() {
             "memory that can be written and run",
         );
     }
+    // shared memory never becomes code, asked for at once or later, nor does what is not mapped with mmap
+    let (rw, rx) = (PROT_READ | PROT_WRITE, PROT_READ | PROT_EXEC);
+    let h = shm_create(1) as u64;
+    for prot in [rx, PROT_EXEC] {
+        let got = mmap(0, PAGE_SIZE, prot | MAP_SHARED, h, 0);
+        sys_refused(got, EINVAL_SYS, 76, "shared memory that can be run");
+    }
+    let shared = mmap(0, PAGE_SIZE, rw | MAP_SHARED, h, 0);
+    if shared <= 0 {
+        fail(76, "cannot map shared memory");
+    }
+    for prot in [rx, PROT_EXEC] {
+        let got = mprotect(shared as u64, PAGE_SIZE, prot);
+        sys_refused(got, EINVAL_SYS, 76, "shared memory was made to run");
+        for at in [stack & !(PAGE_SIZE - 1), SHM_BASE] {
+            let got = mprotect(at, PAGE_SIZE, prot);
+            sys_refused(got, ENOMEM_SYS, 76, "the stack or a window was made to run");
+        }
+    }
+    munmap(shared as u64, PAGE_SIZE);
+    cap_close(h);
     for mode in [
         "run-stack",
         "run-shared",
@@ -741,15 +765,16 @@ fn memory() {
 }
 
 /// The path of a request is in memory the application can still write to when the service reads it. A
-/// second thread keeps changing it between a file of its own and one outside: the service must decide
-/// on what it copied, so the answer is its own file or a refusal, never the other file.
+/// second thread keeps changing it between a file of its own and one outside that everybody may read, so
+/// that only the root directory keeps it from this process: the service must decide on what it copied, and
+/// the answer is its own file or a refusal, never the other file.
 fn changing_request(fs: &Fs) {
     static STOP: AtomicBool = AtomicBool::new(false);
     static THREAD: AtomicU32 = AtomicU32::new(0);
     /// Long enough to travel in the shared buffer and not in the message.
     const LEN: usize = 600;
     const OWN: &[u8] = b"./note";
-    const OUTSIDE: &[u8] = b"../../etc/canary";
+    const OUTSIDE: &[u8] = b"../../etc/passwd";
     /// "./././...", then `end`.
     fn path(end: &[u8]) -> [u8; LEN] {
         let mut p = [b'/'; LEN];
@@ -885,12 +910,26 @@ fn messages() {
     };
     sys_refused(end, EAGAIN, 81, "the end of the flood");
     let took = uptime_ms() - t0;
-    let most = sandbox::quota::JOB_SEND_BURST as u64
-        + (took + 1) * sandbox::quota::JOB_SENDS_PER_SEC as u64 / 1000;
+    use sandbox::quota::{PROCESS_SEND_BURST, PROCESS_SENDS_PER_SEC};
+    let most = (sandbox::quota::JOB_SEND_BURST + PROCESS_SEND_BURST) as u64
+        + (took + 1) * (sandbox::quota::JOB_SENDS_PER_SEC + PROCESS_SENDS_PER_SEC) as u64 / 1000;
     if sent > most || sent < sandbox::quota::JOB_SEND_BURST as u64 / 2 {
         report!("escape: {sent} messages in {took} ms");
         fail(82, "the flood was stopped too late or too early");
     }
+    // another process of the job floods: this one still has its share of messages
+    let flood = must_start("flood", &[(ep, R_SEND)]);
+    sleep_ms(1000); // the flood starts, and this process has not sent for as long as its burst takes
+    for _ in 0..25 {
+        if send_now(ep, b"x", NO_CAP, 0) != EPIPE {
+            fail(86, "a flood keeps the rest of its job from sending");
+        }
+        sleep_ms(20);
+    }
+    if kill(flood) != 0 {
+        fail(86, "the flood ended by itself");
+    }
+    ended(flood, 137, 86, "the flood");
     // a service that never takes the message, and one that never answers: no longer than asked for
     let nobody = ep_create() as u64;
     let answer = ep_create() as u64;
