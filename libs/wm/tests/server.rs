@@ -47,6 +47,9 @@ impl Sink for Pipe {
         q.extend(&d[..n]);
         Ok(n)
     }
+    fn closed(&self) -> bool {
+        self.0.closed.get()
+    }
 }
 
 struct Peer {
@@ -828,13 +831,50 @@ fn a_closed_pipe_ends_the_client() {
     let id = a.window(&mut s);
     s.take_actions();
     a.pipe.closed.set(true);
-    s.focus(id, true);
+    s.focus(id, true); // there is something to write, which fails
     s.tick(clock(&s));
+    pass(&mut s, HANGUP_MS - 1);
+    assert_eq!(gone(&mut s), []);
+    pass(&mut s, 1);
     assert_eq!(gone(&mut s), [(A, Gone::PipeClosed)]);
     assert_eq!(s.clients(), 0);
     s.focus(id, false);
     s.end(A, Gone::Ended);
     assert_eq!(s.take_actions(), []);
+}
+
+#[test]
+fn a_closed_pipe_is_noticed_with_nothing_to_write() {
+    // closed after the greeting, by a client that then says nothing
+    let mut s = server();
+    let a = Peer::connected(&mut s, A);
+    a.pipe.closed.set(true);
+    pass(&mut s, 0);
+    pass(&mut s, HANGUP_MS);
+    assert_eq!(gone(&mut s), [(A, Gone::PipeClosed)]);
+    // closed before the greeting could be written
+    let mut b = Peer::new(&mut s, B);
+    b.pipe.closed.set(true);
+    let sink = Attachment::Sink(Pipe(b.pipe.clone()));
+    b.send(&mut s, Request::Hello { version: VERSION }, sink);
+    pass(&mut s, 0);
+    pass(&mut s, HANGUP_MS);
+    assert_eq!(gone(&mut s), [(B, Gone::PipeClosed)]);
+}
+
+#[test]
+fn a_program_that_ends_has_not_hung_up() {
+    // its pipe closes a little before the server is told that the process is gone
+    let mut s = server();
+    let mut a = Peer::connected(&mut s, A);
+    a.window(&mut s);
+    s.take_actions();
+    a.pipe.closed.set(true);
+    pass(&mut s, 0);
+    pass(&mut s, HANGUP_MS - 1);
+    s.end(A, Gone::Ended);
+    pass(&mut s, HANGUP_MS);
+    assert_eq!(gone(&mut s), [(A, Gone::Ended)]);
 }
 
 #[test]

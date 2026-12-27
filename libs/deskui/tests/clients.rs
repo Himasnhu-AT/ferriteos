@@ -38,6 +38,9 @@ impl Sink for Pipe {
         self.0.borrow_mut().extend(d);
         Ok(d.len())
     }
+    fn closed(&self) -> bool {
+        false
+    }
 }
 
 /// The desktop, its window server and a clock.

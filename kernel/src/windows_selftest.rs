@@ -18,6 +18,8 @@ const H: i32 = 700;
 /// Colours of `sketch`.
 const PAPER: u32 = 0x00fa_f7ef;
 const INK: u32 = 0x0023_3a5e;
+/// What the helper of `winhostile share` paints.
+const SHARED: u32 = 0x0012_8a56;
 /// How each way of misbehaving must end, by the argument that asks `winhostile` for it.
 const HOSTILE: [(&str, &[Gone]); 8] = [
     ("garbage", &[Gone::Wire(wm::proto::WireError::BadOp)]),
@@ -111,7 +113,11 @@ impl Rig {
 
     /// The pixel at a place in the contents of `sketch`.
     fn pixel(&self, dx: i32, dy: i32) -> Option<u32> {
-        let (x, y, ..) = self.window("sketch")?.content();
+        self.pixel_of("sketch", dx, dy)
+    }
+
+    fn pixel_of(&self, app: &str, dx: i32, dy: i32) -> Option<u32> {
+        let (x, y, ..) = self.window(app)?.content();
         self.canvas.get(x + dx, y + dy).map(|p| p & 0x00ff_ffff)
     }
 
@@ -273,6 +279,29 @@ pub fn run() {
         r.ended.iter().any(|e| e.1 < 0) && r.windows.host.clients() == 0
     });
     crate::println!("selftest: windows: closed, killed and missing programs leave the desktop up");
+
+    // a program gives its pipe and its memory to another process and is killed: that the other one
+    // still holds both, and writes into the memory, keeps neither the client nor its window
+    let shared = r.hostile("share");
+    r.until(20_000, "a window painted by another process", |r| {
+        // in the first page of the memory, which is all the helper paints
+        r.pixel_of("share", 150, 2) == Some(SHARED)
+    });
+    let parent = r.own.iter().find(|o| o.0 == shared).expect("it runs").1;
+    assert!(sched::kill(parent));
+    r.until(10_000, "the end of a program that shared", |r| {
+        r.why(shared) == Some(Gone::Ended)
+    });
+    assert!(r.window("share").is_none() && r.windows.host.clients() == 0);
+    let helper = sched::live_named("winhostile");
+    assert!(helper.len() == 1, "windows: one helper lives: {helper:?}");
+    assert!(sched::kill(helper[0].0));
+    r.until(10_000, "the helper to die", |_| {
+        sched::live_named("winhostile").is_empty()
+    });
+    crate::println!(
+        "selftest: windows: a pipe and memory shared with another process hold nothing up"
+    );
 
     // every kind of misbehaviour at once, next to a program that does its work
     let good = r.sketch();

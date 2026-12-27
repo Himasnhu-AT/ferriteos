@@ -45,6 +45,9 @@ pub const BURST: u32 = 512;
 pub const RATE_PER_MS: u64 = 2;
 /// How long a client may take to answer `CloseRequested`.
 pub const CLOSE_MS: u64 = 5_000;
+/// How long a client may live on with its pipe closed. A program that ends closes it too, and that
+/// its process is gone is heard of a little later.
+pub const HANGUP_MS: u64 = 2_000;
 /// How long a client may run without a window on the desktop, from its start or its last window on.
 pub const IDLE_MS: u64 = 20_000;
 
@@ -66,6 +69,8 @@ pub struct Broken;
 pub trait Sink {
     /// Writes what fits without waiting and says how much that was.
     fn write(&mut self, data: &[u8]) -> Result<usize, Broken>;
+    /// Whether the other end is closed, without writing.
+    fn closed(&self) -> bool;
 }
 
 /// What came with a message.
@@ -187,6 +192,8 @@ struct Client<S, O> {
     tokens: u32,
     /// Since when no window has been on the desktop.
     idle_since: Option<u64>,
+    /// Since when its pipe is closed.
+    hung_up: Option<u64>,
 }
 
 /// The visible contents of a window.
@@ -280,16 +287,22 @@ impl<S: Surface, O: Sink> Client<S, O> {
         replies > MAX_REPLIES || self.queue.len() - replies - input > MAX_STATE
     }
 
-    /// Writes as much of the queue as the pipe takes.
-    fn flush(&mut self) -> Result<(), Gone> {
+    /// Writes as much of the queue as the pipe takes. Nothing waits for a pipe that is closed:
+    /// [`Server::tick`] ends its client.
+    fn flush(&mut self) {
         let Some(sink) = &mut self.sink else {
-            return Ok(());
+            return;
         };
         loop {
             let (buf, at, len) = &mut self.part;
             if at < len {
                 match sink.write(&buf[*at..*len]) {
-                    Err(Broken) => return Err(Gone::PipeClosed),
+                    Err(Broken) => {
+                        (*at, *len) = (0, 0);
+                        self.queue.clear();
+                        self.dropped = 0;
+                        return;
+                    }
                     Ok(0) => break,
                     Ok(n) => *at = (*at + n).min(*len),
                 }
@@ -306,7 +319,6 @@ impl<S: Surface, O: Sink> Client<S, O> {
             self.queue
                 .push_back(ServerMsg::Event(Event::Dropped { count }));
         }
-        Ok(())
     }
 }
 
@@ -361,6 +373,7 @@ impl<S: Surface, O: Sink> Server<S, O> {
             part: ([0; MAX_MSG + 1], 0, 0),
             tokens: BURST,
             idle_since: Some(now),
+            hung_up: None,
         });
         true
     }
@@ -450,7 +463,7 @@ impl<S: Surface, O: Sink> Server<S, O> {
         c.queue.push_back(ServerMsg::Reply { serial, reply });
         if c.overdue() {
             // perhaps it only just made room
-            c.flush()?;
+            c.flush();
             if c.overdue() {
                 return Err(Gone::NotReading);
             }
@@ -741,8 +754,11 @@ impl<S: Surface, O: Sink> Server<S, O> {
         for c in &mut self.clients {
             c.tokens = (c.tokens as u64).saturating_add(earned).min(BURST as u64) as u32;
             let late = |by: Option<u64>| by.is_some_and(|t| now >= t);
-            let why = if let Err(why) = c.flush() {
-                why
+            c.flush();
+            let closed = c.sink.as_ref().is_some_and(Sink::closed);
+            c.hung_up = closed.then(|| c.hung_up.unwrap_or(now));
+            let why = if late(c.hung_up.map(|t| t.saturating_add(HANGUP_MS))) {
+                Gone::PipeClosed
             } else if c.overdue() {
                 Gone::NotReading
             } else if c.windows.iter().any(|w| late(w.close_by)) {
