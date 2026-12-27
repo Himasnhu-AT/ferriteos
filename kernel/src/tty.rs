@@ -14,7 +14,7 @@
 //! - A side is closed when the last capability for it is gone. Without a master the programs read the end
 //!   of the input and cannot write (EIO), and the first process of the session gets SIGHUP. When that
 //!   process ends, the group in the foreground gets SIGHUP.
-use crate::ipc::{R_RECV, R_SEND};
+use crate::ipc::{R_CONTROL, R_RECV, R_SEND};
 use crate::sched::{self, irq_restore, irq_save, without_irq};
 use crate::signal;
 use crate::syscall::{
@@ -25,7 +25,9 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use pipe::WaitList;
 use spin::Mutex;
-use tty::{Access, Caller, Flush, HungUp, Owner, Read, Refused, Taken, Termios, Tty, Use, Winsize};
+use tty::{
+    Access, Caller, Flush, HungUp, Owner, Read, Refused, Taken, Termios, Tty, Typed, Use, Winsize,
+};
 
 /// Most bytes that are worked on in one hold of a terminal's lock.
 const PIECE: usize = 256;
@@ -136,6 +138,7 @@ fn me() -> Caller {
         id: p.id,
         group: p.group,
         session: p.session,
+        system: sched::with_current(|t| t.ident.class == sandbox::Class::System),
     }
 }
 
@@ -372,20 +375,19 @@ impl End {
 
     /// SYS_STREAM_WRITE: at least one byte of `data`, which is not empty.
     pub fn write(&self, data: &[u8], deadline: Option<u64>) -> Result<usize, u64> {
+        if self.master {
+            return self.type_in(data, deadline).map_err(Error::code);
+        }
         let mut n = 0;
         for part in data.chunks(PIECE) {
             let first = n == 0;
-            let r = if self.master {
-                self.type_in(part, first, deadline)
-            } else {
-                let what = Use::Write { tostop: false };
-                self.run(Some(what), deadline, |s| {
-                    Ok(match s.tty.write(part)? {
-                        0 if first => Step::Wait(None),
-                        k => Step::Done(k),
-                    })
+            let what = Use::Write { tostop: false };
+            let r = self.run(Some(what), deadline, |s| {
+                Ok(match s.tty.write(part)? {
+                    0 if first => Step::Wait(None),
+                    k => Step::Done(k),
                 })
-            };
+            });
             match r {
                 Ok(k) => {
                     n += k;
@@ -400,9 +402,51 @@ impl End {
         Ok(n)
     }
 
-    fn type_in(&self, part: &[u8], wait: bool, deadline: Option<u64>) -> Result<usize, Error> {
+    fn type_in(&self, data: &[u8], deadline: Option<u64>) -> Result<usize, Error> {
+        let mut n = 0;
+        for part in data.chunks(PIECE) {
+            let step = |tty: &mut Tty| tty.type_in(part, now_ms());
+            let k = match self.type_piece(false, None, step) {
+                Ok(k) => k,
+                Err(_) if n > 0 => return Ok(n),
+                Err(e) => return Err(e),
+            };
+            n += k;
+            if k < part.len() {
+                break;
+            }
+        }
+        if n == data.len() {
+            return Ok(n);
+        }
+        // no room for the next byte: a ^C further on must not wait for a program that does not read
+        let mut literal = None;
+        let mut at = n;
+        for part in data[n..].chunks(PIECE) {
+            let step = |tty: &mut Tty| tty.type_behind(part, &mut literal, now_ms());
+            match self.type_piece(false, None, step) {
+                Ok(0) => at += part.len(),
+                Ok(k) => return Ok(at + k),
+                Err(_) if n > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        if n > 0 {
+            return Ok(n);
+        }
+        let first = &data[..data.len().min(PIECE)];
+        self.type_piece(true, deadline, |tty| tty.type_in(first, now_ms()))
+    }
+
+    /// Lets `step` type something and sends the signals. With `wait`, until something was taken.
+    fn type_piece(
+        &self,
+        wait: bool,
+        deadline: Option<u64>,
+        mut step: impl FnMut(&mut Tty) -> Result<Typed, HungUp>,
+    ) -> Result<usize, Error> {
         let (typed, to) = self.run(None, deadline, |s| {
-            let typed = s.tty.type_in(part, now_ms())?;
+            let typed = step(&mut s.tty)?;
             Ok(if typed.taken == 0 && wait {
                 Step::Wait(None)
             } else {
@@ -623,16 +667,17 @@ impl Request {
         })
     }
 
-    /// Looking takes any right, changing something the right to write, and becoming the terminal of a
-    /// session both.
+    /// Looking takes any right and changing something the right to control: a program that has the
+    /// terminal as its output must not switch the echo on while another one reads a password. Becoming
+    /// the terminal of a session takes all three.
     fn needs(self) -> u8 {
         match self {
             Request::GetSettings
             | Request::GetSize
             | Request::GetForeground
             | Request::GetSession => 0,
-            Request::TakeSession => R_RECV | R_SEND,
-            _ => R_SEND,
+            Request::TakeSession => R_RECV | R_SEND | R_CONTROL,
+            _ => R_CONTROL,
         }
     }
 }

@@ -7,6 +7,8 @@ pub struct Caller {
     pub id: u32,
     pub group: u32,
     pub session: u32,
+    /// A system process: a service, whatever else it is.
+    pub system: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +61,12 @@ impl Owner {
 
     /// Makes this the terminal of the caller's session (TIOCSCTTY). Only the first process of a session
     /// can do that, only for a terminal that no other session has, and a session has one terminal:
-    /// `has_one` says that it has another already.
+    /// `has_one` says that it has another already. A system process never can: the keys would reach it.
     pub fn take(&mut self, c: &Caller, has_one: bool) -> Result<(), Refused> {
         if self.session() == Some(c.session) {
             return Ok(());
         }
-        if c.id != c.session || has_one || self.0.is_some() {
+        if c.system || c.id != c.session || has_one || self.0.is_some() {
             return Err(Refused::NotPermitted);
         }
         self.0 = Some(Held {
@@ -140,16 +142,19 @@ mod tests {
         id: 10,
         group: 10,
         session: 10,
+        system: false,
     };
     const JOB: Caller = Caller {
         id: 11,
         group: 11,
         session: 10,
+        system: false,
     };
     const OTHER: Caller = Caller {
         id: 20,
         group: 20,
         session: 20,
+        system: false,
     };
 
     fn owned() -> Owner {
@@ -177,6 +182,14 @@ mod tests {
         assert_eq!((o.session(), o.foreground()), (None, None));
         assert_eq!(o.take(&SHELL, false), Ok(()));
         assert_eq!((o.session(), o.foreground()), (Some(10), Some(10)));
+        let service = Caller {
+            system: true,
+            ..OTHER
+        };
+        assert_eq!(
+            Owner::default().take(&service, false),
+            Err(Refused::NotPermitted)
+        );
         // nobody takes it from the session that has it; asking for what one has changes nothing
         assert_eq!(o.take(&OTHER, false), Err(Refused::NotPermitted));
         assert_eq!(o.set_foreground(&SHELL, 11, true), Ok(()));

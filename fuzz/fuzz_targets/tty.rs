@@ -20,6 +20,17 @@ fuzz_target!(|data: &[u8]| {
                     let typed = t.type_in(part, now).expect("the slave is open");
                     assert!(typed.taken <= part.len());
                 }
+                if t.type_in(part, now).is_ok_and(|typed| typed.taken == 0) {
+                    let mut literal = None;
+                    for piece in part.chunks(7) {
+                        let typed = t.type_behind(piece, &mut literal, now);
+                        let typed = typed.expect("the slave is open");
+                        assert!(typed.taken <= piece.len());
+                        if typed.taken > 0 {
+                            break;
+                        }
+                    }
+                }
             }
             2 => {
                 for _ in 0..op / 16 {

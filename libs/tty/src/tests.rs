@@ -283,6 +283,26 @@ fn a_program_that_does_not_read_gets_the_signal_all_the_same() {
     let r = t.type_in(&more, 0).unwrap();
     assert_eq!((r.taken, r.signals), (more.len(), 1 << SIGINT));
     assert_eq!(read(&mut t).unwrap(), b"new\n");
+    // the same text in pieces: a ^V at the end of one is for the first byte of the next
+    let mut t = tty();
+    assert_eq!(t.type_in(&lines, 0).unwrap().taken, INPUT);
+    let mut literal = None;
+    for part in [&b"abc\x16"[..], b"\x03def", b"ghi"] {
+        assert_eq!(
+            t.type_behind(part, &mut literal, 0).unwrap(),
+            Typed::default()
+        );
+    }
+    let r = t.type_behind(b"jk\x03new\n", &mut literal, 0).unwrap();
+    assert_eq!((r.taken, r.signals), (7, 1 << SIGINT));
+    assert_eq!(read(&mut t).unwrap(), b"new\n");
+    // the ^V may have been typed before the text
+    let mut t = tty();
+    typed(&mut t, &lines[..INPUT - 8]);
+    typed(&mut t, b"\x16");
+    let mut literal = None;
+    let r = t.type_behind(b"\x03x", &mut literal, 0).unwrap();
+    assert_eq!((r, literal), (Typed::default(), Some(false)));
     // with NOFLSH nothing may be thrown away, so the key waits
     let mut t = with(|s| s.local |= lflag::NOFLSH);
     assert_eq!(t.type_in(&lines, 0).unwrap().taken, INPUT);

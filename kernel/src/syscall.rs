@@ -182,8 +182,9 @@ pub const SYS_CALL: u64 = 122;
 pub const SYS_TTY_OPEN: u64 = 123;
 /// The ioctl of a terminal: a0 = one of its sides, a1 = the request and a2 = its argument, with the
 /// numbers and structures of Linux on aarch64: TCGETS, TCSETS, TCSETSW, TCSETSF, TCFLSH, TIOCGWINSZ,
-/// TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID. The right to receive is enough
-/// to look, changing takes the right to send. ENOTTY: no terminal, not that of the caller's session, or
+/// TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID. Every handle can look,
+/// changing something takes the right to control, and TIOCSCTTY that to send and to receive as well; a
+/// system process cannot make it. ENOTTY: no terminal, not that of the caller's session, or
 /// another request.
 pub const SYS_TTY_CONTROL: u64 = 124;
 
@@ -1359,7 +1360,7 @@ fn dispatch(f: &mut Frame) {
             let [mh, sh] = [master, slave].map(|end| {
                 add_cap_emfile(Cap {
                     obj: Obj::Tty(end),
-                    rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT,
+                    rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONTROL,
                     badge: 0,
                 })
             });
@@ -1371,7 +1372,9 @@ fn dispatch(f: &mut Frame) {
                 obj: Obj::Tty(end),
                 rights,
                 ..
-            }) if rights & (ipc::R_SEND | ipc::R_RECV) != 0 => end.control(rights, a1, a2),
+            }) if rights & (ipc::R_SEND | ipc::R_RECV | ipc::R_CONTROL) != 0 => {
+                end.control(rights, a1, a2)
+            }
             Some(_) => ENOTTY,
             None => EBADF,
         },
