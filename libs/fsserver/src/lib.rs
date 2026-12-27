@@ -595,6 +595,24 @@ impl Server {
         }
     }
 
+    /// Executes a request that gets no answer ([Request::answered]). True if it ended the session.
+    pub fn notice(&mut self, slot: usize, req: Request<'_>) -> bool {
+        match req {
+            Request::Forget { handle } => {
+                self.handle(slot, Request::Close { handle }, &mut vec::Vec::new());
+                false
+            }
+            Request::Detach => match self.badge_of(slot) {
+                Some(badge) => {
+                    self.close_session(badge);
+                    true
+                }
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
     /// The path of a request as the Vfs is asked for it: absolute for an ordinary session (the
     /// server has no working directory), as it came for a confined one, where the Vfs itself
     /// refuses an absolute path (EINVAL) and anything that would leave the root (EACCES).
@@ -671,6 +689,8 @@ impl Server {
             }
             // these carry a capability or end a session's link; only the server program does them
             Request::Delegate | Request::Revoke { .. } => Err(Reply::err(EPROTO)),
+            // these are not answered ([Server::notice])
+            Request::Forget { .. } | Request::Detach => Err(Reply::err(EPROTO)),
             Request::Whoami => {
                 let cred = self.cred_of(slot)?;
                 Ok(Reply::new(OK, cred.uid() as u64, cred.gid() as u64))

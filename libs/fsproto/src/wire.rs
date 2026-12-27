@@ -332,9 +332,24 @@ pub enum Request<'a> {
     Revoke {
         badge: u64,
     },
+    /// [Request::Close] without an answer ([Request::answered]): for a client that cannot wait for
+    /// one, because it is about to be gone. A handle that is not open is ignored.
+    Forget {
+        handle: u32,
+    },
+    /// Ends the session of whoever sends it, without an answer: its handles are closed and its reply
+    /// endpoint and buffer let go. The badge stays bound until whoever bound or delegated it is done
+    /// with it.
+    Detach,
 }
 
 impl Request<'_> {
+    /// Whether the service answers this request. One it does not answer can be sent at any time, also
+    /// while the answer to another is awaited.
+    pub fn answered(&self) -> bool {
+        !matches!(self, Request::Forget { .. } | Request::Detach)
+    }
+
     /// Whether serving this request can change the tree, so that a file service that saves its
     /// state must save it before answering. The match has no catch-all arm: a new request kind
     /// does not compile until someone decides which side it is on.
@@ -359,6 +374,8 @@ impl Request<'_> {
             Request::AttachReply
             | Request::AttachShm { .. }
             | Request::Close { .. }
+            | Request::Forget { .. }
+            | Request::Detach
             | Request::Read { .. }
             | Request::Fstat { .. }
             | Request::Stat { .. }
@@ -418,6 +435,8 @@ const OP_LSTAT: u8 = 33;
 const OP_TOUCH: u8 = 34;
 const OP_LOCK: u8 = 35;
 const OP_UNLOCK: u8 = 36;
+const OP_FORGET: u8 = 37;
+const OP_DETACH: u8 = 38;
 // the largest request: two inline paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
@@ -799,6 +818,11 @@ impl<'a> Request<'a> {
                 o.put(&[OP_REVOKE])?;
                 o.put(&badge.to_le_bytes())?;
             }
+            Request::Forget { handle } => {
+                o.put(&[OP_FORGET])?;
+                o.put(&handle.to_le_bytes())?;
+            }
+            Request::Detach => o.put(&[OP_DETACH])?,
         }
         Ok(())
     }
@@ -971,6 +995,8 @@ impl<'a> Request<'a> {
             OP_UNBIND => Request::Unbind { badge: i.u64()? },
             OP_DELEGATE => Request::Delegate,
             OP_REVOKE => Request::Revoke { badge: i.u64()? },
+            OP_FORGET => Request::Forget { handle: i.u32()? },
+            OP_DETACH => Request::Detach,
             _ => return Err(WireError::BadOp),
         };
         i.done()?;
@@ -1134,7 +1160,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 44] {
+    fn all() -> [Request<'static>; 46] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -1238,6 +1264,8 @@ mod tests {
             },
             Request::Unbind { badge: 9 },
             Request::Delegate,
+            Request::Forget { handle: 7 },
+            Request::Detach,
             Request::Revoke { badge: 1 << 40 },
             Request::Revoke { badge: u64::MAX },
             Request::Chmod { path: "/", mode: 0 },

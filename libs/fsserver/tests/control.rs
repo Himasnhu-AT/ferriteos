@@ -755,3 +755,68 @@ fn delegates_and_revokes_are_not_session_requests() {
     // the control channel refuses them
     assert_eq!(t.ctl(Request::Delegate), EPERM);
 }
+
+// ---- requests without an answer (a client that is about to be gone) ----
+
+#[test]
+fn a_client_that_leaves_lets_go_of_its_files_and_its_slot() {
+    let mut t = world();
+    let free = t.s.free_slots();
+    let new = Request::Open {
+        flags: O_WRITE | O_CREATE,
+        path: "/home/f",
+    };
+    let (a, b) = (t.call(ALICE, new), t.call(ALICE, new));
+    assert_eq!((a.status, b.status), (OK, OK));
+    let slot = t.s.session_for(ALICE).unwrap();
+    // one file, with its lock
+    let lock = |r: Reply| Request::Lock {
+        handle: r.a as u32,
+        exclusive: true,
+    };
+    assert_eq!(t.call(ALICE, lock(a)).status, OK);
+    assert_eq!(t.call(ALICE, lock(b)).status, EAGAIN);
+    let handle = a.a as u32;
+    assert!(!t.s.notice(slot, via_wire(Request::Forget { handle })));
+    assert!(
+        !t.s.notice(slot, via_wire(Request::Forget { handle })),
+        "again"
+    );
+    assert_eq!(t.call(ALICE, Request::Fstat { handle }).status, EBADF);
+    assert_eq!(t.call(ALICE, lock(b)).status, OK);
+    // then all of it. The badge is still alice's.
+    assert!(t.s.notice(slot, via_wire(Request::Detach)));
+    assert_eq!(t.s.free_slots(), free);
+    assert!(
+        !t.s.notice(slot, via_wire(Request::Detach)),
+        "nobody is there"
+    );
+    let r = t.call(ALICE, Request::Whoami);
+    assert_eq!((r.status, r.a), (OK, 1000));
+    assert_eq!(t.call(ALICE, lock(b)).status, EBADF);
+}
+
+#[test]
+fn a_delegate_that_leaves_can_still_be_revoked() {
+    let mut t = world();
+    let child = t.s.delegate(ALICE).unwrap();
+    let slot = t.s.session_for(child).unwrap();
+    assert!(t.s.notice(slot, Request::Detach));
+    assert_eq!(t.s.revoke(ALICE, child), Ok(()));
+}
+
+#[test]
+fn only_requests_without_an_answer_are_taken_as_such() {
+    let mut t = world();
+    let slot = t.s.session_for(ALICE).unwrap();
+    assert!(!t.s.notice(slot, Request::Mkdir { path: "/home/d" }));
+    assert_eq!(
+        t.call(ALICE, Request::Stat { path: "/home/d" }).status,
+        ENOENT
+    );
+    for r in [Request::Forget { handle: 0 }, Request::Detach] {
+        assert!(!r.answered());
+        assert_eq!(t.call(ALICE, r).status, EPROTO);
+        assert_eq!(t.ctl(r), EPERM);
+    }
+}

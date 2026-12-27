@@ -544,6 +544,16 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 continue;
             }
         };
+        if !req.answered() {
+            if cap >= 0 {
+                cap_close(cap as u64);
+            }
+            work = true; // a file that was removed while it was open may go now
+            if server.notice(slot, req) {
+                release_link(&mut links[slot], &mut outbox, slot);
+            }
+            continue;
+        }
         if let Some(old) = outbox.take(slot) {
             // a client waits for each answer before it asks again. One that did not has given up
             // on the answer: attaching a new reply endpoint is fine, anything else ends the session.
