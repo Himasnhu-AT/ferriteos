@@ -43,6 +43,7 @@ pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SERVICE: u64 = 104;
+pub const SYS_AUDIT: u64 = 105;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
@@ -867,6 +868,38 @@ pub fn pipe() -> Result<(u64, u64), i64> {
 /// child. EPERM for a utility and for a caller that does not hold it with R_GRANT.
 pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
+}
+
+/// Takes records of what the kernel refused, as many as fit in `buf` (audit::Event::SIZE bytes each),
+/// waiting `ms` milliseconds at most for the first: how many, and how many were lost. For auditd only.
+pub fn audit_take(buf: &mut [u8], ms: u64) -> (i64, u64) {
+    let (n, lost) = syscall5(
+        SYS_AUDIT,
+        [buf.as_mut_ptr() as u64, buf.len() as u64, ms, 0, 0],
+    );
+    (n, lost as u64)
+}
+
+/// How often the boot test's flood of the audit log is refused before it pauses.
+pub const AUDIT_FLOOD: u64 = 200_000;
+
+/// The badge of the session that auditd writes the log with.
+pub const AUDITD_BADGE: u64 = 3;
+
+/// Starts auditd with a session of its own. Returns its pid and the capability it was given, to start it
+/// again with, or what could not be done. `ep` is the file service's endpoint.
+pub fn start_auditd(control: &fs::Control, ep: u64) -> Result<(i64, u64), &'static str> {
+    control
+        .bind_append(AUDITD_BADGE, audit::UID, audit::GID, audit::DIR)
+        .map_err(|_| "cannot bind the audit log's session")?;
+    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, AUDITD_BADGE);
+    if cap < 0 {
+        return Err("cannot derive the audit log's capability");
+    }
+    match spawn("auditd", cap as u64, R_SEND) {
+        pid if pid < 0 => Err("cannot start auditd"),
+        pid => Ok((pid, cap as u64)),
+    }
 }
 
 fn service(op: u64, registry: u64, name: &str, offer: u64) -> i64 {

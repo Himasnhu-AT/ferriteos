@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod audit;
 mod boot;
 mod console;
 mod cpu;
@@ -106,6 +107,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     console::init_rx();
     irq::enable();
     cpu::start_secondaries();
+    audit::started();
     #[cfg(feature = "selftest")]
     selftest::scheduling();
     // before the user-mode tests: the login scenario's file service keeps its files on this disk

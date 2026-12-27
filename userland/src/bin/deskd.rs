@@ -50,6 +50,10 @@ const IDLE_TICK_MS: u64 = 200;
 /// How long the last output of a shell that has ended is waited for. Its job has been killed by
 /// then, so this is the time those processes take to die.
 const LAST_OUTPUT_MS: u64 = 500;
+/// How often the audit service is started before the daemon gives up on it.
+const MAX_AUDITD_STARTS: u32 = 5;
+/// In place of the pid of a service that does not run (wait_timeout has other negative results).
+const NOBODY: i64 = i64::MIN;
 const INSTALLER_BADGE: u64 = 1;
 /// The badge the daemon reads the account names with, before authd takes over.
 const READER_BADGE: u64 = 2;
@@ -215,6 +219,9 @@ struct Daemon {
     /// first password to set on it.
     fallback: bool,
     authd_pid: i64,
+    /// The audit service's pid, and the capability it is started with.
+    auditd: (i64, u64),
+    auditd_starts: u32,
     /// (name, primary group) of the accounts, for telling the desktop who signed in.
     groups: Vec<(String, u32)>,
     /// What the login screen starts with.
@@ -394,9 +401,25 @@ impl UserFs for UserSession<'_> {
 impl Daemon {
     /// `pid` is a child that has been collected. Without one of its services the daemon ends: the
     /// desktop's supervisor kills what is left and starts over with a new daemon.
-    fn collected(&self, pid: i64) {
+    fn collected(&mut self, pid: i64) {
         if pid == self.vfsd {
             die("the file service stopped")
+        }
+        // nobody's work depends on this one: it is started again without ending the session
+        if pid == self.auditd.0 {
+            self.auditd.0 = NOBODY;
+            if self.auditd_starts < MAX_AUDITD_STARTS {
+                self.auditd_starts += 1;
+                self.auditd.0 = spawn("auditd", self.auditd.1, R_SEND);
+            }
+            uprintln!(
+                "deskd: the audit service stopped; {}",
+                if self.auditd.0 >= 0 {
+                    "started it again"
+                } else {
+                    "what is refused is not logged until a restart"
+                }
+            );
         }
         if pid == self.authd_pid {
             die("the login service stopped")
@@ -448,6 +471,7 @@ impl Daemon {
         {
             die("cannot bind the login service")
         }
+        let auditd = start_auditd(&control, ep).unwrap_or_else(|why| die(why));
         let auth_ep = ep_create();
         if auth_ep < 0 {
             die("no endpoint for the login service")
@@ -478,6 +502,8 @@ impl Daemon {
             persistent,
             fallback: disk && !persistent,
             authd_pid,
+            auditd,
+            auditd_starts: 1,
             groups: db.users().iter().map(|u| (u.name.clone(), u.gid)).collect(),
             setup: authd::firstboot::password_needed(&db) && !(disk && !persistent),
             users,
@@ -801,7 +827,7 @@ impl Daemon {
             return false;
         } else if p >= 0 {
             self.collected(p);
-            uprintln!("deskd: unexpected child {p} exited");
+            uprintln!("deskd: child {p} exited");
         }
         drained == Drained::More
     }
@@ -846,6 +872,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             // the desktop is gone: stop everything
             d.end();
             kill(d.authd_pid);
+            kill(d.auditd.0);
             kill(d.vfsd);
             exit(0)
         } else if n != ETIMEDOUT {

@@ -34,6 +34,7 @@ authd = { path = "../libs/authd", version = "0.1.0" }
 authproto = { path = "../libs/authproto", version = "0.1.0" }
 deskproto = { path = "../libs/deskproto", version = "0.1.0" }
 sandbox = { path = "../libs/sandbox", version = "0.1.0" }
+audit = { path = "../libs/audit", version = "0.1.0" }
 perm = { path = "../libs/perm", version = "0.1.0" }
 psinfo = { path = "../libs/psinfo", version = "0.1.0" }
 net = { path = "../libs/net", version = "0.1.0" }

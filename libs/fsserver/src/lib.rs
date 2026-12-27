@@ -140,6 +140,8 @@ struct Binding {
     root: Option<Ino>,
     /// The channel it was bound over; a delegate has its parent's.
     by: Channel,
+    /// The session may only add to the end of files (see [Request::BindAppend]).
+    append: bool,
 }
 
 struct Session {
@@ -381,8 +383,39 @@ impl Server {
             cred,
             root,
             by,
+            append: false,
         });
         Ok(())
+    }
+
+    /// [Request::BindAppend]. A badge that is bound already is EEXIST, whatever to.
+    fn bind_append(&mut self, badge: u64, cred: Cred, root: &str) -> Result<(), i32> {
+        if self.binding(badge).is_some() {
+            return Err(EEXIST);
+        }
+        self.bind_confined(badge, cred, root)?;
+        if let Some(b) = self
+            .bindings
+            .iter_mut()
+            .flatten()
+            .find(|b| b.badge == badge)
+        {
+            b.append = true;
+        }
+        Ok(())
+    }
+
+    /// EPERM for what a session that may only append does not get to do.
+    fn check_append(&self, slot: usize, req: &Request<'_>) -> Result<(), Reply> {
+        let badge = self.badge_of(slot).unwrap_or(0);
+        if !self.binding(badge).is_some_and(|b| b.append) {
+            return Ok(());
+        }
+        match req {
+            Request::Open { flags, .. } if *flags == O_WRITE | O_APPEND => Ok(()),
+            Request::Write { .. } | Request::Close { .. } | Request::Whoami => Ok(()),
+            _ => Err(Reply::err(EPERM)),
+        }
     }
 
     fn binding(&self, badge: u64) -> Option<&Binding> {
@@ -427,7 +460,16 @@ impl Server {
         if self.delegated.iter().any(|(c, _)| *c == parent) {
             return Err(EPERM);
         }
-        let Binding { cred, root, by, .. } = *self.binding(parent).ok_or(EACCES)?;
+        let Binding {
+            cred,
+            root,
+            by,
+            append,
+            ..
+        } = *self.binding(parent).ok_or(EACCES)?;
+        if append {
+            return Err(EPERM);
+        }
         if root.is_some() && self.delegates_of(parent).len() >= MAX_APP_DELEGATES {
             return Err(EMFILE);
         }
@@ -563,6 +605,14 @@ impl Server {
                 ngroups,
                 root,
             } => self.control_bind(policy, badge, (uid, gid, &groups, ngroups), Some(root)),
+            Request::BindAppend {
+                badge,
+                uid,
+                gid,
+                root,
+            } => self
+                .control_cred(policy, (uid, gid, &[0; MAX_GROUPS], 0), true)
+                .and_then(|cred| self.bind_append(badge, cred, root)),
             Request::Unbind { badge } => match self.binding(badge) {
                 None => Err(ENOENT),
                 Some(b) => policy
@@ -781,11 +831,13 @@ impl Server {
         if self.sessions.get(slot).is_none_or(|s| s.is_none()) {
             return Err(Reply::err(EPROTO));
         }
+        self.check_append(slot, &req)?;
         match req {
             Request::AttachReply | Request::AttachShm { .. } => Err(Reply::err(EPROTO)),
-            Request::Bind { .. } | Request::BindConfined { .. } | Request::Unbind { .. } => {
-                Err(Reply::err(EPERM))
-            }
+            Request::Bind { .. }
+            | Request::BindConfined { .. }
+            | Request::BindAppend { .. }
+            | Request::Unbind { .. } => Err(Reply::err(EPERM)),
             // these carry a capability or end a session's link; only the server program does them
             Request::Delegate | Request::Revoke { .. } => Err(Reply::err(EPROTO)),
             Request::Whoami => {

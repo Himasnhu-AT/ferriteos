@@ -15,9 +15,14 @@ name = "audio"
 version = "0.1.0"
 
 [[package]]
+name = "audit"
+version = "0.1.0"
+
+[[package]]
 name = "authd"
 version = "0.1.0"
 dependencies = [
+ "audit",
  "authproto",
  "ffs",
  "fsproto",
@@ -119,6 +124,7 @@ name = "kernel"
 version = "0.0.3"
 dependencies = [
  "apps",
+ "audit",
  "blkdev",
  "conin",
  "deskproto",
@@ -205,6 +211,7 @@ version = "0.1.0"
 name = "sandbox"
 version = "0.1.0"
 dependencies = [
+ "audit",
  "manifest",
 ]
 

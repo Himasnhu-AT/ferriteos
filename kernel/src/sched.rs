@@ -1654,6 +1654,16 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
+/// Is there a live user process with this id?
+pub fn is_live(id: u32) -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        s.threads
+            .iter()
+            .any(|t| t.id == id && t.space.is_some() && t.state != State::Dead && !t.is_thread)
+    })
+}
+
 /// Live user processes that run as `uid`.
 pub fn live_with_uid(uid: u32) -> usize {
     without_irq(|| {

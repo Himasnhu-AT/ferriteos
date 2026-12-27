@@ -21,6 +21,8 @@ pub enum Gate {
     Network,
     /// The caller must be the file service, [FILE_SERVICE].
     FileService,
+    /// The caller must be the program that writes the audit log, [AUDIT_SERVICE].
+    AuditService,
 }
 
 /// What the dispatch arm of a call checks itself. Declared here, not enforced from here.
@@ -60,6 +62,8 @@ pub struct Rule {
 
 /// The program that may use the block device.
 pub const FILE_SERVICE: &str = "vfsd";
+/// The program that may take the records of what was refused.
+pub const AUDIT_SERVICE: &str = "auditd";
 
 const fn rule(call: u64, name: &'static str, gate: Gate, checks: &'static [Check]) -> Rule {
     Rule {
@@ -242,6 +246,7 @@ pub const TABLE: &[Rule] = &[
             Relation("a system process, to register a reserved name"),
         ],
     ),
+    rule(105, "AUDIT", AuditService, &[]),
 ];
 
 /// Position in [TABLE] plus one for every number a syscall filter covers; 0 = no entry.
@@ -321,6 +326,7 @@ pub fn admit(call: u64, caller: &Caller<'_>) -> Result<(), Refusal> {
         Gate::Unconfined => !caller.confined,
         Gate::Network => caller.network,
         Gate::FileService => caller.program == FILE_SERVICE,
+        Gate::AuditService => caller.program == AUDIT_SERVICE,
     };
     if pass {
         Ok(())
@@ -339,7 +345,7 @@ mod tests {
         let mut all = Vec::new();
         for confined in [false, true] {
             for network in [false, true] {
-                for program in [FILE_SERVICE, "sh", "vfsd2", "/bin/vfsd", ""] {
+                for program in [FILE_SERVICE, AUDIT_SERVICE, "sh", "vfsd2", "/bin/vfsd", ""] {
                     all.push(Caller {
                         confined,
                         network,
@@ -372,6 +378,7 @@ mod tests {
             gated(Gate::FileService),
             ["BLK_OPEN", "BLK_READ", "BLK_WRITE", "BLK_FLUSH"]
         );
+        assert_eq!(gated(Gate::AuditService), ["AUDIT"]);
     }
 
     #[test]
@@ -383,6 +390,7 @@ mod tests {
                     Gate::Unconfined => !c.confined,
                     Gate::Network => c.network,
                     Gate::FileService => c.program == "vfsd",
+                    Gate::AuditService => c.program == "auditd",
                 };
                 let want = if pass {
                     Ok(())

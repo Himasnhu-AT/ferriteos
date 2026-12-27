@@ -473,6 +473,8 @@ done
 for group in files handles processes memory messages services ambient; do
   echo "$out" | grep -qF "login-demo: after $group: nothing left behind, the services answer" || { echo "boot test FAILED: something was left behind after the escape suite's group $group"; exit 1; }
 done
+# what they were refused is in the audit log, and a flood of refusals neither fills it nor holds anybody up
+echo "$out" | grep -qF "login-demo: audit log OK (every kind of refusal is there, a flood is cut short and counted)" || { echo "boot test FAILED: the audit log"; exit 1; }
 while IFS= read -r row; do
   echo "$out" | grep -q "escape: $row: [1-9][0-9]* attempts refused" || { echo "boot test FAILED: the escape suite did not run: $row"; exit 1; }
 done <<'ROWS'
@@ -905,6 +907,10 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     feed 'cat note\n' && await '$ '
     sign_out
     sign_in root 'correct horse' '# '
+    # the first line of the audit log is from the first boot of this disk; no development accounts
+    feed 'head -n 1 /var/log/audit/log\n'
+    await " boot pid=0 job=0 uid=0 class=system program=kernel call=0 detail=0x0" 30
+    await '# '
     feed 'userdel carol\n'
     await "userdel: carol is deleted; its files stay, and still belong to uid 1000" 60
     await '# '

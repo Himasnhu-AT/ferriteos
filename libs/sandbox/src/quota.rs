@@ -6,6 +6,7 @@
 //! Pure logic with atomics only: the kernel owns one [Meter] per job and passes the numbers in.
 use crate::Class;
 use crate::rate::Bucket;
+use audit::{Gate, Gates, Kind};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -72,12 +73,13 @@ impl<M: Deref<Target = Meter>> Drop for Charge<M> {
     }
 }
 
-/// What one job uses: pages against a fixed limit, and messages against a rate.
+/// What one job uses: pages against a fixed limit, messages against a rate, and lines in the audit log.
 #[derive(Debug)]
 pub struct Meter {
     used: AtomicUsize,
     limit: usize,
     sends: Bucket,
+    audit: Gates,
 }
 
 impl Meter {
@@ -86,7 +88,13 @@ impl Meter {
             used: AtomicUsize::new(0),
             limit,
             sends: Bucket::new(JOB_SENDS_PER_SEC, JOB_SEND_BURST),
+            audit: Gates::new(),
         }
+    }
+
+    /// Whether a refusal of this kind still gets a record of its own.
+    pub fn audit(&self, kind: Kind) -> &Gate {
+        self.audit.of(kind)
     }
 
     /// Counts a message the job wants to send now; false if it has sent too many lately (the caller

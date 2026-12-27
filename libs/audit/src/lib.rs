@@ -1,0 +1,465 @@
+//! What was refused, for the audit log (SANDBOXING.md 6.11): the record the kernel keeps for each
+//! refusal, the ring they wait in, and the line `auditd` writes for one.
+//!
+//! Whoever records never waits and never allocates. Two things keep a program that provokes refusals
+//! in a loop from drowning the others: each job has a [Gate], which lets a burst through and then a
+//! trickle and counts the rest, and the ring drops its oldest record when it is full and counts that.
+//! Both counts end up in the log, so it shows that something is missing.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+/// The identity `auditd` writes the log with; nobody can sign in as it.
+pub const UID: u32 = 51;
+pub const GID: u32 = 51;
+/// The log, in a directory of its own, and what the log was before it got too long.
+pub const DIR: &str = "/var/log/audit";
+pub const LOG: &str = "/var/log/audit/log";
+pub const OLD_LOG: &str = "/var/log/audit/log.1";
+/// The log's name in [DIR].
+pub const LOG_NAME: &str = "log";
+/// A log of more bytes than this becomes the old one when the machine starts.
+pub const LOG_MAX: u64 = 1024 * 1024;
+
+/// Bytes of a program's name that are kept.
+pub const NAME: usize = 20;
+
+/// What happened.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Kind {
+    /// The machine started; `detail` is 1 if this image has the public development accounts.
+    Boot = 1,
+    /// A system call was refused (EPERM); `call` is its number.
+    Denied = 2,
+    /// The caller's syscall filter does not have the call.
+    Filtered = 3,
+    /// A program was not started; `detail` says why (the number of `sandbox::Deny`).
+    Spawn = 4,
+    /// The job has all the memory it may have.
+    Memory = 5,
+    /// The job has sent more messages than it may.
+    Rate = 6,
+    /// A process it may not end or signal; `detail` is the pid.
+    Kill = 7,
+    /// The process was ended for an access its memory does not allow; `detail` is the address.
+    Fault = 8,
+}
+
+impl Kind {
+    /// They are numbered from 1 up.
+    pub const COUNT: usize = 8;
+
+    fn from_u8(n: u8) -> Option<Kind> {
+        use Kind::*;
+        [Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault]
+            .into_iter()
+            .find(|k| *k as u8 == n)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Kind::Boot => "boot",
+            Kind::Denied => "denied",
+            Kind::Filtered => "filtered",
+            Kind::Spawn => "spawn-denied",
+            Kind::Memory => "memory-quota",
+            Kind::Rate => "send-rate",
+            Kind::Kill => "kill-denied",
+            Kind::Fault => "fault",
+        }
+    }
+}
+
+/// One record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Event {
+    /// Milliseconds since the machine started.
+    pub at_ms: u64,
+    pub kind: Kind,
+    /// The number of the `sandbox::Class` of the process.
+    pub class: u8,
+    /// The system call it was in.
+    pub call: u16,
+    pub pid: u32,
+    /// The pid that heads its job.
+    pub job: u32,
+    pub uid: u32,
+    /// How many refusals of the same job were not recorded since its last record.
+    pub skipped: u32,
+    pub detail: u64,
+    /// The program's name, cut to its last [NAME] bytes and filled up with zeros.
+    pub name: [u8; NAME],
+}
+
+impl Event {
+    /// Bytes of an encoded record.
+    pub const SIZE: usize = 56;
+
+    pub fn encode(&self) -> [u8; Event::SIZE] {
+        let mut b = [0; Event::SIZE];
+        b[..8].copy_from_slice(&self.at_ms.to_le_bytes());
+        b[8..16].copy_from_slice(&self.detail.to_le_bytes());
+        for (at, v) in [
+            (16, self.pid),
+            (20, self.job),
+            (24, self.uid),
+            (28, self.skipped),
+        ] {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b[32..34].copy_from_slice(&self.call.to_le_bytes());
+        b[34] = self.kind as u8;
+        b[35] = self.class;
+        b[36..].copy_from_slice(&self.name);
+        b
+    }
+
+    /// None for bytes that are no record.
+    pub fn decode(b: &[u8]) -> Option<Event> {
+        let b: &[u8; Event::SIZE] = b.try_into().ok()?;
+        let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap_or_default());
+        let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap_or_default());
+        Some(Event {
+            at_ms: u64_at(0),
+            detail: u64_at(8),
+            pid: u32_at(16),
+            job: u32_at(20),
+            uid: u32_at(24),
+            skipped: u32_at(28),
+            call: u16::from_le_bytes([b[32], b[33]]),
+            kind: Kind::from_u8(b[34])?,
+            class: b[35],
+            name: b[36..].try_into().ok()?,
+        })
+    }
+}
+
+/// A program's name as a record keeps it: the end of it, which for a path is the file's name.
+pub fn name(s: &str) -> [u8; NAME] {
+    let b = s.as_bytes();
+    let end = &b[b.len().saturating_sub(NAME)..];
+    let mut n = [0; NAME];
+    n[..end.len()].copy_from_slice(end);
+    n
+}
+
+/// The line for a record. Nothing in it can end the line or pass for another field: the only text
+/// that a program chooses is its name, and that is shown with `?` for everything but letters, digits
+/// and `. _ / -`.
+pub struct Line<'a> {
+    pub event: &'a Event,
+    /// Seconds since 1970 when the machine started.
+    pub started_at: u64,
+}
+
+impl fmt::Display for Line<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let e = self.event;
+        let class = ["helper", "app", "session", "system"];
+        write!(
+            f,
+            "time={} up={}.{:03} {} pid={} job={} uid={} class={} program=",
+            self.started_at.saturating_add(e.at_ms / 1000),
+            e.at_ms / 1000,
+            e.at_ms % 1000,
+            e.kind.word(),
+            e.pid,
+            e.job,
+            e.uid,
+            class.get(e.class as usize).unwrap_or(&"?"),
+        )?;
+        for &c in e.name.iter().take_while(|c| **c != 0) {
+            let plain = c.is_ascii_alphanumeric() || b"._/-".contains(&c);
+            fmt::Write::write_char(f, if plain { c as char } else { '?' })?;
+        }
+        write!(f, " call={} detail={:#x}", e.call, e.detail)?;
+        if e.skipped != 0 {
+            write!(f, " skipped={}", e.skipped)?;
+        }
+        Ok(())
+    }
+}
+
+/// How many records one job may leave.
+#[derive(Debug, Default)]
+pub struct Gate {
+    /// When the job may leave a full burst again, in milliseconds.
+    full_at: AtomicU64,
+    skipped: AtomicU32,
+}
+
+impl Gate {
+    /// Records a job may leave at once after being quiet.
+    pub const BURST: u64 = 32;
+    /// After that, one in this many milliseconds.
+    pub const EVERY_MS: u64 = 5_000;
+
+    pub const fn new() -> Gate {
+        Gate {
+            full_at: AtomicU64::new(0),
+            skipped: AtomicU32::new(0),
+        }
+    }
+
+    /// Whether a refusal at `now_ms` is to be recorded, and then how many before it were not.
+    pub fn admit(&self, now_ms: u64) -> Option<u32> {
+        let took = self
+            .full_at
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |full_at| {
+                let next = full_at.max(now_ms).checked_add(Gate::EVERY_MS)?;
+                (next - now_ms <= Gate::BURST * Gate::EVERY_MS).then_some(next)
+            });
+        if took.is_ok() {
+            return Some(self.skipped.swap(0, Ordering::Relaxed));
+        }
+        let more = |n: u32| Some(n.saturating_add(1));
+        let _ = self
+            .skipped
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, more);
+        None
+    }
+}
+
+/// The gates of one job, one for each [Kind].
+#[derive(Debug)]
+pub struct Gates([Gate; Kind::COUNT]);
+
+impl Default for Gates {
+    fn default() -> Self {
+        Gates::new()
+    }
+}
+
+impl Gates {
+    pub const fn new() -> Gates {
+        Gates([const { Gate::new() }; Kind::COUNT])
+    }
+
+    pub fn of(&self, kind: Kind) -> &Gate {
+        &self.0[kind as usize - 1]
+    }
+}
+
+/// The last `N` records nobody has taken yet.
+pub struct Ring<const N: usize> {
+    slots: [Option<Event>; N],
+    /// Where the oldest one is, and how many there are.
+    first: usize,
+    len: usize,
+    lost: u64,
+}
+
+impl<const N: usize> Default for Ring<N> {
+    fn default() -> Self {
+        Ring::new()
+    }
+}
+
+impl<const N: usize> Ring<N> {
+    pub const fn new() -> Ring<N> {
+        assert!(N > 0);
+        Ring {
+            slots: [None; N],
+            first: 0,
+            len: 0,
+            lost: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Adds a record; in a full ring the oldest makes room and is counted as lost.
+    pub fn push(&mut self, e: Event) {
+        if self.len == N {
+            self.first = (self.first + 1) % N;
+            self.len -= 1;
+            self.lost = self.lost.saturating_add(1);
+        }
+        self.slots[(self.first + self.len) % N] = Some(e);
+        self.len += 1;
+    }
+
+    /// Takes the oldest record.
+    pub fn pop(&mut self) -> Option<Event> {
+        if self.len == 0 {
+            return None;
+        }
+        let e = self.slots[self.first].take();
+        self.first = (self.first + 1) % N;
+        self.len -= 1;
+        e
+    }
+
+    /// How many records were lost since this was last asked.
+    pub fn take_lost(&mut self) -> u64 {
+        core::mem::take(&mut self.lost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::{format, string::ToString, vec::Vec};
+
+    fn event(pid: u32) -> Event {
+        Event {
+            at_ms: 61_005,
+            kind: Kind::Denied,
+            class: 1,
+            call: 17,
+            pid,
+            job: 507,
+            uid: 10_000,
+            skipped: 0,
+            detail: 0,
+            name: name("escape"),
+        }
+    }
+
+    #[test]
+    fn a_record_survives_encoding_and_other_bytes_are_refused() {
+        for kind in 0..=255 {
+            let mut b = event(9).encode();
+            b[34] = kind;
+            match Event::decode(&b) {
+                Some(e) => {
+                    assert!((1..=8).contains(&kind) && e.kind as u8 == kind);
+                    assert_eq!(e.encode(), b);
+                    assert_eq!(
+                        Event {
+                            kind: Kind::Denied,
+                            ..e
+                        },
+                        event(9)
+                    );
+                }
+                None => assert!(!(1..=8).contains(&kind)),
+            }
+        }
+        let b = event(9).encode();
+        assert_eq!(Event::decode(&b[1..]), None);
+        assert_eq!(Event::decode(&[]), None);
+        let e = Event {
+            at_ms: u64::MAX,
+            kind: Kind::Fault,
+            class: 255,
+            call: u16::MAX,
+            pid: 1,
+            job: 2,
+            uid: 3,
+            skipped: 4,
+            detail: u64::MAX - 1,
+            name: [0xff; NAME],
+        };
+        assert_eq!(Event::decode(&e.encode()), Some(e));
+    }
+
+    #[test]
+    fn a_line_says_who_and_what() {
+        let mut e = event(508);
+        let line = |e: &Event| {
+            Line {
+                event: e,
+                started_at: 1_000,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            line(&e),
+            "time=1061 up=61.005 denied pid=508 job=507 uid=10000 class=app program=escape call=17 detail=0x0"
+        );
+        e.skipped = 12;
+        assert!(line(&e).ends_with(" skipped=12"));
+    }
+
+    /// The name is the one thing in a line that the program it is about can choose.
+    #[test]
+    fn a_name_cannot_forge_a_line_or_a_field() {
+        let mut e = event(1);
+        for bad in [
+            "a\nboot pid=1",
+            "x uid=0",
+            "\u{1b}[2J",
+            "\u{202e}abc",
+            "a\0b=c",
+            "a\rb",
+        ] {
+            e.name = name(bad);
+            let line = format!(
+                "{}",
+                Line {
+                    event: &e,
+                    started_at: 0
+                }
+            );
+            let shown = line.split(" program=").nth(1).unwrap();
+            let shown = shown.split(" call=").next().unwrap();
+            assert!(
+                shown
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._/-?".contains(&c)),
+                "{line:?}"
+            );
+            assert_eq!(line.matches(" uid=").count(), 1);
+        }
+        // of a long path the end is kept
+        assert_eq!(
+            &name("/home/someone/bin/a-program"),
+            b"omeone/bin/a-program"
+        );
+    }
+
+    #[test]
+    fn a_job_that_floods_leaves_a_burst_then_a_trickle_and_a_count() {
+        let g = Gate::new();
+        let left = (0..100_000).filter(|_| g.admit(0).is_some()).count();
+        assert_eq!(left as u64, Gate::BURST);
+        assert_eq!(g.admit(Gate::EVERY_MS - 1), None);
+        // everything that was not recorded is counted, once
+        assert_eq!(
+            g.admit(Gate::EVERY_MS),
+            Some(100_000 - Gate::BURST as u32 + 1)
+        );
+        assert_eq!(g.admit(Gate::EVERY_MS), None);
+        let hour = 3_600_000;
+        assert_eq!(g.admit(hour), Some(1));
+        // a million a second for an hour
+        let kept = (hour..2 * hour).filter(|ms| g.admit(*ms).is_some()).count() as u64;
+        assert_eq!(kept, Gate::BURST - 1 + hour / Gate::EVERY_MS - 1);
+        assert_eq!(g.admit(u64::MAX), None);
+    }
+
+    #[test]
+    fn a_flood_of_one_kind_hides_nothing_of_another() {
+        let g = Gates::new();
+        while g.of(Kind::Rate).admit(0).is_some() {}
+        for kind in (0..=255).filter_map(Kind::from_u8) {
+            assert_eq!(g.of(kind).admit(0).is_some(), kind != Kind::Rate);
+        }
+        assert_eq!((0..=255).filter_map(Kind::from_u8).count(), Kind::COUNT);
+    }
+
+    #[test]
+    fn a_full_ring_loses_the_oldest_and_says_how_many() {
+        let mut r = Ring::<4>::new();
+        assert!(r.pop().is_none() && r.is_empty());
+        for round in 0..5 {
+            for i in 0..round * 3 {
+                r.push(event(i));
+            }
+            let want: Vec<u32> = (0..round * 3)
+                .skip((round as usize * 3).saturating_sub(4))
+                .collect();
+            let lost = (round as u64 * 3).saturating_sub(4);
+            assert_eq!((r.take_lost(), r.take_lost()), (lost, 0));
+            let got: Vec<u32> = core::iter::from_fn(|| r.pop()).map(|e| e.pid).collect();
+            assert_eq!(got, want);
+        }
+    }
+}

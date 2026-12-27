@@ -936,6 +936,24 @@ pub fn output_child() -> ! {
     exit(if write(1, b"") == 0 { HELD } else { 1 })
 }
 
+/// Mode `audit-flood`: is refused the same thing [AUDIT_FLOOD] times without a pause, and once more
+/// when the audit log takes a line from this job again. Every refusal is as quick as the first.
+pub fn audit_flood() -> ! {
+    let refused = || console_cap(true) == EPERM;
+    if !(0..AUDIT_FLOOD).all(|_| refused()) {
+        exit(1)
+    }
+    sleep_ms(audit::Gate::EVERY_MS + 500);
+    exit(if refused() { HELD } else { 1 })
+}
+
+/// Mode `audit-quiet`: is refused two things, once each. One of them is the audit records.
+pub fn audit_quiet() -> ! {
+    let mut b = [0u8; audit::Event::SIZE];
+    let held = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM && audit_take(&mut b, 0).0 == EPERM;
+    exit(if held { HELD } else { 1 })
+}
+
 /// Mode `no-login-service`, run from a session's shell: what the shell starts has no way to the login
 /// service, which the shell itself has. Nor can it ask the kernel about other users' processes.
 pub fn no_login_service() -> ! {

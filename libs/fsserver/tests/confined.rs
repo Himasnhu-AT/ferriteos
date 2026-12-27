@@ -736,3 +736,104 @@ fn applications_together_leave_sessions_for_the_system() {
     }
     assert_eq!(t.s.session_for(ROOT).err(), Some(EMFILE));
 }
+
+/// The audit log's session: it adds to the end of a file that is there, and nothing else, so what is
+/// in the log cannot be read, changed or removed by whoever writes it.
+#[test]
+fn an_append_session_only_adds_to_the_end() {
+    const LOG: u64 = 7;
+    let append = |badge| Request::BindAppend {
+        badge,
+        uid: 51,
+        gid: 51,
+        root: "/log",
+    };
+    let mut t = T {
+        s: disk::server(1 << 20),
+        buf: vec![0; BUF_SIZE],
+    };
+    assert_eq!(t.ctl(bind(ROOT, 0, 0)), 0);
+    let mkdir = Request::Mkdir { path: "/log" };
+    assert_eq!(t.call(ROOT, mkdir).status, 0);
+    let made = t.open(ROOT, "/log/a", O_WRITE | O_CREATE);
+    assert_eq!(made, 0);
+    let chown = Request::Chown {
+        path: "/log/a",
+        uid: 51,
+        gid: 51,
+    };
+    assert_eq!(t.call(ROOT, chown).status, 0);
+    // only the root channel makes one, once for a badge, and never as root
+    assert_eq!(t.ctl_with(&BindPolicy::APP, append(LOG)), EPERM);
+    assert_eq!(t.ctl(append(LOG)), 0);
+    assert_eq!(t.ctl(append(LOG)), EEXIST);
+    assert_eq!(t.ctl(append(ROOT)), EEXIST);
+    let as_root = Request::BindAppend {
+        badge: 8,
+        uid: 0,
+        gid: 0,
+        root: "/log",
+    };
+    assert_eq!(t.ctl(as_root), EINVAL);
+
+    for flags in 0..128 {
+        if flags != O_WRITE | O_APPEND {
+            assert_eq!(t.open(LOG, "a", flags), EPERM, "{flags:#x}");
+        }
+    }
+    assert_eq!(t.open(LOG, "b", O_WRITE | O_APPEND), ENOENT);
+    let opened = t.call(
+        LOG,
+        Request::Open {
+            flags: O_WRITE | O_APPEND,
+            path: "a",
+        },
+    );
+    assert_eq!(opened.status, 0);
+    let handle = opened.a as u32;
+    for (offset, text) in [(0, b"one "), (0, b"two ")] {
+        t.buf[..4].copy_from_slice(text);
+        let write = Request::Write {
+            handle,
+            offset,
+            len: 4,
+        };
+        assert_eq!(t.call(LOG, write).status, 0);
+    }
+    for r in [
+        Request::Read {
+            handle,
+            offset: 0,
+            len: 4,
+        },
+        Request::Truncate { handle, len: 0 },
+        Request::Replace { handle, len: 0 },
+        Request::Unlink { path: "a" },
+        Request::Rename { from: "a", to: "b" },
+        Request::ReplaceFrom { from: "a", to: "a" },
+        Request::Chmod {
+            path: "a",
+            mode: 0o666,
+        },
+        Request::Mkdir { path: "d" },
+        Request::Link { from: "a", to: "b" },
+        Request::Stat { path: "a" },
+    ] {
+        assert_eq!(t.call(LOG, r).status, EPERM, "{r:?}");
+    }
+    assert_eq!(t.s.delegate(LOG), Err(EPERM));
+    let read = t.call(
+        ROOT,
+        Request::Open {
+            flags: O_READ,
+            path: "/log/a",
+        },
+    );
+    let read = Request::Read {
+        handle: read.a as u32,
+        offset: 0,
+        len: 100,
+    };
+    assert_eq!(t.call(ROOT, read).a, 8);
+    assert_eq!(&t.buf[..8], b"one two ");
+}

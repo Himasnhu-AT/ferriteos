@@ -763,6 +763,18 @@ impl Control {
         self.call(r, NO_CAP).map(|_| ())
     }
 
+    /// Like [Control::bind_confined], but sessions with this badge can only add to the end of files
+    /// that exist beneath `root`.
+    pub fn bind_append(&self, badge: u64, uid: u32, gid: u32, root: &str) -> Res<()> {
+        let r = Request::BindAppend {
+            badge,
+            uid,
+            gid,
+            root,
+        };
+        self.call(r, NO_CAP).map(|_| ())
+    }
+
     pub fn unbind(&self, badge: u64) -> Res<()> {
         self.call(Request::Unbind { badge }, NO_CAP).map(|_| ())
     }
