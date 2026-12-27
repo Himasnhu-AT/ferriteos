@@ -133,6 +133,8 @@ pub struct Endpoint {
     offers: usize,
     /// A process that had registered it has ended (see [offer_ends]).
     orphaned: bool,
+    /// The thread whose last send without a wait found nobody receiving: it is told when somebody is.
+    missed: Option<u32>,
 }
 
 /// Gives back the memory of a queue that has emptied to less than a quarter: endpoints are many, and
@@ -246,6 +248,7 @@ impl Endpoint {
             served: false,
             offers: 0,
             orphaned: false,
+            missed: None,
         }
     }
 }
@@ -545,6 +548,7 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         return Err(IpcError::PeerDead);
     }
     if sched::deadline_passed(deadline) {
+        e.missed = Some(me);
         drop(e);
         drop(msg);
         return Err(IpcError::Timeout);
@@ -582,16 +586,23 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
 
 /// Blocks until a message arrives. The caller must have checked that a capability slot is free. With
 /// `reply` the caller waits for an answer to a request of its own, and the wait also ends (PeerDead)
-/// once every capability that can send on the endpoint is in the caller's own table.
-pub fn recv(ep: &EpRef, me: u32, deadline: Option<u64>, reply: bool) -> Result<Msg, IpcError> {
+/// once every capability that can send on the endpoint is in the caller's own table. A `glance` also ends
+/// (Timeout) when somebody comes to receive whom a send of the caller without a wait has missed.
+pub fn recv(
+    ep: &EpRef,
+    me: u32,
+    deadline: Option<u64>,
+    reply: bool,
+    glance: bool,
+) -> Result<Msg, IpcError> {
     let d = sched::irq_save();
     let r = if reply {
         ep.ep.reply_waiters.fetch_add(1, Ordering::SeqCst);
-        let r = recv_masked(&ep.ep, me, deadline, Some(ep.sends));
+        let r = recv_masked(&ep.ep, me, deadline, Some(ep.sends), glance);
         ep.ep.reply_waiters.fetch_sub(1, Ordering::SeqCst);
         r
     } else {
-        recv_masked(&ep.ep, me, deadline, None)
+        recv_masked(&ep.ep, me, deadline, None, glance)
     };
     sched::irq_restore(d);
     r
@@ -603,6 +614,7 @@ fn recv_masked(
     deadline: Option<u64>,
     // waiting for an answer: whether the handle waited on can itself send
     reply_to: Option<bool>,
+    glance: bool,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
     if !e.servers.contains(&me) {
@@ -632,12 +644,22 @@ fn recv_masked(
             give_up(&mut e, me);
             return Err(IpcError::PeerDead);
         }
+        if glance && sched::take_nudge() {
+            give_up(&mut e, me);
+            return Err(IpcError::Timeout);
+        }
         // (Re-)register: a sender that found this thread awake because of an unrelated wake-up
         // (a child exiting, say) skipped it and removed it from the queue, then queued itself.
         if !e.receivers.contains(&me) {
             e.receivers.push_back(me);
         }
+        if let Some(id) = e.missed.take().filter(|id| *id != me) {
+            sched::nudge(id);
+        }
         sched::set_blocked(deadline);
+        if glance {
+            sched::stay_awake_if_nudged(); // the nudge may have come since the check above
+        }
         drop(e);
         sched::block();
         e = ep.lock();
