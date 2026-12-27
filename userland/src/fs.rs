@@ -728,25 +728,66 @@ impl Control {
         groups: &[u32],
         root: &str,
     ) -> Res<()> {
-        let mut g = [0u32; MAX_GROUPS];
-        if groups.len() > MAX_GROUPS {
-            return Err(FsError(EINVAL));
-        }
-        g[..groups.len()].copy_from_slice(groups);
-        let r = Request::BindConfined {
-            badge,
-            uid,
-            gid,
-            groups: g,
-            ngroups: groups.len() as u8,
-            root,
-        };
+        let r = confined_request(badge, uid, gid, groups, root)?;
         self.call(r, NO_CAP).map(|_| ())
     }
 
     pub fn unbind(&self, badge: u64) -> Res<()> {
         self.call(Request::Unbind { badge }, NO_CAP).map(|_| ())
     }
+}
+
+/// The applications' control channel: a capability with the badge [CONTROL_APPS], which starts and
+/// ends sessions of sandboxed applications and can do nothing else. A service that starts
+/// applications gets this one and not the unbadged capability.
+pub struct AppControl(Control);
+
+impl AppControl {
+    pub fn connect(ep: u64) -> Res<AppControl> {
+        Control::connect(ep).map(AppControl)
+    }
+
+    /// A session for an application: its ids and groups (all from 10000 up; EPERM for any other) and
+    /// the directory it cannot leave. Returns (the capability to give it, the badge to end it with).
+    pub fn open(&self, uid: u32, gid: u32, groups: &[u32], root: &str) -> Res<(u64, u64)> {
+        let (r, cap) = rpc_cap(
+            self.0.ep,
+            self.0.reply,
+            confined_request(0, uid, gid, groups, root)?,
+            NO_CAP,
+        )?;
+        if cap < 0 {
+            return Err(FsError(EPROTO)); // the service answered OK without the capability
+        }
+        Ok((cap as u64, r.a))
+    }
+
+    /// Ends a session that [AppControl::open] started, and what it delegated.
+    pub fn end(&self, badge: u64) -> Res<()> {
+        self.0.unbind(badge)
+    }
+}
+
+fn confined_request<'a>(
+    badge: u64,
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+    root: &'a str,
+) -> Res<Request<'a>> {
+    let mut g = [0u32; MAX_GROUPS];
+    if groups.len() > MAX_GROUPS {
+        return Err(FsError(EINVAL));
+    }
+    g[..groups.len()].copy_from_slice(groups);
+    Ok(Request::BindConfined {
+        badge,
+        uid,
+        gid,
+        groups: g,
+        ngroups: groups.len() as u8,
+        root,
+    })
 }
 
 impl Drop for Control {

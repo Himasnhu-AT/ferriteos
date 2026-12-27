@@ -585,3 +585,154 @@ fn a_confined_session_sees_no_inode_numbers() {
         assert_eq!(r.status, EPERM, "a guess of {ino} was answered");
     }
 }
+
+/// What the holder of the applications' channel gets: (status, badge of the new session).
+fn apps(t: &mut T, r: Request) -> (i32, Option<u64>) {
+    let (reply, badge) = t.s.control_on(Channel::Apps, via_wire(r));
+    assert_eq!(reply.a, badge.unwrap_or(0));
+    (reply.status, badge)
+}
+
+#[test]
+fn the_applications_channel_binds_applications_only() {
+    let mut t = world();
+    let (status, badge) = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"));
+    assert_eq!(status, OK);
+    let badge = badge.unwrap();
+    assert_eq!(t.st(badge, "a"), OK);
+    assert_eq!(t.st(badge, "/etc/shadow"), EINVAL);
+    // no id of the system or of a person, in any place, and never without a root directory
+    for (uid, gid) in [
+        (0, 0),
+        (0, UID),
+        (UID, 0),
+        (1000, UID),
+        (9_999, 9_999),
+        (50, 50),
+    ] {
+        assert_eq!(
+            apps(&mut t, bind_confined(0, uid, gid, "/apps/a1")),
+            (EPERM, None)
+        );
+        assert_eq!(apps(&mut t, bind(0, uid, gid)), (EPERM, None));
+    }
+    for extra in [0, 100, 9_999] {
+        let (groups, ngroups) = ids(&[UID, extra]);
+        let r = Request::BindConfined {
+            badge: 0,
+            uid: UID,
+            gid: UID,
+            groups,
+            ngroups,
+            root: "/apps/a1",
+        };
+        assert_eq!(apps(&mut t, r), (EPERM, None));
+    }
+    assert_eq!(apps(&mut t, bind(0, UID, UID)), (EPERM, None));
+    assert_eq!(
+        apps(&mut t, bind_confined(0, NO_ID, UID, "/apps/a1")),
+        (EINVAL, None)
+    );
+    assert_eq!(
+        apps(&mut t, bind_confined(0, UID, UID, "/")),
+        (EINVAL, None)
+    );
+    // it does not choose badges: one it names could be about to be somebody else's
+    for b in [1, 77, ROOT, APP, badge, DELEGATE_BASE, CONTROL_APPS] {
+        assert_eq!(
+            apps(&mut t, bind_confined(b, UID, UID, "/apps/a1")),
+            (EINVAL, None)
+        );
+    }
+    for r in [
+        Request::Whoami,
+        Request::Delegate,
+        Request::Stat { path: "/" },
+    ] {
+        assert_eq!(apps(&mut t, r), (EPERM, None));
+    }
+}
+
+#[test]
+fn the_applications_channel_ends_only_what_it_started() {
+    let mut t = world();
+    let badge = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+        .1
+        .unwrap();
+    let child = t.s.delegate(badge).unwrap();
+    // APP has an application's ids too, but was bound over the root channel
+    for b in [ROOT, APP, APP2] {
+        assert_eq!(apps(&mut t, Request::Unbind { badge: b }), (EPERM, None));
+        assert!(t.s.bound(b).is_some());
+    }
+    assert_eq!(apps(&mut t, Request::Unbind { badge: 999 }), (ENOENT, None));
+    assert_eq!(apps(&mut t, Request::Unbind { badge: child }), (OK, None));
+    assert_eq!(apps(&mut t, Request::Unbind { badge }), (OK, None));
+    assert_eq!(t.s.session_for(badge).err(), Some(EACCES));
+    // a badge is not chosen twice, so an old capability never becomes another application's
+    let next = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+        .1
+        .unwrap();
+    assert!(next != badge && next != child);
+    // the root channel may end it
+    assert_eq!(t.ctl(Request::Unbind { badge: next }), OK);
+}
+
+#[test]
+fn a_control_badge_names_no_session() {
+    let mut t = world();
+    for b in [0, CONTROL_APPS] {
+        assert_eq!(t.ctl(bind(b, 0, 0)), EINVAL);
+        assert_eq!(t.ctl(bind_confined(b, UID, UID, "/apps/a1")), EINVAL);
+        assert_eq!(t.s.session_for(b).err(), Some(EACCES));
+        assert!(Channel::of(b).is_some());
+    }
+    for b in [1, APP, DELEGATE_BASE, u64::MAX - 1] {
+        assert_eq!(Channel::of(b), None);
+    }
+    let (reply, badge) = t.s.control_on(Channel::Root, via_wire(bind(9, 0, 0)));
+    assert_eq!((reply.status, badge), (OK, None));
+}
+
+#[test]
+fn one_application_cannot_take_every_session() {
+    let mut t = world();
+    let mut children = Vec::new();
+    for _ in 0..MAX_APP_DELEGATES {
+        children.push(t.s.delegate(APP).unwrap());
+    }
+    assert_eq!(t.s.delegate(APP).err(), Some(EMFILE));
+    // another one still can, and so can this one once a child is gone
+    assert!(t.s.delegate(APP2).is_ok());
+    t.s.revoke(APP, children[0]).unwrap();
+    assert!(t.s.delegate(APP).is_ok());
+    // people are not limited like that
+    for _ in 0..=MAX_APP_DELEGATES {
+        t.s.delegate(ROOT).unwrap();
+    }
+}
+
+#[test]
+fn applications_together_leave_sessions_for_the_system() {
+    let mut t = world();
+    let mut open = 0;
+    loop {
+        let badge = apps(&mut t, bind_confined(0, UID, UID, "/apps/a1"))
+            .1
+            .unwrap();
+        match t.s.session_for(badge) {
+            Ok(_) => open += 1,
+            Err(e) => {
+                assert_eq!(e, EMFILE);
+                break;
+            }
+        }
+    }
+    assert_eq!(open, MAX_SESSIONS - SLOTS_KEPT_FROM_APPS);
+    assert_eq!(t.s.delegate(APP).err(), Some(EMFILE));
+    for b in 0..SLOTS_KEPT_FROM_APPS as u64 {
+        assert_eq!(t.ctl(bind(500 + b, 0, 0)), OK);
+        assert!(t.s.session_for(500 + b).is_ok());
+    }
+    assert_eq!(t.s.session_for(ROOT).err(), Some(EMFILE));
+}

@@ -3,7 +3,8 @@
 //!
 //! Who a client acts as is not up to the client: a badge acts as the user it was bound to over the
 //! control channel, which is the unbadged send capability (badge 0) that only the creator of the
-//! endpoint holds, and passes on to the login authority. A badge nobody bound gets EACCES from its
+//! endpoint holds, and passes on to the login authority. Whoever starts sandboxed applications has a
+//! narrower one, badge CONTROL_APPS, which can bind nobody but them. A badge nobody bound gets EACCES from its
 //! first request and nothing else; there is no default user. Binding, unbinding and the rules
 //! around them are in fsserver (host-tested); this program only moves messages. All filesystem
 //! logic is in fsproto::server (host-tested); this program only moves messages, capabilities and
@@ -23,7 +24,7 @@ extern crate alloc;
 use core::ptr::{read_volatile, write_volatile};
 use ffs::{BLOCK_SIZE, BlockDevice, IoError};
 use fsproto::wire::*;
-use fsserver::{BindPolicy, Buf, MAX_SESSIONS, Outbox, Sent, Server};
+use fsserver::{Buf, Channel, MAX_SESSIONS, Outbox, Sent, Server};
 use linked_list_allocator::LockedHeap;
 use persist::{Options, Origin};
 use userland::*;
@@ -49,12 +50,6 @@ const EBUSY_BLK: i64 = -16;
 const REPLY_TIMEOUT_MS: u64 = CALL_TIMEOUT_MS;
 /// Refusals of unbound badges that can be waiting to be taken at once; further ones are dropped.
 const MAX_REFUSALS: usize = 4;
-
-/// What the control channel (badge 0) may bind. Today vfsd has exactly one control channel, held by
-/// whoever created the endpoint and passed on to authd and the installer, so it is unrestricted.
-/// Narrower channels (appd: [BindPolicy::APP]; authd: [BindPolicy::SYSTEM]) need the kernel to hand
-/// out more than one control badge; until then this constant is the single place that decides.
-const CONTROL_POLICY: BindPolicy = BindPolicy::UNRESTRICTED;
 
 /// Freed blocks of common sizes are kept on a list per size and handed out again. The allocator
 /// behind it searches its free memory first-fit, which gets slower with every hole the page cache
@@ -369,13 +364,13 @@ struct Owed {
     delegated: Option<u64>,
 }
 
-/// Answers on the control channel, waiting for the (trusted) client to take it.
-fn send_reply(reply: i64, r: &Reply) -> bool {
+/// Answers on a control channel, waiting for the (trusted) client to take it.
+fn send_reply(reply: i64, r: &Reply, xfer: u64) -> bool {
     let mut m = [0u8; MAX_MSG];
     let Ok(n) = r.encode(&mut m) else {
         return false;
     };
-    send_timeout(reply as u64, &m[..n], NO_CAP, REPLY_TIMEOUT_MS) == 0
+    send_timeout(reply as u64, &m[..n], xfer, REPLY_TIMEOUT_MS) == 0
 }
 
 /// One attempt to hand a client its answer, with the capability that goes with it. A timeout of 0
@@ -466,8 +461,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         mapped: false,
     }; MAX_SESSIONS];
     print("vfsd: serving\n");
-    // the control channel's reply endpoint (-1 = not attached)
-    let mut ctl_reply: i64 = -1;
+    // the reply endpoints of the two control channels (-1 = not attached)
+    let (mut root_reply, mut apps_reply): (i64, i64) = (-1, -1);
     let mut outbox: Outbox<Owed> = Outbox::new();
     let mut buf = [0u8; 256];
     // the storage may have work it put off (freeing the blocks of a large removed file)
@@ -500,13 +495,17 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(1);
         }
         let msg = &buf[..n as usize];
-        if badge == 0 {
+        if let Some(channel) = Channel::of(badge) {
             work = true; // unbinding a session closes its files
+            let ctl_reply = match channel {
+                Channel::Root => &mut root_reply,
+                Channel::Apps => &mut apps_reply,
+            };
             control(
                 &mut server,
                 &mut links,
                 &mut outbox,
-                &mut ctl_reply,
+                (channel, ctl_reply),
                 msg,
                 cap,
             );
@@ -783,12 +782,12 @@ fn refuse(outbox: &mut Outbox<Owed>, msg: &[u8], cap: i64, badge: u64) {
     cap_close(cap as u64);
 }
 
-/// One message on the control channel (badge 0).
+/// One message on a control channel.
 fn control(
     server: &mut Server,
     links: &mut [Link; MAX_SESSIONS],
     outbox: &mut Outbox<Owed>,
-    ctl_reply: &mut i64,
+    (channel, ctl_reply): (Channel, &mut i64),
     msg: &[u8],
     cap: i64,
 ) {
@@ -799,7 +798,7 @@ fn control(
                 cap_close(cap as u64);
             }
             if *ctl_reply >= 0 {
-                send_reply(*ctl_reply, &Reply::err(EPROTO));
+                send_reply(*ctl_reply, &Reply::err(EPROTO), NO_CAP);
             }
             return;
         }
@@ -812,7 +811,7 @@ fn control(
             cap_close(*ctl_reply as u64);
         }
         *ctl_reply = cap;
-        send_reply(cap, &Reply::new(OK, 0, 0));
+        send_reply(cap, &Reply::new(OK, 0, 0), NO_CAP);
         return;
     }
     if cap >= 0 {
@@ -830,15 +829,32 @@ fn control(
             ending.extend(server.slot(child));
         }
     }
-    let reply = server.control_with(&CONTROL_POLICY, req);
+    let (mut reply, named) = server.control_on(channel, req);
+    // a session the service named: the answer carries the capability for it
+    let mut xfer = NO_CAP;
+    if let Some(badge) = named {
+        let c = cap_derive_badged(0, R_SEND | R_GRANT, badge);
+        if c < 0 {
+            let _ = server.unbind(badge);
+            reply = Reply::err(EMFILE);
+        } else {
+            xfer = c as u64;
+        }
+    }
     if reply.status == OK {
         for slot in ending {
             release_link(&mut links[slot], outbox, slot);
         }
     }
-    if !send_reply(*ctl_reply, &reply) {
+    if !send_reply(*ctl_reply, &reply, xfer) {
         print("vfsd: control client unresponsive\n");
         cap_close(*ctl_reply as u64);
         *ctl_reply = -1;
+        if let Some(badge) = named {
+            let _ = server.unbind(badge); // nobody has the capability for it
+        }
+    }
+    if xfer != NO_CAP {
+        cap_close(xfer);
     }
 }

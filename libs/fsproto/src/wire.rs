@@ -121,6 +121,12 @@ impl FsStat {
     }
 }
 
+/// The badge of the applications' control channel: a capability for the service's endpoint with this
+/// badge can start and end sessions of sandboxed applications (ids from 10000 up, confined) and
+/// nothing else. The unbadged capability is the root control channel. It names no session: neither
+/// channel can bind it.
+pub const CONTROL_APPS: u64 = u64::MAX;
+
 /// Most supplementary groups a Bind carries (the same limit as perm::MAX_GROUPS).
 pub const MAX_GROUPS: usize = 16;
 /// In Chown, "leave this id as it is" (not a valid id).
@@ -309,6 +315,9 @@ pub enum Request<'a> {
     /// ".." or a symbolic link that would leave it is EACCES, a hard link to a file outside it is
     /// EPERM. A confined session cannot chmod beyond 0o777 or chown to another id. Delegates of
     /// the badge are confined to the same root.
+    ///
+    /// On the applications' channel ([CONTROL_APPS]) `badge` is 0: the service chooses one and
+    /// answers with it (the reply's a) and with a send capability for the session.
     BindConfined {
         badge: u64,
         uid: u32,
@@ -317,7 +326,8 @@ pub enum Request<'a> {
         ngroups: u8,
         root: &'a str,
     },
-    /// Control channel only: forget the binding of a badge and end its session.
+    /// Control channel only: forget the binding of a badge and end its session. The applications'
+    /// channel can only name badges that were bound over it.
     Unbind {
         badge: u64,
     },

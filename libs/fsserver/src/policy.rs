@@ -32,9 +32,8 @@ pub struct BindPolicy {
 }
 
 impl BindPolicy {
-    /// Any identity, confined or not: the channel of the login authority and the installer,
-    /// which hold the whole system's trust already. This is how vfsd's one control channel
-    /// (badge 0) behaves until the kernel can hand out narrower channels.
+    /// Any identity, confined or not: the root channel (badge 0), held by the login authority and
+    /// the installer, which have the whole system's trust already.
     pub const UNRESTRICTED: BindPolicy = BindPolicy {
         min: 0,
         max: NO_ID - 1,
