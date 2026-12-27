@@ -3,7 +3,7 @@
 //! segment the engine answers with must be well-formed, the socket table stays bounded, and a
 //! clean connection must still work afterwards.
 mod tcp_common;
-use net::tcp::{Config, MAX_SOCKETS, State};
+use net::tcp::{Config, State};
 use net::tcp_wire;
 use tcp_common::*;
 
@@ -120,7 +120,7 @@ fn mutated_segments_never_break_the_engine() {
             for (s, dd, b) in outs {
                 tcp_wire::parse(&b, s, dd).expect("the engine emitted a malformed segment");
             }
-            assert!(d.a.in_use() <= MAX_SOCKETS && d.b.in_use() <= MAX_SOCKETS);
+            assert!(d.a.in_use() <= tcp_common::TABLE && d.b.in_use() <= tcp_common::TABLE);
             if round % 50 == 0 {
                 d.run(30);
             }

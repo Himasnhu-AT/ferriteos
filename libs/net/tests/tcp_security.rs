@@ -293,7 +293,7 @@ fn the_table_makes_room_by_evicting_the_oldest_time_wait() {
     d.b.bind(l, [0; 4], 80).unwrap();
     d.b.listen(l, 4).unwrap();
     // open and close connections until the client table is full of TIME-WAIT slots
-    for _ in 0..net::tcp::MAX_SOCKETS {
+    for _ in 0..tcp_common::TABLE {
         let c = d.a.open().unwrap();
         d.a.connect(c, d.now, A_IP, (B_IP, 80)).unwrap();
         d.run_until(5000, |d| d.b.status(l).unwrap().acceptable);
@@ -303,7 +303,7 @@ fn the_table_makes_room_by_evicting_the_oldest_time_wait() {
         d.b.close(s, d.now).unwrap();
         d.run(60);
     }
-    assert_eq!(d.a.in_use(), net::tcp::MAX_SOCKETS);
+    assert_eq!(d.a.in_use(), tcp_common::TABLE);
     // everything is TIME-WAIT, yet a new connection can still be made
     let c = d.a.open().unwrap();
     assert!(d.a.stats().time_wait_evicted >= 1);

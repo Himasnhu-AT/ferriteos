@@ -110,6 +110,8 @@ pub enum Error {
     AddrInUse,
     /// Every socket of the bounded table is in use.
     TooManySockets,
+    /// The process, or its job, has as many sockets as it may.
+    SocketQuota,
     /// The socket handle is stale or was never valid.
     BadSocket,
     /// The write side of the connection is closed.

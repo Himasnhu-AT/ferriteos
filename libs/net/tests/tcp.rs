@@ -550,7 +550,7 @@ fn stale_handles_never_reach_a_reused_slot() {
 fn the_socket_table_is_bounded() {
     let mut d = Duo::new(fast_cfg(), 4 * 1024, 4 * 1024);
     let mut ids = vec![];
-    for _ in 0..net::tcp::MAX_SOCKETS {
+    for _ in 0..tcp_common::TABLE {
         ids.push(d.a.open().unwrap());
     }
     assert_eq!(d.a.open(), Err(Error::TooManySockets));
@@ -656,12 +656,9 @@ fn isns_depend_on_the_tuple_the_secret_and_the_clock() {
 
 #[test]
 fn no_seed_no_tcp() {
-    use net::tcp::Storage;
-    let mk = || Storage {
-        rx: std::array::from_fn(|_| Box::leak(vec![0u8; 4096].into_boxed_slice())),
-        tx: std::array::from_fn(|_| Box::leak(vec![0u8; 4096].into_boxed_slice())),
-        lo: Box::leak(vec![0u8; net::tcp::LO_STORAGE].into_boxed_slice()),
-    };
+    use net::tcp::{MAX_SOCKETS, Sock};
+    use tcp_common::storage_of;
+    let mk = || storage_of(8, 4096, 4096);
     assert!(matches!(
         net::tcp::Tcp::new(Config::default(), mk(), [0; 32]),
         Err(Error::NoEntropy)
@@ -677,11 +674,18 @@ fn no_seed_no_tcp() {
         Err(Error::NoSpace)
     ));
     let mut tiny = mk();
-    tiny.rx[3] = Box::leak(vec![0u8; 10].into_boxed_slice());
+    let small = |n| Box::leak(vec![0u8; n].into_boxed_slice());
+    tiny.socks[3] = Sock::new(small(10), small(4096));
     assert!(matches!(
         net::tcp::Tcp::new(Config::default(), tiny, seed(1)),
         Err(Error::BadLength)
     ));
+    for size in [0, MAX_SOCKETS + 1] {
+        assert!(matches!(
+            net::tcp::Tcp::new(Config::default(), storage_of(size, 1024, 1024), seed(1)),
+            Err(Error::BadLength)
+        ));
+    }
     assert!(net::tcp::Tcp::new(Config::default(), mk(), seed(1)).is_ok());
     let _ = FIN;
 }
