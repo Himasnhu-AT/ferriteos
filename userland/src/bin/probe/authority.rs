@@ -744,6 +744,30 @@ fn services() {
     if service_connect(REGISTRY, "probe-notes") != ENOENT {
         fail(296, "a service outlived its provider");
     }
+    // the same when it is killed: its name is free, and the endpoint it offered is gone
+    let stays = spawn_user(
+        "sandbox-probe",
+        &["provider-stays"],
+        one as u64,
+        R_RECV,
+        UID,
+    );
+    let give_up = uptime_ms() + 10_000;
+    let offered = loop {
+        match service_connect(REGISTRY, "probe-notes") {
+            ENOENT if stays >= 0 && uptime_ms() < give_up => sleep_ms(1),
+            got => break got,
+        }
+    };
+    if offered < 0 || kill(stays) != 0 || reap() != 137 {
+        fail(298, "a provider that stays was not found, or not killed");
+    }
+    if service_connect(REGISTRY, "probe-notes") != ENOENT
+        || service_register(REGISTRY, "probe-notes", ep) != 0
+    {
+        fail(299, "a service outlived its killed provider");
+    }
+    cap_close(offered as u64);
     // one that may register any name but is not a system process
     if spawn_user("sandbox-probe", &["impostor"], REGISTRY, R_RECV, UID) < 0
         || reap() != HELD as i64
@@ -781,6 +805,16 @@ pub fn provider() -> ! {
         && service_register(0, "authd", ep) == EPERM
         && service_narrow(0, "probe-notes") == EPERM;
     exit(if ok { HELD } else { 1 })
+}
+
+/// Mode `provider-stays`: registers probe-notes and waits to be killed.
+pub fn provider_stays() -> ! {
+    if service_register(0, "probe-notes", ep_create() as u64) != 0 {
+        exit(1)
+    }
+    loop {
+        sleep_ms(1000);
+    }
 }
 
 /// Mode `impostor`: handle 0 is the registry for every name, to register only.

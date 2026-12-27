@@ -58,6 +58,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("output-child"), _) => authority::output_child(),
         (Some("no-registry"), _) => authority::no_registry(),
         (Some("provider"), _) => authority::provider(),
+        (Some("provider-stays"), _) => authority::provider_stays(),
         (Some("impostor"), _) => authority::impostor(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),
