@@ -53,6 +53,8 @@ pub struct Unit {
     /// The account it runs as; `None` for a part of the system.
     pub user: Option<String>,
     pub needs: Vec<String>,
+    /// The unit it lives and dies with: they start together, and when one ends the other does too.
+    pub with: Option<String>,
     pub restart: Restart,
     pub ready: Ready,
     /// How long it may take to get ready.
@@ -139,10 +141,11 @@ fn needs(v: &str) -> Option<Vec<String>> {
     (names.len() <= MAX_NEEDS && !twice && names.iter().all(|n| valid_name(n))).then_some(names)
 }
 
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "run",
     "user",
     "needs",
+    "with",
     "restart",
     "ready",
     "start-ms",
@@ -162,6 +165,7 @@ impl Unit {
             run: Vec::new(),
             user: None,
             needs: Vec::new(),
+            with: None,
             restart: Restart::OnFailure,
             ready: Ready::Started,
             start_ms: 10_000,
@@ -208,6 +212,8 @@ impl Unit {
             // whether there is such an account is found out when the unit starts
             "user" if valid_name(v) && v != "root" => self.user = Some(v.into()),
             "needs" => self.needs = needs(v)?,
+            // a file on the disk could take a part of the system down with it
+            "with" if valid_name(v) && origin == Origin::BuiltIn => self.with = Some(v.into()),
             "restart" => {
                 self.restart = match v {
                     "never" => Restart::Never,

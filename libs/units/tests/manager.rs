@@ -286,6 +286,129 @@ fn units_that_need_many_others_cost_no_time() {
     assert_eq!(todo(&mut m, 0).len(), MAX_UNITS);
 }
 
+/// A desktop daemon and a compositor on top of vfsd, joined.
+fn pair() -> Manager {
+    let (mut m, bad) = Manager::new(vec![
+        ("deskd".into(), unit(&["vfsd"], "with = compositor\n")),
+        ("vfsd".into(), unit(&[], "")),
+        ("compositor".into(), unit(&["gpu"], "")),
+        ("gpu".into(), unit(&[], "")),
+        ("panel".into(), unit(&["deskd"], "")),
+    ]);
+    assert!(bad.is_empty());
+    let first = todo(&mut m, 0);
+    assert_eq!(first.len(), 5);
+    let at = |n: &str| first.iter().position(|a| a == n).unwrap();
+    // one right after the other, when what either needs is there
+    assert_eq!(at("start deskd").abs_diff(at("start compositor")), 1);
+    assert!(at("start deskd").min(at("start compositor")) > at("start vfsd").max(at("start gpu")));
+    m
+}
+
+#[test]
+fn two_that_live_together_die_together() {
+    for (dead, other) in [("deskd", "compositor"), ("compositor", "deskd")] {
+        let mut m = pair();
+        let (d, o, panel) = (at(&m, dead), at(&m, other), at(&m, "panel"));
+        m.ended(d, 9, 100);
+        assert_eq!([d, o].map(|i| m.lookup(i)), [Lookup::Soon; 2]);
+        let mut asked = todo(&mut m, 100);
+        if asked == ["ask panel"] {
+            m.ended(panel, 0, 101);
+            asked = todo(&mut m, 101);
+        } else {
+            m.ended(panel, 0, 101);
+        }
+        assert!(asked.contains(&format!("ask {other}")), "{asked:?}");
+        // the other one's end is no failure, whatever its status, and nobody starts before the pause is over
+        m.ended(o, 7, 102);
+        assert_eq!(m.state(o), State::Down);
+        assert_eq!(todo(&mut m, 103), [""; 0]);
+        let again = todo(&mut m, 100 + DELAYS_MS[0]);
+        assert_eq!(again.len(), 3, "{again:?}");
+        assert_eq!([d, o].map(|i| m.lookup(i)), [Lookup::Up; 2]);
+    }
+}
+
+#[test]
+fn one_of_two_is_not_started_or_stopped_alone() {
+    let mut m = pair();
+    let (deskd, compositor, panel) = (at(&m, "deskd"), at(&m, "compositor"), at(&m, "panel"));
+    m.stop(panel);
+    todo(&mut m, 1);
+    m.ended(panel, 0, 1);
+    m.stop(compositor);
+    let mut asked = todo(&mut m, 2);
+    asked.sort();
+    assert_eq!(asked, ["ask compositor", "ask deskd"]);
+    m.ended(deskd, 0, 3);
+    m.ended(compositor, 0, 3);
+    assert_eq!(todo(&mut m, 1 << 40), [""; 0]);
+    assert_eq!([deskd, compositor].map(|i| m.lookup(i)), [Lookup::Gone; 2]);
+    m.start(deskd);
+    assert_eq!([deskd, compositor].map(|i| m.lookup(i)), [Lookup::Soon; 2]);
+    assert_eq!(todo(&mut m, 4).len(), 2);
+    m.restart(deskd);
+    assert_eq!(todo(&mut m, 5).len(), 2);
+    m.ended(deskd, 0, 6);
+    assert_eq!(todo(&mut m, 6), [""; 0], "the other one still runs");
+    m.ended(compositor, 0, 7);
+    assert_eq!(todo(&mut m, 7).len(), 2);
+}
+
+#[test]
+fn a_pair_whose_second_one_cannot_be_started_does_not_run_by_half() {
+    let mut m = pair();
+    let (deskd, compositor) = (at(&m, "deskd"), at(&m, "compositor"));
+    m.stop(at(&m, "panel"));
+    todo(&mut m, 1);
+    m.ended(at(&m, "panel"), 0, 1);
+    m.restart(deskd);
+    todo(&mut m, 2);
+    m.ended(deskd, 0, 3);
+    m.ended(compositor, 0, 3);
+    let Some(Action::Start(first)) = m.next(3) else {
+        panic!("nothing starts")
+    };
+    m.could_not_start(first, 3);
+    // the second one was not started for this
+    assert_eq!(todo(&mut m, 3), [""; 0]);
+    assert_eq!(todo(&mut m, 3 + DELAYS_MS[0]).len(), 2);
+    let second = if first == deskd { compositor } else { deskd };
+    m.could_not_start(second, 1000);
+    assert_eq!(todo(&mut m, 1000), [format!("ask {}", m.name(first))]);
+}
+
+#[test]
+fn a_partner_must_be_there_and_free() {
+    let with = |n: &str, needs: &[&str]| unit(needs, &format!("with = {n}\n"));
+    let (m, mut bad) = Manager::new(vec![
+        ("a".into(), with("b", &[])),
+        ("b".into(), with("a", &[])), // both may say it
+        ("c".into(), with("a", &[])),
+        ("d".into(), with("d", &[])),
+        ("e".into(), with("nowhere", &[])),
+        ("f".into(), with("g", &["g"])),
+        ("g".into(), unit(&[], "")),
+        // what one lacks, both lack
+        ("h".into(), with("i", &[])),
+        ("i".into(), unit(&["lost"], "")),
+    ]);
+    bad.sort_by(|a, b| a.0.cmp(&b.0));
+    let w = |n: &str| Problem::With(n.into());
+    let lost = || Problem::Needs("lost".into());
+    let want = [
+        ("c", w("a")),
+        ("d", w("d")),
+        ("e", w("nowhere")),
+        ("f", w("g")),
+        ("h", lost()),
+        ("i", lost()),
+    ];
+    assert_eq!(bad, want.map(|(n, p)| (n.to_string(), p)));
+    assert_eq!(m.len(), 3);
+}
+
 /// Whatever happens in whatever order: one run of a unit at a time, started only while all it needs is
 /// there, asked to stop only when nothing that needs it runs, and in the end everything can be stopped.
 #[test]
@@ -299,6 +422,7 @@ fn random_events_never_break_the_rules() {
     };
     for _ in 0..500 {
         let n = 2 + random(6) as usize;
+        let joined = random(2) == 0;
         let all = (0..n).map(|i| {
             let needs: Vec<String> = (0..i)
                 .filter(|_| random(3) == 0)
@@ -307,8 +431,14 @@ fn random_events_never_break_the_rules() {
             let needs: Vec<&str> = needs.iter().map(|s| &**s).collect();
             let restart = ["never", "on-failure", "always"][random(3) as usize];
             let ready = ["told", "started"][random(2) as usize];
-            let more =
-                format!("restart = {restart}\nready = {ready}\nstart-ms = 40\nstop-ms = 30\n");
+            // the last two live together, half of the time
+            let with = match joined && i == n - 1 && !needs.contains(&&*format!("u{}", i - 1)) {
+                true => format!("with = u{}\n", i - 1),
+                false => String::new(),
+            };
+            let more = format!(
+                "restart = {restart}\nready = {ready}\nstart-ms = 40\nstop-ms = 30\n{with}"
+            );
             (format!("u{i}"), unit(&needs, &more))
         });
         let (mut m, bad) = Manager::new(all.collect());
@@ -317,6 +447,11 @@ fn random_events_never_break_the_rules() {
             .map(|i| m.unit(i).needs.iter().map(|x| at(&m, x)).collect())
             .collect();
         let (mut now, mut runs) = (0, vec![false; n]);
+        let pair = m
+            .unit(at(&m, &format!("u{}", n - 1)))
+            .with
+            .as_ref()
+            .map(|b| (at(&m, &format!("u{}", n - 1)), at(&m, b)));
         let act = |m: &mut Manager, runs: &mut Vec<bool>, now: u64| {
             let mut count = 0;
             while let Some(a) = m.next(now) {
@@ -336,6 +471,14 @@ fn random_events_never_break_the_rules() {
                     }
                     Action::Kill(i) => assert!(runs[i]),
                 }
+            }
+            if let Some((a, b)) = pair
+                && runs[a] != runs[b]
+            {
+                // the one that is left is on its way out, or waits for what needs it to go
+                let left = if runs[a] { a } else { b };
+                let used = (0..n).any(|d| runs[d] && needs[d].contains(&left));
+                assert!(used || matches!(m.state(left), State::Stopping { .. }));
             }
         };
         for _ in 0..200 {
