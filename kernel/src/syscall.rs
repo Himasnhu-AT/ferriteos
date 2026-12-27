@@ -54,12 +54,16 @@ pub const SPAWN_USER_NO_NET: u64 = 1 << 8;
 /// writable). Maps the object only if it has exactly a2 pages (EINVAL otherwise) and, for a writable
 /// mapping, the capability has R_WRITE (EPERM otherwise). For servers that map a client's buffer:
 /// the size and writability they rely on are checked by the kernel, not declared by the client.
+/// With a1 = a2 = a3 = 0 nothing is mapped and the call returns how many pages the object has.
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 /// a0 = pid. Kills every live process of the job that pid heads: the child a system process started
 /// and everything that descends from it (except what a system process among them started). Only the
 /// process that started the head may do this (ESRCH for anyone else, and for a job with no live
 /// process). The pid stays the job's handle after the head has exited, for as long as any process of
 /// the job lives; pids are not reused. Returns how many processes were newly marked killed.
+/// With a1 = 1, a0 is a system program that the caller started, and the call kills it and everything
+/// below it, system programs that it started included. It works after a0 has ended too. Returns how
+/// many of them have not ended yet (0 also if a0 is no such program): call it until it returns 0.
 pub const SYS_KILL_JOB: u64 = 30;
 /// Like SYS_SPAWN_CAPS (a0..a4 are the same), but the child runs as a given uid. a5 = number of
 /// capability pairs in bits 0..8, option bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any
@@ -153,6 +157,10 @@ pub const SYS_CLOCK: u64 = 51;
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
+/// The screen, the input devices and the machine, for the compositor (see [crate::device] and
+/// `libs/devproto`). a0 = a device capability, a1 = the operation, a2 to a5 = its arguments.
+pub const SYS_DEVICE: u64 = 64;
+
 // the numbers the filter rules are written in
 const _: () = {
     use sandbox::filter as f;
@@ -242,6 +250,7 @@ const _: () = {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_DEVICE,
     );
 };
 
@@ -631,6 +640,87 @@ fn confined() -> bool {
     sched::with_process(|t| t.confined)
 }
 
+/// SYS_DEVICE after its first argument was looked up. Which device an operation belongs to is
+/// checked before its arguments are.
+fn device_call(cap: &Cap, op: u64, a: [u64; 4]) -> u64 {
+    use crate::device;
+    use devproto::{Area, InputEvent, MAX_AREAS, MAX_EVENTS, Mode, POWER_OFF, POWER_RESTART};
+    let Obj::Device(have) = cap.obj else {
+        return EBADF;
+    };
+    let Some(want) = devproto::device_of(op) else {
+        return EINVAL;
+    };
+    if have != want || cap.rights & ipc::R_SEND == 0 {
+        return EPERM;
+    }
+    let failed = |e| match e {
+        device::Error::None => ENODEV,
+        device::Error::Busy => EBUSY,
+        device::Error::OtherMode => EAGAIN,
+        device::Error::Areas => EINVAL,
+        device::Error::Failed => EIO,
+    };
+    match op {
+        devproto::op::MODE => device::mode().map_or_else(failed, |m| m.pack()),
+        devproto::op::PRESENT => {
+            let Some(Cap {
+                obj: Obj::Shm(picture),
+                rights,
+                ..
+            }) = cap_of(a[0])
+            else {
+                return EBADF;
+            };
+            if rights & ipc::R_MAP == 0 {
+                return EPERM;
+            }
+            let Some(mode) = Mode::unpack(a[3]) else {
+                return EINVAL;
+            };
+            if a[2] == 0 || a[2] > MAX_AREAS as u64 {
+                return EINVAL;
+            }
+            let Some(areas) = user_read(a[1], a[2] * Area::BYTES as u64) else {
+                return EFAULT;
+            };
+            device::present(&picture, &areas, mode).map_or_else(failed, |()| 0)
+        }
+        devproto::op::EVENTS => {
+            if a[1] == 0 || a[1] > MAX_EVENTS as u64 {
+                return EINVAL;
+            }
+            // the buffer must be writable before anything is taken from the devices
+            if !user_write(a[0], &alloc::vec![0; a[1] as usize * InputEvent::BYTES]) {
+                return EFAULT;
+            }
+            let events = device::events(a[1] as usize);
+            let bytes: alloc::vec::Vec<u8> = events.iter().flat_map(InputEvent::encode).collect();
+            if !user_write(a[0], &bytes) {
+                return EFAULT;
+            }
+            events.len() as u64
+        }
+        devproto::op::STATS => {
+            if user_write(a[0], &device::stats().encode()) {
+                0
+            } else {
+                EFAULT
+            }
+        }
+        devproto::op::POWER => {
+            let why = match a[0] {
+                POWER_OFF => crate::power::power_off(),
+                POWER_RESTART => crate::power::restart(),
+                _ => return EINVAL,
+            };
+            crate::println!("power request failed: {why}");
+            EIO
+        }
+        _ => EINVAL,
+    }
+}
+
 /// Timeout argument of the stream calls: 0 only looks (the deadline is already past), u64::MAX waits
 /// without limit.
 fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
@@ -714,6 +804,8 @@ fn dispatch(f: &mut Frame) {
             match user_read(ptr, len) {
                 Some(d) => {
                     crate::console::write_bytes(&d);
+                    #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+                    crate::compositor_selftest::heard(&d);
                     len
                 }
                 None => EFAULT,
@@ -736,7 +828,7 @@ fn dispatch(f: &mut Frame) {
             0
         }
         SYS_GETPID => 500 + sched::with_current(|t| t.tgid) as u64,
-        SYS_UPTIME => crate::desktop::uptime_ms(),
+        SYS_UPTIME => crate::sys::uptime_ms(),
         SYS_CLOCK => crate::sys::unix_time(),
         SYS_PEER_DEAD => {
             let Some(Cap {
@@ -1206,7 +1298,7 @@ fn dispatch(f: &mut Frame) {
             // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout
             // in ms (0 = do not wait, u64::MAX = forever). Returns how many bytes were taken (at
             // least 1 for a non-empty write; a pipe may take less than offered) or a negative error:
-            // EPIPE when nobody reads the pipe any more.
+            // EPIPE when nobody reads the pipe any more, which an empty write only asks.
             let Some(cap) = cap_of(a0) else {
                 return f.x[0] = EBADF;
             };
@@ -1227,7 +1319,8 @@ fn dispatch(f: &mut Frame) {
             match &cap.obj {
                 Obj::Pipe(end) if end.is_write() => {
                     if data.is_empty() {
-                        return f.x[0] = 0;
+                        let gone = crate::pipe::reader_gone(end);
+                        return f.x[0] = if gone { EPIPE } else { 0 };
                     }
                     match crate::pipe::write(end, current_id(), &data, deadline) {
                         Ok(n) => n as u64,
@@ -1296,6 +1389,13 @@ fn dispatch(f: &mut Frame) {
             else {
                 return f.x[0] = EBADF;
             };
+            if (a1, a2, a3) == (0, 0, 0) {
+                return f.x[0] = if rights & ipc::R_MAP != 0 {
+                    shm.frames.len() as u64
+                } else {
+                    EPERM
+                };
+            }
             if a3 > 1 || a2 != shm.frames.len() as u64 {
                 return f.x[0] = EINVAL;
             }
@@ -1384,10 +1484,20 @@ fn dispatch(f: &mut Frame) {
             let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
                 return f.x[0] = ESRCH;
             };
-            match sched::kill_job(sched::current_pid(), id) {
-                Some(n) => n as u64,
-                None => ESRCH,
+            match a1 {
+                0 => match sched::kill_job(sched::current_pid(), id) {
+                    Some(n) => n as u64,
+                    None => ESRCH,
+                },
+                1 => sched::kill_below(id, Some(sched::current_pid())) as u64,
+                _ => EINVAL,
             }
+        }
+        SYS_DEVICE => {
+            let Some(cap) = cap_of(a0) else {
+                return f.x[0] = EBADF;
+            };
+            device_call(&cap, a1, [a2, a3, f.x[4], f.x[5]])
         }
         SYS_PS => {
             // a0 = buffer, a1 = its size in bytes. Writes one psinfo record per user process the

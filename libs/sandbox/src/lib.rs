@@ -4,8 +4,9 @@
 //! Pure logic: the kernel passes in what it counted, this crate decides. The rules:
 //! - every process has a [Class]; kernel-started processes are `System`;
 //! - the programs in [SYSTEM_PROGRAMS] can be started only by a `System` process and are then `System`
-//!   themselves; any other program started by a `System` process becomes a `Session` process (the
-//!   root of a new *job*); a process of a lower class can only start processes of its own class;
+//!   themselves (those in [KERNEL_PROGRAMS] only by the kernel); any other program started by a
+//!   `System` process becomes a `Session` process (the root of a new *job*); a process of a lower
+//!   class can only start processes of its own class;
 //! - the uid is inherited unchanged; only a system process can start a child as another uid
 //!   ([spawn_check_as]);
 //! - an unprivileged process may be at most [MAX_SPAWN_DEPTH] spawns below a system process, its job
@@ -45,7 +46,17 @@ impl Class {
 pub const NO_UID: u32 = u32::MAX;
 
 /// Programs only a system process may start (the trusted computing base of the login path).
-pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "login"];
+pub const SYSTEM_PROGRAMS: &[&str] = &[
+    "authd",
+    "compositor",
+    "deskd",
+    "init",
+    "installer",
+    "login",
+    "vfsd",
+];
+/// System programs that only the kernel starts, because it hands them the devices.
+pub const KERNEL_PROGRAMS: &[&str] = &["compositor"];
 /// Live processes one job may hold, including its root.
 pub const MAX_JOB_PROCS: usize = 32;
 /// Live processes and threads together that one job may hold (the limit on new threads).
@@ -156,7 +167,7 @@ fn spawn_check_inner(
     uid: Option<u32>,
 ) -> Result<Identity, Deny> {
     if is_system_program(program) {
-        if parent.class != Class::System {
+        if parent.class != Class::System || KERNEL_PROGRAMS.contains(&program) {
             return Err(Deny::SystemProgram);
         }
         return Ok(Identity {

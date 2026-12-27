@@ -1,39 +1,36 @@
-//! Display abstraction: virtio-gpu (resizable, preferred) or ramfb (fixed size fallback).
-//! The UI is laid out in logical pixels and rendered at the device resolution: on large screens
-//! (scale 2) fonts and shapes are drawn natively at 2x, not enlarged.
-use crate::{fwcfg, gfx::Canvas, gpu::Gpu, mm::frame};
-
-pub const MAX_W: u32 = 3840;
-pub const MAX_H: u32 = 2160;
-pub const MIN_W: u32 = 640;
-pub const MIN_H: u32 = 400;
+//! The screen: virtio-gpu (which follows the host's window) or ramfb (one size). The framebuffer and
+//! the device belong to the kernel for good. The compositor's picture is copied into it, so nothing
+//! the device reads ever belongs to a process, and the kernel can draw on the screen at any time.
+use crate::mm::{frame, phys_to_virt, uspace::Shm};
+use crate::{fwcfg, gpu::Gpu, sched};
+use alloc::vec::Vec;
+use devproto::{Area, MAX_H, MAX_W, Mode, PAGE_PX, Piece};
 
 #[allow(clippy::large_enum_variant)] // there is one of these, in a static
 enum Backend {
     Gpu(Gpu),
     Ramfb,
+    /// No device: the framebuffer is all there is, and the boot test looks at it.
+    #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+    Memory,
 }
 
 pub struct Display {
     backend: Backend,
-    fb: *mut u32,
-    /// Physical address of the framebuffer (what the devices scan out from).
-    fb_pa: usize,
-    pub w: u32, // physical size
-    pub h: u32,
-    pub scale: u32,
+    /// Physical address of the framebuffer, which has `room` pixels.
+    fb: usize,
+    room: usize,
+    mode: Mode,
 }
 
-/// Integer UI scale for a physical size (2x on 4K/Retina-sized screens).
-pub fn scale_for(w: u32, h: u32) -> u32 {
-    if w >= 2560 && h >= 1400 { 2 } else { 1 }
-}
+/// Rows copied between two looks at whether interrupts wait.
+const ROWS_PER_CHECK: u32 = 64;
 
 impl Display {
+    /// Finds the display device and sets a mode. Interrupts must be masked, as for everything here.
     pub fn init() -> Option<Display> {
-        let frames = (MAX_W as usize * MAX_H as usize * 4).div_ceil(4096);
-        let backing = frame::alloc_contig(frames)?;
-        let fb = crate::mm::phys_to_virt(backing) as *mut u32;
+        let room = (MAX_W * MAX_H) as usize;
+        let fb = frame::alloc_contig(room.div_ceil(PAGE_PX))?;
         if let Some(mut g) = Gpu::init() {
             let (w, h) = g.display_size().unwrap_or_else(|| {
                 // the host has no enabled scanout yet (e.g. window not shown); we pick the mode ourselves
@@ -42,115 +39,213 @@ impl Display {
                 );
                 (1280, 800)
             });
-            let (w, h) = (w.clamp(MIN_W, MAX_W), h.clamp(MIN_H, MAX_H));
-            let scale = scale_for(w, h);
-            let (w, h) = (w / scale * scale, h / scale * scale);
-            if g.set_mode(w, h, backing) {
+            let mode = Mode::fit(w, h);
+            if g.set_mode(mode.w, mode.h, fb) {
                 crate::println!(
-                    "display: virtio-gpu {w}x{h} (ui scale {scale}x, follows host window)"
+                    "display: virtio-gpu {}x{} (ui scale {}x, follows host window)",
+                    mode.w,
+                    mode.h,
+                    mode.scale
                 );
                 return Some(Display {
                     backend: Backend::Gpu(g),
                     fb,
-                    fb_pa: backing,
-                    w,
-                    h,
-                    scale,
+                    room,
+                    mode,
                 });
             }
         }
-        if fwcfg::ramfb_init(backing as u64, 1280, 800) {
+        if fwcfg::ramfb_init(fb as u64, 1280, 800) {
             crate::println!("display: ramfb 1280x800 (fixed size)");
             return Some(Display {
                 backend: Backend::Ramfb,
                 fb,
-                fb_pa: backing,
-                w: 1280,
-                h: 800,
-                scale: 1,
+                room,
+                mode: Mode::fit(1280, 800),
             });
         }
         None
     }
 
-    pub fn logical(&self) -> (i32, i32) {
-        ((self.w / self.scale) as i32, (self.h / self.scale) as i32)
-    }
-
-    /// Returns the new logical size if the host changed the display size.
-    pub fn poll_resize(&mut self) -> Option<(i32, i32)> {
-        let Backend::Gpu(g) = &mut self.backend else {
-            return None;
-        };
-        if !g.take_display_event() {
-            return None;
-        }
-        let (w, h) = g.display_size()?;
-        let (w, h) = (w.clamp(MIN_W, MAX_W), h.clamp(MIN_H, MAX_H));
-        let scale = scale_for(w, h);
-        let (w, h) = (w / scale * scale, h / scale * scale);
-        if (w, h) == (self.w, self.h) {
-            return None;
-        }
-        if !g.set_mode(w, h, self.fb_pa) {
-            return None;
-        }
-        crate::println!("display: resized to {w}x{h} (ui scale {scale}x)");
-        (self.w, self.h, self.scale) = (w, h, scale);
-        Some(self.logical())
-    }
-
-    /// Copies the damaged rectangles (in device pixels) of the canvas, which is exactly as large as
-    /// the screen, to the framebuffer and tells the host to refresh their bounding box. Rectangles
-    /// are clipped to the canvas. The desktop renders at the device resolution (2x screens get 2x
-    /// fonts and shapes), so this is a plain copy.
-    pub fn present(&mut self, c: &Canvas, rects: &[deskui::Rect]) {
-        assert!(
-            c.w as u32 == self.w && c.h as u32 == self.h,
-            "canvas {}x{} does not match the {}x{} screen",
-            c.w,
-            c.h,
-            self.w,
-            self.h
-        );
-        let (pw, cw, ch) = (self.w as usize, c.w as usize, c.h as usize);
-        let mut bounds: Option<(usize, usize, usize, usize)> = None; // x0, y0, x1, y1
-        for r in rects {
-            let x0 = r.x.max(0) as usize;
-            let y0 = r.y.max(0) as usize;
-            let x1 = ((r.x as i64 + r.w as i64).clamp(0, cw as i64)) as usize;
-            let y1 = ((r.y as i64 + r.h as i64).clamp(0, ch as i64)) as usize;
-            if x0 >= x1 || y0 >= y1 {
-                continue;
+    /// The mode, after a look at whether the size of the host's window has changed.
+    pub fn poll_mode(&mut self) -> Mode {
+        if let Backend::Gpu(g) = &mut self.backend
+            && g.take_display_event()
+            && let Some((w, h)) = g.display_size()
+        {
+            let m = Mode::fit(w, h);
+            // the picture of the old size must not be seen in the new one
+            if m != self.mode && g.set_mode(m.w, m.h, self.fb) {
+                self.mode = m;
+                self.clear();
+                crate::println!(
+                    "display: resized to {}x{} (ui scale {}x)",
+                    m.w,
+                    m.h,
+                    m.scale
+                );
             }
-            for y in y0..y1 {
-                let src = &c.px[y * cw + x0..y * cw + x1];
-                // SAFETY: fb has MAX_W*MAX_H pixels; the canvas equals the screen (asserted above,
-                // w <= MAX_W and h <= MAX_H), so the row written here, y*pw + x0 .. y*pw + x1,
-                // lies inside the w*h pixels the screen uses, and src does not overlap the
-                // framebuffer (it is a separate heap allocation).
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.as_ptr(),
-                        self.fb.add(y * pw + x0),
-                        src.len(),
-                    );
+        }
+        self.mode
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Copies pixels to number `at` of the framebuffer on.
+    ///
+    /// # Safety
+    /// `from` must be readable for `len` pixels and not lie in the framebuffer.
+    unsafe fn put(&mut self, at: usize, from: *const u32, len: usize) {
+        assert!(at + len <= self.room);
+        // SAFETY: the destination is inside the framebuffer (asserted above), which this owns; the
+        // caller vouches for the source.
+        unsafe {
+            core::ptr::copy_nonoverlapping(from, (phys_to_virt(self.fb) as *mut u32).add(at), len);
+        }
+    }
+
+    /// Shows `areas` of a picture that is as large as the screen. The areas are inside it, and the
+    /// memory has the pages that takes. False if the device did not take them.
+    pub fn present(&mut self, picture: &Shm, areas: impl Iterator<Item = Area>) -> bool {
+        assert!(picture.frames.len() == self.mode.pages());
+        let mut all: Option<Area> = None;
+        let mut rows = 0;
+        for a in areas {
+            all = Some(all.map_or(a, |b| b.join(&a)));
+            for Piece { at, len } in a.pieces(self.mode) {
+                let page = phys_to_virt(picture.frames[at / PAGE_PX]) as *const u32;
+                // SAFETY: the piece lies in this one page, which the object, borrowed here, keeps
+                // allocated and which is not the framebuffer's. The process may write it meanwhile:
+                // no reference to it is made, and whatever is read is a colour.
+                unsafe { self.put(at, page.add(at % PAGE_PX), len) };
+                rows += 1;
+                if rows % ROWS_PER_CHECK == 0 {
+                    sched::preempt_point();
+                    if sched::killed_user() {
+                        return true; // the kernel is about to clear the screen
+                    }
                 }
             }
-            bounds = Some(match bounds {
-                None => (x0, y0, x1, y1),
-                Some((a, b, c2, d)) => (a.min(x0), b.min(y0), c2.max(x1), d.max(y1)),
-            });
         }
-        if let (Some((x0, y0, x1, y1)), Backend::Gpu(g)) = (bounds, &mut self.backend) {
-            g.flush_rect(
-                x0 as u32,
-                y0 as u32,
-                (x1 - x0) as u32,
-                (y1 - y0) as u32,
-                self.w,
-                self.h,
-            );
+        all.is_none_or(|a| self.flush(a))
+    }
+
+    fn flush(&mut self, a: Area) -> bool {
+        match &mut self.backend {
+            Backend::Gpu(g) => g.flush(a),
+            Backend::Ramfb => true,
+            #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+            Backend::Memory => true,
         }
     }
+
+    fn whole(&self) -> Area {
+        Area {
+            x: 0,
+            y: 0,
+            w: self.mode.w,
+            h: self.mode.h,
+        }
+    }
+
+    /// Makes the screen black, whatever the device was doing: if it does not take the picture in the
+    /// normal way it is reset. False if that did not help either.
+    pub fn clear(&mut self) -> bool {
+        // SAFETY: the framebuffer is `room` pixels that this owns.
+        unsafe { core::ptr::write_bytes(phys_to_virt(self.fb) as *mut u32, 0, self.room) };
+        self.refresh()
+    }
+
+    /// Shows all of the framebuffer, with a reset of the device if it takes one.
+    fn refresh(&mut self) -> bool {
+        let (whole, mode, fb) = (self.whole(), self.mode, self.fb);
+        if self.flush(whole) {
+            return true;
+        }
+        match &mut self.backend {
+            Backend::Gpu(g) => g.restart(mode.w, mode.h, fb) && g.flush(whole),
+            _ => true,
+        }
+    }
+
+    /// Clears the screen and writes one line in the middle, for when there is no compositor.
+    pub fn say(&mut self, text: &str) -> bool {
+        let Mode { w, h, scale, .. } = self.mode;
+        let size = scale as i32;
+        let (tw, th) = (text.chars().count() as i32 * 8 * size, 8 * size);
+        let mut c: gfx::Canvas<Vec<u32>> = gfx::Canvas::new(tw, th, 0);
+        c.text(0, 0, text, 0x00ff_ffff, size);
+        self.clear();
+        let (tw, th) = (tw as usize, th as usize);
+        let (x, y) = ((w as usize).saturating_sub(tw) / 2, (h as usize - th) / 2);
+        let shown = tw.min(w as usize);
+        for (row, px) in c.px.chunks_exact(tw).enumerate() {
+            // SAFETY: `px` is a row of the canvas above and has at least `shown` pixels.
+            unsafe { self.put((y + row) * w as usize + x, px.as_ptr(), shown) };
+        }
+        self.refresh()
+    }
+}
+
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+impl Display {
+    /// A display without a device.
+    pub fn in_memory(mode: Mode) -> Option<Display> {
+        let mut d = Display {
+            backend: Backend::Memory,
+            fb: frame::alloc_contig(mode.pages())?,
+            room: mode.pixels(),
+            mode,
+        };
+        d.clear();
+        Some(d)
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> u32 {
+        assert!(x < self.mode.w && y < self.mode.h);
+        let at = (y * self.mode.w + x) as usize;
+        // SAFETY: inside the framebuffer, which this owns.
+        unsafe { (phys_to_virt(self.fb) as *const u32).add(at).read() }
+    }
+
+    pub fn free(self) {
+        assert!(matches!(self.backend, Backend::Memory));
+        for i in 0..self.mode.pages() {
+            frame::free(self.fb + i * 4096);
+        }
+    }
+}
+
+/// Boot test of the way back from a device that hangs, on a real virtio-gpu (`ferrite.display-test=1`).
+/// The kernel must be able to take the screen over whatever the driver was doing.
+#[cfg(feature = "selftest")]
+pub fn selftest() {
+    let mut d = Display::init().expect("a display to test");
+    let whole = d.whole();
+    assert!(d.clear() && d.say("Ferrite"), "the display works");
+    for round in 0..3 {
+        let Backend::Gpu(g) = &mut d.backend else {
+            panic!("the test is for virtio-gpu")
+        };
+        g.hang();
+        assert!(!g.flush(whole), "a hanging device shows nothing");
+        assert!(d.clear(), "round {round}: it was not brought back");
+        assert!(d.flush(whole) && d.say("Ferrite"), "it works as before");
+    }
+    let Mode { w, h, .. } = d.poll_mode();
+    assert!(w >= 640 && h >= 400);
+    for outside in [
+        Area { x: w, ..whole },
+        Area { h: h + 1, ..whole },
+        Area {
+            y: u32::MAX,
+            ..whole
+        },
+    ] {
+        assert!(!d.flush(outside), "{outside:?} is not on the screen");
+    }
+    assert!(d.flush(whole));
+    crate::println!("selftest: display OK (taken over three times from a device that hung)");
 }

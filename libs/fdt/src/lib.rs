@@ -247,6 +247,8 @@ pub struct BootOptions {
     /// `ferrite.blk-write-test=1`: let the virtio-blk self-test write to the disk. Only for a scratch
     /// disk; without it the self-test only reads.
     pub blk_write_test: bool,
+    /// `ferrite.display-test=1`: test the driver of the attached display instead of everything else.
+    pub display_test: bool,
 }
 
 /// What `ferrite.power-test` asks the kernel to do at the end of a headless boot.
@@ -265,7 +267,8 @@ pub enum OptionError<'a> {
     /// `ferrite.login=1` and `ferrite.login-test=1` together: both would own the console, and
     /// a power test would end the machine under the interactive login. Also
     /// `ferrite.blk-write-test=1` with `ferrite.login=1` or `ferrite.persist-check=1`: those use a disk
-    /// whose contents matter.
+    /// whose contents matter. Also `ferrite.display-test=1` with a login or a power test, which it
+    /// would keep from running.
     Conflict,
     /// `ferrite.persist-check=1` without `ferrite.login-test=1`: there is nothing for it to check.
     NeedsLoginTest,
@@ -275,7 +278,7 @@ impl BootOptions {
     pub fn parse(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
         let mut o = BootOptions::default();
         let (mut seen_test, mut seen_login, mut seen_persist) = (false, false, false);
-        let (mut seen_power, mut seen_blk_write) = (false, false);
+        let (mut seen_power, mut seen_blk_write, mut seen_display) = (false, false, false);
         for word in bootargs.split(' ').filter(|w| !w.is_empty()) {
             let Some(opt) = word.strip_prefix("ferrite.") else {
                 continue;
@@ -297,6 +300,7 @@ impl BootOptions {
                 "login" => (&mut o.login, &mut seen_login),
                 "persist-check" => (&mut o.persist_check, &mut seen_persist),
                 "blk-write-test" => (&mut o.blk_write_test, &mut seen_blk_write),
+                "display-test" => (&mut o.display_test, &mut seen_display),
                 _ => return Err(OptionError::Unknown(word)),
             };
             if value != "1" {
@@ -311,6 +315,9 @@ impl BootOptions {
             return Err(OptionError::Conflict);
         }
         if o.blk_write_test && (o.login || o.persist_check) {
+            return Err(OptionError::Conflict);
+        }
+        if o.display_test && (o.login || o.login_test || o.power_test.is_some()) {
             return Err(OptionError::Conflict);
         }
         if o.persist_check && !o.login_test {
@@ -445,6 +452,20 @@ mod tests {
             BootOptions::parse("ferrite.persist-check=1"),
             Err(OptionError::NeedsLoginTest)
         );
+    }
+
+    #[test]
+    fn the_display_test_runs_alone() {
+        assert!(!BootOptions::parse("").unwrap().display_test);
+        assert!(
+            BootOptions::parse("ferrite.display-test=1")
+                .unwrap()
+                .display_test
+        );
+        for with in ["login=1", "login-test=1", "power-test=off"] {
+            let args = std::format!("ferrite.display-test=1 ferrite.{with}");
+            assert_eq!(BootOptions::parse(&args), Err(OptionError::Conflict));
+        }
     }
 
     #[test]

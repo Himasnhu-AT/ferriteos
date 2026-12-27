@@ -1,4 +1,4 @@
-//! Ferrite kernel. M3: traps, GICv3 + 100 Hz timer interrupt, wfi idle; plus the desktop and shell.
+//! Ferrite kernel: memory, processes, IPC, the drivers, and the start of the first user programs.
 //!
 //! A kernel built with the `selftest` feature runs the boot tests of `selftest.rs` on its way up; one
 //! built without it (the product) goes straight to the desktop or the console login.
@@ -8,17 +8,20 @@
 extern crate alloc;
 
 mod boot;
+mod compositor;
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+mod compositor_selftest;
 mod console;
 mod cpu;
+#[cfg(feature = "selftest")]
 mod deskd;
 #[cfg(feature = "selftest")]
 mod deskd_selftest;
-mod desktop;
+mod device;
 mod display;
 mod entropy;
 mod futex;
 mod fwcfg;
-mod gfx;
 mod gpu;
 mod input;
 mod ipc;
@@ -42,9 +45,6 @@ mod virtio;
 mod virtio_blk;
 mod virtio_net;
 mod virtio_rng;
-mod windows;
-#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
-mod windows_selftest;
 
 use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
@@ -132,7 +132,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
             .unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
         println!("login: started on the console");
     }
-    let Some(mut disp) = display::Display::init() else {
+    if !device::init() {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
         if sys::login() {
@@ -143,39 +143,13 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
         }
         virtio_blk::shutdown_flush();
         semihosting::exit(0)
-    };
-    let mut devs = input::init();
+    }
     println!("Hello Ferrite");
-
-    let (lw, lh) = disp.logical();
-    let mut canvas = gfx::Canvas::new(
-        disp.w as i32,
-        disp.h as i32,
-        (display::MAX_W * display::MAX_H) as usize,
-    );
-    let mut desk = desktop::Desktop::new(lw, lh, disp.scale as i32);
+    // also with a disk the boot could not bring up: the services must know that it is there
+    let mut guard = compositor::Guard::start(virtio_blk::attached(), sys::login());
     loop {
-        for d in devs.iter_mut() {
-            d.poll(|e| desk.handle(e));
-        }
-        if let Some((w, h)) = disp.poll_resize() {
-            canvas.resize(disp.w as i32, disp.h as i32);
-            desk.resize(w, h, disp.scale as i32);
-        }
-        desk.tick();
-        // repaint only what changed and present just those rectangles
-        let since = desktop::uptime_ms();
-        let damaged = desk.render(&mut canvas);
-        if !damaged.is_empty() {
-            disp.present(&canvas, &damaged);
-            desk.painted(since);
-        }
-        // block until the next timer tick (10 ms; input is polled), leaving the CPU to other
-        // threads: waiting in wfi would keep this System thread runnable
-        sched::without_irq(|| {
-            sched::set_blocked(Some(irq::ticks() + 1));
-            sched::block();
-        });
+        guard.poll();
+        sched::sleep_ms(20);
     }
 }
 

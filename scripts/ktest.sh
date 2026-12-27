@@ -436,6 +436,13 @@ echo "$out" | grep -q "winhostile: requests for too much are refused OK"
 echo "$out" | grep -q "selftest: windows: a pipe and memory shared with another process hold nothing up"
 echo "$out" | grep -q "selftest: windows OK (8 hostile programs dealt with"
 if echo "$out" | grep "winhostile: FAILED"; then echo "boot test FAILED: the window server did not refuse what it should"; exit 1; fi
+# the devices are only for the compositor, and it shows only what is right
+echo "$out" | grep -q "sandbox-probe: devices OK"
+echo "$out" | grep -q "selftest: devices OK"
+# the compositor itself on a screen in memory: whatever it was doing when it died, the next one asks for a password
+echo "$out" | grep -q "selftest: compositor: killed in a session, the next one is at the sign-in"
+echo "$out" | grep -q "selftest: compositor: killed while locked, the next one is not unlocked"
+echo "$out" | grep -q "selftest: compositor OK (given up after"
 # unknown user and wrong password answer identically (5 refusals: ghost + four wrong passwords)
 [ "$(printf '%s\n' "$clean" | grep -c '^Login incorrect$')" -ge 5 ] || { echo "boot test FAILED: expected 5 refusals"; exit 1; }
 # the development passwords are never echoed or logged
@@ -647,6 +654,16 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ "$(cksum <"$ro")" = "$sum" ] || { echo "third boot FAILED: a boot without arguments changed the disk"; exit 1; }
   [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
   echo "third boot passed: a boot without arguments did not write to the disk"
+
+  # A boot with a GPU: the kernel gets the display back from a device that does not answer.
+  status=0
+  outd=$(timeout 120 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
+    -device virtio-gpu-device -append "ferrite.display-test=1" \
+    -kernel target/aarch64-unknown-none-softfloat/$profile/kernel </dev/null 2>&1) || status=$?
+  echo "$outd"
+  [ "$status" -eq 0 ] || { echo "display boot FAILED: qemu exited with status $status (124 = timeout/hang)"; exit 1; }
+  echo "$outd" | grep -q "^selftest: display OK" || { echo "display boot FAILED: the display test did not run"; exit 1; }
+  echo "display boot passed: the display comes back from a device that hangs"
 
   # Fourth and fifth boot: an image built without the development accounts, as a release is (this one
   # has the self-tests in it; scripts/desktop-test.sh boots the image without them). It

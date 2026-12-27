@@ -15,9 +15,37 @@ fn session(depth: u8) -> Identity {
     }
 }
 
+/// The system programs that a system process may start.
+fn startable() -> impl Iterator<Item = &'static str> {
+    let kernels = |p: &&str| KERNEL_PROGRAMS.contains(p);
+    SYSTEM_PROGRAMS.iter().copied().filter(move |p| !kernels(p))
+}
+
+#[test]
+fn what_gets_the_devices_is_started_by_no_process() {
+    assert_eq!(KERNEL_PROGRAMS, ["compositor"]);
+    for p in KERNEL_PROGRAMS {
+        assert!(is_system_program(p), "{p}");
+        for class in [Class::System, Class::Session, Class::App, Class::Helper] {
+            for uid in [0, 1000] {
+                let parent = Identity {
+                    class,
+                    uid,
+                    depth: 0,
+                };
+                let refused = Err(Deny::SystemProgram);
+                assert_eq!(spawn_check(&parent, p, &LOAD), refused, "{p}: {class:?}");
+                if class == Class::System {
+                    assert_eq!(spawn_check_as(&parent, p, &LOAD, 1000), refused, "{p}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn system_programs_only_from_system() {
-    for p in SYSTEM_PROGRAMS {
+    for p in startable() {
         let c = spawn_check(&SYS, p, &LOAD).unwrap();
         assert_eq!((c.class, c.depth), (Class::System, 0));
         for class in [Class::Session, Class::App, Class::Helper] {
@@ -39,7 +67,7 @@ fn system_programs_only_from_system() {
 fn a_system_program_keeps_the_uid_of_the_process_that_starts_it() {
     for uid in [0, 50, 1000] {
         let parent = Identity { uid, ..SYS };
-        for p in SYSTEM_PROGRAMS {
+        for p in startable() {
             assert_eq!(spawn_check(&parent, p, &LOAD).unwrap().uid, uid, "{p}");
         }
     }

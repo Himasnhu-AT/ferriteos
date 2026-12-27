@@ -60,6 +60,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("filter-child"), _) => authority::filter_child(),
         (Some("filter-grandchild"), _) => authority::filter_grandchild(),
         (Some("fuzz"), _) => authority::fuzz(),
+        (Some("devices"), _) => authority::devices(),
         (Some("serve-once"), _) => serve_once(),
         (Some("poll-once"), _) => poll_once(),
         (Some("poll-and-die"), _) => poll_and_die(),
@@ -844,6 +845,10 @@ fn system() -> ! {
         fail(5, "the unprivileged probe failed");
     }
     system_choose_uid();
+    // not even a system process starts the program that gets the devices
+    if spawn("compositor", NO_CAP, 0) != EPERM {
+        fail(8, "a process started the compositor");
+    }
     // after the bomb, a system process can still start programs and a job slot is free again
     if spawn("hello", NO_CAP, 0) < 0 {
         fail(6, "system process cannot start a program after the bomb");

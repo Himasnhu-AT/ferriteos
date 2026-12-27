@@ -256,6 +256,8 @@ pub struct Thread {
     pub job: u32,
     /// The system process that started the job's first process; it may end the job ([kill_job]).
     job_owner: Option<u32>,
+    /// The process itself if it is a system process, else the one above its job.
+    system: Option<Arc<SystemNode>>,
     /// May create sockets and use the resolver and the interface queries. Inherited by children
     /// (unless the spawner withholds it) and clearable, never regained: a ratchet.
     pub net_ok: bool,
@@ -278,6 +280,14 @@ pub struct Thread {
     pub meter: Arc<Meter>,
     /// This process's image and stack, charged to the meter until the thread is reaped.
     pub _image: Option<Charge<Arc<Meter>>>,
+}
+
+/// A system process and the ones above it, for [kill_below]. It outlives them: what a process left
+/// running can still be found when it and the ones between are gone. Unprivileged processes share the
+/// node above them, so a chain is only as long as system programs start each other.
+struct SystemNode {
+    id: u32,
+    parent: Option<Arc<SystemNode>>,
 }
 
 impl Thread {
@@ -322,6 +332,7 @@ impl Thread {
             ident,
             job,
             job_owner: None,
+            system: None,
             net_ok: false,
             meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
             _image: None,
@@ -848,6 +859,15 @@ fn spawn_inner(
                 (ident, job, Some(p.id), meter, job_owner, p.confined, filter)
             }
         };
+        let above = match origin {
+            Origin::Kernel => None,
+            _ => s.threads[leader_of(&s, s.current())].system.clone(),
+        };
+        let system = if ident.class == sandbox::Class::System && origin != Origin::Thread {
+            Some(Arc::new(SystemNode { id, parent: above }))
+        } else {
+            above
+        };
         let image = if image_pages == 0 {
             None
         } else {
@@ -893,6 +913,7 @@ fn spawn_inner(
         t.filter = filter;
         t.child_filter = filter;
         t.job_owner = job_owner;
+        t.system = system;
         t.parent = parent;
         t.net_ok = net_ok;
         t.meter = meter;
@@ -1697,18 +1718,36 @@ pub fn kill_job(caller: u32, job: u32) -> Option<usize> {
     found.then_some(marked)
 }
 
-/// Asks every process of the jobs that `owner` started to die, whether `owner` is still there or
-/// not: what a supervisor does before it starts a replacement for `owner`. Returns how many of them,
-/// and of `owner` itself, have not finished dying yet.
-pub fn kill_owned_by(owner: u32) -> usize {
+/// Whether a live process or kernel thread has this id.
+pub fn is_live(id: u32) -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        s.threads
+            .iter()
+            .any(|t| t.id == id && t.state != State::Dead)
+    })
+}
+
+/// Asks the system process `top` and everything below it to die: the jobs and system programs it
+/// started, the ones those started, and so on, whether the processes in between are still there or
+/// not. This is what a supervisor does before it starts a replacement. With a `caller`, only if
+/// that process started `top`. Returns how many have not finished dying yet.
+pub fn kill_below(top: u32, caller: Option<u32>) -> usize {
+    let below = |t: &Thread| {
+        let mut node = t.system.as_deref();
+        while let Some(n) = node {
+            if n.id == top {
+                return caller.is_none() || n.parent.as_ref().map(|p| p.id) == caller;
+            }
+            node = n.parent.as_deref();
+        }
+        false
+    };
     let (left, victims) = without_irq(|| {
         let s = SCHED.lock();
         let (mut left, mut victims) = (0, Vec::new());
         for t in s.threads.iter() {
-            if (t.id != owner && t.job_owner != Some(owner))
-                || t.state == State::Dead
-                || t.space.is_none()
-            {
+            if t.state == State::Dead || t.space.is_none() || !below(t) {
                 continue;
             }
             left += 1;

@@ -1,6 +1,6 @@
 //! The boot self-tests and scripted scenarios, run by kmain in a kernel built with the `selftest`
 //! feature (scripts/ktest.sh asserts what they print). None of this is in a product image.
-use crate::{cpu, deskd_selftest, desktop, ipc, irq, mm, negtest, netdev, pipe, println, proc};
+use crate::{cpu, deskd_selftest, ipc, irq, mm, negtest, netdev, pipe, println, proc};
 use crate::{sched, semihosting, sys, syscall, virtio_blk};
 
 /// Checks that need only the memory manager: before interrupts and the scheduler.
@@ -112,8 +112,8 @@ fn thread_limit_selftest() {
         sched::MAX_THREADS
     );
     // every one of them gets to run while the others are alive (they wait for the release below)
-    let t0 = desktop::uptime_ms();
-    while LIMIT_RAN.load(Relaxed) < spawned && desktop::uptime_ms() < t0 + 60_000 {
+    let t0 = sys::uptime_ms();
+    while LIMIT_RAN.load(Relaxed) < spawned && sys::uptime_ms() < t0 + 60_000 {
         sched::yield_now();
         irq::wait();
     }
@@ -125,8 +125,8 @@ fn thread_limit_selftest() {
     assert_eq!(sched::snapshot().len(), sched::MAX_THREADS);
     LIMIT_RELEASE.store(true, core::sync::atomic::Ordering::Release);
     // they end by themselves and are reaped; stacks and frames come back
-    let t1 = desktop::uptime_ms();
-    while sched::snapshot().len() > base && desktop::uptime_ms() < t1 + 8000 {
+    let t1 = sys::uptime_ms();
+    while sched::snapshot().len() > base && sys::uptime_ms() < t1 + 8000 {
         sched::yield_now();
         irq::wait();
     }
@@ -147,6 +147,10 @@ pub fn disk() -> Option<virtio_blk::BlockDev> {
 /// The user-mode tests and scenarios, with the disk installed. The second boot of the persistence
 /// test ends here.
 pub fn user_mode() {
+    if sys::display_test() {
+        sched::without_irq(crate::display::selftest);
+        semihosting::exit(0)
+    }
     if sys::persist_check() {
         // second boot of the persistence test: only the login scenario runs, on the files the
         // first boot left on the disk
@@ -191,17 +195,17 @@ pub fn network() {
 
 fn irq_selftest() {
     let start = irq::ticks();
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while irq::ticks() < start + 10 {
         irq::wait();
-        if desktop::uptime_ms() > t0 + 2000 {
+        if sys::uptime_ms() > t0 + 2000 {
             panic!("timer interrupts are not firing");
         }
     }
     println!(
         "selftest: timer IRQ OK ({} ticks in {} ms)",
         irq::ticks() - start,
-        desktop::uptime_ms() - t0
+        sys::uptime_ms() - t0
     );
 }
 
@@ -234,8 +238,8 @@ fn sched_selftest() {
         sched::spawn("spin-b", spinner, 1).expect("spawn"),
         sched::spawn("sleeper", sleeper, 2).expect("spawn"),
     ];
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000 {
+    let t0 = sys::uptime_ms();
+    while sys::uptime_ms() < t0 + 3000 {
         irq::wait();
         if COUNTERS[0].load(Relaxed) > 0
             && COUNTERS[1].load(Relaxed) > 0
@@ -281,11 +285,11 @@ fn smp_selftest() {
     let workers: alloc::vec::Vec<u32> = (0..n + 1)
         .map(|_| sched::spawn("cpu-spin", cpu_spinner, 0).expect("spawn cpu-spin"))
         .collect();
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while SEEN_CPUS.load(Relaxed) & all != all {
         irq::wait();
         assert!(
-            desktop::uptime_ms() < t0 + 5000,
+            sys::uptime_ms() < t0 + 5000,
             "threads never ran on every CPU: seen mask {:#x}, wanted {all:#x}",
             SEEN_CPUS.load(Relaxed)
         );
@@ -312,8 +316,8 @@ fn user_selftest() {
     for p in ["asm-hello", "badread", "badwrite", "hello", "ptrcheck"] {
         proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
     }
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000
+    let t0 = sys::uptime_ms();
+    while sys::uptime_ms() < t0 + 3000
         && (syscall::EXITS_OK.load(Relaxed) < 3 || syscall::USER_FAULTS.load(Relaxed) < 2)
     {
         irq::wait();
@@ -332,8 +336,8 @@ fn user_selftest() {
     settle();
     // init -> echo-server + echo-client: capabilities, rendezvous IPC and shared memory
     proc::spawn_demo("ipc-demo").unwrap_or_else(|e| panic!("spawn ipc-demo: {e}"));
-    let t1 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t1 + 3000 && syscall::EXITS_OK.load(Relaxed) < 6 {
+    let t1 = sys::uptime_ms();
+    while sys::uptime_ms() < t1 + 3000 && syscall::EXITS_OK.load(Relaxed) < 6 {
         irq::wait();
     }
     assert_eq!(
@@ -376,10 +380,10 @@ fn user_selftest() {
 /// condition, not a delay: it returns the moment [sched::pending_teardown] is zero and panics if that
 /// does not happen within the bound.
 fn settle() {
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while sched::pending_teardown() != 0 {
         assert!(
-            desktop::uptime_ms() < t0 + 3000,
+            sys::uptime_ms() < t0 + 3000,
             "{} processes were not torn down",
             sched::pending_teardown()
         );
@@ -471,14 +475,14 @@ fn kill_race_selftest() {
             false,
         )
         .unwrap_or_else(|e| panic!("spawn {program}: {e}"));
-        let t0 = desktop::uptime_ms();
+        let t0 = sys::uptime_ms();
         // well inside the one second the sleeper would sleep if the kill were lost
         while sched::snapshot()
             .iter()
             .any(|t| t.0 == id && t.2 != sched::State::Dead)
         {
             assert!(
-                desktop::uptime_ms() < t0 + 700,
+                sys::uptime_ms() < t0 + 700,
                 "{program}: a kill that raced with the process going to wait was lost"
             );
             sched::yield_now();
@@ -504,13 +508,13 @@ fn primitives_selftest() {
     let id = proc::spawn_program_args("sandbox-probe", &["kernel"])
         .unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
     syscall::WATCHED.store(id, Relaxed);
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while sched::snapshot()
         .iter()
         .any(|t| t.0 == id && t.2 != sched::State::Dead)
     {
         assert!(
-            desktop::uptime_ms() < t0 + 30_000,
+            sys::uptime_ms() < t0 + 30_000,
             "the primitives probe did not finish"
         );
         sched::yield_now();
@@ -554,7 +558,7 @@ fn confinement_selftest() {
         false,
     )
     .unwrap_or_else(|e| panic!("spawn the confined probe: {e}"));
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     let mut verdict = [0u8; 1];
     loop {
         match pipe::try_read(&read, &mut verdict) {
@@ -563,7 +567,7 @@ fn confinement_selftest() {
             pipe::Poll::Empty => {}
         }
         assert!(
-            desktop::uptime_ms() < t0 + 10_000,
+            sys::uptime_ms() < t0 + 10_000,
             "the confined probe did not finish"
         );
         sched::yield_now();
@@ -587,13 +591,13 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
     let frames = mm::frame::free_count();
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     let id = proc::spawn_demo(name).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while sched::snapshot()
         .iter()
         .any(|t| t.0 == id && t.2 != sched::State::Dead)
     {
         assert!(
-            desktop::uptime_ms() < t0 + 60_000,
+            sys::uptime_ms() < t0 + 60_000,
             "{name} did not finish (see its output above)"
         );
         sched::yield_now();
@@ -606,9 +610,9 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
         "{name} failed (see its output above): {what}"
     );
     // a parent can collect a child that is still giving back its memory on another CPU: wait for it
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while (mm::frame::free_count() != frames || mm::frame::shared_holds() != 0)
-        && desktop::uptime_ms() < t0 + 5000
+        && sys::uptime_ms() < t0 + 5000
     {
         sched::yield_now();
         irq::wait();
@@ -637,8 +641,8 @@ fn mm_selftest() {
     // while the parent signals it
     run_probe("mtcheck", 2, "threads, mmap, fork and signals");
     run_probe("proccheck", 1, "threads acting for their process, signals");
-    let t0 = desktop::uptime_ms();
-    while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
+    let t0 = sys::uptime_ms();
+    while mm::kstack::free_slots() != slots && sys::uptime_ms() < t0 + 5000 {
         sched::yield_now();
         irq::wait();
     }
@@ -655,13 +659,13 @@ fn exec_selftest() {
     let frames = mm::frame::free_count();
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     let id = proc::spawn_demo("exec-probe").unwrap_or_else(|e| panic!("spawn exec-probe: {e}"));
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while sched::snapshot()
         .iter()
         .any(|t| t.0 == id && t.2 != sched::State::Dead)
     {
         assert!(
-            desktop::uptime_ms() < t0 + 30_000,
+            sys::uptime_ms() < t0 + 30_000,
             "the exec probe did not finish"
         );
         sched::yield_now();
@@ -692,7 +696,7 @@ fn exec_selftest() {
         false,
     )
     .unwrap_or_else(|e| panic!("spawn the confined exec probe: {e}"));
-    let t1 = desktop::uptime_ms();
+    let t1 = sys::uptime_ms();
     let mut verdict = [0u8; 1];
     loop {
         match pipe::try_read(&read, &mut verdict) {
@@ -701,7 +705,7 @@ fn exec_selftest() {
             pipe::Poll::Empty => {}
         }
         assert!(
-            desktop::uptime_ms() < t1 + 10_000,
+            sys::uptime_ms() < t1 + 10_000,
             "the confined exec probe did not finish"
         );
         sched::yield_now();
@@ -741,11 +745,11 @@ fn sandbox_selftest() {
     let quota0 = syscall::QUOTA_DENIALS.load(Relaxed);
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("sandbox-probe").unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     // sandbox-probe (system), its unprivileged copy, hello, the process started as a user and its
     // child, and the no-network probe and its child exit with status 0; the bomb's children are killed
     const FINISHERS: u32 = 7;
-    while desktop::uptime_ms() < t0 + 20_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
+    while sys::uptime_ms() < t0 + 20_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + FINISHERS {
         irq::wait();
     }
     assert_eq!(
@@ -755,12 +759,12 @@ fn sandbox_selftest() {
     );
     settle();
     let d = |i: usize| denied(i) - before[i];
-    // 5 system programs, each twice (plain and with arguments), plus one asked for as a user; one
-    // refusal ends the bomb and one meets the large image the probe tries in the full job; the dive
-    // chain ends with one depth refusal
+    // the system programs, each twice (plain and with arguments), plus one asked for as a user and the
+    // compositor, which not even a system process may start; one refusal ends the bomb and one meets
+    // the large image the probe tries in the full job; the dive chain ends with one depth refusal
     assert_eq!(
         d(0),
-        2 * sandbox::SYSTEM_PROGRAMS.len() as u32 + 1,
+        2 * sandbox::SYSTEM_PROGRAMS.len() as u32 + 2,
         "system program refusals"
     );
     assert_eq!(d(1), 1, "depth refusals");
@@ -789,9 +793,9 @@ fn sandbox_selftest() {
 
 /// Waits (bounded) until a thread named name is in the given state.
 fn wait_state(name: &str, state: sched::State) -> u32 {
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     let mut last = None;
-    while desktop::uptime_ms() < t0 + 3000 {
+    while sys::uptime_ms() < t0 + 3000 {
         for (id, n, s, _) in sched::snapshot() {
             if n == name {
                 if s == state {
@@ -811,8 +815,8 @@ fn wait_state(name: &str, state: sched::State) -> u32 {
 }
 
 pub fn wait_gone(id: u32) {
-    let t0 = desktop::uptime_ms();
-    while desktop::uptime_ms() < t0 + 3000 {
+    let t0 = sys::uptime_ms();
+    while sys::uptime_ms() < t0 + 3000 {
         if !sched::snapshot().iter().any(|t| t.0 == id) {
             return;
         }
@@ -832,12 +836,12 @@ fn login_selftest() {
     }
     let ok0 = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("login-demo").unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     // installer + login + sh + the sandboxed application and the program it starts + login-demo
     // exit 0 (authd and vfsd are killed). On the second boot of the persistence test the sandbox
     // escape test is skipped (an earlier boot of the disk ran it), so those two do not run.
     let finishers: u32 = if sys::persist_check() { 4 } else { 6 };
-    while desktop::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
+    while sys::uptime_ms() < t0 + 90_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + finishers {
         irq::wait();
     }
     assert_eq!(
@@ -867,10 +871,10 @@ fn ipc_selftest() {
     ] {
         proc::spawn_demo(p).unwrap_or_else(|e| panic!("spawn {p}: {e}"));
     }
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     // capfill (1) + timeouts (1) + stress parent (1) + 4 workers + vfs-demo (1) + 2 vfs clients
     // + contest (1) + args-demo (1) + its 8 argcheck children
-    while desktop::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 20 {
+    while sys::uptime_ms() < t0 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok0 + 20 {
         irq::wait();
     }
     assert_eq!(
@@ -882,8 +886,8 @@ fn ipc_selftest() {
     // (the victim, the helper's child and nothing else is killed, and collected)
     let ok_kr = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("killrules").unwrap_or_else(|e| panic!("spawn killrules: {e}"));
-    let t_kr = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_kr + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_kr + 3 {
+    let t_kr = sys::uptime_ms();
+    while sys::uptime_ms() < t_kr + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_kr + 3 {
         irq::wait();
     }
     assert_eq!(
@@ -895,8 +899,8 @@ fn ipc_selftest() {
     // parent and its two workers exit with 0
     let ok_fp = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("fpcheck").unwrap_or_else(|e| panic!("spawn fpcheck: {e}"));
-    let t_fp = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_fp + 60_000 && syscall::EXITS_OK.load(Relaxed) < ok_fp + 3 {
+    let t_fp = sys::uptime_ms();
+    while sys::uptime_ms() < t_fp + 60_000 && syscall::EXITS_OK.load(Relaxed) < ok_fp + 3 {
         irq::wait();
     }
     assert_eq!(
@@ -908,8 +912,8 @@ fn ipc_selftest() {
     // runs exit with status 0 (vfsd is killed)
     let ok_sh = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("sh-demo").unwrap_or_else(|e| panic!("spawn sh-demo: {e}"));
-    let t_sh = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_sh + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
+    let t_sh = sys::uptime_ms();
+    while sys::uptime_ms() < t_sh + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_sh + 3 {
         irq::wait();
     }
     assert_eq!(
@@ -921,8 +925,8 @@ fn ipc_selftest() {
     // child that holds one is killed, and so is vfsd)
     let ok_lock = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("lockcheck").unwrap_or_else(|e| panic!("spawn lockcheck: {e}"));
-    let t_lock = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_lock + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_lock + 2 {
+    let t_lock = sys::uptime_ms();
+    while sys::uptime_ms() < t_lock + 40_000 && syscall::EXITS_OK.load(Relaxed) < ok_lock + 2 {
         irq::wait();
     }
     assert_eq!(
@@ -934,7 +938,7 @@ fn ipc_selftest() {
     login_selftest();
     deskd_selftest::run();
     #[cfg(feature = "dev-accounts")]
-    crate::windows_selftest::run();
+    crate::compositor_selftest::run();
     // only on the boot of the persistence test that may write to the disk
     #[cfg(feature = "dev-accounts")]
     if sys::login_test() && sys::blk_write_test() {
@@ -944,8 +948,8 @@ fn ipc_selftest() {
     // headless compositor: renders the wm demo scene into a heap framebuffer and checks its checksum
     let ok_wm = syscall::EXITS_OK.load(Relaxed);
     proc::spawn_demo("wmdemo").unwrap_or_else(|e| panic!("spawn wmdemo: {e}"));
-    let t_wm = desktop::uptime_ms();
-    while desktop::uptime_ms() < t_wm + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_wm + 1 {
+    let t_wm = sys::uptime_ms();
+    while sys::uptime_ms() < t_wm + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok_wm + 1 {
         irq::wait();
     }
     assert_eq!(
@@ -968,9 +972,9 @@ fn ipc_selftest() {
     // init supervises crasher (restarted 3 times, then given up), capfill and hello
     proc::spawn_demo("init").unwrap_or_else(|e| panic!("spawn init: {e}"));
     let ok1 = syscall::EXITS_OK.load(Relaxed);
-    let t1 = desktop::uptime_ms();
+    let t1 = sys::uptime_ms();
     // init + capfill + hello exit with status 0
-    while desktop::uptime_ms() < t1 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok1 + 3 {
+    while sys::uptime_ms() < t1 + 10_000 && syscall::EXITS_OK.load(Relaxed) < ok1 + 3 {
         irq::wait();
     }
     assert_eq!(

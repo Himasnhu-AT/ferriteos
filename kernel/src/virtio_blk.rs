@@ -170,7 +170,7 @@ impl BlockDev {
 
     /// Waits until the device has finished the request on the queue, at most `timeout_ms`.
     fn wait_done(&mut self, timeout_ms: u64) -> Result<(), BlkError> {
-        let t0 = crate::desktop::uptime_ms();
+        let t0 = crate::sys::uptime_ms();
         loop {
             // the length in the completion is ignored: legacy devices may report it wrong
             match self.q.pop() {
@@ -184,7 +184,7 @@ impl BlockDev {
                     return Err(BlkError::DeviceBroken);
                 }
             }
-            let waited = crate::desktop::uptime_ms() - t0;
+            let waited = crate::sys::uptime_ms() - t0;
             if waited >= timeout_ms {
                 return Err(BlkError::Timeout);
             }
@@ -382,7 +382,7 @@ pub fn holds(id: u32) -> bool {
 
 /// Takes the device out of its slot, waiting while another thread (on this or another CPU) has it.
 fn take_dev() -> Result<BlockDev, BlkError> {
-    let t0 = crate::desktop::uptime_ms();
+    let t0 = crate::sys::uptime_ms();
     let mut waiting = false;
     let r = loop {
         {
@@ -398,7 +398,7 @@ fn take_dev() -> Result<BlockDev, BlkError> {
                 _ => {}
             }
         }
-        if crate::sched::killed_user() || crate::desktop::uptime_ms() - t0 >= TIMEOUT_MS {
+        if crate::sched::killed_user() || crate::sys::uptime_ms() - t0 >= TIMEOUT_MS {
             break Err(BlkError::Timeout);
         }
         if !waiting {

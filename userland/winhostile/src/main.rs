@@ -1,5 +1,5 @@
 //! `winhostile`: a client that misbehaves towards the window server in the way its argument names. The
-//! boot self-test (kernel/src/windows_selftest.rs) runs it and checks why the server let go of it, and
+//! boot self-test (userland/windowcheck) runs it and checks why the server let go of it, and
 //! that the desktop and the other programs go on. Whatever the program expects of the server it
 //! checks itself: it ends with a status other than 0 when that does not come true.
 #![no_std]

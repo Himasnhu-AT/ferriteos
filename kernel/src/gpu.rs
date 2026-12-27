@@ -1,6 +1,7 @@
 //! virtio-gpu (2D) driver: lets the host window drive the guest resolution (resize / fullscreen).
 use crate::mm::{frame, phys_to_virt, virt_to_phys};
 use crate::virtio::{self, Queue, Transport};
+use devproto::Area;
 use virtq::Buf;
 
 const QN: usize = 8;
@@ -11,6 +12,9 @@ const FORMAT_B8G8R8X8: u32 = 2; // memory bytes B,G,R,X = u32 0x00RRGGBB on litt
 pub struct Gpu {
     t: Transport,
     q: Queue<QN>,
+    /// Physical address of the memory of `q`.
+    ring: usize,
+    /// The page requests are built in and answered in.
     cmd: usize,
     /// The resource the scanout shows (0 before the first successful mode set).
     res: u32,
@@ -30,11 +34,13 @@ impl Gpu {
         let base = *virtio::find(16).first()?;
         let t = Transport::begin(base)?;
         let cmd = phys_to_virt(frame::alloc_contig(1)?);
-        let q = t.queue::<QN>(0).ok()?;
+        let ring = frame::alloc_contig(virtq::RING_BYTES / 4096)?;
+        let q = t.queue_in::<QN>(0, ring).ok()?;
         t.driver_ok();
         Some(Gpu {
             t,
             q,
+            ring,
             cmd,
             res: 0,
             next_res: 1,
@@ -42,6 +48,23 @@ impl Gpu {
             orphan: 0,
             said_fault: false,
         })
+    }
+
+    /// Resets the device and sets the mode again, whatever state the device and the queue are in:
+    /// also with a request under way. It uses the memory the driver already has.
+    pub fn restart(&mut self, w: u32, h: u32, backing: usize) -> bool {
+        // the reset ends every access of the device to the queue and the command page
+        let Some(t) = Transport::begin(self.t.base) else {
+            return false;
+        };
+        let Ok(q) = t.queue_in::<QN>(0, self.ring) else {
+            return false;
+        };
+        t.driver_ok();
+        (self.t, self.q) = (t, q);
+        (self.res, self.next_res, self.orphan, self.dims) = (0, 1, 0, (0, 0));
+        self.said_fault = false;
+        self.set_mode(w, h, backing)
     }
 
     fn put32(&self, off: usize, v: u32) {
@@ -76,6 +99,7 @@ impl Gpu {
     }
 
     /// Sends the request currently built in the command page and waits for the response type.
+    /// Interrupts, which the caller has masked, get in now and then.
     fn submit(&mut self, req_len: usize, resp_len: usize) -> Option<u32> {
         let resp = self.cmd + 2048;
         // SAFETY: the command page is private to this driver, and the device has answered every
@@ -87,7 +111,10 @@ impl Gpu {
         ];
         self.q.add(0, &chain).ok()?;
         self.t.notify(0);
-        for _ in 0..50_000_000u32 {
+        for spins in 1..=50_000_000u32 {
+            if spins.is_multiple_of(4096) {
+                crate::sched::preempt_point();
+            }
             match self.q.pop() {
                 Ok(Some(_)) => {
                     self.t.ack_interrupts();
@@ -208,35 +235,48 @@ impl Gpu {
         }
     }
 
-    /// Copies the rectangle (x, y, w, h) of the framebuffer, whose rows are `pitch` pixels long, to
-    /// the host's copy of the scanout and then flushes the whole scanout (`scan_w` x `scan_h`).
+    /// Copies a rectangle of the framebuffer, whose rows are as long as the scanout's, to the host's
+    /// copy of the scanout and then flushes the whole scanout. False if the device did not do it, or
+    /// if the rectangle is not inside the scanout.
     /// Only the damaged rectangle is transferred (cheap), but the host is told that everything may
     /// have changed: a host display that scales the window (QEMU's cocoa with zoom-to-fit) draws
     /// each flushed rectangle as its own scaled crop, which at a non-integer zoom puts the pixels
     /// around a small update, such as the pointer's, a fraction of a pixel off from the rest and
-    /// makes the text there look morphed. The caller keeps the rectangle inside the scanout.
-    pub fn flush_rect(&mut self, x: u32, y: u32, w: u32, h: u32, pitch: u32, scan_h: u32) {
-        if self.header(56, 0x105).is_none() {
-            return;
+    /// makes the text there look morphed.
+    pub fn flush(&mut self, a: Area) -> bool {
+        self.try_flush(a).is_some()
+    }
+
+    fn try_flush(&mut self, a: Area) -> Option<()> {
+        let (pitch, scan_h) = self.dims;
+        if a.x.checked_add(a.w)? > pitch || a.y.checked_add(a.h)? > scan_h {
+            return None;
         }
-        self.put32(24, x);
-        self.put32(28, y);
-        self.put32(32, w);
-        self.put32(36, h);
-        let off = (y as u64 * pitch as u64 + x as u64) * 4;
+        self.header(56, 0x105)?;
+        self.put32(24, a.x);
+        self.put32(28, a.y);
+        self.put32(32, a.w);
+        self.put32(36, a.h);
+        let off = (u64::from(a.y) * u64::from(pitch) + u64::from(a.x)) * 4;
         self.put32(40, off as u32);
         self.put32(44, (off >> 32) as u32);
         self.put32(48, self.res);
-        self.submit(56, 24);
-        if self.header(48, 0x104).is_none() {
-            return;
-        }
+        self.command(56)?;
+        self.header(48, 0x104)?;
         self.put32(24, 0);
         self.put32(28, 0);
         self.put32(32, pitch);
         self.put32(36, scan_h);
         self.put32(40, self.res);
-        self.submit(48, 24);
+        self.command(48)
+    }
+
+    /// Sends a request and does not tell the device, which is what one that hangs looks like.
+    #[cfg(feature = "selftest")]
+    pub fn hang(&mut self) {
+        self.header(24, 0x100).expect("the queue is idle");
+        let request = [Buf::readable(virt_to_phys(self.cmd) as u64, 24)];
+        self.q.add(0, &request).expect("there is room");
     }
 
     /// True when the host reported a display change (window resized, fullscreen toggled).

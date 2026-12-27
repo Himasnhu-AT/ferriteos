@@ -4,8 +4,8 @@
 //! One lock (`NET`) guards both; it is always taken with interrupts masked (see `with_net`) because
 //! the holder may otherwise be preempted by a thread that then spins on it with interrupts masked
 //! inside a syscall. Nothing blocks or yields while holding it.
-use crate::desktop::uptime_ms;
 use crate::sched;
+use crate::sys::uptime_ms;
 use crate::virtio_net::{InitError, Nic, NicError};
 use alloc::boxed::Box;
 use alloc::sync::Arc;

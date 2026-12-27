@@ -6,7 +6,7 @@ license = "BSD-3-Clause"
 
 # Standalone workspace: built for aarch64-unknown-none by kernel/build.rs and embedded in the kernel image.
 [workspace]
-members = ["vfsd", "sh", "wmdemo", "utils", "window", "sketch", "winhostile"]
+members = ["vfsd", "sh", "wmdemo", "utils", "window", "sketch", "winhostile", "compositor", "windowcheck"]
 
 # Same rules as [workspace.lints] in the root Cargo.toml; a separate workspace cannot inherit them.
 [workspace.lints.rust]
@@ -33,6 +33,7 @@ lineedit = { path = "../libs/lineedit", version = "0.1.0" }
 authd = { path = "../libs/authd", version = "0.1.0" }
 authproto = { path = "../libs/authproto", version = "0.1.0" }
 deskproto = { path = "../libs/deskproto", version = "0.1.0" }
+devproto = { path = "../libs/devproto", version = "0.1.0" }
 sandbox = { path = "../libs/sandbox", version = "0.1.0" }
 perm = { path = "../libs/perm", version = "0.1.0" }
 psinfo = { path = "../libs/psinfo", version = "0.1.0" }

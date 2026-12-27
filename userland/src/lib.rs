@@ -45,6 +45,8 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
+/// The devices, for the compositor (`libs/devproto` has the operations).
+pub const SYS_DEVICE: u64 = 64;
 pub const SYS_SPAWN_CAPS_USER: u64 = 31;
 pub const SYS_RECV_REPLY: u64 = 32;
 pub const SYS_FILTER: u64 = 33;
@@ -619,6 +621,26 @@ pub fn kill_job(pid: i64) -> i64 {
     syscall(SYS_KILL_JOB, pid as u64, 0, 0)
 }
 
+/// Kills `pid`, a system program this process started, and everything below it, whether `pid` itself
+/// still runs or not. Returns how many processes of these have not ended yet: call it again until
+/// that is 0.
+pub fn kill_below(pid: i64) -> usize {
+    syscall(SYS_KILL_JOB, pid as u64, 1, 0).max(0) as usize
+}
+
+/// One operation of a device capability: the result is not negative, or an error.
+pub fn device(cap: u64, op: u64, a: [u64; 4]) -> i64 {
+    syscall6(SYS_DEVICE, [cap, op, a[0], a[1], a[2], a[3]])
+}
+
+/// How many pages the shared memory `h` has, or an error if it is none.
+pub fn shm_pages(h: u64) -> i64 {
+    shm_map_exact(h, 0, 0, false)
+}
+
+/// This image has the public development accounts.
+pub const DEV_ACCOUNTS: bool = cfg!(feature = "dev-accounts");
+
 // Where a signal handler returns to: it ends the handler with SYS_SIGRETURN.
 core::arch::global_asm!(
     ".section .text.__sigreturn_restorer, \"ax\"",
@@ -1085,8 +1107,11 @@ pub fn console_read(buf: &mut [u8], timeout_ms: u64) -> i64 {
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
+fn panic(_info: &core::panic::PanicInfo) -> ! {
     print("user panic\n");
+    // not in the product: a message may hold what the program was working on
+    #[cfg(feature = "selftest")]
+    uprintln!("{_info}");
     exit(101)
 }
 

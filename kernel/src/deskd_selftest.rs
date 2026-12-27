@@ -9,28 +9,28 @@
 //! exits, and a new session replaces one that was never stopped. Without them (a release image) the
 //! check is that nobody can sign in until a first password is chosen, and that it then works.
 use crate::ipc::Cap;
-use crate::{deskd, desktop, irq, sched};
+use crate::{deskd, irq, sched, sys};
 use alloc::{format, string::String, vec::Vec};
 use deskproto::{AuthReply, FromDeskd, ToDeskd};
 #[cfg(feature = "dev-accounts")]
 use deskproto::{FsRep, FsReq};
 
 /// Reads the daemon's messages until `done` accepts what has arrived; false after `ms`.
-pub fn arrives(
+fn arrives(
     link: &mut deskd::Link,
     ms: u64,
     what: &str,
     seen: &mut Vec<FromDeskd>,
     mut done: impl FnMut(&[FromDeskd]) -> bool,
 ) -> bool {
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     loop {
         link.poll(seen)
             .unwrap_or_else(|e| panic!("desktop session: {what}: {e}"));
         if done(seen) {
             return true;
         }
-        if desktop::uptime_ms() >= t0 + ms {
+        if sys::uptime_ms() >= t0 + ms {
             return false;
         }
         irq::wait();
@@ -63,7 +63,7 @@ fn text(seen: &[FromDeskd]) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
-pub fn send(link: &mut deskd::Link, m: &ToDeskd) {
+fn send(link: &mut deskd::Link, m: &ToDeskd) {
     link.send(m)
         .unwrap_or_else(|e| panic!("desktop session: {e}"));
 }
@@ -85,13 +85,7 @@ fn fs(link: &mut deskd::Link, id: u32, req: FsReq) -> FsRep {
 }
 
 /// Puts a name and password to the daemon and returns what the login service said.
-pub fn sign_in(
-    link: &mut deskd::Link,
-    id: u32,
-    unlock: bool,
-    name: &str,
-    password: &str,
-) -> AuthReply {
+fn sign_in(link: &mut deskd::Link, id: u32, unlock: bool, name: &str, password: &str) -> AuthReply {
     send(
         link,
         &ToDeskd::Auth {
@@ -118,7 +112,7 @@ fn at_prompt(text: &str) -> bool {
 }
 
 /// Starts the shell of a granted sign-in and waits for its prompt.
-pub fn start(link: &mut deskd::Link, session: u32) {
+fn start(link: &mut deskd::Link, session: u32) {
     send(link, &ToDeskd::Start { session });
     let mut seen = Vec::new();
     until(link, 20_000, "the shell prompt", &mut seen, |s| {
@@ -169,10 +163,10 @@ fn supervised<T>(
     what: &str,
     mut wanted: impl FnMut(&FromDeskd) -> Option<T>,
 ) -> T {
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     loop {
         let mut seen = Vec::new();
-        daemon.poll(&mut seen);
+        daemon.poll(sys::uptime_ms(), &mut seen);
         if let Some(t) = seen.iter().find_map(&mut wanted) {
             return t;
         }
@@ -181,7 +175,7 @@ fn supervised<T>(
             "service supervision: {what}: the daemon was given up"
         );
         assert!(
-            desktop::uptime_ms() < t0 + 120_000,
+            sys::uptime_ms() < t0 + 120_000,
             "service supervision: timed out waiting for {what}"
         );
         sched::yield_now();
@@ -253,7 +247,11 @@ fn supervision() {
         len: 100,
     };
 
-    let mut daemon = deskd::Supervisor::start(true, no_windows())
+    let daemons = deskd::Daemons {
+        disk: true,
+        windows: no_windows(),
+    };
+    let mut daemon = deskd::Supervisor::start(daemons, true)
         .unwrap_or_else(|e| panic!("service supervision: {e}"));
     accounts(&mut daemon);
     session(&mut daemon, 1);
@@ -266,10 +264,10 @@ fn supervision() {
     let held = crate::virtio_blk::hold().expect("the disk is idle or becomes idle");
     let req = write("desk-never.txt", b"x");
     ask(&mut daemon, ToDeskd::Fs { id: 7, req });
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while crate::virtio_blk::waiters() == 0 {
         assert!(
-            desktop::uptime_ms() < t0 + 10_000,
+            sys::uptime_ms() < t0 + 10_000,
             "service supervision: the file service never went to the disk"
         );
         sched::yield_now();
@@ -300,7 +298,7 @@ fn supervision() {
 
     // the daemon itself: its file service still holds the disk and has to go first
     let first = daemon.pid().expect("a daemon is up");
-    assert!(sched::kill(first));
+    assert!(sched::kill(first as u32));
     accounts(&mut daemon);
     assert_ne!(daemon.pid(), Some(first));
     session(&mut daemon, 3);
@@ -442,7 +440,7 @@ fn printing_does_not_block_commands(link: &mut deskd::Link, checks: &mut Checks)
             },
         },
     );
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     let answered = |s: &[FromDeskd]| {
         s.iter()
             .position(|m| matches!(m, FromDeskd::Fs { id: 21, .. }))
@@ -452,7 +450,7 @@ fn printing_does_not_block_commands(link: &mut deskd::Link, checks: &mut Checks)
             break at;
         }
         assert!(
-            desktop::uptime_ms() < t0 + 120_000,
+            sys::uptime_ms() < t0 + 120_000,
             "desktop session: no answer to a file request during output"
         );
         slowly(link, &mut seen);
@@ -472,7 +470,7 @@ fn no_windows() -> Cap {
 }
 
 /// Starts the daemon and waits until it says what it found.
-pub fn open_link(disk: bool, windows: &Cap) -> (deskd::Link, FromDeskd) {
+fn open_link(disk: bool, windows: &Cap) -> (deskd::Link, FromDeskd) {
     let mut link = deskd::spawn(disk, windows).unwrap_or_else(|e| panic!("desktop session: {e}"));
     let mut seen = Vec::new();
     until(&mut link, 90_000, "the services", &mut seen, |s| {
@@ -491,13 +489,13 @@ pub fn open_link(disk: bool, windows: &Cap) -> (deskd::Link, FromDeskd) {
 }
 
 /// Closing the link stops the daemon and its services.
-pub fn close(link: deskd::Link) {
-    let pid = link.pid;
+fn close(link: deskd::Link) {
+    let pid = link.wire().pid;
     drop(link);
-    let t0 = desktop::uptime_ms();
+    let t0 = sys::uptime_ms();
     while sched::snapshot().iter().any(|t| t.0 == pid) {
         assert!(
-            desktop::uptime_ms() < t0 + 10_000,
+            sys::uptime_ms() < t0 + 10_000,
             "deskd did not exit when the link closed"
         );
         sched::yield_now();

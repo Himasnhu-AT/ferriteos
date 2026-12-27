@@ -17,8 +17,24 @@ fn klog_locked(msg: &str) {
     if l.len() >= 200 {
         l.remove(0);
     }
-    let t = crate::desktop::uptime_ms();
+    let t = uptime_ms();
     l.push(alloc::format!("[{:>5}.{:03}] {msg}", t / 1000, t % 1000));
+}
+
+/// Milliseconds since the machine was started.
+pub fn uptime_ms() -> u64 {
+    let (cnt, frq): (u64, u64);
+    // SAFETY: reading the generic timer counter registers has no side effects.
+    unsafe {
+        core::arch::asm!("mrs {}, cntpct_el0", out(reg) cnt, options(nomem, nostack));
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq, options(nomem, nostack));
+    }
+    assert!(
+        frq != 0,
+        "CNTFRQ_EL0 is zero: the firmware did not program the generic timer"
+    );
+    // in 128 bits: cnt * 1000 overflows 64 bits after 213 days of a 1 GHz counter
+    (u128::from(cnt) * 1000 / u128::from(frq)) as u64
 }
 
 pub fn unix_time() -> u64 {
@@ -34,6 +50,15 @@ static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 static PERSIST_CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 static BLK_WRITE_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+static DISPLAY_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+/// `ferrite.display-test=1` was given: test the display's driver and nothing else.
+pub fn display_test() -> bool {
+    DISPLAY_TEST.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(feature = "selftest")]
 /// `ferrite.blk-write-test=1` was given: the disk is scratch and the virtio-blk self-test may write to it.
@@ -118,6 +143,7 @@ pub fn probe_dtb(x0: usize) {
         );
         PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
         BLK_WRITE_TEST.store(opts.blk_write_test, core::sync::atomic::Ordering::Relaxed);
+        DISPLAY_TEST.store(opts.display_test, core::sync::atomic::Ordering::Relaxed);
     }
     crate::power::set_conduit(f.string("psci", "method"));
     let mut cpu_ids = [0u64; crate::cpu::MAX_CPUS];

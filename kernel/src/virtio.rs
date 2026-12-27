@@ -80,6 +80,12 @@ pub enum QueueError {
     Unsupported,
 }
 
+/// Selects queue `idx` and reads how many descriptors it can have.
+fn rd_queue_max(base: usize, idx: u32) -> u32 {
+    wr(base, 0x30, idx);
+    rd(base, 0x34)
+}
+
 /// Frees the memory of a queue. Only after the device has been reset: until then it may write there.
 pub fn free_queue<const N: usize>(q: Queue<N>) {
     let ring = q.into_memory();
@@ -131,12 +137,20 @@ impl Transport {
 
     /// Allocates queue `idx` with `N` descriptors and hands its memory to the device.
     pub fn queue<const N: usize>(&self, idx: u32) -> Result<Queue<N>, QueueError> {
-        let b = self.base;
-        wr(b, 0x30, idx);
-        if rd(b, 0x34) < N as u32 {
+        if rd_queue_max(self.base, idx) < N as u32 {
             return Err(QueueError::Unsupported);
         }
         let pa = frame::alloc_contig(RING_BYTES / 4096).ok_or(QueueError::NoMemory)?;
+        self.queue_in(idx, pa)
+    }
+
+    /// Like [Transport::queue], in the RING_BYTES of memory at `pa`, which the caller owns and the
+    /// device does not use.
+    pub fn queue_in<const N: usize>(&self, idx: u32, pa: usize) -> Result<Queue<N>, QueueError> {
+        let b = self.base;
+        if rd_queue_max(b, idx) < N as u32 {
+            return Err(QueueError::Unsupported);
+        }
         let q = Queue::<N>::new(Ring { pa });
         wr(b, 0x38, N as u32);
         if self.version == 1 {

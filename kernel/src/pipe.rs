@@ -10,6 +10,7 @@
 //! scheduler lock is held (the capability table hands capabilities back instead of dropping them).
 use crate::sched;
 use alloc::sync::Arc;
+#[cfg(feature = "selftest")]
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use pipe::{Pipe, ReadOutcome, WaitList, WriteOutcome};
@@ -153,6 +154,7 @@ fn read_masked(
 }
 
 /// What a read that never waits found.
+#[cfg(feature = "selftest")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
     Data(usize),
@@ -160,8 +162,8 @@ pub enum Poll {
     Eof,
 }
 
-/// Reads what is buffered without ever parking the caller (for the kernel's own use: the desktop
-/// loop must not wait on a process).
+/// Reads what is buffered without ever parking the caller (for the boot tests' end of a pipe).
+#[cfg(feature = "selftest")]
 pub fn try_read(end: &End, out: &mut [u8]) -> Poll {
     debug_assert!(!end.write);
     let d = sched::irq_save();
@@ -182,6 +184,7 @@ pub fn try_read(end: &End, out: &mut [u8]) -> Poll {
 
 /// Writes as much of `data` as fits without ever parking the caller; returns how many bytes were
 /// taken (0 when the pipe is full or `data` is empty).
+#[cfg(feature = "selftest")]
 pub fn try_write(end: &End, data: &[u8]) -> Result<usize, PipeError> {
     debug_assert!(end.write);
     if data.is_empty() {

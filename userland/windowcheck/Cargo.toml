@@ -1,0 +1,19 @@
+[package]
+name = "windowcheck"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+
+[lints]
+workspace = true
+
+[dependencies]
+userland = { path = "..", version = "0.1.0" }
+compositor = { path = "../compositor", version = "0.1.0" }
+deskproto = { path = "../../libs/deskproto", version = "0.1.0" }
+deskui = { path = "../../libs/deskui", version = "0.1.0" }
+gfx = { path = "../../libs/gfx", version = "0.1.0" }
+perm = { path = "../../libs/perm", version = "0.1.0" }
+psinfo = { path = "../../libs/psinfo", version = "0.1.0" }
+wm = { path = "../../libs/wm", version = "0.1.0" }
+linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }

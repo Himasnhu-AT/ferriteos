@@ -185,13 +185,13 @@ pub fn selftest() {
 
 #[cfg(feature = "selftest")]
 fn wait_exit(id: u32) {
-    let t0 = crate::desktop::uptime_ms();
+    let t0 = crate::sys::uptime_ms();
     while crate::sched::snapshot()
         .iter()
         .any(|t| t.0 == id && t.2 != crate::sched::State::Dead)
     {
         assert!(
-            crate::desktop::uptime_ms() < t0 + 30_000,
+            crate::sys::uptime_ms() < t0 + 30_000,
             "the heap probe did not finish"
         );
         crate::sched::yield_now();

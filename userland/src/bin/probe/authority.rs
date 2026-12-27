@@ -13,6 +13,7 @@ pub const HELD: u64 = 42;
 
 pub fn run() {
     console_input();
+    no_devices();
     process_list();
     syscall_filters();
     utility_scope();
@@ -246,6 +247,7 @@ pub fn fuzz() -> ! {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_DEVICE,
     ];
     let spawns = [
         SYS_SPAWN,
@@ -337,6 +339,188 @@ pub fn fuzz() -> ! {
     fuzz_reset();
     // the process and the calls it lives on still work
     exit(u64::from(getpid() == 0 || ep_create() < 0))
+}
+
+/// Whatever a process has that is not a device capability is none, for every operation there is.
+/// This one is a system process, and even that gives it nothing.
+fn no_devices() {
+    let (Ok((r, w)), ep, shm) = (pipe(), ep_create(), shm_create(1)) else {
+        fail(270, "no pipe")
+    };
+    for h in [r, w, ep as u64, shm as u64, 63, NO_CAP] {
+        for op in 0..8 {
+            if device(h, op, [0; 4]) != EBADF {
+                fail(
+                    271,
+                    "something that is no device capability was taken for one",
+                );
+            }
+        }
+    }
+    for h in [r, w, ep as u64, shm as u64] {
+        cap_close(h);
+    }
+}
+
+const EBADF: i64 = -9;
+const EFAULT: i64 = -14;
+const EAGAIN: i64 = -11;
+
+/// Mode `devices`: started by the kernel's test with the compositor's three capabilities, on a
+/// screen that is only memory. Every request that is wrong is refused and shows nothing; the one
+/// that is right shows what it says (which the kernel's test looks at).
+pub fn devices() -> ! {
+    use devproto::{Area, MAX_AREAS, MAX_EVENTS, Mode, op};
+    const DISPLAY: u64 = 0;
+    const INPUT: u64 = 1;
+    const MACHINE: u64 = 2;
+    // operations that belong to another device, and ones that do not exist
+    for (cap, own) in [
+        (DISPLAY, &[op::MODE, op::PRESENT][..]),
+        (INPUT, &[op::EVENTS]),
+        (MACHINE, &[op::STATS, op::POWER]),
+    ] {
+        for o in 0..5 {
+            if !own.contains(&o) && device(cap, o, [0; 4]) != EPERM {
+                fail(280, "a device capability did what is for another device");
+            }
+        }
+        for o in [5, 64, u64::MAX] {
+            if device(cap, o, [0; 4]) != EINVAL {
+                fail(281, "an operation that does not exist was not refused");
+            }
+        }
+        // the capability stays here
+        if spawn_caps("sandbox-probe", &["nap"], &[(cap, R_SEND)]) != EPERM {
+            fail(282, "a device capability was passed on to a child");
+        }
+        let more = cap_derive(cap, R_SEND | R_GRANT);
+        if more >= 0 && spawn_caps("sandbox-probe", &["nap"], &[(more as u64, R_SEND)]) != EPERM {
+            fail(283, "a device capability gained the right to be passed on");
+        }
+    }
+
+    let packed = device(DISPLAY, op::MODE, [0; 4]);
+    let Some(mode) = u64::try_from(packed).ok().and_then(Mode::unpack) else {
+        fail(284, "there is no mode")
+    };
+    let pages = mode.pages() as u64;
+    let picture = |pages: u64, colour: u32| {
+        let h = shm_create(pages);
+        let len = pages * PAGE_SIZE;
+        let at = mmap(0, len, PROT_READ | PROT_WRITE | MAP_SHARED, h as u64, 0);
+        if h < 0 || at < 0 {
+            fail(285, "no memory for a picture");
+        }
+        for i in 0..len / 4 {
+            // SAFETY: inside the mapping that was just made, which stays.
+            unsafe { (at as *mut u32).add(i as usize).write_volatile(colour) };
+        }
+        h as u64
+    };
+    let whole = picture(pages, 0x0011_2233);
+    let small = picture(pages - 1, 0x0044_5566);
+    let area = |x, y, w, h| {
+        let mut b = [0u8; Area::BYTES];
+        // (raw: encode() refuses what this must try)
+        for (to, v) in b.chunks_exact_mut(2).zip([x, y, w, h]) {
+            to.copy_from_slice(&u16::to_le_bytes(v));
+        }
+        b
+    };
+    let good = area(100, 50, 8, 4);
+    let at = good.as_ptr() as u64;
+    let (w, h) = (mode.w as u16, mode.h as u16);
+    let other = Mode::fit(mode.w + 8, mode.h).pack();
+    let Ok((r, _w)) = pipe() else {
+        fail(286, "no pipe")
+    };
+    let unmapped = cap_derive(whole, R_WRITE);
+    let wrong = [
+        (
+            "a size that is not the screen's",
+            [small, at, 1, mode.pack()],
+            EINVAL,
+        ),
+        ("another mode", [whole, at, 1, other], EAGAIN),
+        ("no mode at all", [whole, at, 1, u64::MAX], EINVAL),
+        ("no areas", [whole, at, 0, mode.pack()], EINVAL),
+        (
+            "too many areas",
+            [whole, at, MAX_AREAS as u64 + 1, mode.pack()],
+            EINVAL,
+        ),
+        (
+            "a pointer of the kernel's",
+            [whole, 1 << 63, 1, mode.pack()],
+            EFAULT,
+        ),
+        ("a pipe for a picture", [r, at, 1, mode.pack()], EBADF),
+        ("no picture", [NO_CAP, at, 1, mode.pack()], EBADF),
+        (
+            "memory it may not map",
+            [unmapped as u64, at, 1, mode.pack()],
+            EPERM,
+        ),
+    ];
+    for (what, args, want) in wrong {
+        let got = device(DISPLAY, op::PRESENT, args);
+        if got != want {
+            uprintln!("sandbox-probe: present with {what}: {got}, not {want}");
+            fail(287, "a wrong picture was taken");
+        }
+    }
+    for outside in [
+        area(w, 0, 1, 1),
+        area(0, h, 1, 1),
+        area(w - 4, 0, 5, 1),
+        area(0, h - 4, 1, 5),
+        area(u16::MAX, u16::MAX, u16::MAX, u16::MAX),
+        area(0, 0, 0, 1),
+        area(0, 0, 1, 0),
+    ] {
+        // the good one in front of it must not be shown either
+        let both = [good, outside];
+        let args = [whole, both.as_ptr() as u64, 2, mode.pack()];
+        if device(DISPLAY, op::PRESENT, args) != EINVAL {
+            fail(288, "an area that is not on the screen was taken");
+        }
+    }
+
+    // the kernel's test has typed three keys: a request that fails does not lose them
+    for (at, n, want) in [
+        (1 << 63, 4, EFAULT),
+        (at, 0, EINVAL),
+        (at, MAX_EVENTS as u64 + 1, EINVAL),
+    ] {
+        if device(INPUT, op::EVENTS, [at, n, 0, 0]) != want {
+            fail(289, "a wrong request for events was not refused");
+        }
+    }
+    let mut events = [0u8; 8 * MAX_EVENTS];
+    let to = events.as_mut_ptr() as u64;
+    let counts = [2, 1, 0].map(|want| (device(INPUT, op::EVENTS, [to, 2, 0, 0]), want));
+    if counts.iter().any(|(got, want)| got != want) {
+        fail(290, "not every event arrived once");
+    }
+
+    if device(MACHINE, op::POWER, [7, 0, 0, 0]) != EINVAL {
+        fail(291, "a power request that does not exist was taken");
+    }
+    if device(MACHINE, op::STATS, [1 << 63, 0, 0, 0]) != EFAULT {
+        fail(292, "numbers were written to a bad pointer");
+    }
+    if stream_write(3, b"?", 10_000) != 1 || stream_read(4, &mut [0], 10_000) != 1 {
+        fail(293, "the kernel's test does not answer");
+    }
+    if device(DISPLAY, op::PRESENT, [whole, at, 1, mode.pack()]) != 0 {
+        fail(294, "a good picture was refused");
+    }
+    if stream_write(3, b".", 10_000) != 1 {
+        fail(293, "the kernel's test does not answer");
+    }
+    uprintln!("sandbox-probe: devices OK");
+    exit(HELD)
 }
 
 /// The pids the calling process is shown by SYS_PS.

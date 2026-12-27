@@ -220,6 +220,9 @@ pub enum Obj {
     Console(Console),
     /// A TCP socket: dropping the last reference schedules its close (see netdev).
     Socket(Arc<crate::netdev::SockHandle>),
+    /// The screen, the input devices or the machine (needs R_SEND). Made only in
+    /// [crate::compositor], for the compositor.
+    Device(devproto::Device),
 }
 
 /// Which side of the console a capability gives access to.
@@ -512,34 +515,6 @@ fn recv_masked(
         }
         // spurious wake-up: look for senders again and make sure we are queued
     }
-}
-
-/// Takes a message that is waiting, without ever parking the caller (for the kernel's own use: the
-/// desktop loop must not wait on a process). The caller counts as a server of the endpoint from the
-/// first call on, like one that waits.
-pub fn try_recv(ep: &EpRef, me: u32) -> Result<Option<Msg>, IpcError> {
-    let d = sched::irq_save();
-    let r = {
-        let mut e = ep.ep.lock();
-        if !e.servers.contains(&me) && !sched::note_serving(&ep.ep) {
-            Err(IpcError::TooMany)
-        } else {
-            if !e.servers.contains(&me) {
-                e.servers.push(me);
-            }
-            let s = e.take_sender(0);
-            e.served |= s.is_some();
-            Ok(s)
-        }
-    };
-    let r = r.map(|s| {
-        s.map(|s| {
-            sched::wake(s.id);
-            s.msg
-        })
-    });
-    sched::irq_restore(d);
-    r
 }
 
 /// A receiver stops waiting without a message. Before anybody was served that leaves no trace: a

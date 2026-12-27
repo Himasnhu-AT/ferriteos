@@ -2,16 +2,10 @@
 use crate::mm::{frame, phys_to_virt};
 use crate::virtio::{self, Queue, Transport};
 use alloc::vec::Vec;
+use devproto::InputEvent;
 use virtq::Buf;
 
 const QN: usize = 64; // QEMU virtio-input allows at most 64
-
-#[derive(Clone, Copy)]
-pub struct Event {
-    pub kind: u16,
-    pub code: u16,
-    pub value: u32,
-}
 
 pub struct Dev {
     t: Transport,
@@ -51,9 +45,10 @@ fn setup(base: usize) -> Option<Dev> {
 }
 
 impl Dev {
-    pub fn poll(&mut self, mut f: impl FnMut(Event)) {
+    /// Hands at most `max` events to `f`; the rest waits in the queue.
+    pub fn poll(&mut self, max: usize, mut f: impl FnMut(InputEvent)) {
         let mut requeued = false;
-        loop {
+        for _ in 0..max {
             let used = match self.q.pop() {
                 Ok(Some(used)) => used,
                 Ok(None) => break,
@@ -71,7 +66,7 @@ impl Dev {
             // SAFETY: the token is the number of one of the QN 8-byte buffers in the frame
             // allocated in setup(), and the device has handed that buffer back.
             let event = unsafe {
-                Event {
+                InputEvent {
                     kind: (b as *const u16).read_volatile(),
                     code: ((b + 2) as *const u16).read_volatile(),
                     value: ((b + 4) as *const u32).read_volatile(),
@@ -92,41 +87,4 @@ impl Dev {
         }
         self.t.ack_interrupts();
     }
-}
-
-/// Linux evdev key code to ASCII (US layout).
-pub fn key_char(code: u16, shift: bool) -> Option<char> {
-    let (n, s): (char, char) = match code {
-        2..=10 => (
-            (b'1' + (code - 2) as u8) as char,
-            b"!@#$%^&*(".get((code - 2) as usize).copied()? as char,
-        ),
-        11 => ('0', ')'),
-        12 => ('-', '_'),
-        13 => ('=', '+'),
-        16..=25 => {
-            let c = b"qwertyuiop"[(code - 16) as usize] as char;
-            (c, c.to_ascii_uppercase())
-        }
-        30..=38 => {
-            let c = b"asdfghjkl"[(code - 30) as usize] as char;
-            (c, c.to_ascii_uppercase())
-        }
-        44..=50 => {
-            let c = b"zxcvbnm"[(code - 44) as usize] as char;
-            (c, c.to_ascii_uppercase())
-        }
-        39 => (';', ':'),
-        40 => ('\'', '"'),
-        51 => (',', '<'),
-        52 => ('.', '>'),
-        53 => ('/', '?'),
-        26 => ('[', '{'),
-        27 => (']', '}'),
-        41 => ('\u{60}', '~'),
-        43 => ('\\', '|'),
-        57 => (' ', ' '),
-        _ => return None,
-    };
-    Some(if shift { s } else { n })
 }

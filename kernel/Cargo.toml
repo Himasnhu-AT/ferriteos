@@ -27,8 +27,7 @@ heap-exhaust-test = ["selftest"]
 spin = { version = "0.10", default-features = false, features = ["mutex", "spin_mutex"] }
 linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
 gfx = { path = "../libs/gfx", version = "0.1.0" }
-deskui = { path = "../libs/deskui", version = "0.1.0" }
-wm = { path = "../libs/wm", version = "0.1.0" }
+devproto = { path = "../libs/devproto", version = "0.1.0" }
 fdt = { path = "../libs/fdt", version = "0.1.0" }
 blkdev = { path = "../libs/blkdev", version = "0.1.0" }
 elf = { path = "../libs/elf", version = "0.1.0" }
@@ -38,7 +37,6 @@ net = { path = "../libs/net", version = "0.1.0" }
 conin = { path = "../libs/conin", version = "0.1.0" }
 spawnargs = { path = "../libs/spawnargs", version = "0.1.0" }
 fsproto = { path = "../libs/fsproto", version = "0.1.0" }
-apps = { path = "../libs/apps", version = "0.1.0" }
 deskproto = { path = "../libs/deskproto", version = "0.1.0" }
 perm = { path = "../libs/perm", version = "0.1.0" }
 sandbox = { path = "../libs/sandbox", version = "0.1.0" }

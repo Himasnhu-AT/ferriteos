@@ -28,6 +28,21 @@ name = "authproto"
 version = "0.1.0"
 
 [[package]]
+name = "compositor"
+version = "0.1.0"
+dependencies = [
+ "apps",
+ "deskproto",
+ "deskui",
+ "devproto",
+ "gfx",
+ "linked_list_allocator",
+ "perm",
+ "userland",
+ "wm",
+]
+
+[[package]]
 name = "crypto"
 version = "0.1.0"
 
@@ -51,6 +66,10 @@ dependencies = [
  "power",
  "wm",
 ]
+
+[[package]]
+name = "devproto"
+version = "0.1.0"
 
 [[package]]
 name = "ffs"
@@ -191,6 +210,7 @@ dependencies = [
  "authd",
  "authproto",
  "deskproto",
+ "devproto",
  "fsproto",
  "lineedit",
  "linked_list_allocator",
@@ -256,6 +276,21 @@ name = "window"
 version = "0.1.0"
 dependencies = [
  "gfx",
+ "userland",
+ "wm",
+]
+
+[[package]]
+name = "windowcheck"
+version = "0.1.0"
+dependencies = [
+ "compositor",
+ "deskproto",
+ "deskui",
+ "gfx",
+ "linked_list_allocator",
+ "perm",
+ "psinfo",
  "userland",
  "wm",
 ]

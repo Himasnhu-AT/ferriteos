@@ -165,7 +165,9 @@ pub const TABLE: &[Rule] = &[
         30,
         "KILL_JOB",
         Open,
-        &[Relation("a job the caller started")],
+        &[Relation(
+            "a job the caller started, or a system program it started with all below it",
+        )],
     ),
     rule(31, "SPAWN_CAPS_USER", Open, &[System, SpawnPolicy, Grant]),
     rule(32, "RECV_REPLY", Open, &[Held("endpoint, receive")]),
@@ -229,6 +231,14 @@ pub const TABLE: &[Rule] = &[
     rule(61, "BLK_READ", FileService, &[DiskClaim]),
     rule(62, "BLK_WRITE", FileService, &[DiskClaim]),
     rule(63, "BLK_FLUSH", FileService, &[DiskClaim]),
+    rule(
+        64,
+        "DEVICE",
+        Open,
+        &[Held(
+            "device of the operation, send; shared memory, map, to present",
+        )],
+    ),
 ];
 
 /// Position in [TABLE] plus one for every number a syscall filter covers; 0 = no entry.
