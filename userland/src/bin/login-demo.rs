@@ -29,6 +29,9 @@ static SERVICES: [AtomicI64; 2] = [AtomicI64::new(-1), AtomicI64::new(-1)];
 /// How long the file service may take to start answering: before its first receive it mounts the
 /// disk, or formats a blank one, which takes many seconds on a slow disk.
 const VFSD_START_MS: u64 = 60_000;
+/// How long a check waits for something that has to happen. Only a failing test waits this long.
+#[cfg(feature = "selftest")]
+const PATIENCE_MS: u64 = 60_000;
 
 /// The capability for console input the kernel starts this program with. It goes to login and to
 /// nothing else.
@@ -816,9 +819,9 @@ fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u
     let n = req
         .encode(&mut m)
         .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(to, &m[..n], tx as u64, 60_000);
+    let sent = send_timeout(to, &m[..n], tx as u64, PATIENCE_MS);
     cap_close(tx as u64);
-    let (n, cap) = recv_reply(reply as u64, &mut m, 60_000);
+    let (n, cap) = recv_reply(reply as u64, &mut m, PATIENCE_MS);
     cap_close(reply as u64);
     check(sent == 0 && n > 0, "the login service does not answer");
     match authproto::Reply::decode(&m[..n as usize]) {
@@ -901,13 +904,13 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     let t0 = uptime_ms();
     for _ in 0..10 {
         check(
-            send_timeout(users_way, &m[..n], tx, 60_000) == 0,
+            send_timeout(users_way, &m[..n], tx, PATIENCE_MS) == 0,
             "the login service takes no request of a session",
         );
     }
     expect(auth_ep, &sign_in_dana, Status::Denied, "no such account");
     check(
-        uptime_ms() - t0 < 10_000,
+        uptime_ms() - t0 < 30_000,
         "the login service waits for a session that does not take its answers",
     );
     cap_close(tx);
@@ -999,7 +1002,7 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
 }
 
 #[cfg(feature = "selftest")]
-/// The services are there and answer.
+/// The services are there and answer, and the login service holds nothing any more for having answered.
 fn services_alive(fs: &Fs, auth_ep: u64) {
     check(
         wait_timeout(0).0 == ETIMEDOUT,
@@ -1010,6 +1013,13 @@ fn services_alive(fs: &Fs, auth_ep: u64) {
         "the file service does not answer",
     );
     ask_login_service(auth_ep, &authproto::Request::Setup);
+    // It closes the endpoint it answered on after its answer has been taken: until then the machine has one
+    // endpoint more than before. It takes one message after the other. This one has no endpoint to answer
+    // on, so it is dropped, and it is taken only when the one before it is done with.
+    check(
+        send_timeout(auth_ep, b"", NO_CAP, PATIENCE_MS) == 0,
+        "the login service takes no further message",
+    );
 }
 
 #[cfg(feature = "selftest")]
@@ -1018,6 +1028,10 @@ fn services_alive(fs: &Fs, auth_ep: u64) {
 /// memory and as many objects as before and the services answer; at the end it is checked from outside
 /// that the application only touched its own directory.
 fn escape_test(fs: &Fs, apps: &AppControl, auth_ep: u64) {
+    // Every count below follows a call of this, which returns when the login service holds nothing for the
+    // question. The endpoint it answers on used to be in some of the counts, was given back during the
+    // group and looked like one that the application had ended.
+    services_alive(fs, auth_ep);
     for group in GROUPS {
         let before = machine();
         let (cap, badge) = apps
@@ -1056,7 +1070,7 @@ fn escape_test(fs: &Fs, apps: &AppControl, auth_ep: u64) {
         let after = loop {
             let now = machine();
             let back = now.0 >= before.0 && (now.1, now.2) == (before.1, before.2);
-            if back || uptime_ms() > t0 + 5_000 {
+            if back || uptime_ms() > t0 + PATIENCE_MS {
                 break now;
             }
             sleep_ms(10);
@@ -1258,7 +1272,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     check(authd >= 0, "cannot start authd");
     SERVICES[1].store(authd, Ordering::Relaxed);
     check(
-        send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
+        send_timeout(auth_ep, BOOT_MSG, root_cap, VFSD_START_MS) == 0,
         "authd did not take its bootstrap message",
     );
 
