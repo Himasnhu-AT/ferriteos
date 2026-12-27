@@ -965,7 +965,7 @@ fn client_of_a_provider_that_ends(pid: i64, go: u64) {
     }
     for _ in 0..2 {
         let (p, code) = wait();
-        if (p != pid && p != client) || code != HELD {
+        if (p != pid && p != client) || code != HELD as i64 {
             fail(
                 308,
                 "a client was left waiting for a provider that ended while it was refused a name",
