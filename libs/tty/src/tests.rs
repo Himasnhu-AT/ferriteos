@@ -570,7 +570,7 @@ fn a_line_with_a_gap_is_never_passed_on() {
     assert!(keys.typed(&[b'a'; KEYS]));
     assert!(!keys.typed(b"bc"));
     assert!(keys.typed(b"d\rwhole\r"));
-    let mut got = Vec::new();
+    let mut got: Vec<u8> = Vec::new();
     keys.offer(|k| {
         got.extend(k);
         k.len()

@@ -147,7 +147,13 @@ fn all_gone(link: &mut deskd::Link, name: &str) -> bool {
 #[cfg(feature = "dev-accounts")]
 /// Runs `line`, types `keys` as soon as it has printed `printed` bytes, and then ^C: the prompt must come
 /// back with the status of an interrupted program, and the rest of the line must not run.
-fn interrupt(link: &mut deskd::Link, line: &str, printed: usize, keys: &[u8], checks: &mut Checks) {
+fn interrupt(
+    link: &mut deskd::Link,
+    line: &'static str,
+    printed: usize,
+    keys: &[u8],
+    checks: &mut Checks,
+) {
     send(
         link,
         &ToDeskd::Input(format!("{line}; echo not-reached\n").into_bytes()),
