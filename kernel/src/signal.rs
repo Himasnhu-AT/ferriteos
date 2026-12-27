@@ -16,8 +16,8 @@
 //! ([sched::stop_process]), and its threads act on it in one place only: [leave_kernel], on the way
 //! back to user mode. A thread in a system call is not woken for it. It finishes the call, takes the
 //! answer it waits for, lets go of what it holds, and stops then. SIGCONT continues the process,
-//! whatever it does about the signal; other signals wait until then. SIGKILL and the end of the job
-//! do not. The parent gets SIGCHLD for a stop and a continue unless it set [SA_NOCLDSTOP], and can
+//! whatever it does about the signal; other signals wait until then and interrupt nothing. SIGKILL
+//! and the end of the job do not wait. The parent gets SIGCHLD for a stop and a continue unless it set [SA_NOCLDSTOP], and can
 //! wait for either. Which signals stop, what takes back what and who is told is decided in [jobctl].
 //!
 //! Delivery builds a [SigFrame] on the user stack: every register of the interrupted code, its stack

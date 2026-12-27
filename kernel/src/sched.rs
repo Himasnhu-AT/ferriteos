@@ -1387,9 +1387,10 @@ fn ready_signals(s: &Sched, i: usize) -> u64 {
     (t.sig_pending | t.sig_direct | first.sig_pending & first.sig_blocked) & !t.sig_blocked
 }
 
-/// Is a signal waiting that the thread in slot `i` can run?
+/// Is a signal waiting that the thread in slot `i` can run? Not while its process is stopped: signals
+/// are for when it continues, and cut no wait short before (a service may be about to answer it).
 fn signal_waiting(s: &Sched, i: usize) -> bool {
-    ready_signals(s, i) != 0
+    ready_signals(s, i) != 0 && !s.threads[leader_of(s, i)].control.stopped()
 }
 
 /// The same for the calling thread.
@@ -1432,6 +1433,7 @@ pub fn take_signal() -> Option<(u64, Arc<Mutex<AddrSpace>>)> {
 /// thread if it can, and wakes that thread. Returns the CPUs to interrupt.
 fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
     let tgid = s.threads[l].tgid;
+    let stopped = s.threads[l].control.stopped();
     let now = crate::irq::ticks();
     let mut cpus = 0;
     for sig in (1..64).filter(|n| sigs >> n & 1 != 0) {
@@ -1451,6 +1453,7 @@ fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
         let t = &mut s.threads[i];
         t.sig_pending |= 1 << sig;
         match t.state {
+            _ if stopped => {} // [continue_process] wakes it
             State::Blocked | State::Sleeping(_) => t.wake_up(now),
             State::Running if t.cpu != cpu::cpu_id() => cpus |= 1 << t.cpu,
             _ => {}
@@ -1550,6 +1553,13 @@ pub fn continue_process(pid: u32) -> Option<u32> {
             return None;
         }
         wake_waiters(&mut s, pid);
+        // a sleep is only cut short by a signal, here one that came while the process was stopped
+        for i in 0..s.threads.len() {
+            let t = &s.threads[i];
+            if t.tgid == pid && matches!(t.state, State::Sleeping(_)) && signal_waiting(&s, i) {
+                s.threads[i].wake_up(crate::irq::ticks());
+            }
+        }
         Some(tell_waiting_parent(&mut s, l))
     })?;
     kick_idle();

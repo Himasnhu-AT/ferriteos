@@ -355,6 +355,25 @@ fn sleeper() -> ! {
     sleep_ms(100);
     send_to(pid, SIGCONT);
     expect(pid, 0, ChildEvent::Ended(OK as i64), "the sleeper");
+    // a signal that comes while it is stopped cuts the sleep short once it continues, not before
+    let pid = job(|| {
+        on(SIGUSR1, note, 0);
+        word(1).store(1, SeqCst);
+        let r = syscall(SYS_SLEEP, 60_000, 0, 0);
+        word(2).store(1, SeqCst);
+        check(r == EINTR, "the signal did not interrupt the sleep");
+        exit(OK)
+    });
+    passes(word(1), 0, "the child does not run");
+    sleep_ms(50);
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    send_to(pid, SIGUSR1);
+    sleep_ms(50);
+    check(word(100 + SIGUSR1 as usize).load(SeqCst) == 0, "handled");
+    check(word(2).load(SeqCst) == 0, "a stopped process runs");
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the sleeper");
     exit(OK)
 }
 
@@ -613,20 +632,29 @@ fn stopped_client() -> ! {
         question(ep, 0) == ETIMEDOUT,
         "the request was sent all the same",
     );
-    let pid = job(asks);
+    let pid = job(|| {
+        on(SIGUSR1, note, 0);
+        asks()
+    });
     passes(word(0), 0, "the client does not run");
     sleep_ms(50); // now it waits in the call: nobody has taken the request
     send_to(pid, SIGSTOP);
     expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
     check(question(ep, SOON) == 8, "no request from a stopped client");
+    // nor does a signal, which has to wait, take the client away from its answer
+    send_to(pid, SIGUSR1);
+    sleep_ms(50);
     let sent = send_timeout(reply, b"answer", NO_CAP, 2000);
     check(sent == 0, "a stopped client does not take its answer");
     check(
         wait_timeout(100).0 == ETIMEDOUT,
         "the client is not stopped",
     );
+    let ran = word(100 + SIGUSR1 as usize);
+    check(ran.load(SeqCst) == 0, "a handler ran in a stopped process");
     send_to(pid, SIGCONT);
     expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
+    check(ran.load(SeqCst) == 1, "the signal was lost");
     exit(OK)
 }
 
