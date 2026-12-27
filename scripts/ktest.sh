@@ -368,6 +368,10 @@ sh_line "cat: /nonexistent2: no such file or directory"
 sh_line "cat: /nonexistent4: no such file or directory"
 sh_line 'var=varvalue quoted varvalue single $V esc$V'
 sh_line 'sh: $V: variable is not set'
+# built-ins in a pipeline and with a redirect ("jobs" sees the shell's own background program)
+sh_line "jobs-seen=1"
+sh_line "built-ins: cd exit wait jobs help id sh run bg set unset"
+sh_line "uid=0 gid=0"
 # command substitution: more than a pipe holds (/big9 is 12288 bytes), an output that is too long, a
 # built-in's output, changes that stay inside, the status of an assignment, the deepest nesting
 sh_line "12288"

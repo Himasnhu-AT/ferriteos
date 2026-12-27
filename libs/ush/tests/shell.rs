@@ -746,7 +746,7 @@ fn command_substitution_refuses_what_it_cannot_do() {
     t.put("/latin", b"\xe9t\xe9");
     t.fails("echo $(cat /latin)", 2, "is not valid UTF-8");
     t.sys.fail_read_pipe = Some(EACCES_);
-    t.fails("echo $(uptime)", 2, "reading the output of $(...)");
+    t.fails("echo $(uptime)", 2, "the output of $(...) cannot be read");
     t.fails("echo $((1 + 2))", 2, "arithmetic");
     t.fails("echo $(", 2, "syntax error");
     // a syntax error in it is found before anything runs
@@ -967,11 +967,96 @@ fn background_pipelines_and_jobs() {
     assert!(matches!(started.last().unwrap().2.stdin, In::Null));
     // & with other commands on the line
     assert!(t.out("echo a & echo b; wait").matches('\n').count() >= 3);
-    // built-ins cannot be backgrounded, redirected or piped
     t.fails("cd / &", 2, "cannot run in the background");
-    t.fails("cd / > /x", 2, "cannot be redirected");
-    t.fails("echo a | cd /", 2, "cannot be part of a pipeline");
     t.fails("jobs x", 2, "no arguments");
+}
+
+#[test]
+fn built_ins_in_pipelines_and_with_redirects() {
+    let mut t = T::new();
+    t.out("mkdir /d; X=one");
+    let help = t.out("help");
+    assert_eq!(t.out("help | cat"), help);
+    assert_eq!(
+        t.out("help | cat | cat | wc -c"),
+        format!("{}\n", help.len())
+    );
+    t.out("help > /h; id >> /h");
+    assert_eq!(t.file("/h"), format!("{help}uid=1000 gid=100\n").as_bytes());
+    // several, and at the end, where nothing reads the pipe
+    assert_eq!(t.out("set | id | cat"), "uid=1000 gid=100\n");
+    assert_eq!(t.out("cat /h | id"), "uid=1000 gid=100\n");
+    // the job table is the shell's own
+    t.out("bg spin");
+    assert_eq!(t.out("jobs | grep -c 'running spin'"), "1\n");
+    t.out("kill $!; wait");
+    // in the background; the job has the name of the last stage
+    let o = t.out("cat /h | id & wait");
+    assert!(
+        o.starts_with("uid=1000 gid=100\n[") && o.ends_with("] id\n"),
+        "{o}"
+    );
+    // in a substitution, where a pipe holds less than what is printed
+    let big = "y".repeat(2 * PIPE);
+    t.put("/big.sh", format!("echo {big}\nid\n").as_bytes());
+    let want = format!("{big}\nuid=1000 gid=100\n");
+    assert_eq!(t.out("echo $(sh /big.sh | cat)"), want);
+    assert_eq!(t.out("sh /big.sh | cat"), want);
+    t.out("sh /big.sh > /copy");
+    assert_eq!(t.file("/copy"), want.as_bytes());
+
+    // in a pipeline nothing changes in the shell; with a redirect it does
+    t.out("cd /d | cat; X=two; unset X | cat; exit 3 | cat");
+    assert_eq!(t.sh.exit, None);
+    assert_eq!(t.out("pwd; echo $X"), "/\ntwo\n");
+    t.out("cd /d > /empty; unset X >> /empty");
+    assert_eq!(t.out("pwd"), "/d\n");
+    assert_eq!(t.file("/empty"), b"");
+    t.fails("echo $X", 2, "$X: variable is not set");
+
+    // the status is that of the last stage, the built-in's if it is one
+    assert_eq!(t.run("cd /missing | cat").0, 0);
+    t.fails("echo a | cd /missing", 1, "cd: /missing: no such file");
+    t.fails("cd /missing > /h", 1, "cd: /missing: no such file");
+    assert_eq!(t.run("exit 4 > /h").0, 4);
+    assert_eq!(t.sh.exit, Some(4));
+}
+
+#[test]
+fn built_ins_that_cannot_be_piped_or_redirected_do_nothing() {
+    let mut t = T::new();
+    t.put("/s.sh", b"cat\n");
+    for (line, why) in [
+        ("run hello | cat", "prints to the console"),
+        ("echo a | bg spin", "prints to the console"),
+        ("run hello > /out", "prints to the console"),
+        ("echo a | sh /s.sh", "cannot read a script's input"),
+        ("sh /s.sh < /s.sh", "cannot read a script's input"),
+        ("cd / 2> /out", "error messages redirected"),
+        ("cd / > /out 2>&1", "error messages redirected"),
+        ("sh /s.sh &", "cannot run in the background"),
+    ] {
+        t.fails(line, 2, why);
+    }
+    assert!(t.sys.spawned.is_empty() && t.sys.started.is_empty());
+    assert!(t.sys.stat("/out").is_err());
+    // a redirect that cannot work stops it too
+    t.out("mkdir /d");
+    t.fails("cd /d > /no/such", 1, "/no/such: no such file");
+    assert_eq!(t.out("pwd"), "/\n");
+    // more than an argument can carry
+    t.put("/max", "y".repeat(ush::SUBST_MAX).as_bytes());
+    t.put("/over.sh", b"cat /max\necho more\necho no > /no\n");
+    t.fails(
+        "sh /over.sh | cat",
+        2,
+        "the output of sh is longer than 24576 bytes",
+    );
+    assert!(t.sys.stat("/no").is_err());
+    assert_eq!(t.sh.exit, None);
+    t.put("/max.sh", b"cat /max\n");
+    t.fails("sh /max.sh | cat", 2, "sh: arguments too long");
+    assert_eq!(t.out("echo fine"), "fine\n");
 }
 
 #[test]

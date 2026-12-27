@@ -1,6 +1,5 @@
 //! The built-ins: commands that change the shell itself or need its process table. They print to
-//! the console or into the `$(...)` they are in (a built-in has no redirects and cannot be part of a
-//! pipeline).
+//! the console, or into the `$(...)`, pipeline or file their output goes to.
 use crate::path::resolve;
 use crate::{E, ENOMEM, ESRCH, Procs, ReadErr, SCRIPT_MAX, Shell, errmsg, read_all, status_of};
 use alloc::{format, string::String, vec::Vec};
@@ -18,7 +17,7 @@ const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
     programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME ${NAME} $? $! $(COMMANDS) and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
-    not supported: exported variables, job suspension\n";
+    not supported: exported variables, job suspension, 2> and & after a built-in, | and > after run and bg\n";
 
 pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[String]) -> i32 {
     match name {
