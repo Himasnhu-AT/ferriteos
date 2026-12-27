@@ -572,6 +572,61 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     "no built-in password"
 }
 
+/// Root adds an account in the desktop's Terminal: once root has signed out, the login screen has it.
+/// Then root deletes it, and it is gone from there.
+#[cfg(not(feature = "dev-accounts"))]
+fn new_account_at_the_desktop(link: &mut deskd::Link) {
+    /// Waits for `what` in the shell's output.
+    fn shows(link: &mut deskd::Link, what: &str) {
+        let mut seen = Vec::new();
+        until(link, 90_000, what, &mut seen, |s| text(s).contains(what));
+    }
+    /// Signs out and returns the accounts the daemon then tells the login screen about.
+    fn sign_out(link: &mut deskd::Link) -> Vec<String> {
+        send(link, &ToDeskd::Stop);
+        let mut seen = Vec::new();
+        let users = |m: &FromDeskd| match m {
+            FromDeskd::Accounts {
+                setup: false,
+                users,
+            } => Some(users.clone()),
+            _ => None,
+        };
+        until(link, 20_000, "the changed accounts", &mut seen, |s| {
+            s.iter().any(|m| users(m).is_some())
+        });
+        seen.iter().find_map(users).expect("accounts present")
+    }
+    send(link, &ToDeskd::Input(b"useradd erin\n".to_vec()));
+    for prompt in ["New password: ", "Again: "] {
+        shows(link, prompt);
+        send(link, &ToDeskd::Input(b"erin's own\n".to_vec()));
+    }
+    shows(link, "erin can sign in now (uid 1000");
+    assert_eq!(sign_out(link), ["root", "erin"]);
+    let theirs = AuthReply::Granted {
+        uid: 1000,
+        gid: 1000,
+        home: "/home/erin".into(),
+    };
+    assert_eq!(sign_in(link, 6, false, "erin", "erin's own"), theirs);
+    start(link, 6);
+    let out = command(link, "id");
+    assert!(out.contains("uid=1000 gid=1000"), "{out:?}");
+    send(link, &ToDeskd::Stop);
+    let root = sign_in(link, 7, false, "root", "selftest only");
+    assert!(matches!(root, AuthReply::Granted { uid: 0, .. }));
+    start(link, 7);
+    let out = command(link, "userdel erin");
+    assert!(out.contains("userdel: erin is deleted"), "{out:?}");
+    assert_eq!(sign_out(link), ["root"]);
+    let gone = sign_in(link, 8, false, "erin", "erin's own");
+    assert_eq!(gone, AuthReply::Denied);
+    crate::println!(
+        "selftest: accounts OK (one added and deleted at the desktop, the login screen follows)"
+    );
+}
+
 /// The first password of an image without the development accounts, chosen through the daemon as
 /// the login screen does. Runs once the kernel has its entropy source (the salt is random), on a
 /// daemon of its own whose files are in memory: the password is gone with it.
@@ -622,7 +677,7 @@ pub fn first_password() {
             start(link_ref, 5);
             let out = command(link_ref, "echo hi from the desktop shell");
             assert!(out.contains("\nhi from the desktop shell\n"), "{out:?}");
-            send(link_ref, &ToDeskd::Stop);
+            new_account_at_the_desktop(link_ref);
             close(link);
             crate::println!(
                 "selftest: first password OK (set once through authd, then signs root in at the desktop)"
@@ -695,6 +750,19 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     checks.expect(
         out.contains("status=42"),
         "a program started from the desktop's shell cannot write to the serial console",
+    );
+
+    // the shell can reach the login service, nothing it starts can, and a user gets nowhere there
+    command(link, "run sandbox-probe no-login-service");
+    let out = command(link, "echo status=$?");
+    checks.expect(
+        out.contains("status=42"),
+        "a program started from the desktop's shell has no way to the login service",
+    );
+    let out = command(link, "userdel bob");
+    checks.expect(
+        out.contains("userdel: bob: only root can change the accounts"),
+        "a user cannot delete an account from the desktop",
     );
 
     // the file requests of the file manager and the editor, as alice

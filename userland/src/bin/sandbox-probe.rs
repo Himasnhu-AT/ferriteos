@@ -52,6 +52,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("kernel"), _) => kernel(),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("no-login-service"), _) => authority::no_login_service(),
         (Some("no-output"), _) => authority::no_output(),
         (Some("no-output-child"), _) => authority::no_output_child(),
         (Some("output-holder"), _) => authority::output_holder(),

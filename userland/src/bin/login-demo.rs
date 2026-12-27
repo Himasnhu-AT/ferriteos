@@ -604,6 +604,157 @@ fn answered_during_flood(fs: &Fs) {
 }
 
 #[cfg(feature = "selftest")]
+/// Puts a request to the login service: the status and value of the reply, and the capability that
+/// came with it.
+fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u64, i64) {
+    let reply = ep_create();
+    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
+    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = req
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let sent = send_timeout(to, &m[..n], tx as u64, 10_000);
+    cap_close(tx as u64);
+    let (n, cap) = recv_reply(reply as u64, &mut m, 60_000);
+    cap_close(reply as u64);
+    check(sent == 0 && n > 0, "the login service does not answer");
+    match authproto::Reply::decode(&m[..n as usize]) {
+        Ok(r) => (r.status, r.value, cap),
+        Err(_) => fail("the login service's answer does not decode"),
+    }
+}
+
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+/// Adding and deleting accounts, put to the login service as a session's shell does. Who asks is the
+/// badge of the capability: only a live session of root's gets anywhere, and a session's capability is
+/// good for nothing else.
+fn accounts_test(fs: &Fs, auth_ep: u64) {
+    use authproto::{Request, Status};
+    const NAME: &str = "dana";
+    const HOME: &str = "/home/dana";
+    const PASSWORD: &[u8] = b"selftest only";
+    let status = |to: u64, req: &Request| {
+        let (status, _, cap) = ask_login_service(to, req);
+        if cap >= 0 {
+            cap_close(cap as u64);
+        }
+        status
+    };
+    let expect = |to: u64, req: &Request, want: Status, what: &str| {
+        let got = status(to, req);
+        if got != want {
+            uprintln!("login-demo: {what}: {got:?} and not {want:?}");
+            fail("the login service gave another answer to a request about accounts")
+        }
+    };
+    let sign_in = |user: &str, password: &[u8]| {
+        let (status, session, cap) = ask_login_service(auth_ep, &Request::Login { user, password });
+        check(status == Status::Ok && cap >= 0, "cannot sign in");
+        cap_close(cap as u64);
+        session
+    };
+    let way_of = |session: u64| {
+        let way = cap_derive_badged(auth_ep, R_SEND, session);
+        check(way >= 0, "cannot derive a session's capability");
+        way as u64
+    };
+    let add = Request::AddUser {
+        user: NAME,
+        password: PASSWORD,
+    };
+    let delete = Request::DeleteUser { user: NAME };
+    let sign_in_dana = Request::Login {
+        user: NAME,
+        password: PASSWORD,
+    };
+
+    // the session that was on the console is over, and its badge with it
+    let old = way_of(SESSION_BADGE_BASE);
+    let alice = Request::DeleteUser { user: "alice" };
+    expect(old, &alice, Status::Denied, "a session that is over");
+    let user = sign_in("alice", b"wonderland");
+    let session = sign_in("root", b"ferrite");
+    let (users_way, way) = (way_of(user), way_of(session));
+    expect(users_way, &add, Status::Denied, "another user's session");
+    expect(users_way, &delete, Status::Denied, "another user's session");
+    expect(auth_ep, &add, Status::BadRequest, "no session");
+    for req in [
+        Request::Share { session },
+        Request::Logout { session },
+        Request::Setup,
+        Request::Account { index: 0 },
+        sign_in_dana,
+    ] {
+        expect(way, &req, Status::BadRequest, "a session's capability");
+    }
+
+    let too_short = Request::AddUser {
+        user: NAME,
+        password: b"seven c",
+    };
+    expect(way, &too_short, Status::TooShort, "a short password");
+    let (done, uid, _) = ask_login_service(way, &add);
+    let added = done != Status::NoEntropy;
+    if added {
+        check(done == Status::AccountDone, "root cannot add an account");
+        let uid = uid as u32;
+        check(
+            fs.stat(HOME).is_ok_and(|st| st.mode == 0o700) && fs.owner(HOME) == Ok((uid, uid)),
+            "the new account's home directory is not its own, or not private",
+        );
+        expect(way, &add, Status::NameTaken, "the same name again");
+        // neither with a session nor with a program that was left running
+        let theirs = sign_in(NAME, PASSWORD);
+        expect(way, &delete, Status::SignedIn, "an account with a session");
+        let logout = Request::Logout { session: theirs };
+        expect(auth_ep, &logout, Status::LoggedOut, "its sign-out");
+        let left = spawn_user("sandbox-probe", &["nap"], NO_CAP, 0, uid);
+        check(left >= 0, "cannot start a program as the new user");
+        expect(way, &delete, Status::SignedIn, "an account with a program");
+        check(
+            kill(left) == 0 && wait().0 == left,
+            "cannot end the new user's program",
+        );
+        expect(way, &delete, Status::AccountDone, "deleting the account");
+        expect(auth_ep, &sign_in_dana, Status::Denied, "its password");
+        expect(way, &add, Status::HomeTaken, "a name with files left");
+        check(fs.rmdir(HOME).is_ok(), "cannot remove the directory left");
+    }
+    expect(way, &delete, Status::NoSuchUser, "an unknown name");
+    for user in ["root", "authd"] {
+        let system = Request::DeleteUser { user };
+        expect(way, &system, Status::SystemAccount, "a system account");
+    }
+    check(
+        fs.stat("/etc/shadow").is_ok_and(|st| st.mode == 0o600)
+            && fs.owner("/etc/shadow") == Ok((AUTHD_UID, AUTHD_GID))
+            && fs.owner("/etc/passwd") == Ok((0, 0)),
+        "the account files have another owner or mode after a change",
+    );
+    for session in [user, session] {
+        let logout = Request::Logout { session };
+        expect(auth_ep, &logout, Status::LoggedOut, "signing out");
+    }
+    expect(
+        way,
+        &alice,
+        Status::Denied,
+        "root's session once it is over",
+    );
+    for c in [old, users_way, way] {
+        cap_close(c);
+    }
+    if added {
+        uprintln!(
+            "login-demo: accounts are added and deleted by root's session and by nobody else"
+        );
+    } else {
+        uprintln!("login-demo: adding an account SKIPPED: no random number source");
+    }
+}
+
+#[cfg(feature = "selftest")]
 /// The services are there and answer.
 fn services_alive(fs: &Fs, auth_ep: u64) {
     check(
@@ -614,21 +765,7 @@ fn services_alive(fs: &Fs, auth_ep: u64) {
         fs.stat("/etc/shadow").is_ok(),
         "the file service does not answer",
     );
-    let reply = ep_create();
-    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
-    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
-    let mut m = [0u8; 256];
-    let n = authproto::Request::Setup
-        .encode(&mut m)
-        .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(auth_ep, &m[..n], tx as u64, 10_000);
-    cap_close(tx as u64);
-    let (n, _) = recv_reply(reply as u64, &mut m, 10_000);
-    cap_close(reply as u64);
-    check(
-        sent == 0 && n > 0 && authproto::Reply::decode(&m[..n as usize]).is_ok(),
-        "the login service does not answer",
-    );
+    ask_login_service(auth_ep, &authproto::Request::Setup);
 }
 
 #[cfg(feature = "selftest")]
@@ -795,6 +932,8 @@ fn check_scenario(
     if let Some(apps) = apps {
         escape_test(fs, &apps, auth_ep);
     }
+    #[cfg(feature = "dev-accounts")]
+    accounts_test(fs, auth_ep);
     big_program_test(fs);
     file_map_test(fs);
     check(

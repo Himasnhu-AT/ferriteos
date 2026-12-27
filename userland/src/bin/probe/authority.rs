@@ -936,6 +936,22 @@ pub fn output_child() -> ! {
     exit(if write(1, b"") == 0 { HELD } else { 1 })
 }
 
+/// Mode `no-login-service`, run from a session's shell: what the shell starts has no way to the login
+/// service, which the shell itself has. Nor can it ask the kernel about other users' processes.
+pub fn no_login_service() -> ! {
+    let mut m = [0u8; authproto::MAX_MSG];
+    let request = authproto::Request::DeleteUser { user: "root" };
+    let n = request.encode(&mut m).unwrap_or(0);
+    // EBADF: no such handle, or not an endpoint. A way there without the right to send does not count
+    let none = n > 0
+        && (0..256).all(|h| send_now(h, &m[..n], NO_CAP, 0) == -9)
+        && processes_of(0) == EPERM;
+    if none {
+        uprintln!("sandbox-probe: no way to the login service");
+    }
+    exit(if none { HELD } else { 1 })
+}
+
 /// Mode `no-console`, also run from a session's shell (`run sandbox-probe no-console`): this process
 /// and a program it starts must both be refused console input. Exits with [HELD] if they are, and
 /// says so unless it was given a second argument.
