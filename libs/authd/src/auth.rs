@@ -303,7 +303,9 @@ mod tests {
         let locked = a.lockout_to_save(0).expect("a lock to save");
         a.forget("alice");
         let forgotten = a.lockout_to_save(0).expect("the change is to be saved");
-        assert!(locked.contains("alice") && !forgotten.contains("alice"));
+        // names are saved as buckets
+        let line = format!("\nbucket {} ", crate::lockout::bucket("alice"));
+        assert!(locked.contains(&line) && !forgotten.contains(&line));
         assert!(a.authenticate("alice", b"correct horse", 0, &mut s).is_ok());
         // the lock was saved, the machine restarted, and the account is deleted after that
         for (saved, forget, open) in [
