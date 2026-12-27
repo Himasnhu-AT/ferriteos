@@ -36,7 +36,7 @@ const PIECE: usize = 1024;
 const LAST_OUTPUT_MS: u64 = 2000;
 /// How long a prompt waits for the next key before it gives up (the kernel allows at most 60 s).
 const IDLE_MS: u64 = 60_000;
-/// How long the processes of a finished session get to die before login says they have not.
+/// How long the processes of a finished session get to die before login says that it waits for them.
 const JOB_END_MS: u64 = 2000;
 /// How long to wait for authd to take a request, and for its answer (one Argon2 hash and more).
 const SEND_MS: u64 = 10_000;
@@ -209,21 +209,23 @@ fn parse_args(ptr: usize, len: usize) -> u64 {
 }
 
 /// Ends what the shell `pid` left running: it headed the session's job, which still holds its
-/// background programs and whatever they started. Returns how many there were; None if they do not go.
-fn end_job(pid: i64) -> Option<i64> {
+/// background programs and whatever they started. Returns how many there were, once all are gone: while one
+/// is left it could read what the next user types.
+fn end_job(pid: i64) -> i64 {
     let n = kill_job(pid);
     if n <= 0 {
-        return Some(0);
+        return 0;
     }
     // a kill only marks a process: wait until the job is empty
-    let t0 = uptime_ms();
+    let (t0, mut said) = (uptime_ms(), false);
     while kill_job(pid) >= 0 {
-        if uptime_ms() - t0 >= JOB_END_MS {
-            return None;
+        if !said && uptime_ms() - t0 >= JOB_END_MS {
+            print("\nlogin: waiting for the programs of the session to end\n");
+            said = true;
         }
         sleep_ms(10);
     }
-    Some(n)
+    n
 }
 
 /// Copies between the console and the terminal `master` until the session's shell `pid` has ended;
@@ -310,10 +312,8 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
                     Ok(code) => uprintln!("login: session ended (status {code})"),
                     Err(e) => uprintln!("login: lost the session (error {e})"),
                 }
-                match stopped {
-                    Some(0) => {}
-                    Some(n) => uprintln!("login: stopped {n} program(s) the session left running"),
-                    None => print("login: programs of the session are still running\n"),
+                if stopped > 0 {
+                    uprintln!("login: stopped {stopped} program(s) the session left running");
                 }
             }
         }
