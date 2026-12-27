@@ -18,6 +18,9 @@ Enforced today:
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
+- **Linux programs** are processes like any other: class, uid, job, quotas, filter and confinement are the same, and the start goes through the same policy. Each Linux call is
+  let through only if the Ferrite call that does the same thing would be (`libs/linuxabi/src/calls.rs`), so a filter without `SYS_WRITE` also stops Linux's `write` and
+  `writev`. Ferrite's own call numbers cannot be reached from a Linux program. Linux's own ways to narrow a process (seccomp, capabilities) do not exist yet and fail with `ENOSYS`.
 - **Resource limits**: per-job page quota (images, stacks, page tables, shared memory), and a kernel heap reserve: with less than 32 MiB free, calls that create
   endpoints, shared memory, mappings, processes, pipes or sockets return `ENOMEM` for non-system processes (`kernel/src/mm/heap.rs`). The kernel's own allocations
   still panic when they fail.

@@ -6,6 +6,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- Linux programs, first step ([#89](https://github.com/Himasnhu-AT/ferriteos/issues/89)): a static aarch64 Linux executable that needs only its arguments, memory, clocks and the console runs unmodified (`run /path` or `SYS_SPAWN_IMAGE`), under the same policy, quotas, filter and confinement as any other program. 30 Linux system calls exist; any other is `ENOSYS`, reported once on the console. New: `libs/linuxabi`, `kernel/src/linux`.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
   - **fork and exec** (`SYS_FORK` 53, `SYS_EXEC` 54): fork shares every private page copy-on-write; exec replaces the image (an embedded program or bytes in memory) and keeps pid, job and capabilities.
