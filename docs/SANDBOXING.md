@@ -1,6 +1,6 @@
 # Application sandboxing: research and design
 
-Status: **a design, partly implemented.** What exists: `libs/manifest` (host-tested, not used by the kernel or userland yet) and kernel and file-service
+Status: **a design, partly implemented.** What exists: `libs/manifest` and `libs/bundle`, which reads a whole `.app` folder ([APPS.md](APPS.md)) (both host-tested, not used by the kernel or userland yet), and kernel and file-service
 enforcement of the pieces listed below. There is no `appd`, no install records, no per-class syscall tables and no audit log, and no application is started
 sandboxed outside the boot tests. Every claim about Ferrite below names the file it was read from; line numbers are as of the commit this document was
 first written against and have drifted, and section 3 describes that commit except where a row says what has changed since.

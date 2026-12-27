@@ -68,7 +68,7 @@ Today the desktop apps are part of the kernel binary. We are moving to separate 
 └── assets/
 ```
 
-Updating an app means reopening it, updating a service means restarting it, and only a kernel update needs a reboot. Linux packages from apt keep their normal Linux layout.
+The app format is described in [APPS.md](APPS.md). Updating an app means reopening it, updating a service means restarting it, and only a kernel update needs a reboot. Linux packages from apt keep their normal Linux layout.
 
 ## Also in progress
 
@@ -437,6 +437,7 @@ The manifest crate and the first kernel enforcement step (`libs/sandbox`: class,
 | `covers` is reflexive and transitive; unrelated capabilities never cover each other | T (`property_covers_is_a_preorder`, `property_unrelated_caps_do_not_cover`) |
 | Install-time grant partitions the request and is never wider than what was approved | T (`grant_partitions_and_never_widens`) |
 | Spawn check: escalation named, depth strictly decreases, limits within parent's, child must be on the parent's spawn list | T (`spawn_rules`, `spawn_depth_and_limits`, `property_spawn_never_escalates_and_depth_terminates`) |
+| A `.app` folder is started only if all of it is right: names, layout, no links, one owner and nobody else who may write, limits on size and number, a manifest and a program that parse, no second app with the same id or name | T on the host (`libs/bundle/tests/bundle.rs`: each rule with an app that breaks only that one, 4 000 randomly damaged apps checked by a second implementation of the rules; fuzz target `bundle`, seeds replayed by `libs/bundle/tests/corpus.rs`). P: nothing uses the loader yet |
 | cargo-fuzz target `manifest` (canonical re-encoding, grant invariants) | P: builds, not yet run on CI (same status as the net targets) |
 | Signed install record, hash check, version monotonic | P (needs Ed25519, M18) |
 | Kernel: unknown syscall number ends the process, not `ENOSYS` | P |

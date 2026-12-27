@@ -36,6 +36,14 @@ name = "blkdev"
 version = "0.1.0"
 
 [[package]]
+name = "bundle"
+version = "0.1.0"
+dependencies = [
+ "elf",
+ "manifest",
+]
+
+[[package]]
 name = "conin"
 version = "0.1.0"
 

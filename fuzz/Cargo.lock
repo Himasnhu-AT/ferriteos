@@ -9,6 +9,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "bundle"
+version = "0.1.0"
+dependencies = [
+ "elf",
+ "manifest",
+]
+
+[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -42,6 +50,7 @@ version = "0.1.0"
 name = "ferrite-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bundle",
  "elf",
  "fdt",
  "ffs",

@@ -20,6 +20,7 @@ elf = { path = "../libs/elf" }
 fdt = { path = "../libs/fdt" }
 fsh = { path = "../libs/fsh" }
 net = { path = "../libs/net" }
+bundle = { path = "../libs/bundle" }
 manifest = { path = "../libs/manifest" }
 tls = { path = "../libs/tls" }
 ffs = { path = "../libs/ffs" }
@@ -114,6 +115,13 @@ bench = false
 [[bin]]
 name = "ffs"
 path = "fuzz_targets/ffs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle"
+path = "fuzz_targets/bundle.rs"
 test = false
 doc = false
 bench = false
