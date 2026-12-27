@@ -2088,9 +2088,9 @@ pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
 /// A killed user thread is left running instead: [block] then returns at once and the caller's loop
 /// sees the kill. The check is under the lock [kill] takes, so a kill cannot fall between them.
 ///
-/// A thread with a signal waiting, or whose capability was taken back, is left running too, and false is returned: a wait that a signal is to
-/// cut short must not start after the signal arrived (it would wait through it). Every caller's loop
-/// checks [interrupted].
+/// A thread with a signal waiting, or whose capability was taken back, is left running too, and false is
+/// returned: a wait that either is to cut short must not start after it happened (it would wait through
+/// it). Every caller's loop checks [interrupted].
 pub fn set_blocked(deadline: Option<u64>) -> bool {
     without_irq(|| {
         let mut s = SCHED.lock();
