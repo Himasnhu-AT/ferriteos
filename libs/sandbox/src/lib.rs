@@ -44,8 +44,9 @@ impl Class {
 /// The "no id" value of the file service and the wire formats: never an account's uid.
 pub const NO_UID: u32 = u32::MAX;
 
-/// Programs only a system process may start (the trusted computing base of the login path).
-pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "login"];
+/// Programs only a system process may start (the trusted computing base of the login path, and the
+/// program that sets the clock).
+pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "login", "timed"];
 /// Live processes one job may hold, including its root.
 pub const MAX_JOB_PROCS: usize = 32;
 /// Live processes and threads together that one job may hold (the limit on new threads).

@@ -121,7 +121,9 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     #[cfg(feature = "selftest")]
     selftest::network();
     #[cfg(not(feature = "selftest"))]
-    netdev::init("net: no virtio-net device attached");
+    if netdev::init("net: no virtio-net device attached") {
+        sys::start_time_client();
+    }
 
     if sys::login() {
         // the interactive login owns the serial console until the machine is stopped

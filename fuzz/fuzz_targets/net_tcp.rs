@@ -2,41 +2,32 @@
 //! listener and an established connection.
 #![no_main]
 use libfuzzer_sys::fuzz_target;
-use net::tcp::{Config, LO_STORAGE, Storage, Tcp};
+use net::tcp::{Config, LO_STORAGE, Sock, Storage, Tcp};
 
-/// One set of buffers for the whole process (leaking a fresh set per input exhausts memory within
-/// seconds and is a harness bug, not an engine one). Each input starts from zeroed buffers.
-fn buf(slot: usize, n: usize) -> &'static mut [u8] {
-    // A plain static, not a thread_local: thread-locals are destroyed before LeakSanitizer scans at
-    // exit, and it would then report every one of these buffers as leaked.
-    static POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-    let (addr, len) = {
-        let mut p = POOL.lock().unwrap();
-        while p.len() <= slot {
-            let b = Box::leak(vec![0u8; n].into_boxed_slice());
-            p.push((b.as_mut_ptr() as usize, n));
+/// The one set of sockets and buffers of the process, between two inputs. Leaking a fresh set per input
+/// exhausts memory within seconds and is a harness bug, not an engine one. A plain static, not a
+/// thread_local: those are destroyed before LeakSanitizer scans at exit, and it would then report the
+/// buffers as leaked.
+static STORAGE: std::sync::Mutex<Option<Storage>> = std::sync::Mutex::new(None);
+
+fn storage() -> Storage {
+    fn leak(n: usize) -> &'static mut [u8] {
+        Box::leak(vec![0u8; n].into_boxed_slice())
+    }
+    STORAGE.lock().unwrap().take().unwrap_or_else(|| {
+        let socks: Vec<Sock> = (0..8).map(|_| Sock::new(leak(2048), leak(2048))).collect();
+        Storage {
+            socks: Box::leak(socks.into_boxed_slice()),
+            lo: leak(LO_STORAGE),
         }
-        p[slot]
-    };
-    assert_eq!(len, n);
-    // SAFETY: the allocation was leaked above, so it lives for the whole process; the fuzzer is
-    // single-threaded and every borrow handed out for an earlier input died with that input's
-    // `Tcp` (dropped at the end of the closure), so this is the only live reference.
-    let s = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
-    s.fill(0);
-    s
+    })
 }
 
 fuzz_target!(|data: &[u8]| {
     let (a, b) = ([10, 0, 0, 1], [10, 0, 0, 2]);
     let _ = net::tcp_wire::parse(data, a, b);
-    let st = Storage {
-        rx: std::array::from_fn(|i| buf(i, 2048)),
-        tx: std::array::from_fn(|i| buf(8 + i, 2048)),
-        lo: buf(16, LO_STORAGE),
-    };
     let seed: [u8; 32] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
-    let mut t = Tcp::new(Config::default(), st, seed).unwrap();
+    let mut t = Tcp::new(Config::default(), storage(), seed).unwrap();
     t.set_local_ip(b);
     if let Ok(l) = t.open() {
         let _ = t.bind(l, [0; 4], 80);
@@ -66,4 +57,5 @@ fuzz_target!(|data: &[u8]| {
         now += 100;
         t.poll(now, &mut out);
     }
+    *STORAGE.lock().unwrap() = Some(t.into_storage());
 });

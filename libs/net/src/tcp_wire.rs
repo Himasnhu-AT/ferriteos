@@ -1,9 +1,10 @@
-//! TCP segment header: strict parsing and building (RFC 9293 section 3.1, options per RFC 7323).
+//! TCP segment header: strict parsing and building (RFC 9293 section 3.1, options per RFC 7323 and
+//! RFC 2018).
 //!
 //! Anything the stack does not implement is refused with its own error instead of being ignored:
 //! reserved bits, ECN bits, the urgent pointer, flag combinations that no state machine produces,
-//! malformed options. Unknown options of a valid length (SACK-permitted, timestamps, ...) are
-//! skipped, as the standard requires.
+//! malformed options. Unknown options of a valid length (timestamps, ...) are skipped, as the standard
+//! requires.
 use crate::{Error, Ipv4, checksum, ipv4};
 
 pub const HEADER_LEN: usize = 20;
@@ -15,6 +16,31 @@ pub const ACK: u8 = 0x10;
 pub const URG: u8 = 0x20;
 /// Largest window scale shift (RFC 7323).
 pub const MAX_WSCALE: u8 = 14;
+
+/// The most SACK blocks the option area has room for.
+pub const MAX_SACKS: usize = 4;
+
+/// The SACK blocks of a segment: ranges of sequence numbers, first and one past the last. What they
+/// say is not checked here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sacks {
+    blocks: [(u32, u32); MAX_SACKS],
+    n: u8,
+}
+
+impl Sacks {
+    /// Adds a block; without effect when there are [`MAX_SACKS`].
+    pub fn push(&mut self, first: u32, end: u32) {
+        if let Some(b) = self.blocks.get_mut(usize::from(self.n)) {
+            *b = (first, end);
+            self.n += 1;
+        }
+    }
+
+    pub fn blocks(&self) -> &[(u32, u32)] {
+        &self.blocks[..usize::from(self.n)]
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Header {
@@ -29,6 +55,10 @@ pub struct Header {
     pub mss: Option<u16>,
     /// Window scale option (SYN only).
     pub wscale: Option<u8>,
+    /// SACK-permitted option (SYN only).
+    pub sack_permitted: bool,
+    /// SACK option (never in a SYN).
+    pub sacks: Sacks,
 }
 
 impl Header {
@@ -37,17 +67,32 @@ impl Header {
     }
 }
 
-/// Length of the header `h` is written with: 20 bytes, plus 8 for the SYN options we send.
+/// Length of the header `h` is written with: 20 bytes, plus 8 for MSS and window scale, 4 for
+/// SACK-permitted, and 4 and 8 for each block for SACK.
 pub fn header_len(h: &Header) -> usize {
+    let mut n = HEADER_LEN;
     if h.mss.is_some() || h.wscale.is_some() {
-        HEADER_LEN + 8
-    } else {
-        HEADER_LEN
+        n += 8;
+    }
+    if h.sack_permitted {
+        n += 4;
+    }
+    match h.sacks.blocks().len() {
+        0 => n,
+        blocks => n + 4 + 8 * blocks,
     }
 }
 
-fn parse_options(opts: &[u8], syn: bool) -> Result<(Option<u16>, Option<u8>), Error> {
-    let (mut mss, mut ws) = (None, None);
+#[derive(Default)]
+struct Options {
+    mss: Option<u16>,
+    wscale: Option<u8>,
+    sack_permitted: bool,
+    sacks: Sacks,
+}
+
+fn parse_options(opts: &[u8], syn: bool) -> Result<Options, Error> {
+    let mut o = Options::default();
     let mut i = 0;
     while i < opts.len() {
         match opts[i] {
@@ -61,21 +106,43 @@ fn parse_options(opts: &[u8], syn: bool) -> Result<(Option<u16>, Option<u8>), Er
                 let body = &opts[i + 2..i + len];
                 match kind {
                     2 => {
-                        if len != 4 || !syn || mss.is_some() {
+                        if len != 4 || !syn || o.mss.is_some() {
                             return Err(Error::BadOption);
                         }
                         let v = u16::from_be_bytes([body[0], body[1]]);
                         if v == 0 {
                             return Err(Error::BadOption);
                         }
-                        mss = Some(v);
+                        o.mss = Some(v);
                     }
                     3 => {
-                        if len != 3 || !syn || ws.is_some() {
+                        if len != 3 || !syn || o.wscale.is_some() {
                             return Err(Error::BadOption);
                         }
                         // RFC 7323: a shift above 14 is treated as 14
-                        ws = Some(body[0].min(MAX_WSCALE));
+                        o.wscale = Some(body[0].min(MAX_WSCALE));
+                    }
+                    4 => {
+                        if len != 2 || !syn || o.sack_permitted {
+                            return Err(Error::BadOption);
+                        }
+                        o.sack_permitted = true;
+                    }
+                    5 => {
+                        let (blocks, rest) = body.as_chunks::<8>();
+                        if blocks.is_empty()
+                            || !rest.is_empty()
+                            || syn
+                            || !o.sacks.blocks().is_empty()
+                        {
+                            return Err(Error::BadOption);
+                        }
+                        for b in blocks {
+                            o.sacks.push(
+                                u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                                u32::from_be_bytes([b[4], b[5], b[6], b[7]]),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -83,7 +150,7 @@ fn parse_options(opts: &[u8], syn: bool) -> Result<(Option<u16>, Option<u8>), Er
             }
         }
     }
-    Ok((mss, ws))
+    Ok(o)
 }
 
 /// Parses a segment carried in an IPv4 packet from `src` to `dst`. Rejects, each with its own
@@ -133,14 +200,20 @@ pub fn parse(seg: &[u8], src: Ipv4, dst: Ipv4) -> Result<(Header, &[u8]), Error>
         ack: u32::from_be_bytes([seg[8], seg[9], seg[10], seg[11]]),
         flags,
         window: u16::from_be_bytes([seg[14], seg[15]]),
-        mss: None,
-        wscale: None,
+        ..Header::default()
     };
     if h.src_port == 0 || h.dst_port == 0 {
         return Err(Error::BadAddress);
     }
-    let (mss, wscale) = parse_options(&seg[HEADER_LEN..hl], syn)?;
-    Ok((Header { mss, wscale, ..h }, &seg[hl..]))
+    let o = parse_options(&seg[HEADER_LEN..hl], syn)?;
+    let h = Header {
+        mss: o.mss,
+        wscale: o.wscale,
+        sack_permitted: o.sack_permitted,
+        sacks: o.sacks,
+        ..h
+    };
+    Ok((h, &seg[hl..]))
 }
 
 /// Completes the segment in `buf`: the payload (`payload_len` bytes) must already be at
@@ -157,7 +230,9 @@ pub fn finish(
     if total > buf.len() || total > ipv4::MTU - ipv4::HEADER_LEN {
         return Err(Error::NoSpace);
     }
-    if (h.mss.is_some() || h.wscale.is_some()) && h.flags & SYN == 0 {
+    let of_syn = h.mss.is_some() || h.wscale.is_some() || h.sack_permitted;
+    let syn = h.flags & SYN != 0;
+    if (of_syn && !syn) || (syn && !h.sacks.blocks().is_empty()) {
         return Err(Error::BadOption);
     }
     buf[0..2].copy_from_slice(&h.src_port.to_be_bytes());
@@ -171,23 +246,26 @@ pub fn finish(
     if hl > HEADER_LEN {
         let o = &mut buf[HEADER_LEN..hl];
         o.fill(1); // NOP
-        let mut i = 0;
+        // every option starts on a word boundary, after the NOPs that are in place already
         if let Some(m) = h.mss {
-            o[i] = 2;
-            o[i + 1] = 4;
-            o[i + 2..i + 4].copy_from_slice(&m.to_be_bytes());
-            i += 4;
+            o[0..2].copy_from_slice(&[2, 4]);
+            o[2..4].copy_from_slice(&m.to_be_bytes());
         }
         if let Some(w) = h.wscale {
-            // pad to a word boundary with the NOP already in place, then kind, length, shift
-            o[i] = 1;
-            o[i + 1] = 3;
-            o[i + 2] = 3;
-            o[i + 3] = w.min(MAX_WSCALE);
-            i += 4;
+            o[5..8].copy_from_slice(&[3, 3, w.min(MAX_WSCALE)]);
         }
-        // bytes beyond `i` stay NOP; an absent MSS leaves four NOPs in front
-        let _ = i;
+        if h.sack_permitted {
+            let at = o.len() - 2;
+            o[at..].copy_from_slice(&[4, 2]);
+        }
+        let blocks = h.sacks.blocks();
+        if !blocks.is_empty() {
+            o[2..4].copy_from_slice(&[5, (2 + 8 * blocks.len()) as u8]);
+            for (b, to) in blocks.iter().zip(o[4..].chunks_exact_mut(8)) {
+                to[..4].copy_from_slice(&b.0.to_be_bytes());
+                to[4..].copy_from_slice(&b.1.to_be_bytes());
+            }
+        }
     }
     let acc = checksum::pseudo_header(src, dst, ipv4::PROTO_TCP, total as u16);
     let c = checksum::finish(checksum::add(acc, &buf[..total]));

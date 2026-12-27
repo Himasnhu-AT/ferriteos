@@ -48,6 +48,7 @@ impl Conn {
             window: 8192,
             mss: None,
             wscale: None,
+            ..Header::default()
         };
         craft(B_IP, A_IP, &h, payload)
     }
@@ -129,6 +130,7 @@ fn syn_on_an_established_connection_is_challenged_not_obeyed() {
         window: 100,
         mss: Some(536),
         wscale: None,
+        ..Header::default()
     };
     let seg = craft(B_IP, A_IP, &h, &[]);
     let out = k.inject(&seg);
@@ -238,10 +240,11 @@ fn time_wait_ignores_rst_and_reacks_a_retransmitted_fin() {
     assert!(k.d.a.status(k.c).is_err() || k.d.a.status(k.c).unwrap().state != State::TimeWait);
 }
 
-#[test]
-fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
+/// A is the server, B the client; A shuts its connection down first and is in TIME-WAIT. Returns
+/// A's listener, A's end of the connection, which is still held, and a new SYN of the same client
+/// with a higher sequence number.
+fn server_in_time_wait() -> (Duo, SockId, SockId, Header) {
     let mut d = Duo::new(cfg(), 8 * 1024, 8 * 1024);
-    // A is the server, B the client; A closes first and holds TIME-WAIT
     let l = d.a.open().unwrap();
     d.a.bind(l, [0; 4], 80).unwrap();
     d.a.listen(l, 2).unwrap();
@@ -264,19 +267,57 @@ fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
         window: 1000,
         mss: Some(1460),
         wscale: None,
+        ..Header::default()
     };
-    let seg = craft(B_IP, A_IP, &h, &[]);
+    (d, l, s, h)
+}
+
+/// Feeds a segment of B to A; returns what A sent back.
+fn from_b(d: &mut Duo, h: &Header) -> Vec<Header> {
     let mut out = vec![];
     let now = d.now;
-    d.a.rx_segment(now, B_IP, A_IP, &seg, &mut |s, d, b| {
-        out.push(tcp_wire::parse(b, s, d).unwrap().0);
-        Ok(())
-    })
+    d.a.rx_segment(
+        now,
+        B_IP,
+        A_IP,
+        &craft(B_IP, A_IP, h, &[]),
+        &mut |s, d, b| {
+            out.push(tcp_wire::parse(b, s, d).unwrap().0);
+            Ok(())
+        },
+    )
     .unwrap();
+    out
+}
+
+#[test]
+fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
+    let (mut d, _, s, h) = server_in_time_wait();
+    d.a.close(s, d.now).unwrap();
+    let out = from_b(&mut d, &h);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].flags, SYN | ACK);
     assert_eq!(out[0].ack, h.seq.wrapping_add(1));
+    assert_eq!(d.a.status(s), Err(Error::BadSocket));
     // a SYN that is not higher is challenged instead
+}
+
+#[test]
+fn a_new_syn_does_not_take_a_time_wait_socket_from_its_holder() {
+    let (mut d, l, s, h) = server_in_time_wait();
+    let before = d.a.info(s).unwrap();
+    let out = from_b(&mut d, &h);
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].flags, ACK, "a challenge ACK");
+    assert_eq!(out[0].ack, before.rcv_nxt);
+    assert_eq!(d.a.stats().challenge_acks, 1);
+    assert_eq!(d.a.status(s).unwrap().state, State::TimeWait);
+    assert_eq!(d.a.in_use(), 2, "the listener and the old connection");
+    // once it is closed, the client's next try gets through
+    d.a.close(s, d.now).unwrap();
+    assert_eq!(from_b(&mut d, &h)[0].flags, SYN | ACK);
+    assert_eq!(d.a.in_use(), 2);
+    assert!(d.a.status(l).is_ok());
 }
 
 #[test]
@@ -293,7 +334,7 @@ fn the_table_makes_room_by_evicting_the_oldest_time_wait() {
     d.b.bind(l, [0; 4], 80).unwrap();
     d.b.listen(l, 4).unwrap();
     // open and close connections until the client table is full of TIME-WAIT slots
-    for _ in 0..net::tcp::MAX_SOCKETS {
+    for _ in 0..tcp_common::TABLE {
         let c = d.a.open().unwrap();
         d.a.connect(c, d.now, A_IP, (B_IP, 80)).unwrap();
         d.run_until(5000, |d| d.b.status(l).unwrap().acceptable);
@@ -303,7 +344,7 @@ fn the_table_makes_room_by_evicting_the_oldest_time_wait() {
         d.b.close(s, d.now).unwrap();
         d.run(60);
     }
-    assert_eq!(d.a.in_use(), net::tcp::MAX_SOCKETS);
+    assert_eq!(d.a.in_use(), tcp_common::TABLE);
     // everything is TIME-WAIT, yet a new connection can still be made
     let c = d.a.open().unwrap();
     assert!(d.a.stats().time_wait_evicted >= 1);
@@ -328,6 +369,7 @@ fn syn_flood_cannot_starve_established_connections_or_the_table() {
             window: 1000,
             mss: Some(1460),
             wscale: None,
+            ..Header::default()
         };
         let seg = craft([10, 0, 0, 9], B_IP, &h, &[]);
         let now = k.d.now;
@@ -369,6 +411,7 @@ fn segments_for_closed_ports_get_a_rate_limited_rst() {
             window: 10,
             mss: None,
             wscale: None,
+            ..Header::default()
         };
         let seg = craft(B_IP, A_IP, &h, &[]);
         let now = k.d.now;

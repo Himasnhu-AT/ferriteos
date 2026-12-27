@@ -23,6 +23,7 @@ const OPT_PAD: u8 = 0;
 const OPT_MASK: u8 = 1;
 const OPT_ROUTER: u8 = 3;
 const OPT_DNS: u8 = 6;
+const OPT_NTP: u8 = 42;
 const OPT_REQUESTED_IP: u8 = 50;
 const OPT_LEASE: u8 = 51;
 const OPT_OVERLOAD: u8 = 52;
@@ -67,6 +68,8 @@ pub struct Message {
     pub mask: Option<Ipv4>,
     pub router: Option<Ipv4>,
     pub dns: [Option<Ipv4>; MAX_DNS],
+    /// The first time server.
+    pub ntp: Option<Ipv4>,
     pub requested_ip: Option<Ipv4>,
 }
 
@@ -88,7 +91,7 @@ fn set_once<T>(slot: &mut Option<T>, v: T) -> Result<(), Error> {
 /// Parses a DHCP message from a UDP payload. Strict: at least 240 bytes, op 1 or 2, htype 1, hlen 6,
 /// the magic cookie, an END option, every option fully inside the buffer, only zero bytes after END,
 /// a message type of 1..=8, no option overload, no repeated option among those we read, and
-/// fixed-size options with exactly their size (router and DNS: a non-empty multiple of 4).
+/// fixed-size options with exactly their size (router, DNS and time servers: a non-empty multiple of 4).
 pub fn parse(p: &[u8]) -> Result<Message, Error> {
     if p.len() < FIXED_LEN + MAGIC.len() {
         return Err(Error::Truncated);
@@ -117,6 +120,7 @@ pub fn parse(p: &[u8]) -> Result<Message, Error> {
         mask: None,
         router: None,
         dns: [None; MAX_DNS],
+        ntp: None,
         requested_ip: None,
     };
     let opts = &p[FIXED_LEN + 4..];
@@ -175,12 +179,14 @@ pub fn parse(p: &[u8]) -> Result<Message, Error> {
                 fixed4(d)?;
                 set_once(&mut m.mask, ip_at(d))?;
             }
-            OPT_ROUTER | OPT_DNS => {
+            OPT_ROUTER | OPT_DNS | OPT_NTP => {
                 if d.is_empty() || d.len() % 4 != 0 {
                     return Err(Error::BadOption);
                 }
                 if code == OPT_ROUTER {
                     set_once(&mut m.router, ip_at(d))?;
+                } else if code == OPT_NTP {
+                    set_once(&mut m.ntp, ip_at(d))?;
                 } else {
                     if m.dns[0].is_some() {
                         return Err(Error::BadOption);
@@ -219,7 +225,7 @@ struct Build {
 }
 
 fn build(out: &mut [u8], mac: Mac, b: &Build) -> Result<usize, Error> {
-    let need = FIXED_LEN + 4 + 3 + 6 + 6 + 6 + 1;
+    let need = FIXED_LEN + 4 + 3 + 6 + 6 + 7 + 1;
     let o = out.get_mut(..need).ok_or(Error::NoSpace)?;
     o.fill(0);
     o[0] = OP_REQUEST;
@@ -251,7 +257,10 @@ fn build(out: &mut [u8], mac: Mac, b: &Build) -> Result<usize, Error> {
     if let Some(ip) = b.server_id {
         put(OPT_SERVER_ID, &ip);
     }
-    put(OPT_PARAM_LIST, &[OPT_MASK, OPT_ROUTER, OPT_DNS, OPT_LEASE]);
+    put(
+        OPT_PARAM_LIST,
+        &[OPT_MASK, OPT_ROUTER, OPT_DNS, OPT_LEASE, OPT_NTP],
+    );
     o[i] = OPT_END;
     i += 1;
     Ok(i)
@@ -274,6 +283,7 @@ pub struct Lease {
     pub mask: Ipv4,
     pub router: Option<Ipv4>,
     pub dns: Option<Ipv4>,
+    pub ntp: Option<Ipv4>,
     pub server: Ipv4,
     /// Lease length in seconds ([`INFINITE`] for none).
     pub lease_s: u32,
@@ -595,6 +605,7 @@ impl Client {
             mask,
             router,
             dns: m.dns.iter().flatten().copied().find(|d| usable_host(*d)),
+            ntp: m.ntp.filter(|n| usable_host(*n)),
             server,
             lease_s,
             t1_s: t1,

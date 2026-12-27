@@ -94,6 +94,34 @@ const EINVAL: i64 = -22;
 /// The account the system probe starts a child as.
 const USER_UID: u32 = 1000;
 
+/// The system process may set the clock, but not to anything.
+fn system_clock() {
+    for ms in [
+        0,
+        1,
+        net::ntp::MIN_UNIX_MS - 1,
+        net::ntp::MAX_UNIX_MS,
+        u64::MAX,
+    ] {
+        if clock_set(ms) != EINVAL {
+            fail(76, "the clock took an impossible time");
+        }
+    }
+    if syscall(SYS_CLOCK, 2, net::ntp::MIN_UNIX_MS, 0) != EINVAL {
+        fail(77, "the clock call took an unknown operation");
+    }
+    let (now, t0) = (clock_secs(), uptime_ms());
+    let next_year = now.max(net::ntp::MIN_UNIX_MS / 1000) + 31_536_000;
+    if clock_set(next_year * 1000) != 0 || clock_secs().wrapping_sub(next_year) > 5 {
+        fail(78, "a system process could not set the clock");
+    }
+    // the rest of the boot goes on with the right time, if there was one
+    let back = now * 1000 + (uptime_ms() - t0);
+    if back >= net::ntp::MIN_UNIX_MS && clock_set(back) != 0 {
+        fail(79, "the clock could not be set back");
+    }
+}
+
 /// The system process chooses uids through the checked path: what it may and may not ask for.
 fn system_choose_uid() {
     // the kernel refuses a uid that is no account, system programs, and a mask word with stray bits
@@ -148,6 +176,11 @@ fn asuser() -> ! {
         if spawn_user("sandbox-probe", &["inherit"], NO_CAP, 0, uid) != EPERM {
             fail(61, "an unprivileged process chose a uid");
         }
+    }
+    // it cannot set the clock, and asking for nonsense says so
+    let before = clock_secs();
+    if clock_set(net::ntp::MAX_UNIX_MS - 1) != EPERM || clock_secs().abs_diff(before) > 5 {
+        fail(75, "an unprivileged process could set the clock");
     }
     // 2. its children keep its uid
     if spawn_args("sandbox-probe", &["inherit"], NO_CAP, 0) < 0 {
@@ -843,6 +876,7 @@ fn system() -> ! {
     if reap() != 0 {
         fail(5, "the unprivileged probe failed");
     }
+    system_clock();
     system_choose_uid();
     // after the bomb, a system process can still start programs and a job slot is free again
     if spawn("hello", NO_CAP, 0) < 0 {

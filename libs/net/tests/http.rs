@@ -1,5 +1,8 @@
 //! URL and HTTP response-head parsing: every rule has its own case.
-use net::http::{Body, BodyError, Head, HeadError, Host, MAX_HEAD, Scheme, Url, UrlError};
+use net::http::{
+    Body, BodyError, FieldError, Head, HeadError, Host, MAX_HEAD, ReqBody, Request, Scheme, Url,
+    UrlError, parse_field, valid_method,
+};
 
 #[test]
 fn urls_that_are_accepted() {
@@ -116,6 +119,98 @@ fn request_is_exact_and_bounded() {
     // too small a buffer is reported, never truncated silently
     for cap in 0..n {
         assert_eq!(u.request("x", &mut b[..cap]), None, "cap {cap}");
+    }
+}
+
+#[test]
+fn a_request_with_a_method_headers_and_a_body_is_exact() {
+    let url = Url::parse("https://example.com?x").unwrap();
+    let mut b = [0u8; 512];
+    let mut write = |method, headers: &[(&str, &str)], body| {
+        let r = Request {
+            method,
+            url: &url,
+            agent: "a",
+            headers,
+            body,
+        };
+        let n = r.write(&mut b).unwrap();
+        for cap in 0..n {
+            assert_eq!(r.write(&mut b[..cap]), None, "cap {cap}");
+        }
+        let n = r.write(&mut b).unwrap();
+        String::from_utf8(b[..n].to_vec()).unwrap()
+    };
+    let form = ReqBody {
+        len: 1234567890123,
+        content_type: Some("text/x"),
+    };
+    assert_eq!(
+        write("PUT", &[("X-A", "1"), ("x-a", "2")], Some(form)),
+        "PUT /?x HTTP/1.0\r\nHost: example.com\r\nUser-Agent: a\r\nAccept: */*\r\nContent-Type: text/x\r\n\
+         Content-Length: 1234567890123\r\nX-A: 1\r\nx-a: 2\r\nConnection: close\r\n\r\n"
+    );
+    // the caller's headers take the place of ours, and an empty one removes ours
+    let mine = [
+        ("host", "other"),
+        ("USER-AGENT", "b"),
+        ("accept", ""),
+        ("content-type", "c/d"),
+    ];
+    assert_eq!(
+        write("POST", &mine, Some(ReqBody { len: 0, ..form })),
+        "POST /?x HTTP/1.0\r\nContent-Length: 0\r\nhost: other\r\nUSER-AGENT: b\r\ncontent-type: c/d\r\n\
+         Connection: close\r\n\r\n"
+    );
+}
+
+#[test]
+fn request_headers_and_methods_are_checked() {
+    assert_eq!(parse_field("X-Y:  a: b \t"), Ok(("X-Y", "a: b")));
+    assert_eq!(parse_field("X:"), Ok(("X", "")));
+    assert_eq!(parse_field("X: a\tb"), Ok(("X", "a\tb")));
+    assert_eq!(parse_field("X: \u{fc}"), Ok(("X", "\u{fc}")));
+    for (s, e) in [
+        ("", FieldError::NoColon),
+        ("X", FieldError::NoColon),
+        (": a", FieldError::BadName),
+        ("X : a", FieldError::BadName),
+        ("X\r\nY: a", FieldError::BadName),
+        ("X: a\r\nY: b", FieldError::BadValue),
+        ("X: a\n", FieldError::BadValue),
+        ("X: a\0", FieldError::BadValue),
+        ("content-LENGTH: 5", FieldError::Framing),
+        ("Transfer-Encoding: chunked", FieldError::Framing),
+        ("Connection: keep-alive", FieldError::Framing),
+    ] {
+        assert_eq!(parse_field(s), Err(e), "{s:?}");
+    }
+    for m in ["GET", "POST", "PROPFIND", "x-y"] {
+        assert!(valid_method(m), "{m}");
+    }
+    let long = "A".repeat(33);
+    for m in ["", "GET /", "A\r\nB", "CONNECT", &long] {
+        assert!(!valid_method(m), "{m}");
+    }
+}
+
+#[test]
+fn some_answers_have_no_body_whatever_they_announce() {
+    let of = |method, s: &str| Body::answering(method, &head(s).unwrap().unwrap());
+    let ok = "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n";
+    assert_eq!(of("GET", ok).feed(0), Ok(false));
+    for (method, s) in [
+        ("HEAD", ok),
+        ("HEAD", "HTTP/1.0 200 OK\r\n\r\n"),
+        ("POST", "HTTP/1.0 204 No Content\r\n\r\n"),
+        (
+            "GET",
+            "HTTP/1.0 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+        ),
+    ] {
+        assert_eq!(of(method, s).feed(0), Ok(true), "{method} {s}");
+        assert_eq!(of(method, s).feed(1), Err(BodyError::TooMuch));
+        assert_eq!(of(method, s).finish(), Ok(()));
     }
 }
 

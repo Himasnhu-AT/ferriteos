@@ -3,7 +3,7 @@ Run through scripts/desktop-test.sh.
 
 usage: desktop_test.py DEV_KERNEL RELEASE_KERNEL [SCENARIO...]
 """
-import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import calendar, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading, time
 
 
 class Failed(Exception):
@@ -169,9 +169,19 @@ def disk_unusable_dev(dev, release):
         m.close()
 
 
+def wait_for_lease(m):
+    end = time.monotonic() + 30
+    while "net: DHCP lease 10.0.2.15" not in m.text():
+        if time.monotonic() > end:
+            raise Failed("the network did not get its DHCP lease")
+        time.sleep(0.2)
+
+
 def console_login(dev, release):
-    """With ferrite.login=1 there is one set of services, the console's, whatever the display shows."""
-    m = Machine(release, disk=bytes(8 * MIB), append="ferrite.login=1")
+    """With ferrite.login=1 there is one set of services, the console's, whatever the display shows. With
+    ferrite.ntp=off nothing sets the clock, although there is a network."""
+    m = Machine(release, disk=bytes(8 * MIB), append="ferrite.login=1 ferrite.ntp=off",
+                extra=["-netdev", "user,id=n0", "-device", "virtio-net-device,netdev=n0"])
     try:
         m.expect("desktop: ", BOOT_SECS)
         m.expect("This system has no password yet", 120)
@@ -181,6 +191,11 @@ def console_login(dev, release):
         if m.text().split("Hello Ferrite", 1)[1].count("authd: serving") != 1:
             raise Failed("more than one login service was started")
         m.expect_anywhere("desktop: sign-in is on the serial console")
+        m.expect_anywhere("clock: ferrite.ntp=off: no time server is asked")
+        wait_for_lease(m)
+        time.sleep(3)  # with a lease the time client would speak up at once
+        m.never("timed:")
+        m.never("clock: set from")
     except Failed:
         print(m.text()[-4000:])
         raise
@@ -291,10 +306,34 @@ def no_test_code(dev, release):
             raise Failed("a development password is in the image built without them")
 
 
+def serve_time(sock):
+    """An NTP server with this machine's time. Before each answer it sends one with a wrong cookie and time; the
+    first two questions get nothing else."""
+    asked = 0
+    while True:
+        try:
+            q, who = sock.recvfrom(512)
+        except OSError:
+            return  # closed: the scenario is over
+        if len(q) != 48 or q[0] != 0x23:
+            continue
+        now = lambda ahead=0: struct.pack(">Q", int((time.time() + 2208988800 + ahead) * 2**32) % 2**64)
+        head = struct.pack(">BBbbII4s8x", 0x24, 2, 0, -20, 0, 0, b"TEST")
+        sock.sendto(head + bytes(8) + now(86400 * 400) * 2, who)
+        asked += 1
+        if asked > 2:
+            sock.sendto(head + q[40:48] + now() + now(), who)
+
+
 def console_session(dev, release):
-    """ferrite.login=1 on the product: the disk and the network come up, and a session works on the console."""
-    m = Machine(dev, disk=bytes(8 * MIB), append="ferrite.login=1",
-                extra=["-netdev", "user,id=n0", "-device", "virtio-net-device,netdev=n0"])
+    """ferrite.login=1 on the product: the disk and the network come up, the clock is set from a time server
+    although the real-time clock is years behind, and a session works on the console."""
+    ntp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ntp.bind(("127.0.0.1", 0))  # the guest reaches it as 10.0.2.2
+    threading.Thread(target=serve_time, args=(ntp,), daemon=True).start()
+    m = Machine(dev, disk=bytes(8 * MIB), append="ferrite.login=1 ferrite.ntp=10.0.2.2:%d" % ntp.getsockname()[1],
+                extra=["-netdev", "user,id=n0", "-device", "virtio-net-device,netdev=n0",
+                       "-rtc", "base=2001-02-03T04:05:06"])
     try:
         m.expect("virtio-blk: 16384 sectors", BOOT_SECS)
         m.expect("vfsd: formatted a blank disk", 120)
@@ -315,6 +354,27 @@ def console_session(dev, release):
         for name in ("apps", "bin"):
             if name in root.split():
                 raise Failed("the console login created /" + name)
+        end = time.monotonic() + 120
+        while "timed: the clock follows the time server" not in m.text():
+            if time.monotonic() > end:
+                raise Failed("the clock was not set from the time server")
+            time.sleep(0.2)
+        # it failed twice before, said so once, and did not touch the clock: it was still in 2001
+        before = m.text().split("timed: the clock follows the time server", 1)[0]
+        if before.count("the clock is left alone, trying again") != 1:
+            raise Failed("not exactly one line says that the clock is left alone")
+        changes = re.findall(r"clock: set from (\S+) \S+ UTC to (\S+) \S+ UTC by pid", before)
+        if len(changes) != 1 or changes[0][0] != "2001-02-03" or changes[0][1] < "2025":
+            raise Failed("the changes of the clock in the log are wrong: %s" % changes)
+        start = m.pos
+        m.type("date\n")
+        m.expect("$ ")
+        shown = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC", m.log[start:m.pos].decode("utf-8", "replace"))
+        if not shown:
+            raise Failed("date printed no time")
+        guest = calendar.timegm(time.strptime(shown.group(1), "%Y-%m-%d %H:%M:%S"))
+        if abs(guest - time.time()) > 30:
+            raise Failed("date printed %s, which is not the time" % shown.group(1))
         m.type("echo product-shell-ok > note\n")
         m.expect("$ ")
         m.type("cat note\n")
@@ -322,16 +382,13 @@ def console_session(dev, release):
         m.expect("$ ")
         m.type("exit 0\n")
         m.expect("login: session ended (status 0)")
-        end = time.monotonic() + 30
-        while "net: DHCP lease 10.0.2.15" not in m.text():
-            if time.monotonic() > end:
-                raise Failed("the network did not get its DHCP lease")
-            time.sleep(0.2)
+        wait_for_lease(m)
     except Failed:
         print(m.text()[-4000:])
         raise
     finally:
         m.close()
+        ntp.close()
 
 
 SCENARIOS = [no_test_code, sign_in_lock_unlock, disk_garbage, disk_readonly, disk_too_small, disk_unusable_dev,

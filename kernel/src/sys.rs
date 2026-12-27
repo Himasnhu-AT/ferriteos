@@ -1,6 +1,7 @@
 //! Boot options from the device tree, the real-time clock and the kernel log.
 use crate::mm;
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// PL031 real-time clock on the QEMU virt machine (seconds since the Unix epoch).
 const RTC: usize = mm::mmio(0x0901_0000);
@@ -21,7 +22,52 @@ fn klog_locked(msg: &str) {
     l.push(alloc::format!("[{:>5}.{:03}] {msg}", t / 1000, t % 1000));
 }
 
+/// The time in ms since the Unix epoch at which the machine was switched on, as it follows from the
+/// time that was last set; 0 = none was, and the real-time clock counts.
+static BOOTED_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sets the time for process `pid`. The caller has checked that it is a plausible one. Every change is in
+/// the kernel log, also a small one, so that many of them do not add up unseen; one of more than a second
+/// is on the console too.
+pub fn set_unix_time_ms(now: u64, pid: u32) {
+    let old = unix_time_ms();
+    BOOTED_AT_MS.store(now - crate::desktop::uptime_ms(), Ordering::Relaxed);
+    let line = alloc::format!("clock: set from {} to {} by pid {pid}", Utc(old), Utc(now));
+    klog(&line);
+    if old.abs_diff(now) > 1000 {
+        crate::println!("{line}");
+    }
+}
+
+/// A time in ms since the Unix epoch, written as a date.
+struct Utc(u64);
+impl core::fmt::Display for Utc {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let c = deskui::clock::Civil::from_unix(self.0 / 1000);
+        write!(f, "{:04}-{:02}-{:02} ", c.year, c.month, c.day)?;
+        write!(f, "{:02}:{:02}:{:02}", c.hour, c.minute, c.second)?;
+        write!(f, ".{:03} UTC", self.0 % 1000)
+    }
+}
+
+/// The time was set, so it does not come from the real-time clock.
+pub fn time_was_set() -> bool {
+    BOOTED_AT_MS.load(Ordering::Relaxed) != 0
+}
+
+/// Seconds since the Unix epoch.
 pub fn unix_time() -> u64 {
+    unix_time_ms() / 1000
+}
+
+fn unix_time_ms() -> u64 {
+    match BOOTED_AT_MS.load(Ordering::Relaxed) {
+        0 => rtc() * 1000,
+        booted_at => booted_at + crate::desktop::uptime_ms(),
+    }
+}
+
+fn rtc() -> u64 {
     // SAFETY: the RTC data register is a device MMIO word inside the kernel's mapped device region.
     let v = unsafe { core::ptr::read_volatile(RTC as *const u32) };
     v as u64
@@ -66,6 +112,23 @@ pub fn power_test() -> Option<fdt::PowerTest> {
     }
 }
 
+/// What `ferrite.ntp` was given. It is read before there is a heap.
+static NTP: spin::Mutex<([u8; fdt::MAX_NTP], usize)> = spin::Mutex::new(([0; fdt::MAX_NTP], 0));
+
+/// Starts the program that sets the clock from a time server, unless `ferrite.ntp=off` was given.
+#[cfg(not(feature = "selftest"))]
+pub fn start_time_client() {
+    let (name, len) = *NTP.lock();
+    let server = core::str::from_utf8(&name[..len]).unwrap_or("");
+    if server == "off" {
+        crate::println!("clock: ferrite.ntp=off: no time server is asked");
+        return;
+    }
+    let args = [server];
+    let args = if len > 0 { &args[..] } else { &[] };
+    crate::proc::spawn_program_args("timed", args).unwrap_or_else(|e| panic!("spawn timed: {e}"));
+}
+
 /// `ferrite.login=1` was given: start the interactive login on the console.
 pub fn login() -> bool {
     LOGIN.load(core::sync::atomic::Ordering::Relaxed)
@@ -105,6 +168,11 @@ pub fn probe_dtb(x0: usize) {
     let opts = fdt::BootOptions::parse(bootargs)
         .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
+    if let Some(server) = opts.ntp {
+        let mut ntp = NTP.lock();
+        ntp.0[..server.len()].copy_from_slice(server.as_bytes());
+        ntp.1 = server.len();
+    }
     #[cfg(feature = "selftest")]
     {
         LOGIN_TEST.store(opts.login_test, core::sync::atomic::Ordering::Relaxed);

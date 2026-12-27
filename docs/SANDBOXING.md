@@ -7,7 +7,7 @@ first written against and have drifted, and section 3 describes that commit exce
 
 Enforced today:
 - **Process identity and spawn policy** (`libs/sandbox`): class, uid, spawn depth and job per process, system programs that only system processes may start by
-  name, 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
+  name (also `timed`, because only a system process can set the clock), 32 processes per job, a reserve of thread slots. A child of a confined process is confined. The name list is a stopgap until the Spawner capability (M23.4).
 - **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 64-bit mask of the call numbers it may make, checked first in `dispatch`; a refused call
   is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only narrows; a child inherits it, and the
   utilities the shell starts get a small allowlist. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
@@ -105,7 +105,7 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot; the table is still fixed (16 sessions), with no per-app cap.* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
 | G12 | *Closed since: per-uid limits on space and metadata, and the filesystem is as large as its disk (1 MiB in memory when there is none).* **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
 | G13 | **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
-| G14 | *Partly closed since: TCP sockets are capabilities and creating them or resolving names needs a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
+| G14 | *Partly closed since: TCP and UDP sockets are capabilities; creating or connecting them, naming the destination of a datagram and resolving names need a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
 | G15 | **Display**: the compositor is not connected; no per-window input routing; no read-only shm mapping for the compositor. | ROADMAP M9-M11 table |
 | G16 | **No audit log**; denials print to the console at best. | `syscall.rs:463` (`user fault` println) |
 | G17 | *Partly closed since: there is an entropy source (virtio-rng) and programs can be started from files; there are still no signed packages.* **No installer/packaging**: programs are linked into the kernel image; no signature scheme (Ed25519 is M18), no entropy source for uids/nonces. | `proc.rs:232`, README |

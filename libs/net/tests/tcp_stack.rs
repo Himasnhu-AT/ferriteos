@@ -182,6 +182,7 @@ fn syn_frame(dst: net::Ipv4, src: net::Ipv4, port: u16) -> Vec<u8> {
         window: 1000,
         mss: Some(1460),
         wscale: None,
+        ..net::tcp_wire::Header::default()
     };
     let mut seg = vec![0u8; 28];
     let n = net::tcp_wire::finish(&mut seg, src, dst, &h, 0).unwrap();

@@ -488,6 +488,8 @@ pub static PROGRAMS: &[(&str, &[u8])] = programs!(
     "nc",
     "host",
     "wget",
+    "curl",
+    "timed",
 );
 
 /// The programs that only the boot self-tests run.

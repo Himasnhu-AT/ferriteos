@@ -68,6 +68,43 @@ fn mutate(r: &mut Rng, seed: &[u8]) -> Vec<u8> {
     f
 }
 
+/// A part of a UDP packet to a port that has a socket.
+fn fragment(offset: usize, more: bool, data: &[u8]) -> Vec<u8> {
+    let whole = udp_datagram(GW, IP, 1234, 5678, &[7; 101]);
+    let part = ipv4::Part { offset, more };
+    let h = ipv4::Header {
+        src: GW,
+        dst: IP,
+        proto: ipv4::PROTO_UDP,
+        ttl: 64,
+        id: 1,
+    };
+    let mut p = vec![0; 20];
+    ipv4::emit_part(&mut p, &h, part, data.len()).unwrap();
+    p.extend_from_slice(&whole[offset..offset + data.len()]);
+    eth_frame(US, GW_MAC, eth::ETHERTYPE_IPV4, &p)
+}
+
+/// UDP sockets, one of them on port 5678, and room for fragments.
+fn with_sockets() -> World {
+    use net::{Owner, reassembly::Slot, udp_sock};
+    fn leak<T>(v: Vec<T>) -> &'static mut [T] {
+        Box::leak(v.into_boxed_slice())
+    }
+    let mut w = World::new();
+    let socks = (0..2).map(|_| udp_sock::Sock::new(leak(vec![0; 4096])));
+    let slots = (0..3).map(|_| Slot::new(leak(vec![0; ipv4::MAX_PAYLOAD])));
+    let (socks, slots) = (leak(socks.collect()), leak(slots.collect()));
+    w.stack
+        .enable_udp(udp_sock::Config::default(), socks, [5; 32])
+        .unwrap();
+    w.stack.enable_reassembly(slots).unwrap();
+    let u = w.stack.udp().unwrap();
+    let s = u.open(Owner::default()).unwrap();
+    u.bind(s, [0; 4], 5678).unwrap();
+    w
+}
+
 fn seeds() -> Vec<Vec<u8>> {
     let mut s = vec![
         arp_frame(1, GW_MAC, GW, [0; 6], IP),
@@ -75,6 +112,9 @@ fn seeds() -> Vec<Vec<u8>> {
         icmp_echo_frame(US, GW_MAC, GW, IP, false, 1, 1, b"abcdefgh"),
         icmp_echo_frame(US, GW_MAC, GW, IP, true, 0x4645, 1, b"abcdefgh"),
         udp_frame(US, GW_MAC, GW, IP, 1234, 5678, b"junk"),
+        fragment(0, true, &[7; 64]),
+        fragment(64, true, &[7; 32]),
+        fragment(96, false, &[7; 13]),
         udp_frame(
             US,
             GW_MAC,
@@ -145,7 +185,7 @@ fn stack_survives_mutated_frames_in_every_state() {
     let seeds = seeds();
     let mut total = 0u32;
     for state in 0..4 {
-        let mut w = World::new();
+        let mut w = with_sockets();
         match state {
             0 => w.dhcp_server = false, // unconfigured, sending DISCOVERs
             1 => w.run(100),            // bound
@@ -195,7 +235,7 @@ fn stack_survives_mutated_frames_in_every_state() {
 #[test]
 fn a_stack_that_is_being_fuzzed_still_works_afterwards() {
     let mut r = Rng(12345);
-    let mut w = World::new();
+    let mut w = with_sockets();
     w.run(100);
     for i in 0..5000 {
         let f = mutate(&mut r, &seeds()[i % 9]);

@@ -229,10 +229,10 @@ pub enum CpuListError {
 
 /// Boot options the kernel understands, from the `ferrite.*` words of the /chosen bootargs string
 /// (QEMU's `-append`). Words without the `ferrite.` prefix belong to someone else and are ignored;
-/// a `ferrite.` word that is not known, or has a value other than `1`, is an error, so a mistyped
+/// a `ferrite.` word that is not known, or has a value that it cannot have, is an error, so a mistyped
 /// option can never silently do nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BootOptions {
+pub struct BootOptions<'a> {
     /// `ferrite.login-test=1`: run the scripted login scenario (it reads the console, which a
     /// test harness feeds).
     pub login_test: bool,
@@ -247,7 +247,13 @@ pub struct BootOptions {
     /// `ferrite.blk-write-test=1`: let the virtio-blk self-test write to the disk. Only for a scratch
     /// disk; without it the self-test only reads.
     pub blk_write_test: bool,
+    /// `ferrite.ntp=HOST[:PORT]`: ask this server for the time, or `ferrite.ntp=off`: ask none. The
+    /// program that asks checks the name.
+    pub ntp: Option<&'a str>,
 }
+
+/// The longest value `ferrite.ntp` can have: a host name and a port.
+pub const MAX_NTP: usize = 253 + 6;
 
 /// What `ferrite.power-test` asks the kernel to do at the end of a headless boot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -271,8 +277,8 @@ pub enum OptionError<'a> {
     NeedsLoginTest,
 }
 
-impl BootOptions {
-    pub fn parse(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
+impl<'a> BootOptions<'a> {
+    pub fn parse(bootargs: &'a str) -> Result<BootOptions<'a>, OptionError<'a>> {
         let mut o = BootOptions::default();
         let (mut seen_test, mut seen_login, mut seen_persist) = (false, false, false);
         let (mut seen_power, mut seen_blk_write) = (false, false);
@@ -288,6 +294,15 @@ impl BootOptions {
                     _ => return Err(OptionError::BadValue(word)),
                 });
                 if core::mem::replace(&mut seen_power, true) {
+                    return Err(OptionError::Duplicate(word));
+                }
+                continue;
+            }
+            if key == "ntp" {
+                if value.is_empty() || value.len() > MAX_NTP {
+                    return Err(OptionError::BadValue(word));
+                }
+                if o.ntp.replace(value).is_some() {
                     return Err(OptionError::Duplicate(word));
                 }
                 continue;
@@ -472,6 +487,23 @@ mod tests {
                 "ferrite.login-test=1 ferrite.persist-check=1 ferrite.blk-write-test=1"
             ),
             Err(OptionError::Conflict)
+        );
+    }
+
+    #[test]
+    fn a_time_server_can_be_named() {
+        assert_eq!(BootOptions::parse("").unwrap().ntp, None);
+        let o = BootOptions::parse("ferrite.login=1 ferrite.ntp=10.0.2.2:4123").unwrap();
+        assert_eq!((o.login, o.ntp), (true, Some("10.0.2.2:4123")));
+        let long = std::format!("ferrite.ntp={}", "a".repeat(MAX_NTP));
+        assert_eq!(BootOptions::parse(&long).unwrap().ntp.unwrap().len(), 259);
+        let longer = std::format!("{long}a");
+        for bad in ["ferrite.ntp", "ferrite.ntp=", &longer] {
+            assert_eq!(BootOptions::parse(bad), Err(OptionError::BadValue(bad)));
+        }
+        assert_eq!(
+            BootOptions::parse("ferrite.ntp=off ferrite.ntp=a"),
+            Err(OptionError::Duplicate("ferrite.ntp=a"))
         );
     }
 

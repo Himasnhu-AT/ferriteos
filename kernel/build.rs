@@ -43,6 +43,8 @@ fn main() {
         "nc",
         "host",
         "wget",
+        "curl",
+        "timed",
         // the utility programs (userland/utils), one binary each
         "ls",
         "cat",
