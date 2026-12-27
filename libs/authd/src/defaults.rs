@@ -45,13 +45,24 @@ const fn params(development: bool) -> Params {
     }
 }
 
-/// Failed-login policy of the development system: three free attempts, then locks of 3 s, 6 s,
-/// 12 s ... up to 15 minutes. The first lock is longer than [Policy::DEFAULT]'s second so a
-/// scripted test can reliably act inside it.
+/// Failed-login policy of a development build: as [Policy::DEFAULT], but the locks start at 3 s
+/// (then 6 s, 12 s ... up to 15 minutes): long enough for a scripted test to act inside the first
+/// one, and short enough for it to wait for the end.
 pub const DEV_POLICY: Policy = Policy {
     base_delay_ms: 3_000,
     ..Policy::DEFAULT
 };
+
+/// The failed-login policy: the production one in every build without the development accounts.
+pub const POLICY: Policy = policy(cfg!(feature = "dev-accounts"));
+
+const fn policy(development: bool) -> Policy {
+    if development {
+        DEV_POLICY
+    } else {
+        Policy::DEFAULT
+    }
+}
 
 /// The service account owning /etc/shadow.
 pub const AUTHD_UID: u32 = authproto::AUTHD_UID;
@@ -374,6 +385,13 @@ mod tests {
         assert!(production.m_kib >= 19 * 1024 && production.t >= 2);
         assert!(DEV_PARAMS.weaker_than(&production));
         assert_eq!(PARAMS, params(cfg!(feature = "dev-accounts")));
+    }
+
+    #[test]
+    fn only_a_build_with_the_development_accounts_has_short_locks() {
+        assert_eq!(policy(true), DEV_POLICY);
+        assert_eq!(policy(false), Policy::DEFAULT);
+        assert_eq!(POLICY, policy(cfg!(feature = "dev-accounts")));
     }
 
     #[test]

@@ -222,6 +222,7 @@ mod tests {
         Authenticator::new(
             db,
             Policy {
+                base_delay_ms: 1000,
                 max_tracked: 8,
                 ..Policy::DEFAULT
             },

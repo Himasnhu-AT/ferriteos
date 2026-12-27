@@ -3,7 +3,16 @@
 //! The first `free_attempts` consecutive failures cost nothing; each further failure locks the name
 //! for base, 2*base, 4*base, ... up to max. While locked, attempts are refused without being
 //! checked (and without extending the lock), so guessing during a lock gains nothing. A success
-//! resets the count. Time is a caller-supplied millisecond counter; it is only compared, never
+//! resets the count, and so does a time of `forget_after_ms` without a failure or a lock, so that
+//! last month's typing errors do not lock anybody out today.
+//!
+//! [Policy::DEFAULT] is the production policy. Three failures are free, the fourth locks the name
+//! for 30 s, and then 1, 2, 4 and 8 minutes and 15 minutes for each one after that; a day without a
+//! failure forgets them. Somebody who tries a password whenever that is possible gets 9 in the first
+//! 16 minutes and at most 96 a day from then on, and gains nothing by letting a day pass
+//! (four quick ones). There is no lock that lasts: on a machine with one account it would let anybody
+//! at the keyboard shut its owner out for good, and the longest one is the most a bystander can do.
+//! Time is a caller-supplied millisecond counter; it is only compared, never
 //! assumed to start at zero, and a clock that steps backwards cannot shorten a lock.
 //!
 //! The table treats every name alike, whether an account of that name exists or not (anything else
@@ -27,15 +36,19 @@ pub struct Policy {
     pub free_attempts: u32,
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
+    /// The count starts again when this much time has passed since the last failure and its lock.
+    pub forget_after_ms: u64,
     /// Names tracked at once (bounds memory against someone trying endless made-up names).
     pub max_tracked: usize,
 }
 
 impl Policy {
+    /// The production policy (see above).
     pub const DEFAULT: Policy = Policy {
         free_attempts: 3,
-        base_delay_ms: 1_000,
+        base_delay_ms: 30 * 1_000,
         max_delay_ms: 15 * 60 * 1_000,
+        forget_after_ms: 24 * 60 * 60 * 1_000,
         max_tracked: 256,
     };
 }
@@ -44,6 +57,8 @@ impl Policy {
 pub struct State {
     failures: u32,
     locked_until: u64,
+    /// When the last failure was.
+    failed_at: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,9 +81,20 @@ impl State {
         }
     }
 
+    /// The failures that still count at `now`.
+    fn counting(&self, now: u64, p: &Policy) -> u32 {
+        let quiet_since = self.failed_at.max(self.locked_until);
+        if now >= quiet_since.saturating_add(p.forget_after_ms) {
+            0
+        } else {
+            self.failures
+        }
+    }
+
     /// Records a failed attempt made at now (callers must have passed check() first).
     pub fn record_failure(&mut self, now: u64, p: &Policy) {
-        self.failures = self.failures.saturating_add(1);
+        self.failures = self.counting(now, p).saturating_add(1);
+        self.failed_at = now;
         if self.failures > p.free_attempts {
             let shift = (self.failures - p.free_attempts - 1).min(40);
             let delay = p
@@ -161,7 +187,7 @@ impl Table {
             // locked names are never evicted, so a lock cannot be flushed by name flooding; of the
             // others, those with the fewest failures go, and their count stays behind as the floor
             let unlocked = self.map.values().filter(|s| s.check(now).is_ok());
-            let Some(fewest) = unlocked.map(|s| s.failures).min() else {
+            let Some(fewest) = unlocked.map(|s| s.counting(now, p)).min() else {
                 self.overflow.record_failure(now, p);
                 self.worn_at = now;
                 return Err(TableFull);
@@ -172,7 +198,7 @@ impl Table {
             let forgotten = &mut self.forgotten;
             let left = u8::try_from(fewest).unwrap_or(u8::MAX);
             self.map.retain(|n, s| {
-                let keep = s.check(now).is_err() || s.failures > fewest;
+                let keep = s.check(now).is_err() || s.counting(now, p) > fewest;
                 if !keep {
                     let c = &mut forgotten[bucket(n)];
                     *c = (*c).max(left);
@@ -190,6 +216,7 @@ impl Table {
             .or_insert(State {
                 failures: before,
                 locked_until: 0,
+                failed_at: now,
             })
             .record_failure(now, p);
         Ok(())
@@ -208,8 +235,109 @@ mod tests {
         free_attempts: 3,
         base_delay_ms: 1000,
         max_delay_ms: 8000,
+        forget_after_ms: 1_000_000,
         max_tracked: 4,
     };
+
+    /// How many passwords can be tried for one name from `from` up to `until`, one whenever that is
+    /// possible.
+    fn tries(s: &mut State, from: u64, until: u64, p: &Policy) -> u32 {
+        let (mut now, mut n) = (from, 0);
+        while now < until {
+            match s.check(now) {
+                Ok(()) => {
+                    s.record_failure(now, p);
+                    n += 1;
+                }
+                Err(l) => now += l.retry_after_ms,
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn the_production_policy_is_the_documented_one() {
+        const SECOND: u64 = 1000;
+        const MINUTE: u64 = 60 * SECOND;
+        const DAY: u64 = 24 * 60 * MINUTE;
+        let p = Policy::DEFAULT;
+        let (mut s, mut now) = (State::default(), 5_000);
+        let locks = [
+            0,
+            0,
+            0,
+            30 * SECOND,
+            MINUTE,
+            2 * MINUTE,
+            4 * MINUTE,
+            8 * MINUTE,
+            15 * MINUTE,
+            15 * MINUTE,
+        ];
+        for (i, lock) in locks.into_iter().enumerate() {
+            s.record_failure(now, &p);
+            let want = if lock == 0 {
+                Ok(())
+            } else {
+                Err(Locked {
+                    retry_after_ms: lock,
+                })
+            };
+            assert_eq!(s.check(now), want, "failure {}", i + 1);
+            now += lock;
+        }
+        let mut s = State::default();
+        assert_eq!(tries(&mut s, 0, 15 * MINUTE, &p), 8);
+        assert_eq!(tries(&mut s, 15 * MINUTE, 16 * MINUTE, &p), 1);
+        let rest = tries(&mut s, 16 * MINUTE, DAY, &p);
+        assert!(rest <= 95, "{rest}");
+        for day in 1..30 {
+            assert_eq!(tries(&mut s, day * DAY, (day + 1) * DAY, &p), 96);
+        }
+        // somebody who waits for the count to be forgotten gets four, and then a lock again
+        let quiet = s.locked_until + p.forget_after_ms;
+        assert_eq!(tries(&mut s, quiet, quiet + 30 * SECOND, &p), 4);
+    }
+
+    #[test]
+    fn a_quiet_time_forgets_the_failures_but_never_during_or_right_after_a_lock() {
+        let locked = |at: u64| {
+            let mut s = State::default();
+            for _ in 0..5 {
+                s.record_failure(0, &P);
+            }
+            assert_eq!(s.locked_until, 2000);
+            s.record_failure(at, &P);
+            s
+        };
+        assert_eq!(locked(2000).failures(), 6);
+        assert_eq!(locked(2000 + P.forget_after_ms - 1).failures(), 6);
+        let s = locked(2000 + P.forget_after_ms);
+        assert_eq!(s.failures(), 1);
+        assert!(s.check(2000 + P.forget_after_ms).is_ok());
+        // free failures are forgotten as well, counted from the last one
+        let mut s = State::default();
+        for at in [0, 500, 1000] {
+            s.record_failure(at, &P);
+        }
+        s.record_failure(1000 + P.forget_after_ms, &P);
+        assert_eq!(s.failures(), 1);
+    }
+
+    #[test]
+    fn names_whose_failures_are_forgotten_make_room_and_leave_nothing_behind() {
+        let mut t = Table::new();
+        for n in ["a", "b", "c", "d"] {
+            for _ in 0..3 {
+                t.record_failure(n, 0, &P).unwrap();
+            }
+        }
+        let later = P.forget_after_ms;
+        t.record_failure("e", later, &P).unwrap();
+        assert_eq!(t.len(), 1);
+        t.record_failure("a", later, &P).unwrap();
+        assert_eq!(t.state("a").failures(), 1);
+    }
 
     #[test]
     fn free_attempts_then_exponential_backoff_to_cap() {
