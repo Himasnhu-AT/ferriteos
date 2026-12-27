@@ -31,8 +31,9 @@ fn carriage_return_overwrites_and_control_bytes_are_ignored() {
     let mut t = TermBuf::new();
     t.feed(b"abcdef\rXY\x07\x01\x1b\n", 80);
     assert_eq!(shown(&t), ["XYcdef"]);
+    // tabs as the terminal behind it counts them (libs/tty), so that erasing one takes away all of it
     t.feed(b"a\tb\n", 80);
-    assert_eq!(shown(&t)[1], "a   b");
+    assert_eq!(shown(&t)[1], "a       b");
 }
 
 #[test]
