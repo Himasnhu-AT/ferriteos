@@ -960,14 +960,14 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => return f.x[0] = e,
             };
             let reply = f.x[8] == SYS_RECV_REPLY;
-            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply)
-            {
-                Ok(m) => m,
-                Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
-                Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
-                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
-                Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
-            };
+            let ipc::Msg { data, cap, badge } =
+                match ipc::recv(&ep, current_id(), deadline, reply, a3 == 0) {
+                    Ok(m) => m,
+                    Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
+                    Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
+                    Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
+                    Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
+                };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
             }
