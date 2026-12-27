@@ -25,8 +25,8 @@ pub const RESERVED_SERVICES: &[&str] = &[
 /// Services registered at once. As many places as there are reserved names are kept for those, so that a
 /// system service that starts again always finds one, whatever applications have registered.
 pub const MAX_SERVICES: usize = 32;
-/// Services one process that is not a system process can provide.
-pub const MAX_PER_OWNER: usize = 4;
+/// Services the processes of one job can provide together, if they are not system processes.
+pub const MAX_PER_JOB: usize = 4;
 /// Bytes in the longest name.
 pub const MAX_NAME: usize = 32;
 
@@ -97,8 +97,8 @@ pub enum Refused {
     Reserved,
     /// A live process provides a service of this name.
     Taken,
-    /// There is no place left for the name (see [MAX_SERVICES]), or the caller provides
-    /// [MAX_PER_OWNER] services already.
+    /// There is no place left for the name (see [MAX_SERVICES]), or the caller's job provides
+    /// [MAX_PER_JOB] services already.
     Full,
     /// Nobody provides a service of this name.
     Unknown,
@@ -107,9 +107,17 @@ pub enum Refused {
 // every reserved name fits, and something else too
 const _: () = assert!(RESERVED_SERVICES.len() < MAX_SERVICES);
 
+/// Who provides a service.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Provider {
+    /// The name is free again when this process ends.
+    pub process: u32,
+    pub job: u32,
+}
+
 struct Entry<T> {
     name: Name,
-    owner: u32,
+    owner: Provider,
     offer: T,
 }
 
@@ -135,13 +143,13 @@ impl<T> Registry<T> {
         self.entries.iter().flatten().find(|e| e.name == *name)
     }
 
-    /// Registers `offer` under `name` for the process `owner`. A refusal hands the offer back.
+    /// Registers `offer` under `name` for `owner`. A refusal hands the offer back.
     pub fn register(
         &mut self,
         scope: &Scope,
         class: Class,
         name: Name,
-        owner: u32,
+        owner: Provider,
         offer: T,
     ) -> Result<(), (Refused, T)> {
         if !scope.covers(&name) {
@@ -159,7 +167,7 @@ impl<T> Registry<T> {
         };
         let others = MAX_SERVICES - RESERVED_SERVICES.len();
         if !name.is_reserved() && count(&|e| !e.name.is_reserved()) >= others
-            || class != Class::System && count(&|e| e.owner == owner) >= MAX_PER_OWNER
+            || class != Class::System && count(&|e| e.owner.job == owner.job) >= MAX_PER_JOB
         {
             return Err((Refused::Full, offer));
         }
@@ -178,11 +186,11 @@ impl<T> Registry<T> {
         self.entry(name).map(|e| &e.offer).ok_or(Refused::Unknown)
     }
 
-    /// Takes one service of `owner` out and returns its offer; None when it has none left.
+    /// Takes one service of the process `owner` out and returns its offer; None when it has none left.
     pub fn take_from(&mut self, owner: u32) -> Option<T> {
         self.entries
             .iter_mut()
-            .find(|e| e.as_ref().is_some_and(|e| e.owner == owner))?
+            .find(|e| e.as_ref().is_some_and(|e| e.owner.process == owner))?
             .take()
             .map(|e| e.offer)
     }

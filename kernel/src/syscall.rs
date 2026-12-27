@@ -46,14 +46,14 @@ pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 /// The service registry. a0 = the operation, a1 = a capability for the registry, a2/a3 = a service name.
-/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send and
-/// grant rights, a copy of which clients get (needs R_RECV on a1; EEXIST if a live process has the
+/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send,
+/// receive and grant rights, a copy of which clients get, to send only (needs R_RECV on a1; EEXIST if a live process has the
 /// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
 /// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
 /// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
 /// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
 /// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
-/// name or the caller provides as many services as it may, EMFILE if the caller's table is full.
+/// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
@@ -160,7 +160,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_CLOCK: u64 = 51;
 
 /// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
-/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// endpoint has exited, or the provider that offered it as a service has and nobody else came to receive
+/// on it (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
@@ -701,7 +702,10 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
             if !matches!(cap.obj, Obj::Endpoint(_)) {
                 return EBADF;
             }
-            if cap.rights & (ipc::R_SEND | ipc::R_GRANT) != ipc::R_SEND | ipc::R_GRANT {
+            // who cannot receive on it serves nobody: a client could register what it connected to, and
+            // keep it from being dead when its provider ends
+            let provider = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT;
+            if cap.rights & provider != provider {
                 return EPERM;
             }
             let Ok(offer) = cap.derive(ipc::R_SEND, None) else {
@@ -712,11 +716,11 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
                 Ok(()) => 0,
                 Err(why) => {
                     if why == Refused::Reserved {
-                        crate::println!(
+                        report(format_args!(
                             "sandbox: pid {} (class {class:?}) may not register the service {}",
                             current_id(),
                             core::str::from_utf8(name.as_bytes()).unwrap_or("?")
-                        );
+                        ));
                     }
                     refused(why)
                 }

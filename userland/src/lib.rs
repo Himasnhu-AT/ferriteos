@@ -226,7 +226,8 @@ pub fn yield_now() {
 }
 
 /// 1 if every process that received on the endpoint behind `h` (held with the send right) has
-/// exited, 0 if not, or a negative error.
+/// exited, or the provider that offered it as a service has and nobody else came to receive on it; 0 if
+/// not, or a negative error.
 pub fn peer_dead(h: u64) -> i64 {
     syscall(SYS_PEER_DEAD, h, 0, 0)
 }
@@ -286,7 +287,8 @@ pub const EOVERFLOW: i64 = -75;
 pub const EPIPE: i64 = -32;
 
 /// Sends a message (and optionally transfers a capability); blocks until received. EPIPE: processes
-/// have received on the endpoint and all of them have exited (an endpoint nobody has received on
+/// have received on the endpoint and all of them have exited, or the provider that offered it as a
+/// service has ended and nobody else came to receive on it (any other endpoint nobody has received on
 /// yet is waited for).
 pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
@@ -867,7 +869,7 @@ fn service(op: u64, registry: u64, name: &str, offer: u64) -> i64 {
 }
 
 /// Registers this process as the provider of the service `name`, until it ends: whoever connects gets
-/// a copy of `offer`, an endpoint capability held with the send and grant rights. `registry` is a
+/// a copy of `offer` to send with; it is an endpoint held with the send, receive and grant rights. `registry` is a
 /// capability for the service registry with R_RECV. EEXIST if the name is taken, EPERM if the
 /// capability is not good for it or it is a reserved name and this is not a system process.
 pub fn service_register(registry: u64, name: &str, offer: u64) -> i64 {

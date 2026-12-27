@@ -723,8 +723,10 @@ fn services() {
     let client = service_connect(REGISTRY, "probe-echo");
     if client < 0
         || send_timeout(client as u64, b"x", NO_CAP, 0) != ETIMEDOUT
-        || recv_timeout(client as u64, &mut [0u8; 8], 0).0 != EPERM
-        || service_register(REGISTRY, "probe-again", client as u64) != 0
+        || recv_timeout(client as u64, &mut [0u8; 256], 0).0 != EPERM
+        // it has the send and the grant right, and serves nobody
+        || service_register(REGISTRY, "probe-again", client as u64) != EPERM
+        || cap_derive(client as u64, R_SEND | R_GRANT) < 0
     {
         fail(
             292,
@@ -864,14 +866,25 @@ fn services() {
         ("provider-execs", "a provider lost its name by exec"),
         ("provider-threads", "a thread could not register a service"),
     ] {
-        let rounds = if mode == "provider-threads" { 20 } else { 1 };
-        for _ in 0..rounds {
+        let threads = mode == "provider-threads";
+        for _ in 0..if threads { 20 } else { 1 } {
             let name = service_narrow(REGISTRY, "probe-life");
-            let pid = spawn_user("sandbox-probe", &[mode], name as u64, R_SEND | R_RECV, UID);
+            let Ok((wait_end, go)) = pipe() else {
+                fail(303, "no pipe")
+            };
+            let caps = [(name as u64, R_SEND | R_RECV), (wait_end, R_RECV)];
+            let pid = spawn_caps_user("sandbox-probe", &[mode], &caps, UID);
             cap_close(name as u64);
-            if pid < 0 || reap() != HELD as i64 {
+            cap_close(wait_end);
+            if pid < 0 {
                 fail(303, why);
             }
+            if threads {
+                client_of_a_provider_that_ends(pid, go);
+            } else if reap() != HELD as i64 {
+                fail(303, why);
+            }
+            cap_close(go);
             // whatever else of it still runs, and however it raced with the end
             let give_up = uptime_ms() + 5000;
             loop {
@@ -895,6 +908,38 @@ fn services() {
     }
     for h in [client, send_only, one, ep as i64] {
         cap_close(h as u64);
+    }
+}
+
+/// The provider `pid` registers probe-life again and again, and is refused, until `go` is closed. A client
+/// that waits for it then is told that it is gone, also when the last thing that happened to the endpoint
+/// was a refusal.
+fn client_of_a_provider_that_ends(pid: i64, go: u64) {
+    let give_up = uptime_ms() + 10_000;
+    let offered = loop {
+        match service_connect(REGISTRY, "probe-life") {
+            ENOENT if uptime_ms() < give_up => sleep_ms(1),
+            got => break got,
+        }
+    };
+    if offered < 0 {
+        fail(308, "a provider with threads was not found");
+    }
+    let client = spawn_user("sandbox-probe", &["client"], offered as u64, R_SEND, UID);
+    cap_close(offered as u64);
+    sleep_ms(20); // for the client to send; if it is late, it is refused at once
+    cap_close(go);
+    if client < 0 {
+        fail(308, "cannot start a client");
+    }
+    for _ in 0..2 {
+        let (p, code) = wait();
+        if (p != pid && p != client) || code != HELD {
+            fail(
+                308,
+                "a client was left waiting for a provider that ended while it was refused a name",
+            );
+        }
     }
 }
 
@@ -970,13 +1015,21 @@ pub fn provider_forks() -> ! {
 /// Mode `provider-parent`: a child is waiting for a message when the name appears.
 pub fn provider_parent() -> ! {
     let ep = ep_create() as u64;
+    let Ok((r, w)) = pipe() else { exit(1) };
     let child = fork();
     if child == 0 {
-        let got = recv_timeout(ep, &mut [0u8; 256], 30_000).0;
-        exit(if got == 1 { HELD } else { 1 })
+        // the first receive is what makes it a server, and it is over before the parent goes on
+        let mut buf = [0u8; 256];
+        if recv_timeout(ep, &mut buf, 1).0 != ETIMEDOUT || stream_write(w, b"r", 10_000) != 1 {
+            exit(1)
+        }
+        let got = recv_timeout(ep, &mut buf, 30_000).0;
+        exit(if got == 1 { HELD } else { 2 })
     }
-    sleep_ms(200); // for the child to come and receive
-    if child < 0 || service_register(0, "probe-life", ep) != 0 {
+    if child < 0
+        || stream_read(r, &mut [0u8; 1], 10_000) != 1
+        || service_register(0, "probe-life", ep) != 0
+    {
         exit(1)
     }
     loop {
@@ -998,7 +1051,8 @@ pub fn provider_after_exec() -> ! {
 }
 
 /// Mode `provider-threads`: a second thread registers the name again and again while the first ends the
-/// process, so that one of its registrations can come after the kernel first freed the names.
+/// process, so that one of its registrations can come after the kernel first freed the names. The end
+/// comes when the pipe at handle 1 is closed.
 pub fn provider_threads() -> ! {
     extern "C" fn registers(ep: usize) -> ! {
         loop {
@@ -1021,7 +1075,11 @@ pub fn provider_threads() -> ! {
             exit(3)
         }
     }
-    exit(HELD)
+    exit(if stream_read(1, &mut [0u8; 1], 30_000) == 0 {
+        HELD
+    } else {
+        4
+    })
 }
 
 /// Mode `impostor`: handle 0 is the registry for every name, to register only.
@@ -1031,12 +1089,22 @@ pub fn impostor() -> ! {
         .iter()
         .all(|name| service_register(0, name, ep) == EPERM)
         && service_connect(0, "probe-echo") == EPERM
-        && (0..sandbox::services::MAX_PER_OWNER).all(|i| {
+        && (0..sandbox::services::MAX_PER_JOB).all(|i| {
             let name = ["probe-mine", "probe-mine-2", "probe-mine-3", "probe-mine-4"][i];
             service_register(0, name, ep) == 0
         })
         && service_register(0, "probe-mine-5", ep) == ENOMEM;
-    exit(if ok { HELD } else { 1 })
+    // the limit is the job's: another process of it gets no more
+    let child = if ok { fork() } else { -1 };
+    if child == 0 {
+        let more = service_register(0, "probe-mine-5", ep);
+        exit(if more == ENOMEM { HELD } else { 1 })
+    }
+    exit(if child > 0 && reap() == HELD as i64 {
+        HELD
+    } else {
+        1
+    })
 }
 
 /// Printed by a process that must not be able to; the boot test looks for it.
