@@ -714,6 +714,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     kill "$qpid" 2>/dev/null || true
     wait "$qpid" 2>/dev/null || true
     exec 3>&-
+    rm -f "$fifo4" # the same feeder can drive another boot
     cat "$log"
     if [ -s "$dir/feeder.err" ]; then
       cat "$dir/feeder.err"
