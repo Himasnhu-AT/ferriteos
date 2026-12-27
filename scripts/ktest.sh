@@ -655,7 +655,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   # never a NIC. Only the number of CPUs is this configuration's. So one that differs from another in one
   # of those would boot the very same machines again; it leaves them to that one.
   if [ "${KTEST_NO_NET:-0}" = 1 ] || [ "${KTEST_NO_RNG:-0}" = 1 ] || [ "$ram" != 512M ]; then
-    echo "fourth and later boots: not in this configuration, the one without KTEST_NO_NET, KTEST_NO_RNG and KTEST_RAM has them"
+    echo "fourth and later boots SKIPPED: the same machines as in the configuration without KTEST_NO_NET, KTEST_NO_RNG and KTEST_RAM, which boots them"
     echo "boot test passed"
     exit 0
   fi

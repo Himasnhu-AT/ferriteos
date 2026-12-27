@@ -110,8 +110,13 @@ pub fn probe_dtb(x0: usize) {
     let blob = unsafe { core::slice::from_raw_parts(blob_va as *const u8, total) };
     let f = fdt::Fdt::parse(blob).expect("device tree is malformed");
     let bootargs = f.string("chosen", "bootargs").unwrap_or("");
-    let opts = fdt::BootOptions::parse(bootargs)
-        .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
+    let parse = if cfg!(feature = "selftest") {
+        fdt::BootOptions::parse
+    } else {
+        fdt::BootOptions::parse_product
+    };
+    let opts =
+        parse(bootargs).unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "selftest")]
     {

@@ -327,6 +327,15 @@ impl BootOptions {
         }
         Ok(o)
     }
+
+    /// The options of a kernel that has no self-tests in it. It does not know `ferrite.skip-selftests`.
+    pub fn parse_product(bootargs: &str) -> Result<BootOptions, OptionError<'_>> {
+        let skip = |w: &&str| w.split('=').next() == Some("ferrite.skip-selftests");
+        match bootargs.split(' ').find(skip) {
+            Some(word) => Err(OptionError::Unknown(word)),
+            None => BootOptions::parse(bootargs),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -477,6 +486,17 @@ mod tests {
             ),
         ] {
             assert_eq!(BootOptions::parse(alone), Err(e));
+        }
+        // a product kernel does not know the option, whatever comes with it
+        let word = "ferrite.skip-selftests=1";
+        for args in [word, "ferrite.login=1 ferrite.skip-selftests=1 quiet"] {
+            assert_eq!(
+                BootOptions::parse_product(args),
+                Err(OptionError::Unknown(word))
+            );
+        }
+        for args in ["", "quiet ferrite.login=1", "ferrite.login=0", "ferrite.x"] {
+            assert_eq!(BootOptions::parse_product(args), BootOptions::parse(args));
         }
     }
 
