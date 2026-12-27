@@ -334,14 +334,14 @@ fn script<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     status
 }
 
-/// Is this something that `run` can start, as far as can be told from the words?
-pub(crate) fn check_run(args: &[String]) -> Result<(), String> {
+/// Is this something that `who`, `run` or `bg`, can start, as far as can be told from the words?
+pub(crate) fn check_run(who: &str, args: &[String]) -> Result<(), String> {
     let Some((name, prog_args)) = args.split_first() else {
         return Err("usage: NAME [ARG...]".into());
     };
     if utilspec::is_utility(name) {
         return Err(format!(
-            "{name} is a utility: start it by its name, not with run"
+            "{name} is a utility: start it by its name, not with {who}"
         ));
     }
     let refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();

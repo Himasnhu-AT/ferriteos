@@ -879,6 +879,10 @@ impl Shell {
             }
         }
         let bg = if stages[0].args[0] == "bg" && builtins::starts_program(&stages[0].args[1..]) {
+            if let Err(why) = builtins::check_run("bg", &stages[0].args[1..]) {
+                Self::err(sys, "bg", &why);
+                return 2;
+            }
             stages[0].args[0] = "run".into();
             true
         } else {
@@ -979,7 +983,7 @@ impl Shell {
             .map_err(|why| (2, "sh".into(), why))?;
         let builtin = builtins::is_builtin(&name);
         if name == "run" {
-            builtins::check_run(&args).map_err(|why| (2, name.clone(), why))?;
+            builtins::check_run(&name, &args).map_err(|why| (2, name.clone(), why))?;
         }
         let fs = (!builtin && utilspec::needs_fs(&name, &args))
             || input.is_some()
