@@ -21,11 +21,15 @@ pub struct Fs {
     reply: Cell<u64>,
     /// The transfer buffer, kept to attach it again should the service drop the session.
     shm: u64,
-    /// The last request got no answer in time: the service can still be busy with it, and with the
-    /// buffer.
+    /// The last request was sent and its answer not received: the service can still be busy with it,
+    /// and with the buffer.
     owed: Cell<bool>,
+    /// The service's number for this client's session.
+    number: Cell<u64>,
     /// Counts the sessions the service had for this client: a file is open in one of them.
     session: Cell<u16>,
+    /// The session has the transfer buffer.
+    has_buffer: Cell<bool>,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -48,7 +52,9 @@ impl Fs {
             reply: Cell::new(reply as u64),
             shm: NO_CAP,
             owed: Cell::new(false),
+            number: Cell::new(0),
             session: Cell::new(0),
+            has_buffer: Cell::new(false),
         };
         // 1. give the server a send-only endpoint to answer on
         let tx = cap_derive(fs.reply.get(), R_SEND | R_GRANT);
@@ -57,7 +63,7 @@ impl Fs {
         }
         let r = fs.call_with(Request::AttachReply, tx as u64);
         cap_close(tx as u64);
-        r?;
+        fs.number.set(r?.a);
         // 2. share the transfer buffer
         let shm = shm_create(BUF_PAGES as u64);
         if shm < 0 {
@@ -84,43 +90,55 @@ impl Fs {
             tx as u64,
         );
         cap_close(tx as u64);
-        r.map(|_| ())
+        match r {
+            // EBUSY: an earlier attempt succeeded and its answer was lost
+            Ok(_) | Err(FsError(EBUSY)) => {
+                self.has_buffer.set(true);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
-    /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
+    /// For after a call whose answer was not received: the service gets a new endpoint to answer on, so
     /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
     /// The service takes requests in order, so once this has succeeded it is done with the earlier
-    /// call. Every request does this first when it is needed: the service drops a session that sends
-    /// anything else while an answer is owed. It also drops one that lets an answer wait for as long
-    /// as a call can take, and makes a new one here, which is given the buffer again; the files that
-    /// were open in the old one are closed then, and using one is EBADF.
+    /// call; a file that call opened is closed, and a session it delegated is ended. Every request does
+    /// this first when it is needed: the service drops a session that sends anything else while an
+    /// answer is owed. It also drops one that lets an answer wait for as long as a call can take, and
+    /// makes a new one here (its number tells), which is given the buffer again; the files that were
+    /// open in the old one are closed then, and using one is EBADF.
     pub fn reattach(&self) -> Res<()> {
         let reply = ep_create();
         if reply < 0 {
             return Err(FsError(reply as i32));
         }
         let reply = reply as u64;
-        let attached = self.attach_reply(reply);
-        if attached.is_err() {
-            cap_close(reply);
-            return attached;
-        }
+        let number = match self.attach_reply(reply) {
+            Ok(n) => n,
+            Err(e) => {
+                cap_close(reply);
+                return Err(e);
+            }
+        };
         // only now: a service that finds nobody at the old one gives the session up
         cap_close(self.reply.replace(reply));
         self.owed.set(false);
-        match self.attach_buffer() {
-            // EBUSY: the session is the old one and still has it
-            Err(FsError(EBUSY)) => Ok(()),
-            r => {
-                self.session.set(self.session.get().wrapping_add(1));
-                // without the buffer the session is of no use: the next request starts over
-                self.owed.set(r.is_err());
-                r
-            }
+        if self.number.replace(number) != number {
+            self.session.set(self.session.get().wrapping_add(1));
+            self.has_buffer.set(false);
         }
+        if self.has_buffer.get() {
+            return Ok(());
+        }
+        let r = self.attach_buffer();
+        // without the buffer the session is of no use: the next request starts over
+        self.owed.set(r.is_err());
+        r
     }
 
-    fn attach_reply(&self, reply: u64) -> Res<()> {
+    /// Gives the service `reply` to answer on. Returns the number of the session.
+    fn attach_reply(&self, reply: u64) -> Res<u64> {
         let tx = cap_derive(reply, R_SEND | R_GRANT);
         if tx < 0 {
             return Err(FsError(tx as i32));
@@ -129,9 +147,9 @@ impl Fs {
         let r = Request::AttachReply
             .encode(&mut m)
             .map_err(wire)
-            .and_then(|n| exchange(self.ep, reply, &m[..n], tx as u64));
+            .and_then(|n| Ok(exchange(self.ep, reply, &m[..n], tx as u64)?));
         cap_close(tx as u64);
-        r.map(|_| ())
+        r.map(|(r, _)| r.a)
     }
 
     /// Makes sure that the service is done with the last request, before the buffer is used for the
@@ -178,11 +196,12 @@ impl Fs {
             }
             fill_buffer(&spill[..spilled]);
         }
-        let r = exchange(self.ep, self.reply.get(), &m[..n], xfer);
-        if matches!(r, Err(FsError(e)) if i64::from(e) == ETIMEDOUT) {
-            self.owed.set(true);
-        }
-        r
+        exchange(self.ep, self.reply.get(), &m[..n], xfer).map_err(|f| {
+            if matches!(f, Failed::Unanswered(_)) {
+                self.owed.set(true);
+            }
+            f.into()
+        })
     }
 
     /// Asks the service for a session of its own for a child process, with this session's identity.
@@ -618,6 +637,10 @@ impl File<'_> {
     /// Takes an advisory lock on the file, waiting for as long as somebody else's is in the way.
     /// The file service never waits, so this asks again with growing pauses; waiters are not
     /// served in any order.
+    ///
+    /// The lock is gone without a word if the service ended the session, which it does when an answer
+    /// is not taken in time (see [Fs::reattach]): this file then gives EBADF, while requests that
+    /// name a path go on as before.
     pub fn lock(&self, exclusive: bool) -> Res<()> {
         let mut pause = 5;
         while !self.try_lock(exclusive)? {
@@ -832,18 +855,37 @@ fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
 fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
     let mut m = [0u8; MAX_MSG];
     let n = req.encode(&mut m).map_err(wire)?;
-    exchange(ep, reply, &m[..n], xfer)
+    Ok(exchange(ep, reply, &m[..n], xfer)?)
 }
 
-fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Res<(Reply, i64)> {
+/// Why a request came to nothing.
+enum Failed {
+    /// It was not sent: the service knows nothing of it.
+    Unsent(FsError),
+    /// It was sent, and the wait for its answer failed, whatever the reason (too late, a signal, no
+    /// room for a capability): the service does it all the same, and still owes the answer.
+    Unanswered(FsError),
+    /// What the service answered, or EPROTO if that is not an answer.
+    Answered(FsError),
+}
+
+impl From<Failed> for FsError {
+    fn from(f: Failed) -> FsError {
+        match f {
+            Failed::Unsent(e) | Failed::Unanswered(e) | Failed::Answered(e) => e,
+        }
+    }
+}
+
+fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Failed> {
     let s = send_timeout(ep, m, xfer, CALL_TIMEOUT_MS);
     if s < 0 {
-        return Err(FsError(s as i32));
+        return Err(Failed::Unsent(FsError(s as i32)));
     }
     let mut b = [0u8; 256];
     let (n, cap) = recv_reply(reply, &mut b, CALL_TIMEOUT_MS);
     if n < 0 {
-        return Err(FsError(n as i32));
+        return Err(Failed::Unanswered(FsError(n as i32)));
     }
     let r = match Reply::decode(&b[..n as usize]) {
         Ok(r) => r,
@@ -851,14 +893,14 @@ fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Res<(Reply, i64)> {
             if cap >= 0 {
                 cap_close(cap as u64);
             }
-            return Err(FsError(EPROTO));
+            return Err(Failed::Answered(FsError(EPROTO)));
         }
     };
     if r.status < 0 {
         if cap >= 0 {
             cap_close(cap as u64);
         }
-        return Err(FsError(r.status));
+        return Err(Failed::Answered(FsError(r.status)));
     }
     Ok((r, cap))
 }

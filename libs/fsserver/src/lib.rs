@@ -107,10 +107,14 @@ struct Binding {
     cred: Cred,
     /// The directory the badge is confined beneath (held with [Vfs::pin] while bound), if any.
     root: Option<Ino>,
+    /// How many sessions were opened with the badge.
+    opened: u64,
 }
 
 struct Session {
     badge: u64,
+    /// See [Server::session_number].
+    number: u64,
     /// Fixed for the life of the session: requests cannot change who the session acts as.
     cred: Cred,
     /// Fixed too: a confined session resolves every path beneath this directory (see
@@ -133,6 +137,8 @@ struct Listing {
 pub struct Server {
     vfs: Vfs,
     sessions: [Option<Session>; MAX_SESSIONS],
+    /// Where the numbers of sessions start (see [Server::set_session_base]).
+    session_base: u64,
     /// Slots that can never hold a session again (see [Server::retire_slot]).
     retired: [bool; MAX_SESSIONS],
     /// Who each badge acts as, set over the control channel by the login authority.
@@ -199,6 +205,7 @@ impl Server {
         Server {
             vfs,
             sessions: [const { None }; MAX_SESSIONS],
+            session_base: 0,
             retired: [false; MAX_SESSIONS],
             bindings: [const { None }; MAX_BINDINGS],
             delegated: alloc::vec::Vec::new(),
@@ -252,14 +259,40 @@ impl Server {
         let i = (0..MAX_SESSIONS)
             .find(|&i| self.sessions[i].is_none() && !self.retired[i])
             .ok_or(EMFILE)?;
+        // counted for each badge: from a count of all sessions a confined one could tell when others
+        // are opened
+        let mut number = self.session_base;
+        if let Some(b) = self
+            .bindings
+            .iter_mut()
+            .flatten()
+            .find(|b| b.badge == badge)
+        {
+            b.opened += 1;
+            number = number.wrapping_add(b.opened);
+        }
         self.sessions[i] = Some(Session {
             badge,
+            number,
             cred,
             root,
             handles: [None; MAX_HANDLES],
             listing: None,
         });
         Ok(i)
+    }
+
+    /// The number of the session in `slot`, if there is one: another one each time a session is
+    /// opened with the same (bound) badge, so that a client can tell when its session was ended and
+    /// opened again.
+    pub fn session_number(&self, slot: usize) -> Option<u64> {
+        self.sessions.get(slot)?.as_ref().map(|s| s.number)
+    }
+
+    /// Where the numbers of sessions start: as with [Vfs::set_id_base], something else every time a
+    /// service starts that its clients can outlive.
+    pub fn set_session_base(&mut self, base: u64) {
+        self.session_base = base;
     }
 
     /// Makes a free slot unusable for new sessions. The server program calls this for a slot whose
@@ -330,7 +363,12 @@ impl Server {
         if let Some(r) = root {
             self.vfs.pin(r).map_err(status)?;
         }
-        self.bindings[free] = Some(Binding { badge, cred, root });
+        self.bindings[free] = Some(Binding {
+            badge,
+            cred,
+            root,
+            opened: 0,
+        });
         Ok(())
     }
 
@@ -515,6 +553,21 @@ impl Server {
                 self.vfs.unpin(h.ino);
             }
         }
+    }
+
+    /// Closes one of a session's files. False if there is no such session or it has no such file.
+    pub fn close_handle(&mut self, slot: usize, handle: u32) -> bool {
+        let Some(h) = self
+            .sessions
+            .get_mut(slot)
+            .and_then(|s| s.as_mut())
+            .and_then(|s| s.handles.get_mut(handle as usize))
+            .and_then(|h| h.take())
+        else {
+            return false;
+        };
+        self.vfs.unpin(h.ino);
+        true
     }
 
     fn cred_of(&self, slot: usize) -> Result<Cred, Reply> {
@@ -728,12 +781,11 @@ impl Server {
             }
             Request::Open { flags, path } => self.open(slot, flags, self.path_arg(slot, path)?),
             Request::Close { handle } => {
-                let h = self.handle_of(slot, handle, 0)?;
-                if let Some(s) = self.sessions[slot].as_mut() {
-                    s.handles[handle as usize] = None;
+                if self.close_handle(slot, handle) {
+                    Ok(Reply::new(OK, 0, 0))
+                } else {
+                    Err(Reply::err(EBADF))
                 }
-                self.vfs.unpin(h.ino);
-                Ok(Reply::new(OK, 0, 0))
             }
             Request::Read {
                 handle,
