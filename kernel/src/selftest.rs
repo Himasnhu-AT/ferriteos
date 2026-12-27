@@ -638,6 +638,8 @@ fn mm_selftest() {
     run_probe("mtcheck", 2, "threads, mmap, fork and signals");
     run_probe("proccheck", 1, "threads acting for their process, signals");
     run_probe("jobcheck", 1, "process groups, sessions, stop and continue");
+    run_probe("ttycheck", 1, "terminals");
+    assert_eq!(crate::tty::live(), 0, "terminals leaked");
     let t0 = desktop::uptime_ms();
     while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
         sched::yield_now();

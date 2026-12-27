@@ -51,6 +51,7 @@ dependencies = [
  "net",
  "persist",
  "tls",
+ "tty",
  "vfs",
 ]
 
@@ -78,6 +79,10 @@ dependencies = [
  "libc",
  "r-efi",
 ]
+
+[[package]]
+name = "jobctl"
+version = "0.1.0"
 
 [[package]]
 name = "jobserver"
@@ -142,6 +147,13 @@ name = "tls"
 version = "0.1.0"
 dependencies = [
  "crypto",
+]
+
+[[package]]
+name = "tty"
+version = "0.1.0"
+dependencies = [
+ "jobctl",
 ]
 
 [[package]]

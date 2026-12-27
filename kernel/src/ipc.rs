@@ -216,6 +216,8 @@ pub enum Obj {
     Shm(Arc<Shm>),
     /// One end of a byte pipe (see [crate::pipe]).
     Pipe(Arc<crate::pipe::End>),
+    /// One side of a terminal (see [crate::tty]).
+    Tty(Arc<crate::tty::End>),
     /// Standard input or output of the console, as a capability (see [Console]).
     Console(Console),
     /// A TCP socket: dropping the last reference schedules its close (see netdev).

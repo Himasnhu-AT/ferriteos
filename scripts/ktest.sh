@@ -296,6 +296,7 @@ echo "$out" | grep -q "mtcheck: threads, mmap, fork and signals OK"
 echo "$out" | grep -q "proccheck: threads act for their process, signals interrupt and reach them OK"
 # process groups and sessions, stopping and continuing, on every CPU count the boot tests run with
 echo "$out" | grep -q "jobcheck: groups, sessions, stop, continue and wait OK"
+echo "$out" | grep -q "ttycheck: terminals, their keys, jobs, waits, ends, rights and limits OK"
 echo "$out" | grep -q "selftest: mmap OK "
 # FP/SIMD at EL0: two programs at once, each with its own registers (a wrong result exits non-zero and the boot test panics)
 echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, each got its own result and registers"

@@ -1,0 +1,963 @@
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::Ordering::*;
+use userland::tty::{Termios, When, Winsize, cc, iflag, lflag, oflag};
+use userland::*;
+
+#[path = "probe/scenes.rs"]
+mod scenes;
+use scenes::*;
+
+/// Terminals as programs use them: the keys that send signals, who may read and write, waits that are cut
+/// short, both kinds of end, rights and limits. What the bytes become is tested on the host (libs/tty).
+///
+/// As in jobcheck, every scenario is the first process of a sandbox job and of a session.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(_: usize, _: usize) -> ! {
+    share_a_page();
+    scenario("lines, echo and settings", lines);
+    scenario("a long text through a terminal", long_text);
+    scenario("the keys that send signals", keys);
+    scenario("a program that floods its output", flood);
+    scenario("the background", background);
+    scenario("a stopped reader and the next one", stopped_reader);
+    scenario("waits that are cut short", waits);
+    scenario("a read with a time", timed_read);
+    scenario("the size of the window", window);
+    scenario("the master is closed", hang_up);
+    scenario("the first process of the session ends", session_ends);
+    scenario("whose terminal it is", owners);
+    scenario("the rights of a handle", rights);
+    scenario("the limit of a job", limit_of_a_job);
+    limit_of_all();
+    print("ttycheck: terminals, their keys, jobs, waits, ends, rights and limits OK\n");
+    exit(0)
+}
+
+const ENOTTY: i64 = -25;
+const EMFILE: i64 = -24;
+const ENOMEM: i64 = -12;
+const EIO: i64 = -5;
+
+/// The handles of the terminal of a scenario. A process that is forked has the same ones.
+const MASTER: u64 = 0;
+const SLAVE: u64 = 1;
+
+/// Makes the terminal of the scenario, as the terminal of its session.
+fn terminal() {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    check(tty::open(80, 24) == Ok((MASTER, SLAVE)), "no terminal");
+    check(tty::take_session(SLAVE) == 0, "cannot take the terminal");
+}
+
+fn types(data: &[u8]) {
+    let n = stream_write(MASTER, data, SOON);
+    check(
+        n == data.len() as i64,
+        "the terminal does not take the keys",
+    );
+}
+
+fn reads(want: &[u8], what: &str) {
+    let mut b = [0u8; 256];
+    let n = stream_read(SLAVE, &mut b, SOON);
+    if n != want.len() as i64 || &b[..want.len()] != want {
+        uprintln!(
+            "ttycheck: read {n} bytes: {:?}",
+            &b[..n.clamp(0, 256) as usize]
+        );
+        check(false, what);
+    }
+}
+
+/// What the terminal shows now.
+fn shows(want: &[u8], what: &str) {
+    let mut b = [0u8; 256];
+    let n = stream_read(MASTER, &mut b, 0);
+    let n = if n == ETIMEDOUT { 0 } else { n };
+    if n != want.len() as i64 || &b[..want.len()] != want {
+        uprintln!(
+            "ttycheck: shown {n} bytes: {:?}",
+            &b[..n.clamp(0, 256) as usize]
+        );
+        check(false, what);
+    }
+}
+
+/// Starts `f` as a job in the foreground.
+fn foreground_job(f: fn() -> !) -> i64 {
+    let pid = job(f);
+    check(
+        tty::set_foreground(SLAVE, pid) == 0,
+        "cannot set the foreground",
+    );
+    check(
+        tty::foreground(SLAVE) == pid,
+        "another group is in the foreground",
+    );
+    pid
+}
+
+/// The shell takes the terminal back, as one that ignores SIGTTOU.
+fn back_to_the_shell() {
+    check(sigaction(SIGTTOU, SIG_IGN, 0) >= 0, "sigaction failed");
+    let me = getpid() as i64;
+    check(
+        tty::set_foreground(SLAVE, me) == 0,
+        "cannot take the terminal back",
+    );
+    check(sigaction(SIGTTOU, SIG_DFL, 0) >= 0, "sigaction failed");
+}
+
+fn change(f: impl Fn(&mut Termios)) {
+    let Ok(mut set) = tty::settings(SLAVE) else {
+        check(false, "no settings");
+        exit(1)
+    };
+    f(&mut set);
+    check(
+        tty::set(SLAVE, &set, When::Now) == 0,
+        "cannot change the settings",
+    );
+    check(tty::settings(SLAVE) == Ok(set), "the settings are not kept");
+}
+
+/// For a job: waits until it is in the foreground.
+fn until_foreground() {
+    let t0 = uptime_ms();
+    while tty::foreground(SLAVE) != getpgid(0) {
+        check(uptime_ms() < t0 + SOON, "never in the foreground");
+        sleep_ms(5);
+    }
+}
+
+/// A job that reads one line, which must be "for the job", and ends.
+fn reads_a_line() -> ! {
+    until_foreground();
+    word(1).store(1, SeqCst);
+    reads(b"for the job\n", "the job read something else");
+    exit(OK)
+}
+
+fn lines() -> ! {
+    terminal();
+    check(
+        tty::settings(MASTER) == Ok(Termios::default()),
+        "the first settings",
+    );
+    types(b"ab\x7fc\n");
+    reads(b"ac\n", "the line");
+    shows(b"ab\x08 \x08c\r\n", "the echo");
+    let mut b = [0u8; 8];
+    check(
+        stream_read(SLAVE, &mut b, 50) == ETIMEDOUT,
+        "a line from nowhere",
+    );
+    types(b"\x04");
+    check(stream_read(SLAVE, &mut b, SOON) == 0, "no end of input");
+    check(stream_write(SLAVE, b"x\n", SOON) == 2, "cannot write");
+    shows(b"x\r\n", "the output");
+    // no echo, no lines
+    change(|s| {
+        s.local &= !(lflag::ECHO | lflag::ICANON | lflag::ISIG);
+        s.keys[cc::VMIN] = 2;
+    });
+    types(b"\x03");
+    check(
+        stream_read(SLAVE, &mut b, 50) == ETIMEDOUT,
+        "one byte is not two",
+    );
+    types(b"y");
+    reads(b"\x03y", "raw bytes");
+    shows(b"", "an echo without ECHO");
+    // what is typed ahead of a prompt for a password goes away
+    types(b"early");
+    check(
+        tty::set(SLAVE, &Termios::default(), When::Flushed) == 0,
+        "TCSETSF failed",
+    );
+    types(b"late\n");
+    reads(b"late\n", "TCSETSF kept old input");
+    types(b"a\n");
+    check(tty::flush(SLAVE, 2) == 0, "TCFLSH failed");
+    check(
+        stream_read(SLAVE, &mut b, 0) == ETIMEDOUT,
+        "TCFLSH kept input",
+    );
+    shows(b"", "TCFLSH kept output");
+    check(tty::flush(SLAVE, 3) == EINVAL, "TCFLSH 3");
+    exit(OK)
+}
+
+const LONG: usize = 200_000;
+
+fn long_byte(i: usize) -> u8 {
+    (i / 253 + i) as u8
+}
+
+/// More than the buffers hold, in both directions at once: every byte arrives, in order.
+fn long_text() -> ! {
+    terminal();
+    change(|s| {
+        s.local = 0;
+        s.input = 0;
+        s.output = 0;
+    });
+    let writer = child(|| {
+        let mut part = [0u8; 9000];
+        let mut at = 0;
+        while at < LONG {
+            let len = part.len().min(LONG - at);
+            for (i, b) in part[..len].iter_mut().enumerate() {
+                *b = long_byte(at + i);
+            }
+            check(
+                stream_write_all(SLAVE, &part[..len]) == Ok(()),
+                "cannot write",
+            );
+            at += len;
+        }
+        exit(OK)
+    });
+    let typist = child(|| {
+        for at in 0..LONG / 8 {
+            check(
+                stream_write_all(MASTER, &[long_byte(at)]) == Ok(()),
+                "cannot type",
+            );
+        }
+        exit(OK)
+    });
+    let reader = child(|| {
+        let (mut b, mut at) = ([0u8; 700], 0);
+        while at < LONG / 8 {
+            let n = stream_read(SLAVE, &mut b, SOON);
+            check(n > 0, "the typed text ends early");
+            let ok = (0..n as usize).all(|i| b[i] == long_byte(at + i));
+            check(ok, "a wrong byte was typed");
+            at += n as usize;
+        }
+        exit(OK)
+    });
+    let (mut b, mut at) = ([0u8; 3000], 0);
+    while at < LONG {
+        let n = stream_read(MASTER, &mut b, SOON);
+        check(n > 0, "the output ends early");
+        let ok = (0..n as usize).all(|i| b[i] == long_byte(at + i));
+        check(ok, "a wrong byte was shown");
+        at += n as usize;
+    }
+    for pid in [writer, typist, reader] {
+        expect(pid, 0, ChildEvent::Ended(OK as i64), "a long text");
+    }
+    exit(OK)
+}
+
+fn keys() -> ! {
+    terminal();
+    // ^C and ^\ end a job that reads, one that computes, and every process of it
+    for (key, sig) in [(b"\x03", SIGINT), (b"\x1c", SIGQUIT)] {
+        for f in [reads_a_line as fn() -> !, counts] {
+            let pid = foreground_job(f);
+            let other = child(naps);
+            check(setpgid(other, pid) == 0, "cannot join the job");
+            types(key);
+            let status = 128 + sig as i64;
+            expect(pid, 0, ChildEvent::Ended(status), "a job after ^C");
+            expect(other, 0, ChildEvent::Ended(status), "the other process");
+            back_to_the_shell();
+        }
+    }
+    // the shell, in another group, was not told; now it is in the foreground
+    on(SIGINT, note, SA_RESTART);
+    types(b"\x03");
+    passes(
+        word(100 + SIGINT as usize),
+        0,
+        "no signal for the foreground",
+    );
+    // ^Z stops the job, which goes on where it was
+    let pid = foreground_job(reads_a_line);
+    passes(word(1), 0, "the job does not run");
+    types(b"\x1a");
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTSTP), "^Z");
+    back_to_the_shell();
+    check(
+        tty::set_foreground(SLAVE, pid) == 0,
+        "cannot set the foreground",
+    );
+    send_to(pid, SIGCONT);
+    types(b"for the job\n");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the job after fg");
+    exit(OK)
+}
+
+fn floods() -> ! {
+    until_foreground();
+    word(1).store(1, SeqCst);
+    loop {
+        stream_write(
+            SLAVE,
+            b"all work and no play makes a dull program\n",
+            FOREVER,
+        );
+        word(2).fetch_add(1, SeqCst);
+    }
+}
+
+/// The master is not read at all: the keys get through all the same.
+fn flood() -> ! {
+    terminal();
+    for (key, stop) in [(b"\x03", false), (b"\x1a", true)] {
+        let pid = foreground_job(floods);
+        passes(word(1), 0, "the job does not run");
+        stands_still(word(2), "output without end is taken");
+        types(key);
+        if stop {
+            expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTSTP), "^Z");
+            // it adds nothing once it is stopped, though there is room now
+            let mut b = [0u8; 4096];
+            // (what it was writing on another CPU when it was stopped may come behind the first)
+            for _ in 0..2 {
+                while stream_read(MASTER, &mut b, 0) > 0 {}
+                stands_still(word(2), "a stopped program writes");
+            }
+            shows(b"", "a stopped program writes");
+            let at = word(2).load(SeqCst);
+            send_to(pid, SIGCONT);
+            passes(word(2), at, "it does not go on");
+            send_to(pid, SIGKILL);
+            expect(pid, 0, ChildEvent::Ended(137), "SIGKILL");
+        } else {
+            expect(pid, 0, ChildEvent::Ended(130), "^C");
+        }
+        back_to_the_shell();
+        check(tty::flush(SLAVE, 2) == 0, "TCFLSH failed");
+        for w in [1, 2] {
+            word(w).store(0, SeqCst);
+        }
+    }
+    // 5000 bytes nobody reads, and then ^C
+    let pid = foreground_job(naps);
+    let mut n = 0;
+    while stream_write(MASTER, b"typed for nobody\n", 0) > 0 {
+        n += 1;
+    }
+    check(n >= 200, "there is not much room");
+    types(b"\x03");
+    expect(pid, 0, ChildEvent::Ended(130), "^C behind unread input");
+    exit(OK)
+}
+
+fn background() -> ! {
+    terminal();
+    // reading stops it, whatever the foreground reads
+    let pid = job(|| {
+        reads(b"for the job\n", "the job read something else");
+        exit(OK)
+    });
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTTIN), "a read");
+    types(b"for the shell\n");
+    reads(b"for the shell\n", "the shell's line");
+    check(
+        tty::set_foreground(SLAVE, pid) == 0,
+        "cannot set the foreground",
+    );
+    send_to(pid, SIGCONT);
+    types(b"for the job\n");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the read after fg");
+    back_to_the_shell();
+    // writing does not, unless TOSTOP is set
+    let writes = || {
+        check(stream_write(SLAVE, b"hi", SOON) == 2, "cannot write");
+        exit(OK)
+    };
+    expect(
+        job(writes),
+        WUNTRACED,
+        ChildEvent::Ended(OK as i64),
+        "a write",
+    );
+    change(|s| s.local |= lflag::TOSTOP);
+    let pid = job(writes);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTTOU), "TOSTOP");
+    change(|s| s.local &= !lflag::TOSTOP);
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the write after bg");
+    // changing the terminal does
+    for f in [
+        (|| exit(tty::set(SLAVE, &Termios::default(), When::Now) as u64)) as fn() -> !,
+        || exit(tty::flush(SLAVE, 0) as u64),
+        || exit(tty::set_foreground(SLAVE, getpgid(0)) as u64),
+    ] {
+        let pid = job(f);
+        expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTTOU), "a change");
+        check(
+            tty::foreground(SLAVE) == getpgid(0),
+            "it changed the foreground",
+        );
+        send_to(pid, SIGKILL);
+        expect(pid, 0, ChildEvent::Ended(137), "SIGKILL");
+    }
+    // one that does not listen gets an error for a read, and may change things
+    let pid = job(|| {
+        for sig in [SIGTTIN, SIGTTOU] {
+            check(sigaction(sig, SIG_IGN, 0) >= 0, "sigaction failed");
+        }
+        let mut b = [0u8; 8];
+        check(stream_read(SLAVE, &mut b, SOON) == EIO, "read all the same");
+        check(tty::flush(SLAVE, 0) == 0, "cannot change the terminal");
+        exit(OK)
+    });
+    expect(
+        pid,
+        WUNTRACED,
+        ChildEvent::Ended(OK as i64),
+        "it ignores the signals",
+    );
+    // with a handler it is told, and asks again
+    let pid = job(|| {
+        on(SIGTTIN, note, 0);
+        let mut b = [0u8; 8];
+        check(stream_read(SLAVE, &mut b, SOON) == EINTR, "no EINTR");
+        exit(OK)
+    });
+    expect(
+        pid,
+        WUNTRACED,
+        ChildEvent::Ended(OK as i64),
+        "a handler for SIGTTIN",
+    );
+    // nobody could continue a job whose shell is gone, so it is not stopped
+    let shell = job(|| {
+        job(|| {
+            passes(word(5), 0, "the shell does not end");
+            let mut b = [0u8; 8];
+            let r = stream_read(SLAVE, &mut b, SOON);
+            word(6).store(if r == EIO { 1 } else { 2 }, SeqCst);
+            exit(OK)
+        });
+        exit(OK)
+    });
+    expect(
+        shell,
+        0,
+        ChildEvent::Ended(OK as i64),
+        "the shell of an orphan",
+    );
+    word(5).store(1, SeqCst);
+    passes(word(6), 0, "the orphan waits");
+    check(word(6).load(SeqCst) == 1, "an orphan did not get EIO");
+    exit(OK)
+}
+
+/// A job is stopped while it waits for a line. The line is the shell's now.
+fn stopped_reader() -> ! {
+    terminal();
+    let pid = foreground_job(reads_a_line);
+    passes(word(1), 0, "the job does not run");
+    sleep_ms(50); // now it waits in the read
+    types(b"\x1a");
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTSTP), "^Z");
+    back_to_the_shell();
+    for _ in 0..20 {
+        types(b"for the shell\n");
+        reads(b"for the shell\n", "a stopped job took the line");
+    }
+    // in the background it does not get one either
+    send_to(pid, SIGCONT);
+    types(b"for the shell\n");
+    expect(
+        pid,
+        WUNTRACED,
+        ChildEvent::Stopped(SIGTTIN),
+        "the job after bg",
+    );
+    reads(b"for the shell\n", "a job in the background took the line");
+    check(
+        tty::set_foreground(SLAVE, pid) == 0,
+        "cannot set the foreground",
+    );
+    send_to(pid, SIGCONT);
+    types(b"for the job\n");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the job after fg");
+    exit(OK)
+}
+
+/// Each side waits while the other is stopped or does nothing, and is stopped, continued and killed there.
+fn waits() -> ! {
+    terminal();
+    let fills = || {
+        word(1).store(1, SeqCst);
+        let r = stream_write_all(SLAVE, &[b'.'; 20_000]);
+        exit(if r == Ok(()) { OK } else { 1 })
+    };
+    let drains = || {
+        word(1).store(1, SeqCst);
+        let r = tty::set(SLAVE, &Termios::default(), When::Drained);
+        exit(if r == 0 { OK } else { 1 })
+    };
+    let answers = || {
+        word(1).store(1, SeqCst);
+        reads(b"line\n", "the line");
+        exit(OK)
+    };
+    let types_much = || {
+        word(1).store(1, SeqCst);
+        // in raw mode, where a long line does not ring the bell
+        let r = stream_write_all(MASTER, &[b'k'; 20_000]);
+        exit(if r == Ok(()) { OK } else { 1 })
+    };
+    let raw = || {
+        change(|s| {
+            s.local = 0;
+            s.keys[cc::VMIN] = 1;
+        })
+    };
+    for (n, f) in [fills as fn() -> !, drains, answers, types_much]
+        .into_iter()
+        .enumerate()
+    {
+        for ending in [SIGKILL, SIGTERM, 0] {
+            check(tty::flush(MASTER, 2) == 0, "TCFLSH failed");
+            word(1).store(0, SeqCst);
+            match n {
+                1 => check(stream_write(SLAVE, b"unread", 0) == 6, "no room"),
+                3 => raw(),
+                _ => {}
+            }
+            // in the shell's own group, so in the foreground
+            let pid = child(f);
+            passes(word(1), 0, "a process does not run");
+            sleep_ms(30);
+            for _ in 0..3 {
+                send_to(pid, SIGSTOP);
+                expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+                send_to(pid, SIGCONT);
+            }
+            check(wait_timeout(30).0 == ETIMEDOUT, "it did not wait");
+            if ending != 0 {
+                send_to(pid, ending);
+                let status = 128 + ending as i64;
+                expect(pid, 0, ChildEvent::Ended(status), "a signal ends a wait");
+            } else {
+                // the other side does its part: nothing is missing and nothing is there twice
+                let mut b = [0u8; 4096];
+                let mut got = 0;
+                match n {
+                    0 | 3 => {
+                        let from = if n == 0 { MASTER } else { SLAVE };
+                        while got < 20_000 {
+                            let r = stream_read(from, &mut b, SOON);
+                            check(r > 0, "bytes are missing");
+                            got += r;
+                        }
+                        check(got == 20_000, "too many bytes");
+                    }
+                    1 => check(stream_read(MASTER, &mut b, SOON) == 6, "the output"),
+                    _ => types(b"line\n"),
+                }
+                expect(pid, 0, ChildEvent::Ended(OK as i64), "a wait that is over");
+            }
+            check(
+                tty::set(SLAVE, &Termios::default(), When::Now) == 0,
+                "TCSETS failed",
+            );
+        }
+    }
+    // a wait that is limited
+    let mut b = [0u8; 8];
+    let t0 = uptime_ms();
+    check(
+        stream_read(MASTER, &mut b, 100) == ETIMEDOUT,
+        "output from nowhere",
+    );
+    check(uptime_ms() >= t0 + 100, "too early");
+    exit(OK)
+}
+
+fn timed_read() -> ! {
+    terminal();
+    change(|s| {
+        s.local = 0;
+        s.keys[cc::VMIN] = 0;
+        s.keys[cc::VTIME] = 3;
+    });
+    let mut b = [0u8; 8];
+    let t0 = uptime_ms();
+    check(
+        stream_read(SLAVE, &mut b, FOREVER) == 0,
+        "a byte from nowhere",
+    );
+    check(uptime_ms() >= t0 + 290, "too early");
+    // with VMIN the time runs from the first byte
+    change(|s| s.keys[cc::VMIN] = 5);
+    let pid = child(|| {
+        sleep_ms(400);
+        types(b"ab");
+        exit(OK)
+    });
+    check(
+        stream_read(SLAVE, &mut b, FOREVER) == 2,
+        "not the two bytes",
+    );
+    check(uptime_ms() >= t0 + 690, "too early");
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the typist");
+    exit(OK)
+}
+
+fn window() -> ! {
+    terminal();
+    let size = |rows, columns| Winsize {
+        rows,
+        columns,
+        ..Winsize::default()
+    };
+    check(tty::size(SLAVE) == Ok(size(24, 80)), "the first size");
+    let told = word(100 + SIGWINCH as usize);
+    on(SIGWINCH, note, 0);
+    check(
+        tty::set_size(MASTER, size(50, 132)) == 0,
+        "TIOCSWINSZ failed",
+    );
+    passes(told, 0, "the foreground was not told");
+    check(tty::size(SLAVE) == Ok(size(50, 132)), "the new size");
+    check(
+        tty::set_size(MASTER, size(50, 132)) == 0,
+        "TIOCSWINSZ failed",
+    );
+    sleep_ms(50);
+    check(told.load(SeqCst) == 1, "told of no change");
+    // not the background
+    let pid = foreground_job(|| {
+        check(sigaction(SIGWINCH, SIG_DFL, 0) >= 0, "sigaction failed");
+        naps()
+    });
+    passes(word(0), 0, "the job does not run");
+    check(tty::set_size(SLAVE, size(1, 1)) == 0, "TIOCSWINSZ failed");
+    sleep_ms(50);
+    check(told.load(SeqCst) == 1, "the background was told");
+    send_to(pid, SIGKILL);
+    exit(OK)
+}
+
+/// A session of its own on the terminal whose handles it has, without the master.
+fn new_session() {
+    check(setsid() > 0, "setsid failed");
+    check(tty::take_session(SLAVE) == 0, "cannot take the terminal");
+    check(cap_close(MASTER) == 0, "cannot close the master");
+}
+
+fn hang_up() -> ! {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    // the first process is told; it reads the end and cannot write. A writer that waits gets an error
+    let quiet = || {
+        new_session();
+        on(SIGHUP, note, SA_RESTART);
+        word(1).store(1, SeqCst);
+        let mut b = [0u8; 8];
+        for _ in 0..2 {
+            check(stream_read(SLAVE, &mut b, SOON) == 0, "no end of input");
+        }
+        check(stream_write(SLAVE, b"x", SOON) == EIO, "wrote for nobody");
+        passes(word(100 + SIGHUP as usize), 0, "no SIGHUP");
+        exit(OK)
+    };
+    let writer = || {
+        new_session();
+        check(sigaction(SIGHUP, SIG_IGN, 0) >= 0, "sigaction failed");
+        word(1).store(1, SeqCst);
+        check(
+            stream_write_all(SLAVE, &[b'.'; 20_000]) == Err(EIO),
+            "wrote for nobody",
+        );
+        exit(OK)
+    };
+    let stopped = || {
+        new_session();
+        word(1).store(1, SeqCst);
+        send_to(getpid() as i64, SIGSTOP);
+        naps()
+    };
+    for (f, status) in [
+        (quiet as fn() -> !, OK as i64),
+        (writer, OK as i64),
+        (stopped, 129),
+    ] {
+        word(1).store(0, SeqCst);
+        check(tty::open(80, 24) == Ok((MASTER, SLAVE)), "no terminal");
+        let pid = child(f);
+        passes(word(1), 0, "the session does not start");
+        sleep_ms(50);
+        cap_close(MASTER);
+        expect(
+            pid,
+            0,
+            ChildEvent::Ended(status),
+            "after the master was closed",
+        );
+        cap_close(SLAVE);
+    }
+    // the other way round: what was written is read, then comes the end
+    check(tty::open(80, 24) == Ok((MASTER, SLAVE)), "no terminal");
+    check(stream_write(SLAVE, b"bye", 0) == 3, "cannot write");
+    cap_close(SLAVE);
+    let mut b = [0u8; 8];
+    check(
+        stream_read(MASTER, &mut b, SOON) == 3,
+        "the last output is lost",
+    );
+    check(stream_read(MASTER, &mut b, SOON) == 0, "no end");
+    check(stream_write(MASTER, b"x", SOON) == EIO, "typed for nobody");
+    exit(OK)
+}
+
+fn session_ends() -> ! {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    check(tty::open(80, 24) == Ok((MASTER, SLAVE)), "no terminal");
+    let shell = child(|| {
+        new_session();
+        // one in the foreground, and one in the background that is not told
+        foreground_job(|| {
+            on(SIGHUP, note, 0);
+            word(1).store(1, SeqCst);
+            naps()
+        });
+        job(|| {
+            on(SIGHUP, note, 0);
+            word(2).store(1, SeqCst);
+            naps()
+        });
+        passes(word(1), 0, "a job does not run");
+        passes(word(2), 0, "a job does not run");
+        exit(OK)
+    });
+    expect(shell, 0, ChildEvent::Ended(OK as i64), "the shell");
+    let told = word(100 + SIGHUP as usize);
+    passes(told, 0, "the foreground was not told");
+    sleep_ms(50);
+    check(told.load(SeqCst) == 1, "the background was told");
+    // the terminal is free
+    check(
+        tty::foreground(MASTER) == ENOTTY,
+        "still somebody's terminal",
+    );
+    check(tty::take_session(SLAVE) == 0, "cannot take the terminal");
+    check(tty::session(SLAVE) == getsid(0), "not our terminal");
+    // who is in the foreground is told, and that is us
+    check(sigaction(SIGHUP, SIG_IGN, 0) >= 0, "sigaction failed");
+    check(tty::leave_session(SLAVE) == 0, "cannot leave the terminal");
+    check(tty::session(SLAVE) == ENOTTY, "still our terminal");
+    exit(OK)
+}
+
+fn owners() -> ! {
+    terminal();
+    // a second one for the session, and one that is no first process
+    let Ok((_, second)) = tty::open(80, 24) else {
+        check(false, "no terminal");
+        exit(1)
+    };
+    check(
+        tty::take_session(second) == EPERM,
+        "two terminals for a session",
+    );
+    check(tty::take_session(SLAVE) == 0, "ours is ours");
+    let pid = child(|| {
+        check(tty::take_session(SLAVE) == 0, "ours is ours");
+        check(tty::leave_session(SLAVE) == EPERM, "left for the session");
+        exit(OK)
+    });
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "another process");
+    // another session: it can use a handle it was given, but is nobody here
+    word(3).store(getpid(), SeqCst);
+    let pid = child(|| {
+        check(setsid() > 0, "setsid failed");
+        check(tty::take_session(SLAVE) == EPERM, "took another's terminal");
+        check(tty::foreground(SLAVE) == ENOTTY, "looked at the foreground");
+        check(tty::session(SLAVE) == ENOTTY, "looked at the session");
+        let me = getpid() as i64;
+        check(
+            tty::set_foreground(SLAVE, me) == ENOTTY,
+            "set the foreground",
+        );
+        check(
+            tty::leave_session(SLAVE) == ENOTTY,
+            "left another's terminal",
+        );
+        let first = word(3).load(SeqCst) as i64;
+        check(
+            tty::set_foreground(SLAVE, first) == ENOTTY,
+            "set the foreground",
+        );
+        word(1).store(1, SeqCst);
+        naps()
+    });
+    passes(word(1), 0, "the other session does not start");
+    check(
+        tty::set_foreground(SLAVE, pid) == EPERM,
+        "a group of another session",
+    );
+    check(
+        tty::set_foreground(SLAVE, 1) == EINVAL,
+        "a group from nowhere",
+    );
+    check(
+        tty::set_foreground(SLAVE, pid + 1000) == EPERM,
+        "a group that is not",
+    );
+    // its keys do not reach the other session
+    on(SIGINT, note, SA_RESTART);
+    types(b"\x03");
+    passes(
+        word(100 + SIGINT as usize),
+        0,
+        "no signal for the foreground",
+    );
+    check(
+        wait_timeout(50).0 == ETIMEDOUT,
+        "the other session was signalled",
+    );
+    send_to(pid, SIGKILL);
+    exit(OK)
+}
+
+fn rights() -> ! {
+    terminal();
+    let look = cap_derive(SLAVE, R_RECV) as u64;
+    let write = cap_derive(SLAVE, R_SEND) as u64;
+    let mut b = [0u8; 8];
+    let set = Termios::default();
+    check(tty::settings(look) == Ok(set), "cannot look");
+    check(
+        tty::size(look).is_ok() && tty::foreground(look) == getpgid(0),
+        "cannot look",
+    );
+    check(
+        stream_write(look, b"x", 0) == EPERM,
+        "wrote with a handle to read",
+    );
+    let me = getpgid(0);
+    for (r, what) in [
+        (tty::set(look, &set, When::Now), "TCSETS"),
+        (tty::set(look, &set, When::Flushed), "TCSETSF"),
+        (tty::flush(look, 0), "TCFLSH"),
+        (tty::set_size(look, Winsize::default()), "TIOCSWINSZ"),
+        (tty::set_foreground(look, me), "TIOCSPGRP"),
+        (tty::take_session(look), "TIOCSCTTY"),
+        (tty::leave_session(look), "TIOCNOTTY"),
+        (tty::take_session(write), "TIOCSCTTY to write"),
+    ] {
+        check(r == EPERM, what);
+    }
+    check(
+        stream_read(write, &mut b, 0) == EPERM,
+        "read with a handle to write",
+    );
+    check(tty::set(write, &set, When::Now) == 0, "cannot change");
+    // what the master is not for, typing for the user, and what is no terminal
+    check(
+        tty::set(MASTER, &set, When::Now) == ENOTTY,
+        "TCSETS on the master",
+    );
+    check(
+        tty::take_session(MASTER) == ENOTTY,
+        "TIOCSCTTY on the master",
+    );
+    check(
+        tty::set_foreground(MASTER, me) == ENOTTY,
+        "TIOCSPGRP on the master",
+    );
+    let key = b"x".as_ptr() as u64;
+    let r = tty::control(SLAVE, 0x5412, key);
+    check(
+        r == ENOTTY && stream_read(SLAVE, &mut b, 0) == ETIMEDOUT,
+        "TIOCSTI",
+    );
+    let Ok((r, _)) = pipe() else {
+        check(false, "no pipe");
+        exit(1)
+    };
+    check(tty::settings(r) == Err(ENOTTY), "a pipe is no terminal");
+    check(tty::settings(63) == Err(-9), "no handle is no terminal");
+    let r = tty::control(SLAVE, tty::TCGETS, 8);
+    check(r == -14, "TCGETS to a bad address");
+    change(|s| (s.input, s.output) = (iflag::IXON, oflag::OPOST));
+    exit(OK)
+}
+
+fn limit_of_a_job() -> ! {
+    for h in 0..64 {
+        cap_close(h);
+    }
+    let mut made = 0;
+    let refused = loop {
+        match tty::open(80, 24) {
+            Ok(_) => made += 1,
+            Err(e) => break e,
+        }
+    };
+    check(made == 16 && refused == EMFILE, "not 16 terminals");
+    // the job is what counts, not the process; and a terminal that is gone makes room
+    let pid = child(|| {
+        for h in 0..64 {
+            cap_close(h);
+        }
+        check(
+            tty::open(80, 24) == Err(EMFILE),
+            "a child has its own limit",
+        );
+        exit(OK)
+    });
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "a child");
+    cap_close(0);
+    check(tty::open(80, 24) == Err(EMFILE), "half a terminal is one");
+    cap_close(1);
+    check(tty::open(80, 24).is_ok(), "no room after one was closed");
+    exit(OK)
+}
+
+/// 64 for all jobs of users together. The handles of these processes go with them.
+fn limit_of_all() {
+    for i in 1..8 {
+        word(i).store(0, SeqCst);
+    }
+    let hoard = || {
+        let mut made = 0;
+        while tty::open(80, 24).is_ok() {
+            made += 1;
+        }
+        let r = tty::open(80, 24).err().unwrap_or(0);
+        word(2).fetch_add(made, SeqCst);
+        word(3).store(r.unsigned_abs(), SeqCst);
+        word(1).fetch_add(1, SeqCst);
+        naps()
+    };
+    let mut pids = [0; 5];
+    for (i, pid) in pids.iter_mut().enumerate() {
+        *pid = child(hoard);
+        passes(word(1), i as u64, "a job does not run");
+    }
+    check(word(2).load(SeqCst) == 64, "not 64 terminals");
+    check(word(3).load(SeqCst) == ENOMEM.unsigned_abs(), "not ENOMEM");
+    // a system process is not refused
+    let Ok((m, s)) = tty::open(80, 24) else {
+        check(false, "a system process is refused");
+        exit(1)
+    };
+    cap_close(m);
+    cap_close(s);
+    for pid in pids {
+        check(kill_job(pid) > 0, "cannot end a job with terminals");
+        expect(pid, 0, ChildEvent::Ended(137), "a job with terminals");
+        end_job(pid);
+    }
+}

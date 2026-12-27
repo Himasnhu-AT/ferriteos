@@ -3,6 +3,7 @@
 
 pub mod console;
 pub mod fs;
+pub mod tty;
 
 use core::arch::asm;
 
@@ -81,6 +82,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_PROCESS_GROUP: u64 = 120;
 pub const SYS_KILL_GROUP: u64 = 121;
 pub const SYS_CALL: u64 = 122;
+pub const SYS_TTY_OPEN: u64 = 123;
+pub const SYS_TTY_CONTROL: u64 = 124;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -730,6 +733,7 @@ core::arch::global_asm!(
 /// Signal numbers, as on Linux.
 pub const SIGHUP: u64 = 1;
 pub const SIGINT: u64 = 2;
+pub const SIGQUIT: u64 = 3;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
@@ -740,6 +744,7 @@ pub const SIGSTOP: u64 = 19;
 pub const SIGTSTP: u64 = 20;
 pub const SIGTTIN: u64 = 21;
 pub const SIGTTOU: u64 = 22;
+pub const SIGWINCH: u64 = 28;
 
 /// SIG_DFL and SIG_IGN for [sigaction].
 pub const SIG_DFL: usize = 0;
@@ -946,7 +951,7 @@ pub fn console_cap(output: bool) -> i64 {
     syscall(SYS_CONSOLE_CAP, u64::from(output), 0, 0)
 }
 
-/// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
+/// Reads from a stream capability (pipe read end, terminal or console input): the number of bytes, 0 at end
 /// of file, or a negative error (ETIMEDOUT when timeout_ms passes; 0 only looks).
 pub fn stream_read(h: u64, buf: &mut [u8], timeout_ms: u64) -> i64 {
     syscall5(

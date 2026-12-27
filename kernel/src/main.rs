@@ -38,6 +38,7 @@ mod signal;
 mod sys;
 mod syscall;
 mod trap;
+mod tty;
 mod virtio;
 mod virtio_blk;
 mod virtio_net;

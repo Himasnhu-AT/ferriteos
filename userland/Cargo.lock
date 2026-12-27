@@ -87,6 +87,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobctl"
+version = "0.1.0"
+
+[[package]]
 name = "lineedit"
 version = "0.1.0"
 
@@ -176,6 +180,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tty"
+version = "0.1.0"
+dependencies = [
+ "jobctl",
+]
+
+[[package]]
 name = "userland"
 version = "0.1.0"
 dependencies = [
@@ -191,6 +202,7 @@ dependencies = [
  "sandbox",
  "spawnargs",
  "tls",
+ "tty",
 ]
 
 [[package]]

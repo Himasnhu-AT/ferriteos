@@ -226,6 +226,15 @@ pub fn raise_thread(thread: u32, sig: u64) -> bool {
     sched::post_thread_signal(thread, if drop_it { 0 } else { sig }, fatal)
 }
 
+/// Would `sig` do nothing now, because the calling thread blocks it or the process ignores it?
+pub fn unheard(sig: u64) -> bool {
+    let Some((space, blocked)) = sched::with_current(|t| Some((t.space.clone()?, t.sig_blocked)))
+    else {
+        return true;
+    };
+    blocked >> sig & 1 != 0 || space.lock().sig[sig as usize].handler == SIG_IGN
+}
+
 fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, sig: u64) -> bool {
     let handler = space.lock().sig[sig as usize].handler;
     handler == SIG_IGN || handler == SIG_DFL && IGNORED_BY_DEFAULT >> sig & 1 == 1
@@ -233,9 +242,10 @@ fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, 
 
 /// The last thing a thread does in the kernel, on every way back to user mode: it ends here if it was
 /// killed, stays here while its process is stopped, and runs the handler of a signal that waits.
-/// `restart` is the first argument of a system call that failed with EINTR and may be made again.
-pub fn leave_kernel(f: &mut Frame, restart: Option<u64>) {
-    let mut held = false;
+/// `restart` is the first argument of a system call that failed with EINTR and may be made again;
+/// `always`: it is, unless a handler without [SA_RESTART] runs.
+pub fn leave_kernel(f: &mut Frame, restart: Option<u64>, always: bool) {
+    let mut held = always;
     loop {
         match sched::hold_while_stopped() {
             sched::Hold::Killed => sched::exit_current(sched::EXIT_KILLED),

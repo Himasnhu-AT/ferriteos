@@ -99,7 +99,7 @@ pub fn io_len(len: u64) -> (u64, IoPermit) {
 }
 
 /// System calls that leave something new on the heap: endpoints, shared memory and its mappings,
-/// processes, pipes and sockets.
+/// processes, pipes, terminals and sockets.
 fn creates(call: u64) -> bool {
     matches!(
         call,
@@ -115,6 +115,7 @@ fn creates(call: u64) -> bool {
             | syscall::SYS_THREAD
             | syscall::SYS_FORK
             | syscall::SYS_PIPE
+            | syscall::SYS_TTY_OPEN
             | syscall::SYS_SOCKET
             | syscall::SYS_ACCEPT
     )

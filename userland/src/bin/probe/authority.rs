@@ -188,6 +188,7 @@ fn fuzz_reset() {
     let _ = ep_create();
     let _ = pipe();
     let _ = shm_create(2);
+    let _ = userland::tty::open(80, 24);
     let _ = net_socket();
     cap_derive_badged(0, R_SEND | R_GRANT, 7);
     while wait_timeout(0).0 >= 0 {}
@@ -225,6 +226,8 @@ pub fn fuzz() -> ! {
         SYS_PROCESS_GROUP,
         SYS_KILL_GROUP,
         SYS_CALL,
+        SYS_TTY_OPEN,
+        SYS_TTY_CONTROL,
         SYS_PS,
         SYS_CONSOLE_READ,
         SYS_CONSOLE_CAP,
@@ -304,6 +307,14 @@ pub fn fuzz() -> ! {
             SYS_CONSOLE_READ => a[2] = rng.short_wait(),
             SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_SEND | SYS_SOCK_RECV => {
                 a[3] = rng.timeout()
+            }
+            // not TIOCSCTTY: ^C in the noise, or the end of the terminal, would end this process. Nor
+            // those that wait for the master, which is this process as well. 0x5412 is TIOCSTI
+            SYS_TTY_CONTROL => {
+                a[1] = rng.pick(&[
+                    0x5401, 0x5402, 0x540b, 0x540f, 0x5410, 0x5412, 0x5413, 0x5414, 0x5422, 0x5429,
+                    a[1],
+                ])
             }
             SYS_ACCEPT => a[1] = rng.timeout(),
             SYS_CONNECT => {
@@ -515,6 +526,7 @@ fn syscall_filters() {
         SYS_KILL,
         SYS_KILL_JOB,
         SYS_PIPE,
+        SYS_TTY_OPEN,
         SYS_SOCKET,
         SYS_CONNECT,
         SYS_RESOLVE,
@@ -524,7 +536,7 @@ fn syscall_filters() {
     if status != 0
         || mask & needed != needed
         || denied.iter().any(|&n| mask & bit(n) != 0)
-        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64)
+        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64) | 1 << (SYS_TTY_CONTROL - 64)
     {
         fail(254, "a utility was not started with its syscall filter");
     }

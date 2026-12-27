@@ -138,13 +138,13 @@ pub const TABLE: &[Rule] = &[
         23,
         "STREAM_READ",
         Open,
-        &[Held("pipe read end or console input, receive")],
+        &[Held("pipe read end, terminal or console input, receive")],
     ),
     rule(
         24,
         "STREAM_WRITE",
         Open,
-        &[Held("pipe write end or console output, send")],
+        &[Held("pipe write end, terminal or console output, send")],
     ),
     rule(
         25,
@@ -251,6 +251,16 @@ pub const TABLE: &[Rule] = &[
         "CALL",
         Open,
         &[Held("endpoint, send; endpoint, receive"), Grant],
+    ),
+    rule(123, "TTY_OPEN", Gate::Unconfined, &[]),
+    rule(
+        124,
+        "TTY_CONTROL",
+        Open,
+        &[
+            Held("terminal; send to change it"),
+            Relation("the caller's session, for its foreground group"),
+        ],
     ),
 ];
 
@@ -373,7 +383,7 @@ mod tests {
     // caller sees. These lists change only on purpose.
     #[test]
     fn the_gated_calls() {
-        assert_eq!(gated(Gate::Unconfined), ["CONSOLE_CAP"]);
+        assert_eq!(gated(Gate::Unconfined), ["CONSOLE_CAP", "TTY_OPEN"]);
         assert_eq!(
             gated(Gate::Network),
             ["NET_INFO", "NET_PING", "SOCKET", "RESOLVE"]

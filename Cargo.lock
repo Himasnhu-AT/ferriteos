@@ -138,6 +138,7 @@ dependencies = [
  "smp",
  "spawnargs",
  "spin",
+ "tty",
  "utilspec",
  "virtq",
 ]
@@ -242,6 +243,13 @@ name = "tls"
 version = "0.1.0"
 dependencies = [
  "crypto",
+]
+
+[[package]]
+name = "tty"
+version = "0.1.0"
+dependencies = [
+ "jobctl",
 ]
 
 [[package]]

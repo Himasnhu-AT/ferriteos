@@ -1233,6 +1233,7 @@ extern "C" fn thread_exit() -> ! {
     let mut group_cpus = 0u64;
     let mut ended_child = None;
     let mut orphans = Vec::new();
+    let mut ended_session = None;
     let (space, caps) = {
         let mut s = SCHED.lock();
         let c = s.current();
@@ -1250,6 +1251,7 @@ extern "C" fn thread_exit() -> ! {
         if !s.threads[c].is_thread {
             group_cpus = mark_group(&mut s, me);
             orphans = newly_orphaned(&s, c);
+            ended_session = (session == me).then_some(me);
         } else {
             // a signal this thread was picked for and did not run goes to another one
             let l = leader_of(&s, c);
@@ -1295,6 +1297,10 @@ extern "C" fn thread_exit() -> ! {
     // after the memory is back: the parent's handler need not find it still held
     if let Some(p) = ended_child {
         crate::signal::raise(p, crate::signal::SIGCHLD);
+    }
+    // a session ends with its first process, and so does its hold on a terminal
+    if let Some(session) = ended_session {
+        crate::tty::session_ended(session);
     }
     // nobody is left who could continue these: they are told so, and run again
     for id in orphans {
@@ -1637,6 +1643,40 @@ pub fn hold_while_stopped() -> Hold {
     }
     irq_restore(d);
     hold
+}
+
+/// The calling process, as job control sees it.
+pub fn own_place() -> jobctl::Process {
+    with_process(|t| place(t))
+}
+
+/// The live processes of `group`, if it is a group of `session`. For the kernel's own signals, which are
+/// not a matter of who may signal whom.
+pub fn members(session: u32, group: u32) -> Vec<u32> {
+    without_irq(|| {
+        let s = SCHED.lock();
+        processes(&s)
+            .filter(|p| p.group == group && p.session == session)
+            .map(|p| p.id)
+            .collect()
+    })
+}
+
+/// Is `group` a group of the calling process's session ([group_exists])?
+pub fn has_group(group: u32) -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let me = place(&s.threads[leader_of(&s, s.current())]);
+        group_exists(&s, me.id, group, me.session)
+    })
+}
+
+/// Is `group` orphaned ([jobctl::orphaned])?
+pub fn is_orphaned(group: u32) -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        jobctl::orphaned(group, processes(&s))
+    })
 }
 
 /// Is the calling process stopped? For a read that would take what the next reader is meant to get.
