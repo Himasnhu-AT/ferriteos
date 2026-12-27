@@ -389,8 +389,9 @@ pub struct Retry {
     pub suite: Option<u16>,
     /// Bytes put after the request in the same record.
     pub trailing: Vec<u8>,
-    /// Requests sent before the ServerHello (0 counts as 1).
-    pub times: usize,
+    /// Split the request into records of at most this many bytes (default: one record). Trailing bytes
+    /// go into the last one.
+    pub split: Option<usize>,
 }
 
 pub const X25519: u16 = 0x001d;
@@ -462,8 +463,8 @@ pub struct Server {
     pub chain: Vec<Vec<u8>>,
     pub cert_seed: [u8; 32],
     pub faults: Faults,
-    /// Answer the first ClientHello with this instead of a ServerHello.
-    pub retry: Option<Retry>,
+    /// Answer the first ClientHellos with these instead of a ServerHello, one each.
+    pub retry: Vec<Retry>,
     retries: usize,
     /// Every ClientHello received.
     pub hellos: Vec<Hello>,
@@ -494,7 +495,7 @@ impl Server {
             chain,
             cert_seed,
             faults: Faults::default(),
-            retry: None,
+            retry: vec![],
             retries: 0,
             hellos: vec![],
             x_secret: [0x77; 32],
@@ -529,7 +530,8 @@ impl Server {
             ch.extend(&r[5..]);
         }
         let hello = parse_hello(&ch);
-        if let (Some(first), Some(retry)) = (self.hellos.first(), &self.retry) {
+        if let Some(first) = self.hellos.first() {
+            let retry = &self.retry[self.retries - 1];
             // RFC 8446 section 4.1.2: the same hello but for the key share and the cookie.
             let mut want = first.clone();
             want.cookie = retry.cookie.clone();
@@ -566,12 +568,11 @@ impl Server {
 
     /// True while the server still has a HelloRetryRequest to send.
     pub fn expects_hello(&self) -> bool {
-        let times = self.retry.as_ref().map_or(0, |r| r.times.max(1));
-        self.retries < times
+        self.retries < self.retry.len()
     }
 
     fn hello_retry_request(&mut self) -> Vec<u8> {
-        let retry = self.retry.clone().unwrap();
+        let retry = self.retry[self.retries].clone();
         if self.retries == 0 && !self.faults.raw_hello_in_transcript {
             let hash = hash(self.suite, &self.transcript);
             self.transcript = hs_msg(254, &hash);
@@ -592,7 +593,12 @@ impl Server {
         let suite = retry.suite.unwrap_or(self.suite.id());
         let msg = self.hello_message(&random, suite, &exts);
         self.transcript.extend(&msg);
-        let mut out = plain_record(22, &[msg, retry.trailing].concat());
+        let mut parts: Vec<Vec<u8>> = match retry.split {
+            Some(n) => msg.chunks(n).map(<[u8]>::to_vec).collect(),
+            None => vec![msg],
+        };
+        parts.last_mut().unwrap().extend(retry.trailing);
+        let mut out: Vec<u8> = parts.iter().flat_map(|p| plain_record(22, p)).collect();
         if !self.faults.no_ccs {
             out.extend(plain_record(20, &[1]));
         }
@@ -924,7 +930,7 @@ pub fn handshake(c: &mut Client, s: &mut Server) -> Result<(), Error> {
     let hello = pump(c, &[])?.sent;
     let flight = s.on_client_hello(&hello);
     let mut p = pump(c, &flight)?;
-    while s.hellos.len() < s.retry.as_ref().map_or(1, |r| r.times.max(1) + 1) {
+    while s.hellos.len() <= s.retry.len() {
         p = pump(c, &s.on_client_hello(&p.sent))?;
     }
     assert!(c.is_connected() || p.sent.is_empty());

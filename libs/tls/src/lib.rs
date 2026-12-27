@@ -62,8 +62,8 @@ pub enum Error {
     IllegalParameter,
     /// The server sent a second HelloRetryRequest in one handshake.
     SecondHelloRetry,
-    /// A HelloRetryRequest that would not change our ClientHello: it has no cookie, and it names no
-    /// group or the one we already sent a key share for.
+    /// A HelloRetryRequest we have no use for: it names the group we already sent a key share for, or
+    /// it has neither a group nor a cookie.
     UselessHelloRetry,
     /// The ServerHello after a HelloRetryRequest selected another cipher suite than the request did.
     RetrySuiteChanged,

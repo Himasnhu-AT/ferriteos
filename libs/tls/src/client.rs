@@ -551,7 +551,8 @@ impl Core {
         if self.retry.is_some() {
             return Err(Error::SecondHelloRetry);
         }
-        // Our first share was x25519: asking for it again, or for nothing at all, changes nothing.
+        // Our first share was x25519. A server may not ask for a group it already has a share of (with
+        // or without a cookie), nor for nothing at all (RFC 8446 sections 4.1.4 and 4.2.8).
         let group = match (hrr.group, hrr.cookie) {
             (Some(GROUP_X25519), _) | (None, None) => return Err(Error::UselessHelloRetry),
             (Some(g), _) => g,
