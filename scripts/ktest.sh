@@ -466,6 +466,9 @@ echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* w
 # the login session's shell is started as the user by the same path
 echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
 echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
+# the application had its session dropped 300 times, which is not worth 300 lines: 16 at once, then one a second
+dropped=$(echo "$out" | grep -c "^vfsd: client .*, dropping session" || true)
+[ "$dropped" -ge 1 ] && [ "$dropped" -lt 150 ] || { echo "boot test FAILED: the file service printed $dropped lines about dropped sessions"; exit 1; }
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 # SANDBOXING.md 9.1: every group of rows ran to its end, and every row by its name
 for group in files handles processes memory messages services ambient bomb; do
