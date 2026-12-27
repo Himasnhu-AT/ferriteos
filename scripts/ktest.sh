@@ -196,6 +196,11 @@ feeder() {
   await '$ ' && feed 'run sandbox-probe deaf\n'
   await 'does not listen' && feed "$(printf '%07000d' 0)\n\003"
   await '$ ' && feed 'echo deaf-status=$?\n'
+  # and a utility, which runs with a filter
+  await '$ ' && feed 'sleep 600\n'
+  sleep 1
+  feed '\003'
+  await '$ ' && feed 'echo utility-status=$?\n'
   # a program from a file is a part of a pipeline like any other
   await '$ ' && feed 'run /bin/diskprog piped | cat > from-a-program; cat < from-a-program\n'
   # cursor keys, history and tab completion (escape sequences as a terminal sends them)
@@ -445,6 +450,7 @@ sh_line "cat-status=0"
 sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
 sh_line "flood-status=130"
 sh_line "deaf-status=130"
+sh_line "utility-status=130"
 ! printf '%s\n' "$clean" | grep -qxF "not-reached" || { echo "boot test FAILED: ^C did not end the command line"; exit 1; }
 sh_line "diskprog: running as uid 1000 class 2, arguments [piped]"
 sh_line "viaconsole"
