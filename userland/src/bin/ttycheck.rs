@@ -851,6 +851,11 @@ fn nobodys() -> ! {
         reads(b"a line\n", "the line is not read");
         check(tty::session(SLAVE) == ENOTTY, "reading took the terminal");
         word(2).store(1, SeqCst);
+        // the terminal of a session that is over is of no use to a process that left the session
+        let mut b = [0u8; 8];
+        check(stream_read(SLAVE, &mut b, SOON) == 0, "no end of input");
+        check(stream_write(SLAVE, b"x", SOON) == EIO, "wrote for nobody");
+        word(3).store(1, SeqCst);
         naps()
     });
     passes(word(1), 0, "the reader does not start");
@@ -862,6 +867,7 @@ fn nobodys() -> ! {
         "cannot set the size",
     );
     cap_close(MASTER);
+    passes(word(3), 0, "the end does not reach the reader");
     check(
         wait_for(pid, WUNTRACED, 100) == Err(ETIMEDOUT),
         "the keys reach a session that did not take the terminal",
