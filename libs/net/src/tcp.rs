@@ -20,12 +20,19 @@
 //! delayed ACKs (every data segment is acknowledged at once), Nagle (small writes are coalesced
 //! only by the poll interval), keep-alive, IP options and fragments (the IP layer rejects them).
 //!
+//! A socket is charged to the [`Owner`] that opened or accepted it, for as long as it is in the table.
+//! That includes the time after its owner closed it, while the connection finishes, so that opening
+//! and closing in a loop does not get around the limits. A connection that waits to be accepted is
+//! charged to the owner of its listener. When an owner is at a limit, its own closed connections that
+//! only wait (TIME-WAIT, FIN-WAIT-2) make room first.
+//!
 //! The engine does no I/O. Callers feed received segments to [`Tcp::rx_segment`] and call
 //! [`Tcp::poll`] at least when [`Tcp::next_deadline`] passes; both emit segments through a
 //! callback that returns an error when the segment could not be sent yet (`NeedArp`), in which case
 //! the engine leaves its state untouched and retries on the next poll. Segments between local
 //! addresses (127/8 and our own address) never leave the engine: they go through a bounded
 //! internal queue.
+pub use crate::Owner;
 use crate::rng::{self, ChaCha20Rng};
 use crate::tcp_wire::{self as wire, ACK, FIN, Header, PSH, RST, SYN};
 use crate::{Error, IP_ANY, Ipv4, ipv4};
@@ -126,19 +133,6 @@ pub struct Config {
     pub per_job: usize,
     /// Free sockets that only system processes may take.
     pub system_reserve: usize,
-}
-
-/// Who a socket is charged to: the process that opened or accepted it, for as long as the socket is
-/// in the table. That includes the time after the process closed it, while the connection finishes,
-/// so that opening and closing in a loop does not get around the limits. A connection that waits to
-/// be accepted is charged to the owner of its listener. When an owner is at a limit, its own closed
-/// connections that only wait (TIME-WAIT, FIN-WAIT-2) make room first.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Owner {
-    pub process: u32,
-    pub job: u32,
-    /// May take the last [`Config::system_reserve`] sockets.
-    pub system: bool,
 }
 
 impl Default for Config {

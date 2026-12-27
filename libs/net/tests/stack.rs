@@ -347,10 +347,6 @@ fn lease_renewal_and_expiry_reconfigure_the_stack() {
 fn dns_resolution_end_to_end() {
     let mut w = bound();
     w.stack.resolve(w.now, "example.com").unwrap();
-    assert_eq!(
-        w.stack.resolve(w.now, "other.com").unwrap_err(),
-        Error::Busy
-    );
     w.run(200);
     let a = w.events.iter().find_map(|e| match e {
         Event::Dns(r) => Some(*r),

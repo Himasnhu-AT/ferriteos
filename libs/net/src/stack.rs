@@ -15,8 +15,8 @@
 //! - TCP is accepted only after [`Stack::enable_tcp`], to our own unicast address and from a source
 //!   that is neither ours, loopback nor the subnet broadcast; segments between local addresses
 //!   (127/8 and our own) never leave the engine;
-//! - UDP is accepted only for DHCP (port 68 from 67) and for the DNS query in flight (its random
-//!   source port, from the configured server); everything else is counted and dropped, no ICMP
+//! - UDP is accepted only for DHCP (port 68 from 67) and for the DNS queries in flight (each on its
+//!   random source port, from the configured server); everything else is counted and dropped, no ICMP
 //!   error is generated;
 //! - names can be resolved only after [`Stack::seed_rng`]; DHCP works without it;
 //! - a packet that cannot be sent because the next hop is not resolved is not queued: the ARP
@@ -27,17 +27,19 @@
 //!   of such a SYN-ACK; the gateway and the servers named by the lease are pinned in the ARP cache.
 use crate::arp::{self, Cache, Due, Lookup};
 use crate::dhcp::{self, Client, Dest, Lease};
-use crate::dns::{self, Answer, Resolver};
+use crate::dns::{self, Answer, Queries};
 use crate::eth::{self, MAX_FRAME};
 use crate::rng::{self, ChaCha20Rng};
 use crate::tcp::{self, Tcp};
-use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, icmp, ipv4, tcp_wire, udp};
+use crate::{
+    Error, IP_ANY, IP_BROADCAST, Ipv4, MAC_BROADCAST, Mac, Owner, icmp, ipv4, tcp_wire, udp,
+};
 
 const ETH_IP: usize = eth::HEADER_LEN;
 const IP_UDP: usize = ETH_IP + ipv4::HEADER_LEN;
 const UDP_DATA: usize = IP_UDP + udp::HEADER_LEN;
 pub const EVENT_QUEUE: usize = 8;
-/// Finished requests of each kind whose outcome can wait for its owner at the same time.
+/// Finished echo requests whose outcome can wait for its owner at the same time.
 pub const DONE_SLOTS: usize = 8;
 const PING_ID: u16 = 0x4645;
 const PING_DATA: usize = 32;
@@ -64,7 +66,7 @@ pub enum Event {
         seq: u16,
         result: Result<PingOk, Error>,
     },
-    /// Outcome of the DNS query.
+    /// Outcome of a DNS query.
     Dns(Result<Answer, Error>),
 }
 
@@ -135,13 +137,12 @@ pub struct Stack {
     mask: Ipv4,
     gateway: Option<Ipv4>,
     dns: Option<Ipv4>,
+    /// Asked instead of the server the lease names (address and port).
+    dns_override: Option<(Ipv4, u16)>,
     arp: Cache,
     dhcp: Client,
     /// `None` until [`Stack::seed_rng`].
-    resolver: Option<Resolver>,
-    /// Identifies the DNS query in flight, or the last one.
-    dns_ticket: u64,
-    dns_done: Done<u64, Result<Answer, Error>>,
+    queries: Option<Queries>,
     ping: Option<Ping>,
     ping_seq: u16,
     ping_done: Done<u16, Result<PingOk, Error>>,
@@ -177,11 +178,10 @@ impl Stack {
             mask: IP_ANY,
             gateway: None,
             dns: None,
+            dns_override: None,
             arp: Cache::new(),
             dhcp: Client::new(mac, seed ^ 0x9e37_79b9),
-            resolver: None,
-            dns_ticket: 0,
-            dns_done: Done::new(),
+            queries: None,
             ping: None,
             ping_seq: 0,
             ping_done: Done::new(),
@@ -209,9 +209,7 @@ impl Stack {
             return Err(Error::NoEntropy);
         }
         let mut master = ChaCha20Rng::from_seed(seed);
-        let mut dns_seed = [0u8; 32];
-        master.fill(&mut dns_seed);
-        self.resolver = Some(Resolver::seeded(dns_seed));
+        self.queries = Some(Queries::new(&mut master));
         self.dhcp.reseed(master.next_u32());
         Ok(())
     }
@@ -266,8 +264,6 @@ impl Stack {
     fn push_event(&mut self, e: Event) {
         match e {
             Event::Ping { seq, result } => self.ping_done.put(seq, result),
-            // one query at a time: an outcome always belongs to the latest ticket
-            Event::Dns(r) => self.dns_done.put(self.dns_ticket, r),
             _ => {}
         }
         if self.ev_len == EVENT_QUEUE {
@@ -285,7 +281,7 @@ impl Stack {
         [
             self.dhcp.next_deadline(),
             self.dhcp_retry_at,
-            self.resolver.as_ref().and_then(Resolver::deadline),
+            self.queries.as_ref().and_then(Queries::deadline),
             self.ping.as_ref().map(|p| p.deadline),
             self.tcp.as_ref().and_then(Tcp::next_deadline),
         ]
@@ -669,19 +665,12 @@ impl Stack {
             }
             return Ok(());
         }
-        let (ours, server) = (self.ip, self.dns);
-        if let Some(res) = self.resolver.as_mut()
-            && res.is_active()
-            && uh.dst_port == res.src_port()
-            && uh.src_port == dns::PORT
-            && Some(ih.src) == server
+        let (ours, from) = (self.ip, Some((ih.src, uh.src_port)));
+        if from == self.dns_target()
+            && let Some(q) = self.queries.as_mut()
+            && let Some(i) = q.on_port(uh.dst_port)
         {
-            if let Some(r) = res.handle(data) {
-                // our own address reaches local listeners just like loopback does
-                let r = match r {
-                    Ok(a) if a.addr == ours => Err(Error::NoAddress),
-                    r => r,
-                };
+            if let Some(r) = q.handle(i, now, data, ours) {
                 self.push_event(Event::Dns(r));
             }
             return Ok(());
@@ -754,44 +743,51 @@ impl Stack {
         self.ping_done.take(seq);
     }
 
-    /// Starts a DNS A query for `name` against the server the lease named; returns the ticket
-    /// that identifies it to [`Stack::take_dns`] and [`Stack::cancel_resolve`]. One query at a
-    /// time.
+    /// The DNS server in use: address and port.
+    fn dns_target(&self) -> Option<(Ipv4, u16)> {
+        self.dns_override
+            .or_else(|| self.dns.map(|ip| (ip, dns::PORT)))
+    }
+
+    /// Asks this server, at this port, instead of the one the lease names (`None`: the lease's again).
+    pub fn set_dns_server(&mut self, server: Option<(Ipv4, u16)>) {
+        self.dns_override = server;
+    }
+
+    /// [`Stack::resolve_for`] for the caller of the stack itself (the default [`Owner`]).
     pub fn resolve(&mut self, now: u64, name: &str) -> Result<u64, Error> {
-        if !self.configured() || self.dns.is_none() {
+        self.resolve_for(now, name, Owner::default())
+    }
+
+    /// Starts a DNS A query for `name`; returns the ticket that identifies it to
+    /// [`Stack::take_dns`] and [`Stack::cancel_resolve`]. Many can run at the same time; `Busy`
+    /// means that `owner` has to wait for one to end (see [`Queries::start`]).
+    pub fn resolve_for(&mut self, now: u64, name: &str, owner: Owner) -> Result<u64, Error> {
+        if !self.configured() || self.dns_target().is_none() {
             return Err(Error::NotConfigured);
         }
-        let res = self.resolver.as_mut().ok_or(Error::NoEntropy)?;
-        res.start(name.as_bytes(), now)?;
-        self.dns_ticket = self.dns_ticket.wrapping_add(1);
-        Ok(self.dns_ticket)
+        let q = self.queries.as_mut().ok_or(Error::NoEntropy)?;
+        q.start(now, name.as_bytes(), owner)
     }
 
     /// The outcome of the DNS query `ticket`.
     pub fn take_dns(&mut self, ticket: u64) -> Completion<Result<Answer, Error>> {
-        if let Some(r) = self.dns_done.take(ticket) {
-            return Completion::Done(r);
-        }
-        if ticket == self.dns_ticket && self.resolver.as_ref().is_some_and(Resolver::is_active) {
-            return Completion::Pending;
-        }
-        Completion::Gone
+        self.queries
+            .as_mut()
+            .map_or(Completion::Gone, |q| q.take(ticket))
     }
 
     /// Abandons the DNS query `ticket`, whether it is still running or has an unclaimed outcome.
     /// A query with another ticket is not affected.
     pub fn cancel_resolve(&mut self, ticket: u64) {
-        if ticket == self.dns_ticket
-            && let Some(res) = self.resolver.as_mut()
-        {
-            res.cancel();
+        if let Some(q) = self.queries.as_mut() {
+            q.cancel(ticket);
         }
-        self.dns_done.take(ticket);
     }
 
     // ---- timers ----
 
-    /// Runs everything that is due: DHCP messages, ARP requests, the ping and the DNS query.
+    /// Runs everything that is due: DHCP messages, ARP requests, the ping and the DNS queries.
     pub fn poll(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
         self.poll_dhcp(now, tx);
         self.poll_ping(now, tx);
@@ -1006,20 +1002,21 @@ impl Stack {
         }
     }
 
-    fn fail_dns(&mut self, e: Error) {
-        if let Some(res) = self.resolver.as_mut() {
-            res.cancel();
+    /// Ends every DNS query that is running.
+    fn fail_dns(&mut self, now: u64, e: Error) {
+        for i in 0..dns::MAX_QUERIES {
+            if self.queries.as_mut().is_some_and(|q| q.fail(i, now, e)) {
+                self.push_event(Event::Dns(Err(e)));
+            }
         }
-        self.push_event(Event::Dns(Err(e)));
     }
 
     fn poll_dns(&mut self, now: u64, tx: &mut dyn FnMut(&[u8])) {
-        let Some(res) = self.resolver.as_mut().filter(|r| r.is_active()) else {
+        if !self.queries.as_ref().is_some_and(Queries::any_active) {
             return;
-        };
-        let Some(server) = self.dns else {
-            res.cancel();
-            self.push_event(Event::Dns(Err(Error::NotConfigured)));
+        }
+        let Some((server, port)) = self.dns_target().filter(|_| self.configured()) else {
+            self.fail_dns(now, Error::NotConfigured);
             return;
         };
         // resolve the next hop first so that a send is never wasted on an unresolved server
@@ -1027,23 +1024,26 @@ impl Stack {
             Ok(m) => m,
             Err(Error::NeedArp) => return,
             Err(e) => {
-                self.fail_dns(e);
+                self.fail_dns(now, e);
                 return;
             }
         };
-        let Some(res) = self.resolver.as_mut() else {
-            return;
-        };
-        let sp = res.src_port();
-        match res.poll(now, &mut self.buf[UDP_DATA..]) {
-            Ok(Some(n)) => {
-                if let Err(e) = self.send_udp_in_place(self.ip, server, mac, (sp, dns::PORT), n, tx)
-                {
-                    self.fail_dns(e);
+        for i in 0..dns::MAX_QUERIES {
+            let Some(q) = self.queries.as_mut() else {
+                return;
+            };
+            match q.poll(i, now, &mut self.buf[UDP_DATA..]) {
+                Ok(Some((n, src_port))) => {
+                    let ports = (src_port, port);
+                    if let Err(e) = self.send_udp_in_place(self.ip, server, mac, ports, n, tx)
+                        && self.queries.as_mut().is_some_and(|q| q.fail(i, now, e))
+                    {
+                        self.push_event(Event::Dns(Err(e)));
+                    }
                 }
+                Ok(None) => {}
+                Err(e) => self.push_event(Event::Dns(Err(e))),
             }
-            Ok(None) => {}
-            Err(e) => self.push_event(Event::Dns(Err(e))),
         }
     }
 }

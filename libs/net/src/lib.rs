@@ -37,6 +37,16 @@ pub const MAC_BROADCAST: Mac = [0xff; 6];
 pub const IP_ANY: Ipv4 = [0; 4];
 pub const IP_BROADCAST: Ipv4 = [255; 4];
 
+/// Who a socket or a name lookup is charged to: the process that asked for it. What the limits are is
+/// up to the part of the stack that applies them ([`tcp::Config`], [`dns::Queries`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub process: u32,
+    pub job: u32,
+    /// A system process: may also take what is reserved for those.
+    pub system: bool,
+}
+
 /// Everything that can go wrong parsing, building or sending a packet. One flat enum so that the
 /// boot log and the tests can name the exact reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

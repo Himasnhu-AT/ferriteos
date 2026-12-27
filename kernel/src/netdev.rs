@@ -548,26 +548,38 @@ pub fn sock_shutdown(h: &SockHandle) -> Result<(), i64> {
     with_tcp(|t, _| t.shutdown_write(h.id))
 }
 
-/// Resolves a host name through the DHCP-provided DNS server.
+/// Resolves a host name through the DHCP-provided DNS server. Many lookups run at the same time; one
+/// for which there is no place yet (`net::dns::Queries`) waits for it, within the same deadline.
 pub fn sock_resolve(name: &str, deadline: Option<u64>) -> Result<Ipv4, i64> {
+    let owner = owner();
     // the answer is collected by ticket: another caller's query can neither supply nor cancel it
-    let ticket = with_net(|g| {
-        let n = g.as_mut().ok_or(ENODEV)?;
+    let mut ticket = None;
+    let r = wait_net(deadline, |n| {
         if n.nic.is_none() {
             return Err(ENODEV);
         }
-        n.stack.resolve(uptime_ms(), name).map_err(errno)
-    })?;
-    let r = wait_net(deadline, |n| match n.stack.take_dns(ticket) {
-        Completion::Done(r) => r.map(|a| Some(a.addr)).map_err(errno),
-        Completion::Pending => Ok(None),
-        Completion::Gone => Err(EIO),
+        let Some(t) = ticket else {
+            match n.stack.resolve_for(uptime_ms(), name, owner) {
+                Ok(t) => {
+                    ticket = Some(t);
+                    n.dirty = true; // there is a query to send
+                }
+                Err(Error::Busy) => {}
+                Err(e) => return Err(errno(e)),
+            }
+            return Ok(None);
+        };
+        match n.stack.take_dns(t) {
+            Completion::Done(r) => r.map(|a| Some(a.addr)).map_err(errno),
+            Completion::Pending => Ok(None),
+            Completion::Gone => Err(EIO),
+        }
     });
-    if r.is_err() {
-        // timed out or killed: free the resolver for the next caller
+    if let (Err(_), Some(t)) = (&r, ticket) {
+        // timed out or killed: free the place for the next caller
         with_net(|g| {
             if let Some(n) = g {
-                n.stack.cancel_resolve(ticket);
+                n.stack.cancel_resolve(t);
             }
         });
     }
