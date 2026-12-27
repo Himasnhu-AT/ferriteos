@@ -96,7 +96,8 @@ pub const SYS_SPAWN_IMAGE: u64 = 35;
 /// a0 = the address (when bit 8 of a2 asks for exactly it; else 0), a1 = length in bytes, a2 =
 /// protection (bit 0 read, 1 write, 2 execute) | [MAP_FIXED] | [MAP_SHARED], a3 = a shared-memory
 /// capability to map pages of (NONE: zeroed memory), a4 = offset into the object in bytes. The pages
-/// get frames when they are first touched. Returns the address, or the negative error.
+/// get frames when they are first touched. Returns the address, or the negative error. Memory that can be
+/// written and run, and shared memory (with [MAP_SHARED]) that can be run, are EINVAL.
 pub const SYS_MMAP: u64 = 34;
 /// a0 = address, a1 = length (both multiples of the page size): unmaps what `mmap` mapped there.
 /// What is not mapped is skipped.
@@ -862,10 +863,7 @@ fn dispatch(f: &mut Frame) {
             }
             // over the job's rate the send is refused at once, whatever the timeout: it never waits
             // for its turn, and the receiver is not bothered
-            if !sched::with_current(|t| {
-                t.ident.class == sandbox::Class::System
-                    || t.meter.may_send(crate::desktop::uptime_ms())
-            }) {
+            if !sched::may_send() {
                 return f.x[0] = EAGAIN;
             }
             let Some(data) = user_read(a1, a2) else {

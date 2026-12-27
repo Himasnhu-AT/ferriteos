@@ -25,10 +25,12 @@ Enforced today:
 - **Handles are not used again** (`libs/handles/src/lib.rs`): a handle is a slot and the number of times the slot was used, so a closed handle is `EBADF`
   for good, also after its slot holds another capability. Asking `SYS_CAP_DERIVE` for a right the capability does not have is `EPERM`.
 - **Sending has a rate** (`libs/sandbox/src/rate.rs`): the jobs of processes that are not system processes may send 10 000 messages per second, 2 000 at once;
-  over that `SYS_SEND` is `EAGAIN` and the receiver does not notice.
+  over that `SYS_SEND` is `EAGAIN` and the receiver does not notice. Each process has 100 per second of its own besides, so that one that floods does not silence the
+  rest of its job. What counts is a process's own `SYS_SEND`; requests that the kernel makes for the desktop are not counted.
 - **A control channel for applications** at the file service (badge `CONTROL_APPS`): its holder can bind and end only sessions with a uid, gid and groups from
-  10000 up that are confined to a root directory, and only those bound over the same channel. An application's session can start 3 more, and applications together
-  leave 4 of the 16 session slots free.
+  10000 up that are confined to a root directory, and only those bound over the same channel. The root directory must be owned by that uid (it is found without permission checks), at most half of the service's
+  bindings are applications', nobody waits for a holder that does not take its answers, and when the channel is attached to anew what it had started ends. An application's session can start 3 more, and applications together
+  leave `SLOTS_KEPT_FROM_APPS` of the session slots free (`libs/fsserver/src/lib.rs`).
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
@@ -286,7 +288,7 @@ The table has 32 places. As many as there are reserved names are kept for those,
 `libs/manifest` already refuses to let an app *request* a reserved service. Manifest version 1 has no `provide` capability: an app cannot publish a system-wide service; two apps cooperate by a parent passing an endpoint to a child it spawned.
 
 ### 6.10 Shared memory
-- Created memory is charged to the creator's job (6.7); mappings count against the mapper's address-space limit; **no execute mappings** (W^X holds for shm as for the rest).
+- Created memory is charged to the creator's job (6.7); mappings count against the mapper's address-space limit; **no execute mappings** (W^X holds for shm as for the rest: `PROT_EXEC` on a `MAP_SHARED` mapping is `EINVAL` in `SYS_MMAP` and `SYS_MPROTECT`, for every process; T: `mmapcheck`, `escape`). A private view of a shared-memory object may be run: that is how program files are loaded.
 - Rights split: map-read and map-write are separate bits; handing an app a service's buffer gives it exactly what it needs and the service keeps its own writable mapping separately (the compositor maps client surfaces **read-only**, which the ROADMAP lists as missing).
 - Services treat shm as hostile: copy in with volatile reads, validate the copy, never use a value read twice (as `vfsd`'s `ShmBuf` does).
 - Caps given to apps do not carry `R_GRANT`, so a buffer cap cannot be forwarded to a third process without the service's cooperation.
@@ -383,7 +385,10 @@ Where the run differs from the table's first paragraph or leaves something open:
   that it is the kernel's own checks that refuse.
 - The ambient calls are the `EPERM` variant of their row. Data that is run and code that is written end the process with status 139 (a fault).
 - `init` is not running while pids are tried; `vfsd`, `authd` and the sibling are. An empty path, one of 4097 bytes and one with a NUL are refused by the client library, whatever the error.
-- The path that changes under a request is raced for one second; the test can find a mistake there but not prove that there is none.
+- The path that changes under a request is raced for one second, against a file that the application could read if its root directory did not keep it from it. That the service reads such a path
+  once and decides on the copy is a host test (`a_path_in_the_buffer_is_read_once`).
+- A program may write to private memory and then make it executable (`SYS_MPROTECT`; never both at once). Dynamic linkers and JIT compilers need that, and it gives a program nothing beyond its
+  own code: what it runs that way has the same rights as the program itself. Shared memory and the stack cannot be made executable at all.
 
 Each row is **T** only when the program runs in `scripts/ktest.sh` and the row's expectation is asserted.
 
