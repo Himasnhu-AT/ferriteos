@@ -4,6 +4,8 @@
 //! number dead for good: what is stored in the slot next has another number, so a stale handle is an
 //! error and never somebody else's object. The first use of a slot has the plain slot number, which is
 //! why a new process finds what its parent gave it at handles 0, 1, 2 and so on.
+#![no_std]
+#![forbid(unsafe_code)]
 extern crate alloc;
 use alloc::vec::Vec;
 

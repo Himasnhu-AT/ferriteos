@@ -24,7 +24,7 @@ use crate::mm::uspace::Shm;
 use crate::sched;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
-use sandbox::handles::Handles;
+use handles::Handles;
 use spin::Mutex;
 
 pub const R_SEND: u8 = 1;

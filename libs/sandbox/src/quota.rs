@@ -5,7 +5,7 @@
 //!
 //! Pure logic with atomics only: the kernel owns one [Meter] per job and passes the numbers in.
 use crate::Class;
-use crate::rate::{Bucket, JOB_SEND_BURST, JOB_SENDS_PER_SEC};
+use crate::rate::Bucket;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,6 +15,12 @@ pub const SESSION_PAGES: usize = 8192;
 /// Pages one system process may hold at once (256 MiB of the 512 MiB machine is the most any single
 /// service could ask for). There is no unlimited class.
 pub const SYSTEM_PAGES: usize = 65536;
+/// Messages per second a job that is not a system process may send. A file operation is one message
+/// for up to 64 KiB, so a copy of one large file is held to about 300 MB/s and no slower by this; a
+/// loop that only sends is what it stops.
+pub const JOB_SENDS_PER_SEC: u32 = 10_000;
+/// Messages it may send at once after being quiet.
+pub const JOB_SEND_BURST: u32 = 2_000;
 /// Free frames that unprivileged jobs can never take: they stay for system services.
 pub const FRAME_RESERVE: usize = 512;
 

@@ -22,7 +22,7 @@ Enforced today:
 - **Service registry** (`libs/sandbox/src/services.rs`, `SYS_SERVICE` = 104): registering a service under a name and finding one each need a capability for the
   registry, for every name or for one. The kernel gives it only to the programs that start the system's services (`deskd`, `login-demo`). A reserved name
   (`authd`, `vfsd`, ...) can be registered only by a system process, whatever it was handed. A name is free again when its provider ends.
-- **Handles are not used again** (`libs/sandbox/src/handles.rs`): a handle is a slot and the number of times the slot was used, so a closed handle is `EBADF`
+- **Handles are not used again** (`libs/handles/src/lib.rs`): a handle is a slot and the number of times the slot was used, so a closed handle is `EBADF`
   for good, also after its slot holds another capability. Asking `SYS_CAP_DERIVE` for a right the capability does not have is `EPERM`.
 - **Sending has a rate** (`libs/sandbox/src/rate.rs`): the jobs of processes that are not system processes may send 10 000 messages per second, 2 000 at once;
   over that `SYS_SEND` is `EAGAIN` and the receiver does not notice.
