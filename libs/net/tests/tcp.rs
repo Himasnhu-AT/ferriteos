@@ -257,7 +257,11 @@ fn fast_retransmit_repairs_one_loss_without_a_timeout() {
 
 #[test]
 fn newreno_partial_acks_repair_two_losses_in_one_recovery() {
-    let mut d = Duo::new(fast_cfg(), 64 * 1024, 64 * 1024);
+    let without_sack = Config {
+        sack: false,
+        ..fast_cfg()
+    };
+    let mut d = Duo::new(without_sack, 64 * 1024, 64 * 1024);
     d.ab.delay = 20;
     d.ba.delay = 20;
     d.connect(80);

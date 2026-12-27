@@ -20,6 +20,7 @@ pub mod icmp;
 pub mod ipv4;
 pub mod reassembly;
 pub mod rng;
+pub mod sack;
 pub mod stack;
 pub mod tcp;
 pub mod tcp_wire;

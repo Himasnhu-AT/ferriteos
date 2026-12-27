@@ -7,6 +7,9 @@
 //!   initial/minimum RTO, 3 s after a retransmitted SYN, bounded retries then ETIMEDOUT);
 //! - congestion control per RFC 5681 and RFC 6582 (slow start, congestion avoidance, fast
 //!   retransmit and NewReno fast recovery with partial acknowledgements);
+//! - selective acknowledgements (RFC 2018) in both directions, when both sides offer them, and loss
+//!   recovery that uses them (RFC 6675, [`crate::sack`]) instead of NewReno's: several losses in one
+//!   window are repaired in one round trip. With them comes limited transmit (RFC 3042);
 //! - window scaling (RFC 7323, no timestamps), the MSS option, out-of-order reassembly into the
 //!   receive ring (at most [`MAX_OOO`] holes tracked), zero-window probes with back-off;
 //! - RFC 5961: a RST is accepted only at exactly the expected sequence number, an in-window RST
@@ -16,7 +19,7 @@
 //!   ephemeral ports from a ChaCha20 generator; without a seed ((`Tcp::new` needs one) nothing can
 //!   be opened.
 //!
-//! Not implemented (and refused or ignored explicitly): SACK, timestamps, ECN, urgent data,
+//! Not implemented (and refused or ignored explicitly): timestamps, ECN, urgent data,
 //! delayed ACKs (every data segment is acknowledged at once), Nagle (small writes are coalesced
 //! only by the poll interval), keep-alive, IP options and fragments (the IP layer rejects them).
 //!
@@ -34,6 +37,7 @@
 //! internal queue.
 pub use crate::Owner;
 use crate::rng::{self, ChaCha20Rng};
+use crate::sack::Scoreboard;
 use crate::tcp_wire::{self as wire, ACK, FIN, Header, PSH, RST, SYN};
 use crate::{Error, IP_ANY, Ipv4, ipv4};
 
@@ -58,16 +62,16 @@ const EPHEMERAL_LO: u16 = 49152;
 const MAX_CWND: u32 = 65535 << wire::MAX_WSCALE;
 
 /// Sequence-number arithmetic (RFC 9293 section 3.4.1).
-fn lt(a: u32, b: u32) -> bool {
+pub(crate) fn lt(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
-fn le(a: u32, b: u32) -> bool {
+pub(crate) fn le(a: u32, b: u32) -> bool {
     a == b || lt(a, b)
 }
-fn gt(a: u32, b: u32) -> bool {
+pub(crate) fn gt(a: u32, b: u32) -> bool {
     lt(b, a)
 }
-fn ge(a: u32, b: u32) -> bool {
+pub(crate) fn ge(a: u32, b: u32) -> bool {
     a == b || gt(a, b)
 }
 
@@ -127,6 +131,8 @@ pub struct Config {
     pub rst_per_s: u32,
     /// How soon a segment that could not be sent (next hop unresolved) is tried again.
     pub retry_ms: u64,
+    /// Offer and use selective acknowledgements.
+    pub sack: bool,
     /// Sockets one process may have in the table at once (see [`Owner`]).
     pub per_process: usize,
     /// Sockets the processes of one job may have in the table at once.
@@ -150,6 +156,7 @@ impl Default for Config {
             challenge_per_s: 10,
             rst_per_s: 50,
             retry_ms: 10,
+            sack: true,
             per_process: usize::MAX,
             per_job: usize::MAX,
             system_reserve: 0,
@@ -206,6 +213,9 @@ pub struct Stats {
     pub segs_out: u32,
     pub rto_retx: u32,
     pub fast_retx: u32,
+    /// Segments sent again because the peer reported what arrived around them, beyond the first one
+    /// of each recovery.
+    pub sack_retx: u32,
     pub ooo_stored: u32,
     pub ooo_dropped: u32,
     pub challenge_acks: u32,
@@ -250,6 +260,8 @@ pub struct Sock {
     /// disjoint and not adjacent.
     ooo: [(u32, u32); MAX_OOO],
     n_ooo: usize,
+    /// First sequence number of the segment that was last stored out of order.
+    ooo_recent: u32,
     tx_head: usize,
     /// Bytes from snd_una on: sent but not acknowledged, then not yet sent.
     tx_len: usize,
@@ -273,6 +285,14 @@ pub struct Sock {
     dup_acks: u32,
     recover: u32,
     in_recovery: bool,
+    /// Both sides offered selective acknowledgements.
+    sack_ok: bool,
+    /// What the peer holds above snd_una.
+    board: Scoreboard,
+    /// End of what was sent again in this recovery.
+    high_rxt: u32,
+    /// The one extra retransmission of the last data was made in this recovery.
+    rescued: bool,
     srtt: u64,
     rttvar: u64,
     have_rtt: bool,
@@ -324,6 +344,7 @@ impl Sock {
             rx_len: 0,
             ooo: [(0, 0); MAX_OOO],
             n_ooo: 0,
+            ooo_recent: 0,
             tx_head: 0,
             tx_len: 0,
             iss: 0,
@@ -345,6 +366,10 @@ impl Sock {
             dup_acks: 0,
             recover: 0,
             in_recovery: false,
+            sack_ok: false,
+            board: Scoreboard::new(),
+            high_rxt: 0,
+            rescued: false,
             srtt: 0,
             rttvar: 0,
             have_rtt: false,
@@ -391,6 +416,61 @@ impl Sock {
     /// Data bytes (from snd_una on) already sent.
     fn sent_data(&self) -> usize {
         (self.flight() - u32::from(self.fin_in_flight())) as usize
+    }
+
+    /// What the congestion window has to cover: data that is on the way.
+    fn on_the_way(&self) -> u32 {
+        if !self.sack_ok || self.board.is_empty() {
+            self.flight()
+        } else if self.in_recovery {
+            let mss = u32::from(self.mss);
+            self.board
+                .pipe(self.snd_una, self.snd_nxt, self.high_rxt, mss)
+        } else {
+            self.flight() - self.board.arrived(self.snd_nxt)
+        }
+    }
+
+    /// Takes in the SACK blocks of a segment that acknowledges `ack`. True if they say something new.
+    /// A block that is not about data after the first missing byte and before the end of what was sent
+    /// is ignored.
+    fn note_sacks(&mut self, h: &Header) -> bool {
+        if !self.sack_ok {
+            return false;
+        }
+        let una = if gt(h.ack, self.snd_una) {
+            h.ack
+        } else {
+            self.snd_una
+        };
+        self.board.trim(una);
+        let mut news = false;
+        for &(first, end) in h.sacks.blocks() {
+            if gt(first, una) && lt(first, end) && le(end, self.snd_max) {
+                news |= self.board.add(first, end);
+            }
+        }
+        news
+    }
+
+    /// The ranges received out of order, the one that changed last first (RFC 2018 section 4).
+    fn sack_blocks(&self) -> wire::Sacks {
+        let mut out = wire::Sacks::default();
+        let recent = self.ooo_recent.wrapping_sub(self.rcv_nxt);
+        let is_recent = |r: &(u32, u32)| (r.0..r.0 + r.1).contains(&recent);
+        let all = &self.ooo[..self.n_ooo];
+        let first = all.iter().filter(|r| is_recent(r));
+        for r in first.chain(all.iter().filter(|r| !is_recent(r))) {
+            let at = self.rcv_nxt.wrapping_add(r.0);
+            out.push(at, at.wrapping_add(r.1));
+        }
+        out
+    }
+
+    /// A segment with data went out. It acknowledges what was received in order; what was received
+    /// beyond that is only in an acknowledgement of its own.
+    fn acked_with_data(&mut self) {
+        self.ack_pending &= self.sack_ok && self.n_ooo > 0;
     }
 
     fn free_rx(&self) -> usize {
@@ -1181,9 +1261,12 @@ impl Tcp {
         self.output(c, now, out);
     }
 
-    /// Takes the peer's SYN options: MSS, and the window scale (ours is used only if it sent one).
+    /// Takes the peer's SYN options: MSS, the window scale (ours is used only if it sent one) and
+    /// whether it knows selective acknowledgements.
     fn apply_syn_options(&mut self, i: usize, h: &Header) {
+        let sack = self.cfg.sack;
         let s = &mut self.socks[i];
+        s.sack_ok = sack && h.sack_permitted;
         s.mss = h.mss.map_or(536, |m| m.min(MSS)).max(64);
         s.rcv_adv = s.rcv_nxt;
         s.ws_ok = h.wscale.is_some();
@@ -1373,6 +1456,7 @@ impl Tcp {
         s.persist_unanswered = 0;
         let mss = u32::from(s.mss);
         let wnd_new = u32::from(h.window) << s.snd_shift;
+        let news = s.note_sacks(h);
         if gt(ack, s.snd_una) {
             let acked = ack.wrapping_sub(s.snd_una);
             let data_end = s.tx_len as u32;
@@ -1397,6 +1481,10 @@ impl Tcp {
                     s.in_recovery = false;
                     s.dup_acks = 0;
                     s.cwnd = s.ssthresh.min(flight.max(mss) + mss);
+                } else if s.sack_ok {
+                    // what was sent again has arrived and the segment after it, which was sent
+                    // before, has not: it is lost even if the peer reports nothing beyond it
+                    s.retx_one |= ge(ack, s.high_rxt);
                 } else {
                     // partial acknowledgement: retransmit the next hole, deflate
                     s.retx_one = true;
@@ -1433,12 +1521,15 @@ impl Tcp {
             }
         } else if ack == s.snd_una {
             // a duplicate acknowledgement (RFC 5681 section 2) must not carry data or change the
-            // window, and something must be outstanding
-            let is_dup = data.is_empty()
-                && !h.has(FIN)
-                && wnd_new == s.snd_wnd
-                && s.flight() > 0
-                && s.rto_at.is_some();
+            // window, and something must be outstanding. With selective acknowledgements it is one that
+            // reports more data (RFC 6675 section 2).
+            let is_dup = s.flight() > 0
+                && s.rto_at.is_some()
+                && if s.sack_ok {
+                    news
+                } else {
+                    data.is_empty() && !h.has(FIN) && wnd_new == s.snd_wnd
+                };
             if lt(s.snd_wl1, h.seq) || (s.snd_wl1 == h.seq && le(s.snd_wl2, ack)) {
                 s.snd_wnd = wnd_new;
                 s.snd_wl1 = h.seq;
@@ -1447,7 +1538,9 @@ impl Tcp {
             }
             if is_dup {
                 s.dup_acks = s.dup_acks.saturating_add(1);
-                if s.in_recovery {
+                if s.sack_ok {
+                    // decided below, also for an acknowledgement that is no duplicate
+                } else if s.in_recovery {
                     s.cwnd = s.cwnd.saturating_add(mss).min(MAX_CWND); // window inflation
                 } else if s.dup_acks == 3 && gt(ack, s.recover) {
                     let flight = s.flight();
@@ -1462,6 +1555,23 @@ impl Tcp {
             }
         }
         let s = &mut self.socks[i];
+        if !s.in_recovery
+            && !s.board.is_empty()
+            && s.flight() > 0
+            && gt(s.snd_una, s.recover)
+            && (s.dup_acks >= 3 || s.board.first_lost(mss))
+        {
+            // RFC 6675 section 5 step 4; output sends the first segment again and then what fits
+            s.ssthresh = (s.flight().min(s.cwnd) / 2).max(2 * mss);
+            s.cwnd = s.ssthresh;
+            s.recover = s.snd_max.wrapping_sub(1);
+            s.in_recovery = true;
+            s.high_rxt = s.snd_una;
+            s.rescued = false;
+            s.retx_one = true;
+            s.rtt_probe = None;
+            self.stats.fast_retx = self.stats.fast_retx.wrapping_add(1);
+        }
         if s.snd_wnd > 0 {
             s.persist_at = None;
             s.persist_shift = 0;
@@ -1568,6 +1678,7 @@ impl Tcp {
             } else if !Self::ooo_insert(s, off as u32, d.len() as u32) {
                 self.stats.ooo_dropped = self.stats.ooo_dropped.wrapping_add(1);
             } else {
+                s.ooo_recent = seq;
                 self.stats.ooo_stored = self.stats.ooo_stored.wrapping_add(1);
             }
         }
@@ -1659,9 +1770,7 @@ impl Tcp {
             seq,
             ack,
             flags,
-            window: 0,
-            mss: None,
-            wscale: None,
+            ..Header::default()
         };
         if let Ok(n) = wire::finish(&mut self.seg, local, remote, &rh, 0) {
             self.stats.rsts_sent = self.stats.rsts_sent.wrapping_add(1);
@@ -1710,7 +1819,9 @@ impl Tcp {
 
     fn send_seg(&mut self, i: usize, t: Tx, out: Out<'_>) -> Result<(), Error> {
         let (l, r, n) = {
-            let Tcp { socks, seg, .. } = self;
+            let Tcp {
+                socks, seg, cfg, ..
+            } = self;
             let s = &mut socks[i];
             let syn = t.flags & SYN != 0;
             let mut h = Header {
@@ -1719,18 +1830,20 @@ impl Tcp {
                 seq: t.seq,
                 ack: if t.flags & ACK != 0 { s.rcv_nxt } else { 0 },
                 flags: t.flags,
-                window: 0,
-                mss: None,
-                wscale: None,
+                ..Header::default()
             };
             if syn {
                 h.mss = Some(MSS);
                 if s.state == State::SynSent || s.ws_ok {
                     h.wscale = Some(s.rcv_shift);
                 }
+                h.sack_permitted = s.sack_ok || (s.state == State::SynSent && cfg.sack);
                 h.window = s.free_rx().min(65535) as u16;
             } else {
                 h.window = (s.window() >> s.rcv_shift) as u16;
+            }
+            if t.flags == ACK && t.len == 0 && s.sack_ok {
+                h.sacks = s.sack_blocks();
             }
             let hl = wire::header_len(&h);
             if t.len > 0 {
@@ -1846,13 +1959,65 @@ impl Tcp {
         }
     }
 
+    /// In a recovery with selective acknowledgements: sends again what is missing, as far as the
+    /// congestion window allows (NextSeg of RFC 6675). With `lost` only gaps that count as lost;
+    /// otherwise all gaps, and then, once, the last segment, whose loss nothing else would show.
+    /// False if a segment could not be sent yet.
+    fn fill_gaps(&mut self, i: usize, lost: bool, out: Out<'_>) -> bool {
+        loop {
+            let s = &self.socks[i];
+            let mss = u32::from(s.mss);
+            if !s.sack_ok || !s.in_recovery || s.cwnd.saturating_sub(s.on_the_way()) < mss {
+                return true;
+            }
+            let top = s.board.top(s.snd_una);
+            let (start, end, rescue) = match s.board.gap(s.snd_una, s.high_rxt, mss, lost) {
+                Some((a, b)) => (a, b, false),
+                None if !lost && !s.rescued && lt(top, s.snd_nxt) => {
+                    let last = s.snd_nxt.wrapping_sub(mss);
+                    (if gt(last, top) { last } else { top }, s.snd_nxt, true)
+                }
+                None => return true,
+            };
+            let off = start.wrapping_sub(s.snd_una) as usize;
+            let want = end.wrapping_sub(start);
+            let len = s.tx_len.saturating_sub(off).min(want.min(mss) as usize);
+            let fin = s.fin_in_flight() && off + len == s.tx_len && want as usize > len;
+            if len == 0 && !fin {
+                return true;
+            }
+            let t = Tx {
+                seq: start,
+                flags: if fin { FIN | ACK } else { ACK },
+                off,
+                len,
+            };
+            let r = self.send_seg(i, t, out);
+            if self.classify(i, r, false) != Flow::Sent {
+                return false;
+            }
+            self.stats.sack_retx = self.stats.sack_retx.wrapping_add(1);
+            let s = &mut self.socks[i];
+            if rescue {
+                s.rescued = true;
+            } else {
+                s.high_rxt = start.wrapping_add(len as u32 + u32::from(fin));
+            }
+            s.rtt_probe = None; // Karn
+            s.acked_with_data();
+        }
+    }
+
     fn output_sync(&mut self, i: usize, now: u64, out: Out<'_>) {
         // a fast retransmit or a partial acknowledgement asks for the first unacknowledged segment
         if self.socks[i].retx_one {
             self.socks[i].retx_one = false;
             let s = &self.socks[i];
+            // not into what the peer has already
+            let gap = s.board.ranges().first();
+            let gap = gap.map_or(usize::MAX, |r| r.0.wrapping_sub(s.snd_una) as usize);
             let (flags, len) = if s.tx_len > 0 {
-                (ACK, s.tx_len.min(usize::from(s.mss)))
+                (ACK, s.tx_len.min(usize::from(s.mss)).min(gap))
             } else if s.fin_in_flight() {
                 (FIN | ACK, 0)
             } else {
@@ -1873,18 +2038,28 @@ impl Tcp {
                 let rto = self.socks[i].rto;
                 let s = &mut self.socks[i];
                 s.rtt_probe = None;
-                s.ack_pending = false;
+                s.high_rxt = s
+                    .snd_una
+                    .wrapping_add(len as u32 + u32::from(flags & FIN != 0));
+                s.acked_with_data();
                 if s.rto_at.is_none() {
                     s.rto_at = Some(now + rto);
                 }
             }
+        }
+        // what is lost goes before new data, and what may be lost after it
+        if !self.fill_gaps(i, true, out) {
+            return;
         }
         loop {
             let s = &self.socks[i];
             let flight = s.flight();
             let sent = s.sent_data();
             let unsent = s.tx_len - sent;
-            let usable = s.cwnd.min(s.snd_wnd).saturating_sub(flight);
+            let usable = s
+                .cwnd
+                .saturating_sub(s.on_the_way())
+                .min(s.snd_wnd.saturating_sub(flight));
             let mss = usize::from(s.mss);
             let (flags, len) = if unsent > 0 {
                 if s.snd_wnd == 0 || usable == 0 {
@@ -1927,7 +2102,10 @@ impl Tcp {
             if s.rto_at.is_none() {
                 s.rto_at = Some(now + rto);
             }
-            s.ack_pending = false;
+            s.acked_with_data();
+        }
+        if !self.fill_gaps(i, false, out) {
+            return;
         }
         // acknowledgements and window updates
         let s = &mut self.socks[i];
@@ -2029,6 +2207,7 @@ impl Tcp {
                 s.in_recovery = false;
                 s.dup_acks = 0;
                 s.recover = s.snd_max.wrapping_sub(1);
+                s.board.clear(); // RFC 2018: the peer may have thrown away what it reported
                 s.rto = (s.rto * 2).min(cfg.max_rto_ms);
                 s.snd_nxt = s.snd_una; // go back: everything unacknowledged is sent again
                 self.stats.rto_retx = self.stats.rto_retx.wrapping_add(1);

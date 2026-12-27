@@ -48,6 +48,7 @@ impl Conn {
             window: 8192,
             mss: None,
             wscale: None,
+            ..Header::default()
         };
         craft(B_IP, A_IP, &h, payload)
     }
@@ -129,6 +130,7 @@ fn syn_on_an_established_connection_is_challenged_not_obeyed() {
         window: 100,
         mss: Some(536),
         wscale: None,
+        ..Header::default()
     };
     let seg = craft(B_IP, A_IP, &h, &[]);
     let out = k.inject(&seg);
@@ -264,6 +266,7 @@ fn a_new_syn_with_a_higher_sequence_reopens_time_wait_for_a_listener() {
         window: 1000,
         mss: Some(1460),
         wscale: None,
+        ..Header::default()
     };
     let seg = craft(B_IP, A_IP, &h, &[]);
     let mut out = vec![];
@@ -328,6 +331,7 @@ fn syn_flood_cannot_starve_established_connections_or_the_table() {
             window: 1000,
             mss: Some(1460),
             wscale: None,
+            ..Header::default()
         };
         let seg = craft([10, 0, 0, 9], B_IP, &h, &[]);
         let now = k.d.now;
@@ -369,6 +373,7 @@ fn segments_for_closed_ports_get_a_rate_limited_rst() {
             window: 10,
             mss: None,
             wscale: None,
+            ..Header::default()
         };
         let seg = craft(B_IP, A_IP, &h, &[]);
         let now = k.d.now;
