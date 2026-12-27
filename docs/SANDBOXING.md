@@ -14,13 +14,15 @@ Enforced today:
   to 127, x1 = the scope), and an upper half left at zero is closed, not open. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
 - **Declared authority per system call** (`libs/sandbox/src/authority.rs`): one table entry per call number states what the call requires of its caller; the part
   that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
-- **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the session's shell. Output (`SYS_WRITE`)
+- **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the login and to nobody else. Output (`SYS_WRITE`)
   belongs to the programs the kernel starts. A child has it if its parent holds it and may grant it, unless the parent chose a uid for the child: there, where a
   user's session or an application starts, it has to be handed over in the spawn call, or the child has none. A forked child is a copy with every capability of
   its parent, those it may not grant included, so it has output exactly if its parent does; threads share it, and it stays across an exec, except of a utility,
-  which is confined and has none of its own. The login hands it to the shell of a console
-  session. A desktop session and a sandboxed application get neither, so neither can write to the console (T: boot `sandbox-probe`, `escape`, and the desktop
-  session's shell).
+  which is confined and has none of its own. No session and no sandboxed application gets either: the shell of a console session has a terminal of its own, and
+  the login copies between that and the console (T: boot `sandbox-probe`, `escape`, and the shells of a console and of a desktop session). So keys that are typed
+  ahead when a session ends reach no other session, and the login resets the serial terminal before it prompts again. What a session prints is still shown on
+  the serial line as it is: a program can draw something there that looks like the login prompt while its session lasts. A serial line has no part of the screen
+  that is out of a program's reach, so whoever sits down at one should end what runs there first (`exit`, or power off); the desktop's login is drawn by the kernel.
 - **What the kernel prints about a program is the kernel's text** (`libs/sandbox/src/report.rs`). It says on the console when it refuses a spawn or memory and
   when a program faults. A program's name in such a line is one word of at most 64 printable ASCII characters, with spaces, colons and everything else escaped
   (`\x20`), and a job gets 16 such lines at once and then one per second; the next line that is printed says how many are missing. So an application can make

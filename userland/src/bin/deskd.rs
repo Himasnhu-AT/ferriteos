@@ -8,7 +8,7 @@
 //! It checks no passwords itself: a sign-in at the desktop (`Auth`) is put to authd, the same
 //! service and the same /etc/shadow as the text login, and a granted one comes back as
 //! file-service sessions that authd bound to the user's identity. On `Start` the daemon starts
-//! `sh -t HOME` with one of them and two pipes for the terminal, and relays: keystrokes to the
+//! `sh -t HOME` with one of them and a terminal, whose master side it keeps, and relays: keystrokes to the
 //! shell, the shell's output to the desktop. The desktop's file manager and editor send file
 //! requests that the daemon carries out in the other session of the same user. The shell runs as
 //! the user's uid and heads a job of its own. On `Stop`, on a new `Start` and when the shell ends,
