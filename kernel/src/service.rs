@@ -22,7 +22,10 @@ fn locked<R>(f: impl FnOnce(&mut Registry<Cap>) -> R) -> R {
 /// endpoint, with the badge it has.
 pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(), Refused> {
     let owner = sched::current_pid();
+    // before it can be found, and taken back by [owner_gone]
+    crate::ipc::offered(&offer, true);
     locked(|r| r.register(scope, class, name, owner, offer)).map_err(|(why, offer)| {
+        crate::ipc::offered(&offer, false);
         drop(offer);
         why
     })
@@ -35,9 +38,10 @@ pub fn connect(scope: &Scope, name: &Name, grant: bool) -> Result<Cap, Refused> 
     Ok(cap)
 }
 
-/// The process `owner` has ended: its names are free.
+/// The process `owner` has ended: its names are free, and its clients are told.
 pub fn owner_gone(owner: u32) {
     while let Some(offer) = locked(|r| r.take_from(owner)) {
+        crate::ipc::provider_gone(&offer);
         drop(offer);
     }
 }

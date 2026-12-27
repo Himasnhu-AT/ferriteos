@@ -114,18 +114,56 @@ fn a_name_belongs_to_its_provider_until_that_ends() {
     assert_eq!(r.find(&any, &name("authd")), Ok(&"next"));
 }
 
+/// Applications can fill the places that are theirs, and every system service still finds its own.
 #[test]
-fn a_full_table_refuses_and_has_room_again() {
+fn every_reserved_name_fits_whatever_applications_registered() {
     let mut r = Registry::new();
-    for i in 0..MAX_SERVICES {
-        r.register(&Scope::Any, Class::App, name(&format!("s{i}")), i as u32, i)
-            .unwrap();
+    let any = Scope::Any;
+    let theirs = MAX_SERVICES - RESERVED_SERVICES.len();
+    for i in 0..theirs {
+        let n = name(&format!("s{i}"));
+        // several processes: one cannot have that many
+        let owner = 100 + (i / MAX_PER_OWNER) as u32;
+        assert_eq!(r.register(&any, Class::App, n, owner, i), Ok(()));
     }
     let more = name("more");
+    for class in UNPRIVILEGED.into_iter().chain([Class::System]) {
+        let got = r.register(&any, class, more, 99, 99);
+        assert_eq!(got, Err((Refused::Full, 99)), "{class:?}");
+    }
+    for (i, s) in RESERVED_SERVICES.iter().enumerate() {
+        let got = r.register(&any, Class::System, name(s), 1, 1000 + i);
+        assert_eq!(got, Ok(()), "{s}");
+    }
+    // a system service that starts again has its place, and an application that ends leaves one
+    while r.take_from(1).is_some() {}
     assert_eq!(
-        r.register(&Scope::Any, Class::App, more, 99, 99),
+        r.register(&any, Class::App, more, 99, 99),
         Err((Refused::Full, 99))
     );
-    assert_eq!(r.take_from(5), Some(5));
-    assert_eq!(r.register(&Scope::Any, Class::App, more, 99, 99), Ok(()));
+    assert_eq!(r.register(&any, Class::System, name("authd"), 2, 7), Ok(()));
+    assert!(r.take_from(100).is_some());
+    assert_eq!(r.register(&any, Class::App, more, 99, 99), Ok(()));
+}
+
+#[test]
+fn a_process_that_is_not_the_systems_provides_a_few_services_at_most() {
+    for class in UNPRIVILEGED {
+        let mut r = Registry::new();
+        let any = Scope::Any;
+        for i in 0..MAX_PER_OWNER {
+            let n = name(&format!("s{i}"));
+            assert_eq!(r.register(&any, class, n, 1, i), Ok(()));
+        }
+        let more = name("more");
+        assert_eq!(r.register(&any, class, more, 1, 9), Err((Refused::Full, 9)));
+        assert_eq!(r.register(&any, class, more, 2, 9), Ok(()));
+        assert!(r.take_from(1).is_some());
+        assert_eq!(r.register(&any, class, name("last"), 1, 9), Ok(()));
+        // the one process that starts the system's services registers more than that
+        for i in 0..2 * MAX_PER_OWNER {
+            let n = name(&format!("system{i}"));
+            assert_eq!(r.register(&any, Class::System, n, 3, i), Ok(()));
+        }
+    }
 }

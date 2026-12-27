@@ -49,7 +49,10 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 /// grant rights, a copy of which clients get (needs R_RECV on a1; EEXIST if a live process has the
 /// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
 /// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
-/// 2 returns a copy of a1 that is good for this name only. EPERM for a name a1 is not good for.
+/// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
+/// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
+/// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
+/// name or the caller provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
