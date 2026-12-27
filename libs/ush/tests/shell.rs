@@ -4,7 +4,8 @@ use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
 use std::{
-    cell::RefCell,
+    alloc::{GlobalAlloc, Layout, System},
+    cell::{Cell, RefCell},
     collections::VecDeque,
     rc::{Rc, Weak},
 };
@@ -14,6 +15,37 @@ use ush::{
 };
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
+
+/// Counts what each thread has on the heap; a test runs in a thread of its own.
+struct Counting;
+thread_local! {
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(n: isize) {
+    LIVE.set(LIVE.get() + n);
+    PEAK.set(PEAK.get().max(LIVE.get()));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters need no memory and no
+// destructor.
+unsafe impl GlobalAlloc for Counting {
+    // SAFETY: the contract is the system allocator's, which the call is passed on to.
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        // SAFETY: the caller's layout, passed on.
+        unsafe { System.alloc(l) }
+    }
+    // SAFETY: as for `alloc`.
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        // SAFETY: `p` came from `alloc` above with this layout.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 type Buf = Rc<RefCell<Vec<u8>>>;
 
@@ -529,6 +561,28 @@ impl T {
         self.sys.write(&f, 0, data).unwrap();
         self.sys.close(f).unwrap();
     }
+}
+
+/// The shell has a heap of 2 MiB. Every level of a nested `$(...)` runs while the ones around it wait, so
+/// none may hold a copy of the commands inside it.
+#[test]
+fn nested_assignments_do_not_copy_the_line() {
+    let line = format!(
+        "{}: {}{}{}\n",
+        "x=$(".repeat(7),
+        "$(a) ".repeat(730),
+        "b".repeat(55_000),
+        ")".repeat(7)
+    );
+    assert!(line.len() < 64 << 10);
+    let mut t = T::new();
+    t.put("/deep.sh", line.as_bytes());
+    let before = LIVE.get();
+    PEAK.set(before);
+    let (_, o) = t.run("sh /deep.sh");
+    let peak = PEAK.get() - before;
+    assert!(o.contains("a: command not found"), "{o:.200}");
+    assert!(peak < 1536 << 10, "{peak} bytes");
 }
 
 #[test]

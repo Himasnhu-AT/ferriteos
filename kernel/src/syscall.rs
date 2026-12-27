@@ -347,9 +347,6 @@ const ESRCH: u64 = (-3i64) as u64;
 const ERANGE: u64 = (-34i64) as u64;
 pub const EIO: u64 = (-5i64) as u64;
 pub const ENOTTY: u64 = (-25i64) as u64;
-/// No program sees this: a call on a terminal that is to be made again when the process continues, unless
-/// a handler says otherwise (then it is EINTR).
-pub const RESTART: u64 = (-512i64) as u64;
 const EBUSY: u64 = (-16i64) as u64;
 const EEXIST: u64 = (-17i64) as u64;
 const ENODEV: u64 = (-19i64) as u64;
@@ -1043,8 +1040,10 @@ fn dispatch(f: &mut Frame) {
             let (reply, buf, wait) = (f.x[5], f.x[6], f.x[7]);
             let len = ipc::MAX_MSG as u64;
             // what is wrong with the second half must be known before the request is out
-            if let Err(e) = receiver(reply, buf, len, wait) {
-                return f.x[0] = e;
+            match receiver(reply, buf, len, wait) {
+                Ok((ep, _)) if ipc::serve(&ep, current_id()) => {}
+                Ok(_) => return f.x[0] = ENOMEM,
+                Err(e) => return f.x[0] = e,
             }
             let sent = send_message(a0, a1, a2, a3, f.x[4]);
             if sent != 0 {
@@ -1572,16 +1571,23 @@ fn dispatch(f: &mut Frame) {
             if a0 > MAX_TIMEOUT_MS {
                 return f.x[0] = EINVAL;
             }
-            // a signal that arrives meanwhile ends the sleep: the handler runs on the way out
-            if sched::signal_pending() {
-                return f.x[0] = EINTR;
+            // A signal that arrives meanwhile ends the sleep: the handler runs on the way out. A process
+            // that is stopped before it has seen the signal sleeps on until it continues
+            let until = sched::deadline_after_ms(a0);
+            loop {
+                if sched::interrupted() {
+                    break EINTR;
+                }
+                if sched::deadline_passed(Some(until)) {
+                    break 0;
+                }
+                sched::sleep_until(until);
             }
-            sched::sleep_ms(a0);
-            if sched::signal_pending() { EINTR } else { 0 }
         }
         SYS_KILL => {
             // a0 = pid of a process this one spawned, a1 = the signal: 0 or 9 ends the process (it
-            // cannot refuse); another signal (1..31) is sent to it, and may be sent to the caller itself
+            // cannot refuse); another signal (1..31) is sent to it, and may be sent to the caller
+            // itself. SIGCONT may be sent to every process of the caller's session and job
             let Some(id) = id_of(a0) else {
                 return f.x[0] = ESRCH;
             };
@@ -2230,7 +2236,7 @@ fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
 extern "C" fn lower_irq_tail(f: *mut Frame) {
     // SAFETY: the vector stub passes a pointer to the register frame it just saved on this stack.
     let f = unsafe { &mut *f };
-    signal::leave_kernel(f, None, false);
+    signal::leave_kernel(f, None);
 }
 
 /// System calls that are made again after a handler with SA_RESTART cut them short: those that wait
@@ -2267,26 +2273,22 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         dispatch(f);
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
-        let always = f.x[0] == RESTART;
-        if always {
-            f.x[0] = EINTR;
-        }
         let restart = (f.x[0] == EINTR && again).then_some(a0);
         // a process killed while it waited exits here, with its kernel stack fully unwound
-        signal::leave_kernel(f, restart, always);
+        signal::leave_kernel(f, restart);
         return;
     }
     let far: u64;
     // SAFETY: reading FAR_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
     if resolve_fault(ec, esr, far) {
-        signal::leave_kernel(f, None, false);
+        signal::leave_kernel(f, None);
         return;
     }
     // an access the program's memory does not allow (or that there is no memory left for) is its
     // SIGSEGV handler's business, if it has one
     if matches!(ec, 0x20 | 0x24) && signal::deliver_fault(f, far) {
-        signal::leave_kernel(f, None, false);
+        signal::leave_kernel(f, None);
         return;
     }
     report(format_args!(

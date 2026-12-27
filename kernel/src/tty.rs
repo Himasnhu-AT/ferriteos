@@ -18,8 +18,8 @@ use crate::ipc::{R_CONTROL, R_RECV, R_SEND};
 use crate::sched::{self, irq_restore, irq_save, without_irq};
 use crate::signal;
 use crate::syscall::{
-    EFAULT, EINTR, EINVAL, EIO, EMFILE, ENOMEM, ENOTTY, EPERM, ETIMEDOUT, RESTART, id_of,
-    user_read, user_write,
+    EFAULT, EINTR, EINVAL, EIO, EMFILE, ENOMEM, ENOTTY, EPERM, ETIMEDOUT, id_of, user_read,
+    user_write,
 };
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -89,10 +89,9 @@ pub struct End {
 }
 
 enum Error {
-    /// A signal or the end of the process.
+    /// A signal, a stop or the end of the process. The call is made again if no handler runs (see
+    /// [signal::leave_kernel]).
     Interrupted,
-    /// The call is to be made again when the process continues (see [RESTART]).
-    Again,
     Timeout,
     HungUp,
     /// The process is in the background and nobody could bring it to the foreground.
@@ -103,7 +102,6 @@ impl Error {
     fn code(self) -> u64 {
         match self {
             Error::Interrupted => EINTR,
-            Error::Again => RESTART,
             Error::Timeout => ETIMEDOUT,
             Error::HungUp | Error::Background => EIO,
         }
@@ -253,14 +251,14 @@ impl End {
             self.list(&mut s).remove(thread);
             // a stopped process takes nothing from the one that runs in its place
             let looked = if !self.master && sched::stopping() {
-                Err(Error::Again)
+                Err(Error::Interrupted)
             } else if let Some(sig) = self.background(&s, what) {
                 drop(s);
                 irq_restore(d);
                 let sig = sig?;
                 let p = sched::own_place();
                 signal_group(p.session, p.group, sig);
-                return Err(Error::Again);
+                return Err(Error::Interrupted);
             } else {
                 step(&mut s)
             };
