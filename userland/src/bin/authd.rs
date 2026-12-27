@@ -41,6 +41,7 @@ use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
 use authd::defaults::{Files, PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
+use authd::patience::Patience;
 use authd::phc::{NEW_SALT_LEN, PasswordHash};
 use authd::sysfs::{LOCKOUT, SHADOW, Stored, settled, swap_shadow};
 use authd::userdb::{AddError, DeleteError, UserDb};
@@ -62,12 +63,6 @@ const HEAP_SIZE: usize = SCRATCH_LIMIT_BLOCKS * size_of::<Block>() + 2 * 1024 * 
 const MAX_LIVE: usize = 8;
 /// How long to wait for a system program to take a reply before treating it as gone.
 const REPLY_TIMEOUT_MS: u64 = 2000;
-/// The same for what a session asked: anybody who is signed in can send requests and not come for the
-/// answers, while others wait to sign in.
-const SESSION_REPLY_MS: u64 = 100;
-/// After a session did not come for an answer, nobody waits for it for this long: it gets those that it
-/// is waiting for already.
-const IMPATIENT_MS: u64 = 2000;
 /// Where the transfer buffer of the short sessions as root goes; the service's own is at [SHM_BASE].
 const ROOT_BUFFER: u64 = SHM_BASE + 0x10_0000;
 const _: () = assert!(fsproto::wire::BUF_SIZE <= 0x10_0000);
@@ -160,9 +155,10 @@ fn new_salt() -> Result<[u8; NEW_SALT_LEN], Status> {
 /// Whoever waits for an answer.
 struct Client {
     ep: u64,
+    /// How long it is waited for, if it is not there already.
     wait_ms: u64,
-    /// It did not come for the answer in that time.
-    missed: Cell<bool>,
+    /// How long it has been waited for; None if it was there.
+    waited: Cell<Option<u64>>,
 }
 
 fn reply(ep: &Client, status: Status, value: u64, home: &str, xfer: u64) -> bool {
@@ -186,9 +182,11 @@ fn send_reply(ep: &Client, r: &Reply, xfer: u64) -> bool {
     let Ok(n) = r.encode(&mut m) else {
         return false;
     };
-    let sent = send_timeout(ep.ep, &m[..n], xfer, ep.wait_ms);
-    if sent == ETIMEDOUT {
-        ep.missed.set(true);
+    let mut sent = send_timeout(ep.ep, &m[..n], xfer, 0);
+    if sent == ETIMEDOUT && ep.wait_ms > 0 {
+        let t0 = uptime_ms();
+        sent = send_timeout(ep.ep, &m[..n], xfer, ep.wait_ms);
+        ep.waited.set(Some(uptime_ms() - t0));
     }
     sent == 0
 }
@@ -196,8 +194,7 @@ fn send_reply(ep: &Client, r: &Reply, xfer: u64) -> bool {
 /// A file-service session this service bound.
 struct Live {
     badge: u64,
-    /// Until then nobody waits for it to take an answer (see [IMPATIENT_MS]).
-    impatient_until: u64,
+    patience: Patience,
     /// The login session this one was shared from; None for a login session itself.
     owner: Option<u64>,
     cred: perm::Cred,
@@ -222,17 +219,17 @@ struct Service {
     accounts: Result<State, Trouble>,
     next_badge: u64,
     live: Vec<Live>,
-    /// [Live::impatient_until] for all sessions that are over.
-    impatient_until: u64,
+    /// For all sessions that are over.
+    patience: Patience,
     /// It is not known what the account files hold: the service stops once it has said so.
     lost: bool,
 }
 
 impl Service {
-    fn impatient_until(&mut self, badge: u64) -> &mut u64 {
+    fn patience(&mut self, badge: u64) -> &mut Patience {
         match self.live.iter_mut().find(|l| l.badge == badge) {
-            Some(l) => &mut l.impatient_until,
-            None => &mut self.impatient_until,
+            Some(l) => &mut l.patience,
+            None => &mut self.patience,
         }
     }
 
@@ -240,22 +237,22 @@ impl Service {
     fn client(&mut self, ep: u64, badge: u64) -> Client {
         let wait_ms = if badge == 0 {
             REPLY_TIMEOUT_MS
-        } else if uptime_ms() < *self.impatient_until(badge) {
-            0
         } else {
-            SESSION_REPLY_MS
+            self.patience(badge).left(uptime_ms())
         };
         Client {
             ep,
             wait_ms,
-            missed: Cell::new(false),
+            waited: Cell::new(None),
         }
     }
 
-    /// Notes whether the client came for its answer.
+    /// Notes how long the client was waited for.
     fn answered(&mut self, client: Client, badge: u64) {
-        if badge != 0 && client.missed.get() && client.wait_ms > 0 {
-            *self.impatient_until(badge) = uptime_ms() + IMPATIENT_MS;
+        if badge != 0
+            && let Some(ms) = client.waited.get()
+        {
+            self.patience(badge).waited(ms);
         }
         cap_close(client.ep);
     }
@@ -413,7 +410,7 @@ impl Service {
         if sent {
             self.live.push(Live {
                 badge,
-                impatient_until: 0,
+                patience: Patience::default(),
                 owner,
                 cred,
                 home,
@@ -882,7 +879,7 @@ pub extern "C" fn _start() -> ! {
         accounts,
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
-        impatient_until: 0,
+        patience: Patience::default(),
         lost: false,
     };
     print("authd: serving\n");
