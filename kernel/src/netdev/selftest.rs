@@ -185,6 +185,23 @@ pub fn selftest() {
     run_programs(&[("ping", &[])], 1, 15_000);
     crate::println!("selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)");
     http_selftest(gw);
+    tls_server_selftest();
+}
+
+/// Serves one TLS connection to a client on the host, which the test script starts when it sees nc's
+/// certificate on the console, and which reaches the port through slirp. The script announces the
+/// client through fw_cfg, checks the certificate it got against that line, and compares what each side
+/// received; without the entry the test says SKIPPED.
+fn tls_server_selftest() {
+    if crate::fwcfg::read_file("opt/ferrite/tls-client", &mut [0u8; 8]).is_none() {
+        crate::println!(
+            "selftest: net tls server SKIPPED: no client on the host announced (fw_cfg opt/ferrite/tls-client)"
+        );
+        return;
+    }
+    let args = ["--tls", "-l", "7443", "greetings", "from", "ferrite"];
+    run_programs(&[("nc", &args)], 1, 60_000);
+    crate::println!("selftest: net tls server OK (nc --tls, a client on the host through slirp)");
 }
 
 /// Fetches a file from a server the test script started on the host (reachable through slirp at the

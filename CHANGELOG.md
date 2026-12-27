@@ -6,6 +6,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- TLS 1.3 server in `libs/tls`, for programs with an Ed25519 key and certificate. `nc --tls -l PORT` serves one connection with a key it makes for that run, and prints the hash of its certificate for the other side to check. `nc -l PORT` can send words too.
 - `wget https://…` verifies the server with no flags: against a root certificate store that ships with the system (Mozilla's roots, `libs/roots`), with validity checked against the clock. `--ca CERTHEX` replaces `--ca-ed25519` and takes any supported key; `--pin` works with every kind of server.
 - TLS client: ECDSA (P-256, P-384) and RSA (2048, 3072, 4096 bits) signatures on certificates and handshakes, and a search for the path through a server's certificates instead of a fixed order.
 - TLS client: servers that answer with a HelloRetryRequest can be reached. The client offers NIST P-256 next to x25519 and switches to it when asked; `libs/crypto` has a constant-time P-256 key exchange for that.

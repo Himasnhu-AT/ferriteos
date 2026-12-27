@@ -41,6 +41,7 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then rng_args=""; fi
 # through slirp (10.0.2.2 is the host) and the kernel prints the byte count and CRC-32 it saw. The port
 # reaches the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit SKIPPED.
 fw_args=""
+tls_args=""
 http_port=""
 if [ "${KTEST_NO_NET:-0}" != 1 ] && [ "${KTEST_NO_RNG:-0}" != 1 ]; then
   command -v python3 >/dev/null || { echo "ktest: python3 is required for the HTTP test (or set KTEST_NO_NET=1)"; exit 1; }
@@ -98,6 +99,11 @@ PYEOF
   fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
   if [ -n "$tls_args" ]; then
     fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin") -fw_cfg name=opt/ferrite/https-ca,string=$(od -An -v -tx1 "$dir/ca.der" | tr -d ' \n')"
+    # The other way round: the guest serves one TLS connection (nc --tls) to openssl s_client on the host,
+    # through a port that QEMU forwards. See tls_client below.
+    fwd_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    net_args=$(echo "$net_args" | sed "s/user,id=n0/&,hostfwd=tcp:127.0.0.1:$fwd_port-:7443/")
+    fw_args="$fw_args -fw_cfg name=opt/ferrite/tls-client,string=1"
   fi
 fi
 # KTEST_RAM=4G boots with that much RAM (QEMU -m); the kernel must take its size from the device tree and use all of it.
@@ -228,10 +234,28 @@ feeder() {
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
 }
+# Connects to the TLS server in the guest once nc has printed the hash of its certificate. The client
+# sends a line and keeps the connection open until the guest's greeting has arrived.
+tls_client() {
+  while ! grep -a -q "nc: TLS certificate sha256 [0-9a-f]\{64\}" "$log"; do sleep 0.1; done
+  {
+    echo "sent from the host"
+    i=0
+    while [ "$i" -lt 300 ] && ! grep -a -q "greetings from ferrite" "$dir/s_client.out"; do
+      i=$((i + 1))
+      sleep 0.1
+    done
+  } | openssl s_client -connect "127.0.0.1:$fwd_port" -tls1_3 >"$dir/s_client.out" 2>&1 && echo ok >"$dir/s_client.ok"
+}
 feeder &
 fpid=$!
+cpid=""
+if [ -n "$tls_args" ]; then
+  tls_client &
+  cpid=$!
+fi
 wait "$qpid" || status=$?
-kill "$fpid" 2>/dev/null || true
+kill "$fpid" $cpid 2>/dev/null || true
 exec 3>&-
 out=$(cat "$log")
 echo "$out"
@@ -536,8 +560,22 @@ else
       [ "$(echo "$out" | grep -c "wget: HTTP 200, 300000 bytes, crc32 $crc")" = 3 ]
       echo "$out" | grep -q "wget: TLS handshake failed: TLS error UntrustedIssuer"
       echo "$out" | grep -q "selftest: net https OK (wget --pin, --ca and a refused stranger, TLS 1.3 through slirp)"
+      # OpenSSL's client completes a handshake with nc in the guest, and each side gets what the other
+      # sent. s_client checks the server's signature with the key in the certificate; the certificate has
+      # to be the one that nc printed the hash of.
+      cat "$dir/s_client.out"
+      [ -f "$dir/s_client.ok" ]
+      grep -a -q "TLSv1.3, Cipher is TLS_" "$dir/s_client.out"
+      grep -a -q "greetings from ferrite" "$dir/s_client.out"
+      seen=$(openssl x509 -in "$dir/s_client.out" -noout -fingerprint -sha256 | sed 's/.*=//' | tr -d ':' | tr 'A-F' 'a-f')
+      echo "$out" | grep -q "nc: TLS certificate sha256 $seen"
+      echo "$out" | grep -q "nc: TLS 1.3 "
+      echo "$out" | grep -q "^sent from the host"
+      echo "$out" | grep -q "nc: received 19 bytes"
+      echo "$out" | grep -q "selftest: net tls server OK (nc --tls, a client on the host through slirp)"
     else
       echo "$out" | grep -q "selftest: net https SKIPPED"
+      echo "$out" | grep -q "selftest: net tls server SKIPPED"
     fi
   else
     echo "$out" | grep -q "selftest: net http SKIPPED: no NIC"

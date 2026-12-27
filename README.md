@@ -11,7 +11,7 @@ It is early and not safe for real data yet.
 - Graphical login and a desktop with Terminal, Files, Text Editor, Calculator, Settings and System Monitor
 - Users, passwords and file permissions
 - A copy-on-write filesystem that checksums data and metadata and survives reboots
-- TCP/IP with DHCP and DNS, plus a TLS 1.3 client
+- TCP/IP with DHCP and DNS, plus a TLS 1.3 client and server
 - A shell with pipes, redirects and the usual small utilities
 - Preemptive multitasking on multiple CPUs
 - Capability-based IPC and the first parts of an app sandbox
