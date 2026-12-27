@@ -3,8 +3,9 @@
 
 use userland::*;
 
-/// Fills the capability table: the 65th handle must fail cleanly and recv must refuse to block
-/// when a transferred capability would have nowhere to go.
+/// Fills the capability table: the handle after the last must fail cleanly and recv must refuse to
+/// block when a transferred capability would have nowhere to go. A system process (as the kernel
+/// starts this program) can hold 256, any other (as init starts it) 64.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
@@ -21,7 +22,9 @@ pub extern "C" fn _start() -> ! {
         last = h;
         n += 1;
     }
-    if n != 64 {
+    let (class, _) = syscall2(SYS_SANDBOX_INFO, 0, 0, 0);
+    let system = class == 3;
+    if n != if system { 256 } else { 64 } {
         exit(2);
     }
     let mut buf = [0u8; 256];
@@ -35,6 +38,10 @@ pub extern "C" fn _start() -> ! {
     if spawn(core::str::from_utf8(&long).unwrap(), NO_CAP, 0) != -22 {
         exit(5);
     }
-    print("capfill: table limits enforced\n");
+    print(if system {
+        "capfill: table limits enforced for a system process\n"
+    } else {
+        "capfill: table limits enforced\n"
+    });
     exit(0)
 }

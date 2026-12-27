@@ -35,7 +35,11 @@ pub const R_WRITE: u8 = 16;
 pub const R_CONNECT: u8 = 32;
 
 pub const MAX_MSG: usize = 256;
+/// Capabilities a process can hold.
 const MAX_CAPS: usize = 64;
+/// Capabilities a system process can hold: the file service has one per session to answer on, and
+/// more while answers wait to be taken.
+const MAX_SYSTEM_CAPS: usize = 256;
 
 static LIVE_ENDPOINTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -288,31 +292,56 @@ pub struct Msg {
     pub badge: u64,
 }
 
+fn max_caps(class: sandbox::Class) -> usize {
+    match class {
+        sandbox::Class::System => MAX_SYSTEM_CAPS,
+        _ => MAX_CAPS,
+    }
+}
+
+/// The default is a table that never holds anything, which is what an ended process is left with.
 #[derive(Default)]
 pub struct CapTable {
     slots: Vec<Option<Cap>>,
+    /// How many capabilities it holds at most.
+    max: usize,
 }
 
 impl CapTable {
+    pub fn new(class: sandbox::Class) -> CapTable {
+        CapTable {
+            slots: Vec::new(),
+            max: max_caps(class),
+        }
+    }
+    /// The same table for a process of this class. What it holds beyond the limit of the class (after
+    /// a system process forked) stays, and nothing can be added until there is less.
+    pub fn for_class(self, class: sandbox::Class) -> CapTable {
+        CapTable {
+            slots: self.slots,
+            max: max_caps(class),
+        }
+    }
     /// A copy with every capability at the same handle and with the same rights: what a forked process
     /// or a new thread holds.
     pub fn duplicate(&self) -> CapTable {
         CapTable {
             slots: self.slots.clone(),
+            max: self.max,
         }
     }
     pub fn has_free(&self) -> bool {
-        self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
+        self.free_slots() > 0
     }
     /// Stores a capability; a full table hands it back (it must not be dropped under the
     /// scheduler lock, see [crate::pipe]).
     pub fn insert(&mut self, cap: Cap) -> Result<usize, Cap> {
+        if !self.has_free() {
+            return Err(cap);
+        }
         if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
             self.slots[i] = Some(cap);
             return Ok(i);
-        }
-        if self.slots.len() >= MAX_CAPS {
-            return Err(cap);
         }
         self.slots.push(Some(cap));
         Ok(self.slots.len() - 1)
@@ -342,7 +371,7 @@ impl CapTable {
     }
     /// Free slots left.
     pub fn free_slots(&self) -> usize {
-        MAX_CAPS - self.slots.iter().filter(|s| s.is_some()).count()
+        self.max.saturating_sub(self.slots.iter().flatten().count())
     }
     pub fn get(&self, h: u64) -> Option<&Cap> {
         self.slots.get(usize::try_from(h).ok()?)?.as_ref()

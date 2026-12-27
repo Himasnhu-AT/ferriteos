@@ -34,6 +34,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - `KTEST_PROFILE=release` runs the boot test against the test kernel built in the release profile.
 
 ### Changed
+- The file service has 64 sessions (it had 16) and 256 open files per session (it had 16). One user can have 24 sessions and 1024 open files; there are 4096 open files in all, some of them kept from confined programs and some for root. A system process can hold 256 capabilities (it was 64, as for every other process).
 - Release builds keep arithmetic overflow checks (kernel and userland); an overflow is a fail-stop panic, not a silent wrap.
 - The boot self-tests, the scripted scenarios and the programs they run are behind the `selftest` cargo feature. Without it the kernel boots straight to the desktop or the console login. `scripts/release.sh` refuses an image that contains self-tests or development accounts.
 - The public development accounts exist only with the `dev-accounts` feature (`cargo kbuild` and `cargo krun` enable it).

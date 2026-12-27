@@ -563,6 +563,34 @@ fn control_policies() {
     assert_eq!(t.s.session_for(402).err(), Some(EACCES));
 }
 
+#[test]
+fn applications_leave_open_files_for_everyone_else() {
+    let mut t = world();
+    assert_eq!(t.open(APP, "f", O_WRITE | O_CREATE), OK);
+    // the system has so many files open that only what is kept from applications is left
+    let mut left = MAX_OPEN - OPEN_KEPT_FROM_APPS - 1;
+    for badge in 1000.. {
+        t.s.bind(badge, Cred::ROOT).unwrap();
+        for _ in 0..left.min(MAX_HANDLES) {
+            assert_eq!(t.open(badge, "/outside/f", O_READ), OK);
+            left -= 1;
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    assert_eq!(t.open(APP, "f", O_READ), EMFILE);
+    assert_eq!(t.open(APP2, "g", O_WRITE | O_CREATE), EMFILE);
+    assert_eq!(t.st(APP2, "g"), ENOENT, "nothing was made on the way");
+    t.s.bind(500, Cred::new(1000, 100, &[]).unwrap()).unwrap();
+    assert_eq!(t.open(500, "/outside/f", O_READ), OK);
+    // one file less, and an application can have it
+    assert_eq!(t.call(500, Request::Close { handle: 0 }).status, OK);
+    assert_eq!(t.call(1000, Request::Close { handle: 7 }).status, OK);
+    assert_eq!(t.open(APP, "f", O_READ), OK);
+    assert_eq!(t.open(APP2, "g", O_WRITE | O_CREATE), EMFILE);
+}
+
 /// Inode numbers come from one counter for the whole tree. A confined session that could read one,
 /// or test a guess at one, would see how many files other confined sessions have created.
 #[test]

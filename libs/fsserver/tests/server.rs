@@ -262,7 +262,7 @@ fn sessions_are_isolated() {
     let hb = t.open(B, "/secret", O_READ);
     assert_eq!(t.get(B, hb, 0, 4), b"mine");
     // out-of-range handle numbers are errors, not panics
-    for bad in [16, 17, 1000, u32::MAX] {
+    for bad in [16, 17, 255, 256, 1000, u32::MAX] {
         assert_eq!(t.call(A, Request::Close { handle: bad }).status, EBADF);
     }
 }
@@ -319,6 +319,60 @@ fn handle_table_is_bounded_and_close_frees_a_slot() {
     t.call(A, Request::Close { handle: hs[5] });
     let h = t.open(A, "/f", O_READ);
     assert_eq!(h, hs[5], "lowest free slot is reused");
+    // closing from the end shortens the table; the numbers go on from there
+    for h in &hs[1..] {
+        assert_eq!(t.call(A, Request::Close { handle: *h }).status, OK);
+    }
+    for h in &hs[1..] {
+        assert_eq!(t.call(A, Request::Close { handle: *h }).status, EBADF);
+    }
+    assert_eq!(t.open(A, "/f", O_READ), hs[1]);
+    // and the first file was there all the time
+    assert_eq!(t.get(A, hs[0], 0, 1), b"");
+}
+
+/// Opens files in the sessions of `cred`, a new one from `badge` up whenever one is full, until the
+/// service refuses. Returns how many it got.
+fn open_all(t: &mut T, cred: perm::Cred, badge: u64) -> usize {
+    let mut n = 0;
+    for b in badge.. {
+        let slot = t.s.open_session(b, cred).unwrap();
+        for _ in 0..MAX_HANDLES {
+            let (flags, path) = (O_READ, "/f");
+            let r = t.s.handle(slot, Request::Open { flags, path }, &mut t.buf);
+            if r.status != OK {
+                assert_eq!(r.status, EMFILE);
+                return n;
+            }
+            n += 1;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn open_files_are_bounded_per_user_and_for_the_whole_service() {
+    let mut t = T::new();
+    let h = t.open(A, "/f", O_WRITE | O_CREATE);
+    t.call(A, Request::Close { handle: h });
+    t.s.vfs_mut().chmod("/", "/f", 0o644).unwrap();
+    let user = |uid| perm::Cred::new(uid, 100, &[]).unwrap();
+    // one user gets a share of the service, over all sessions
+    assert_eq!(open_all(&mut t, user(1000), 100), MAX_USER_OPEN);
+    assert_eq!(open_all(&mut t, user(1001), 200), MAX_USER_OPEN);
+    assert_eq!(open_all(&mut t, user(1002), 300), MAX_USER_OPEN);
+    // all users together leave some for root
+    assert_eq!(
+        open_all(&mut t, user(1003), 400),
+        MAX_USER_OPEN - OPEN_KEPT_FOR_ROOT
+    );
+    assert_eq!(open_all(&mut t, user(1004), 500), 0);
+    assert_eq!(open_all(&mut t, perm::Cred::ROOT, 600), OPEN_KEPT_FOR_ROOT);
+    // a close or the end of a session gives them back
+    t.s.close_session(100);
+    assert_eq!(open_all(&mut t, user(1004), 500), 0, "root has the rest");
+    t.s.close_session(600);
+    assert_eq!(open_all(&mut t, user(1004), 500), MAX_HANDLES);
 }
 
 #[test]
