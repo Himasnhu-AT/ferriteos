@@ -59,6 +59,9 @@ impl Sink for Events {
     fn write(&mut self, data: &[u8]) -> Result<usize, Broken> {
         pipe::try_write(&self.0, data).map_err(|_| Broken)
     }
+    fn closed(&self) -> bool {
+        pipe::reader_gone(&self.0)
+    }
 }
 
 fn attachment(cap: Option<Cap>) -> Attachment<Pages, Events> {

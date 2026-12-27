@@ -36,6 +36,9 @@ impl Sink for Pipe {
         q.extend(&d[..n]);
         Ok(n)
     }
+    fn closed(&self) -> bool {
+        self.closed.get()
+    }
 }
 
 /// A client as the kernel sees it: a number, and the reading end of a pipe.
