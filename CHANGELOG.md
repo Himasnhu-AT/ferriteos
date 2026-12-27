@@ -54,6 +54,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
+- Passwords are hashed with production parameters (Argon2id, 19 MiB, 2 passes) in every image without the development accounts; until now all images used 4 MiB. A password that is stored with weaker parameters is hashed again at its next successful sign-in. A development image from before this change cannot use a disk whose password was set by a newer release image: its login service does not have the memory.
 - Console input is a capability: the login passes it to the session's shell, and a program that was not handed it cannot read what is typed.
 - `ps` lists only the processes of the caller's uid (system processes see all).
 - Per-process syscall filter: a 128-bit allowlist that can only be narrowed and is inherited by children; the utilities the shell starts get a small one. What each system call requires of its caller is declared in one table, and a call number without an entry is refused.

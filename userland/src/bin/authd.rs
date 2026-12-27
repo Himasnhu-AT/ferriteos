@@ -9,7 +9,8 @@
 //!   unknown names and wrong passwords). On success it allocates a fresh session badge (never
 //!   reused), binds it at the file service to the user's credentials, and replies with a send
 //!   capability for that badge. The user's identity exists only in that binding: nothing the login
-//!   program or the shell says can change it.
+//!   program or the shell says can change it. A password whose stored hash is weaker than what new
+//!   ones get (it is from an older image) is then hashed again and stored.
 //! - Logout: unbinds a session this service created, and every session shared from it.
 //! - Share: a second badge with the identity of a live login session (the desktop's session daemon
 //!   reads and writes files for the user next to the user's shell).
@@ -24,12 +25,12 @@
 extern crate alloc;
 
 use alloc::{string::String, vec, vec::Vec};
-use authd::argon2::{Block, ZERO_BLOCK};
+use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
-use authd::defaults::{DEV_PARAMS, DEV_POLICY};
+use authd::defaults::{DEV_POLICY, PARAMS};
 use authd::firstboot::{self, Refused};
 use authd::phc::NEW_SALT_LEN;
-use authd::sysfs::Stored;
+use authd::sysfs::{SHADOW, Stored, settled, swap_shadow};
 use authd::userdb::UserDb;
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
@@ -38,9 +39,12 @@ use linked_list_allocator::LockedHeap;
 use userland::fs::{Control, Fs};
 use userland::*;
 
-const HEAP_SIZE: usize = 6 * 1024 * 1024;
-/// Most Argon2 scratch memory this service will allocate (the rest of the heap is for the database).
-const SCRATCH_LIMIT_BLOCKS: usize = 5 * 1024;
+/// Most Argon2 scratch memory this service will allocate, in blocks of 1 KiB: enough for what a
+/// production build stores, also in a development build that is given such a disk.
+const SCRATCH_LIMIT_BLOCKS: usize = Params::DEFAULT.blocks();
+const _: () = assert!(PARAMS.blocks() <= SCRATCH_LIMIT_BLOCKS);
+/// The scratch memory, and 2 MiB for the database.
+const HEAP_SIZE: usize = SCRATCH_LIMIT_BLOCKS * size_of::<Block>() + 2 * 1024 * 1024;
 /// Sessions that can be open at once (the file service has fewer slots than this anyway).
 const MAX_LIVE: usize = 8;
 /// How long to wait for a client to take a reply before treating it as gone.
@@ -103,7 +107,7 @@ fn read_shadow_back(fs: &mut Fs) -> Option<String> {
     let t0 = uptime_ms();
     loop {
         if fs.reattach().is_ok()
-            && let Some(text) = try_read(fs, authd::sysfs::SHADOW)
+            && let Ok(text) = try_read(fs, SHADOW)
         {
             return Some(text);
         }
@@ -114,15 +118,19 @@ fn read_shadow_back(fs: &mut Fs) -> Option<String> {
     }
 }
 
-fn try_read(fs: &Fs, path: &str) -> Option<String> {
-    let f = fs.open(path, fsproto::wire::O_READ).ok()?;
+fn reattach(fs: &mut Fs) -> Result<(), i32> {
+    fs.reattach().map_err(|e| e.0)
+}
+
+fn try_read(fs: &Fs, path: &str) -> Result<String, i32> {
+    let f = fs.open(path, fsproto::wire::O_READ).map_err(|e| e.0)?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 2048];
     loop {
-        match f.read(data.len() as u64, &mut chunk).ok()? {
-            0 => return String::from_utf8(data).ok(),
+        match f.read(data.len() as u64, &mut chunk).map_err(|e| e.0)? {
+            0 => return String::from_utf8(data).map_err(|_| fsproto::wire::EIO),
             n if data.len() + n <= 64 * 1024 => data.extend_from_slice(&chunk[..n]),
-            _ => return None,
+            _ => return Err(fsproto::wire::EIO),
         }
     }
 }
@@ -166,7 +174,11 @@ struct Service {
     root: u64,
     /// The service's own file-service session (it owns /etc/shadow).
     fs: Fs,
+    /// A request on it had no answer (see [settled]).
+    in_doubt: bool,
     control: Control,
+    /// The text of /etc/shadow as this service last read or stored it.
+    shadow: String,
     next_badge: u64,
     live: Vec<Live>,
     /// It is not known what /etc/shadow holds: the service stops once it has said so.
@@ -180,7 +192,10 @@ impl Service {
             .auth
             .authenticate(user, password, now, &mut self.scratch)
         {
-            Ok(cred) => self.accept(ep, user, &cred),
+            Ok(cred) => {
+                self.accept(ep, user, &cred);
+                self.strengthen(user, password);
+            }
             Err(AuthError::Denied) | Err(AuthError::PasswordTooLong) => {
                 reply(ep, Status::Denied, 0, "", NO_CAP);
             }
@@ -198,6 +213,46 @@ impl Service {
                 reply(ep, Status::Failed, 0, "", NO_CAP);
             }
         }
+    }
+
+    /// Stores the password `user` just signed in with under today's parameters if its hash has weaker
+    /// ones. The client has its answer already, and the old hash is as valid as the new one: when
+    /// this fails it is said, and the next sign-in tries again.
+    fn strengthen(&mut self, user: &str, password: &[u8]) {
+        let Some(old) = self.auth.outdated(user) else {
+            return;
+        };
+        match self.store_new_hash(user, password) {
+            Ok(()) => print(&alloc::format!(
+                "authd: the password of {user} is now hashed with {PARAMS} (it was {old})\n"
+            )),
+            Err(why) => print(&alloc::format!(
+                "authd: the password of {user} stays hashed with {old}: {why}\n"
+            )),
+        }
+    }
+
+    fn store_new_hash(&mut self, user: &str, password: &[u8]) -> Result<(), String> {
+        let db = match self.auth.with_new_hash(user, password, &mut self.scratch) {
+            Ok(Some(db)) => db,
+            Ok(None) => return Err("the account has no password".into()),
+            Err(e) => return Err(alloc::format!("{e:?}")),
+        };
+        let text = db.to_shadow();
+        // the whole file is replaced: a change root made to it since it was read must not be undone.
+        // If it stays unknown what became of the store, either text lets the same people in, and the
+        // next sign-in finds the one there is (the same password gives the same text)
+        let stored = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            swap_shadow(fs, &self.shadow, &text, |fs| try_read(fs, SHADOW))
+        });
+        match stored {
+            Ok(true) => {}
+            Ok(false) => return Err("/etc/shadow was changed; restart to use it".into()),
+            Err(e) => return Err(fsproto::wire::status_msg(e).into()),
+        }
+        *self.auth.db_mut() = db;
+        self.shadow = text;
+        Ok(())
     }
 
     fn accept(&mut self, ep: u64, user: &str, cred: &perm::Cred) {
@@ -316,7 +371,9 @@ impl Service {
     fn set_first(&mut self, ep: u64, password: &[u8]) {
         let status = match self.store_first_password(password) {
             Ok(()) => {
-                print("authd: the first password is set\n");
+                print(&alloc::format!(
+                    "authd: the first password is set, hashed with {PARAMS}\n"
+                ));
                 Status::SetupDone
             }
             Err(s) => s,
@@ -342,14 +399,9 @@ impl Service {
             Err(e) if e == errno::ENOTSUP => return Err(Status::NoEntropy),
             Err(_) => return Err(Status::Failed),
         }
-        let db = firstboot::with_password(
-            self.auth.db(),
-            password,
-            DEV_PARAMS,
-            &salt,
-            &mut self.scratch,
-        )
-        .map_err(refused)?;
+        let db =
+            firstboot::with_password(self.auth.db(), password, PARAMS, &salt, &mut self.scratch)
+                .map_err(refused)?;
         let not_stored = |e| {
             print(&alloc::format!(
                 "authd: cannot store the password: {}\n",
@@ -368,6 +420,7 @@ impl Service {
         }
         // only what is stored becomes what is checked against
         *self.auth.db_mut() = db;
+        self.shadow = text;
         Ok(())
     }
 }
@@ -405,7 +458,7 @@ pub extern "C" fn _start() -> ! {
     let (passwd, group, shadow) = (
         read_text(&fs, "/etc/passwd"),
         read_text(&fs, "/etc/group"),
-        read_text(&fs, "/etc/shadow"),
+        read_text(&fs, SHADOW),
     );
     #[allow(unused_mut)]
     let mut db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
@@ -416,8 +469,8 @@ pub extern "C" fn _start() -> ! {
     });
     #[cfg(not(feature = "dev-accounts"))]
     firstboot::lock_development_hashes(&mut db);
-    drop((passwd, group, shadow));
-    let auth = Authenticator::new(db, DEV_POLICY, DEV_PARAMS)
+    drop((passwd, group));
+    let auth = Authenticator::new(db, DEV_POLICY, PARAMS)
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
     let blocks = auth.scratch_blocks();
     if blocks > SCRATCH_LIMIT_BLOCKS {
@@ -442,7 +495,9 @@ pub extern "C" fn _start() -> ! {
         scratch: vec![ZERO_BLOCK; blocks],
         root,
         fs,
+        in_doubt: false,
         control,
+        shadow,
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
         lost: false,
