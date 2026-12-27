@@ -938,8 +938,8 @@ fn passwords_test(
     expect(
         roots,
         &set("root", b"ferrite"),
-        Status::PasswordSet,
-        "root's own",
+        Status::TooShort,
+        "the development password, which is shorter than a new one may be",
     );
     expect(
         roots,
