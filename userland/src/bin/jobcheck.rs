@@ -411,9 +411,11 @@ fn threads() -> ! {
         }
         send_to(pid, SIGSTOP);
         expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
-        for i in 0..4 {
-            stands_still(word(i), "a thread of a stopped process runs");
-        }
+        sleep_ms(50);
+        let at = [0, 1, 2, 3].map(|i| word(i).load(SeqCst));
+        sleep_ms(150);
+        let later = [0, 1, 2, 3].map(|i| word(i).load(SeqCst));
+        check(later == at, "a thread of a stopped process runs");
         if round < 2 {
             send_to(pid, SIGCONT);
             expect(pid, WCONTINUED, ChildEvent::Continued, "SIGCONT");

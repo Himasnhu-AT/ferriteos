@@ -495,13 +495,24 @@ fn kill_race_selftest() {
     println!("selftest: kill race OK (a kill just before recv and just before sleep takes effect)");
 }
 
+/// The first of the boots of `scripts/ktest.sh`. The checks that wait out timeouts run in this one
+/// only: the later ones are there for what the disk keeps.
+fn first_boot() -> bool {
+    crate::sys::login_test() && !crate::sys::persist_check()
+}
+
 /// Process and IPC primitives, checked from EL0 by sandbox-probe in its `kernel` mode.
 fn primitives_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     settle();
     let frames = mm::frame::free_count();
     syscall::WATCHED_OK.store(false, Relaxed);
-    let id = proc::spawn_program_args("sandbox-probe", &["kernel"])
+    let args: &[&str] = if first_boot() {
+        &["kernel", "slow"]
+    } else {
+        &["kernel"]
+    };
+    let id = proc::spawn_program_args("sandbox-probe", args)
         .unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
     syscall::WATCHED.store(id, Relaxed);
     let t0 = desktop::uptime_ms();
@@ -637,7 +648,9 @@ fn mm_selftest() {
     // while the parent signals it
     run_probe("mtcheck", 2, "threads, mmap, fork and signals");
     run_probe("proccheck", 1, "threads acting for their process, signals");
-    run_probe("jobcheck", 1, "process groups, sessions, stop and continue");
+    if first_boot() {
+        run_probe("jobcheck", 1, "process groups, sessions, stop and continue");
+    }
     let t0 = desktop::uptime_ms();
     while mm::kstack::free_slots() != slots && desktop::uptime_ms() < t0 + 5000 {
         sched::yield_now();
