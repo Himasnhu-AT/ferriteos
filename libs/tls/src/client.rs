@@ -7,19 +7,19 @@
 //!
 //! Limits (explicit, not hidden): a received record must fit in the receive buffer, a handshake
 //! message (including a post-handshake NewSessionTicket) must fit in the handshake buffer, at most
-//! [`crate::handshake::MAX_CHAIN`] certificates are accepted, and HelloRetryRequest, client
-//! certificates, PSK resumption and 0-RTT are not implemented.
+//! [`crate::handshake::MAX_CHAIN`] certificates are accepted, and client certificates, PSK resumption
+//! and 0-RTT are not implemented.
 
 use crypto::ct;
 use crypto::sha2::Sha256;
 
 use crate::alert;
-use crate::client_hello::{self, Params};
+use crate::client_hello::{self, GROUP_SECP256R1, GROUP_X25519, Params};
 use crate::config::{Config, SIG_ALGS_INSECURE, SIG_ALGS_VERIFIED, SIG_ED25519, VerifyPolicy};
-use crate::handshake::HS_SERVER_HELLO;
-use crate::handshake::{self, HS_CERTIFICATE, HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY};
+use crate::handshake::{self, HelloRetryRequest, KeyShare, ServerHello, ServerReply};
+use crate::handshake::{HS_CERTIFICATE, HS_CERTIFICATE_REQUEST, HS_CERTIFICATE_VERIFY};
 use crate::handshake::{
-    HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET,
+    HS_ENCRYPTED_EXTENSIONS, HS_FINISHED, HS_KEY_UPDATE, HS_NEW_SESSION_TICKET, HS_SERVER_HELLO,
 };
 use crate::record::{
     self, CT_ALERT, CT_APPLICATION_DATA, CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, HEADER_LEN,
@@ -37,6 +37,8 @@ pub struct Seed {
     pub session_id: [u8; 32],
     /// Ephemeral x25519 private key.
     pub x25519_secret: [u8; 32],
+    /// Random bytes that the ephemeral P-256 key is made from, if the server asks for that group.
+    pub p256_random: [u8; 48],
 }
 
 /// Caller-provided working memory.
@@ -196,6 +198,17 @@ const MAX_KEY_UPDATES_IN_A_ROW: u32 = 8;
 /// against traffic analysis), but each costs a decryption and delivers nothing.
 pub const MAX_EMPTY_RECORDS_IN_A_ROW: u32 = 32;
 
+/// change_cipher_spec, sent once for middlebox compatibility (we use a non-empty legacy session id).
+const CCS_RECORD: [u8; 6] = [CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1];
+
+/// What a HelloRetryRequest fixed for the rest of the handshake.
+#[derive(Clone, Copy)]
+struct Retry {
+    suite: CipherSuite,
+    /// The group of the key share in our second ClientHello.
+    group: u16,
+}
+
 enum Step {
     Continue,
     NeedInput,
@@ -214,8 +227,11 @@ struct Core {
     s_hs: Option<Secret>,
     read: Option<Protection>,
     write: Option<Protection>,
+    retry: Option<Retry>,
     ccs_seen: bool,
-    key_change: bool,
+    /// The message just handled must be the last one in its record: the keys change after it, or
+    /// (HelloRetryRequest) the server has to wait for our answer.
+    ends_record: bool,
     leaf_key: Option<[u8; 32]>,
     auth: Authentication,
     key_updates: u32,
@@ -266,8 +282,9 @@ impl<'a> Client<'a> {
                 s_hs: None,
                 read: None,
                 write: None,
+                retry: None,
                 ccs_seen: false,
-                key_change: false,
+                ends_record: false,
                 leaf_key: None,
                 auth: Authentication::None,
                 key_updates: 0,
@@ -285,6 +302,11 @@ impl<'a> Client<'a> {
 
     pub fn cipher_suite(&self) -> Option<CipherSuite> {
         self.core.suite
+    }
+
+    /// True when the server answered our first ClientHello with a HelloRetryRequest.
+    pub fn was_retried(&self) -> bool {
+        self.core.retry.is_some()
     }
 
     /// How the server was authenticated (valid once connected).
@@ -364,32 +386,11 @@ impl<'a> Client<'a> {
     }
 
     fn start(&mut self, out: &mut [u8]) -> Result<Step, Error> {
-        let sig_algs = match self.cfg.policy {
-            VerifyPolicy::InsecureNoAuthentication => SIG_ALGS_INSECURE,
-            _ => SIG_ALGS_VERIFIED,
-        };
-        let public = crypto::x25519::x25519_base(&self.core.seed.x25519_secret);
-        let params = Params {
-            random: &self.core.seed.random,
-            session_id: &self.core.seed.session_id,
-            server_name: self.cfg.server_name,
-            x25519_public: &public,
-            suites: self.cfg.suites,
-            sig_algs,
-        };
-        if out.len() < HEADER_LEN {
-            return Err(Error::OutputTooSmall);
-        }
-        let n = client_hello::build(&params, &mut out[HEADER_LEN..])?;
-        if n > MAX_PLAINTEXT {
-            return Err(Error::RecordOverflow);
-        }
-        record::write_header(out, CT_HANDSHAKE, n)?;
-        self.core
-            .transcript
-            .update(&out[HEADER_LEN..HEADER_LEN + n]);
+        let n = self
+            .core
+            .write_client_hello(&self.cfg, GROUP_X25519, None, out)?;
         self.core.state = State::WaitServerHello;
-        Ok(Step::Send(HEADER_LEN + n))
+        Ok(Step::Send(n))
     }
 
     /// Encrypts as much of `data` as fits in one record into `out`. Returns (bytes of `data`
@@ -478,7 +479,132 @@ impl Core {
         {
             s.wipe();
         }
+        self.wipe_key_secrets();
+    }
+
+    fn wipe_key_secrets(&mut self) {
         ct::wipe(&mut self.seed.x25519_secret);
+        ct::wipe(&mut self.seed.p256_random);
+    }
+
+    /// Writes a ClientHello with a key share for `group` into `out`, as plaintext records, and adds
+    /// it to the transcript. Everything but the arguments is the same on every call, as RFC 8446
+    /// section 4.1.2 asks of the second one.
+    fn write_client_hello(
+        &mut self,
+        cfg: &Config,
+        group: u16,
+        cookie: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let (x25519, p256);
+        let public: &[u8] = if group == GROUP_SECP256R1 {
+            let mut secret = crypto::p256::secret_from_random(&self.seed.p256_random);
+            let public = crypto::p256::public_key(&secret);
+            ct::wipe(&mut secret);
+            p256 = public.map_err(|_| Error::Crypto)?;
+            &p256
+        } else {
+            x25519 = crypto::x25519::x25519_base(&self.seed.x25519_secret);
+            &x25519
+        };
+        let params = Params {
+            random: &self.seed.random,
+            session_id: &self.seed.session_id,
+            server_name: cfg.server_name,
+            share: (group, public),
+            cookie,
+            suites: cfg.suites,
+            sig_algs: match cfg.policy {
+                VerifyPolicy::InsecureNoAuthentication => SIG_ALGS_INSECURE,
+                _ => SIG_ALGS_VERIFIED,
+            },
+        };
+        let msg = out.get_mut(HEADER_LEN..).ok_or(Error::OutputTooSmall)?;
+        let n = client_hello::build(&params, msg)?;
+        self.transcript.update(&msg[..n]);
+        record::split_plaintext(out, CT_HANDSHAKE, n)
+    }
+
+    /// The ECDHE shared secret. Our secrets are wiped: they are good for one exchange.
+    fn key_exchange(&mut self, share: &KeyShare) -> Result<[u8; 32], Error> {
+        let shared = match share {
+            KeyShare::X25519(peer) => crypto::x25519::x25519(&self.seed.x25519_secret, peer)
+                .map_err(|_| Error::LowOrderKeyShare),
+            KeyShare::Secp256r1(peer) => {
+                let mut secret = crypto::p256::secret_from_random(&self.seed.p256_random);
+                let shared = crypto::p256::ecdh(&secret, peer);
+                ct::wipe(&mut secret);
+                shared.map_err(|_| Error::InvalidKeyShare)
+            }
+        };
+        self.wipe_key_secrets();
+        shared
+    }
+
+    /// HelloRetryRequest (RFC 8446 section 4.1.4): answers with the second ClientHello.
+    fn on_hello_retry(
+        &mut self,
+        cfg: &Config,
+        hrr: &HelloRetryRequest,
+        raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if self.retry.is_some() {
+            return Err(Error::SecondHelloRetry);
+        }
+        // Our first share was x25519: asking for it again, or for nothing at all, changes nothing.
+        let group = match (hrr.group, hrr.cookie) {
+            (Some(GROUP_X25519), _) | (None, None) => return Err(Error::UselessHelloRetry),
+            (Some(g), _) => g,
+            (None, Some(_)) => GROUP_X25519,
+        };
+        self.retry = Some(Retry {
+            suite: hrr.suite,
+            group,
+        });
+        self.transcript.select(hrr.suite);
+        self.transcript.replace_with_message_hash()?;
+        self.transcript.update(raw);
+        self.ends_record = true;
+        // RFC 8446 appendix D.4: change_cipher_spec goes before our second flight, which this is.
+        let (ccs, rest) = out
+            .split_at_mut_checked(CCS_RECORD.len())
+            .ok_or(Error::OutputTooSmall)?;
+        ccs.copy_from_slice(&CCS_RECORD);
+        Ok(CCS_RECORD.len() + self.write_client_hello(cfg, group, hrr.cookie, rest)?)
+    }
+
+    fn on_server_hello(&mut self, sh: &ServerHello, raw: &[u8]) -> Result<(), Error> {
+        let mut group = GROUP_X25519;
+        if let Some(retry) = self.retry {
+            if sh.suite != retry.suite {
+                return Err(Error::RetrySuiteChanged);
+            }
+            group = retry.group;
+            // A server may send one change_cipher_spec after each of its two hellos.
+            self.ccs_seen = false;
+        }
+        if sh.share.group() != group {
+            return Err(Error::UnsupportedGroup);
+        }
+        let mut shared = self.key_exchange(&sh.share)?;
+        self.transcript.select(sh.suite);
+        self.transcript.update(raw);
+        let th = self.transcript.hash()?;
+        let hs_secret = schedule::handshake_secret(sh.suite, &shared)?;
+        ct::wipe(&mut shared);
+        let c = schedule::derive_secret(sh.suite, &hs_secret, b"c hs traffic", &th)?;
+        let s = schedule::derive_secret(sh.suite, &hs_secret, b"s hs traffic", &th)?;
+        self.read = Some(Protection::new(sh.suite, s)?);
+        self.write = Some(Protection::new(sh.suite, c)?);
+        self.hs_secret = Some(hs_secret);
+        self.c_hs = Some(c);
+        self.s_hs = Some(s);
+        self.suite = Some(sh.suite);
+        self.ends_record = true;
+        self.state = State::WaitEncryptedExtensions;
+        Ok(())
     }
 
     fn on_record(
@@ -492,9 +618,10 @@ impl Core {
         let ct = rec[0];
         let (body_start, inner_type, content_len) = match (ct, self.read.is_some()) {
             (CT_CHANGE_CIPHER_SPEC, _) => {
-                // Compatibility CCS (RFC 8446 section 5): ignored, but only one, only after the
-                // ServerHello and before the handshake is over, and only with the exact body.
-                if matches!(self.state, State::WaitServerHello | State::Connected)
+                // Compatibility CCS (RFC 8446 section 5): ignored, but only one after a ServerHello or
+                // HelloRetryRequest, only before the handshake is over, and only with the exact body.
+                if (self.state == State::WaitServerHello && self.retry.is_none())
+                    || self.state == State::Connected
                     || self.ccs_seen
                     || *hs_len > 0
                 {
@@ -612,8 +739,8 @@ impl Core {
                 let ty = hs[0];
                 sent += self.on_message(cfg, ty, &hs[..total], &mut out[sent..])?;
                 *hs_len = 0;
-                if self.key_change {
-                    self.key_change = false;
+                if self.ends_record {
+                    self.ends_record = false;
                     if !content.is_empty() {
                         return Err(Error::FragmentedAcrossKeys);
                     }
@@ -624,8 +751,8 @@ impl Core {
                 Some((ty, _, total)) => {
                     sent += self.on_message(cfg, ty, &content[..total], &mut out[sent..])?;
                     content = &content[total..];
-                    if self.key_change {
-                        self.key_change = false;
+                    if self.ends_record {
+                        self.ends_record = false;
                         if !content.is_empty() {
                             return Err(Error::FragmentedAcrossKeys);
                         }
@@ -658,27 +785,10 @@ impl Core {
         let body = &raw[4..];
         match (self.state, ty) {
             (State::WaitServerHello, HS_SERVER_HELLO) => {
-                let sh = handshake::parse_server_hello(body, &self.seed.session_id, cfg.suites)?;
-                let mut shared =
-                    crypto::x25519::x25519(&self.seed.x25519_secret, &sh.x25519_public)
-                        .map_err(|_| Error::LowOrderKeyShare)?;
-                ct::wipe(&mut self.seed.x25519_secret);
-                self.transcript.select(sh.suite);
-                self.transcript.update(raw);
-                let th = self.transcript.hash()?;
-                let hs_secret = schedule::handshake_secret(sh.suite, &shared)?;
-                ct::wipe(&mut shared);
-                let c = schedule::derive_secret(sh.suite, &hs_secret, b"c hs traffic", &th)?;
-                let s = schedule::derive_secret(sh.suite, &hs_secret, b"s hs traffic", &th)?;
-                self.read = Some(Protection::new(sh.suite, s)?);
-                self.write = Some(Protection::new(sh.suite, c)?);
-                self.hs_secret = Some(hs_secret);
-                self.c_hs = Some(c);
-                self.s_hs = Some(s);
-                self.suite = Some(sh.suite);
-                self.key_change = true;
-                self.state = State::WaitEncryptedExtensions;
-                Ok(0)
+                match handshake::parse_server_hello(body, &self.seed.session_id, cfg.suites)? {
+                    ServerReply::Retry(hrr) => self.on_hello_retry(cfg, &hrr, raw, out),
+                    ServerReply::Hello(sh) => self.on_server_hello(&sh, raw).map(|()| 0),
+                }
             }
             (State::WaitEncryptedExtensions, HS_ENCRYPTED_EXTENSIONS) => {
                 handshake::parse_encrypted_extensions(body)?;
@@ -799,14 +909,19 @@ impl Core {
         msg[0] = HS_FINISHED;
         msg[1..4].copy_from_slice(&(mine.as_slice().len() as u32).to_be_bytes()[1..]);
         msg[4..n].copy_from_slice(mine.as_slice());
-        // Compatibility change_cipher_spec (we sent a non-empty legacy session id), then Finished
+        // change_cipher_spec, unless it already went out before a second ClientHello, then Finished
         // under the client handshake keys.
-        if out.len() < 6 {
-            return Err(Error::OutputTooSmall);
-        }
-        out[..6].copy_from_slice(&[CT_CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]);
+        let ccs: &[u8] = if self.retry.is_none() {
+            &CCS_RECORD
+        } else {
+            &[]
+        };
+        let (head, rest) = out
+            .split_at_mut_checked(ccs.len())
+            .ok_or(Error::OutputTooSmall)?;
+        head.copy_from_slice(ccs);
         let w = self.write.as_mut().ok_or(Error::WrongState)?;
-        let m = w.seal_record(CT_HANDSHAKE, &msg[..n], &mut out[6..])?;
+        let m = w.seal_record(CT_HANDSHAKE, &msg[..n], rest)?;
         // Switch to application traffic keys in both directions.
         self.write = Some(Protection::new(suite, c_ap)?);
         self.read = Some(Protection::new(suite, s_ap)?);
@@ -816,9 +931,9 @@ impl Core {
         {
             s.wipe();
         }
-        self.key_change = true;
+        self.ends_record = true;
         self.state = State::Connected;
-        Ok(6 + m)
+        Ok(ccs.len() + m)
     }
 
     fn on_key_update(&mut self, body: &[u8], out: &mut [u8]) -> Result<usize, Error> {
@@ -829,7 +944,7 @@ impl Core {
             return Err(Error::KeyUpdateFlood);
         }
         // The new keys apply from the next record: the message must end its record.
-        self.key_change = true;
+        self.ends_record = true;
         let mut n = 0;
         if requested {
             let w = self.write.as_mut().ok_or(Error::WrongState)?;
