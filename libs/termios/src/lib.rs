@@ -1,5 +1,10 @@
+//! What the two sides of a terminal and the programs on it have in common. Without a heap, so that every
+//! program can use it; what a terminal does is in `libs/tty`.
+//!
 //! The settings of a terminal in the form Linux programs know: struct termios (36 bytes, as the kernel
 //! has it on aarch64) and struct winsize (8 bytes).
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
 
 pub mod iflag {
     pub const INLCR: u32 = 0o100;

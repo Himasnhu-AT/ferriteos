@@ -269,7 +269,7 @@ fn the_keys_that_send_signals() {
 #[test]
 fn a_program_that_does_not_read_gets_the_signal_all_the_same() {
     let mut t = tty();
-    let lines = [b"0123456\n"; INPUT / 8 + 10].concat();
+    let lines = b"0123456\n".repeat(INPUT / 8 + 10);
     let r = t.type_in(&lines, 0).unwrap();
     // the last place but one is not for a byte that does not end the line
     assert_eq!((r.taken, r.signals), (INPUT, 0));

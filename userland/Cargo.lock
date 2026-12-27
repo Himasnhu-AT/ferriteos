@@ -87,10 +87,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jobctl"
-version = "0.1.0"
-
-[[package]]
 name = "lineedit"
 version = "0.1.0"
 
@@ -173,17 +169,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "termios"
+version = "0.1.0"
+
+[[package]]
 name = "tls"
 version = "0.1.0"
 dependencies = [
  "crypto",
-]
-
-[[package]]
-name = "tty"
-version = "0.1.0"
-dependencies = [
- "jobctl",
 ]
 
 [[package]]
@@ -201,8 +194,8 @@ dependencies = [
  "psinfo",
  "sandbox",
  "spawnargs",
+ "termios",
  "tls",
- "tty",
 ]
 
 [[package]]
