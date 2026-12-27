@@ -337,7 +337,7 @@ const MAX_SPAWN_CAPS: u64 = 8;
 /// ([sandbox::report::Reports]); the next one that is printed says how many are missing. A name in
 /// `what` that came from a program goes through [Shown], and no colon follows it: on a terminal where the
 /// line wraps, the name `/xxxlogin` and a colon would make a row that begins with a prompt.
-fn report(what: core::fmt::Arguments) {
+pub(crate) fn report(what: core::fmt::Arguments) {
     let meter = sched::with_current(|t| t.meter.clone());
     match meter.reports().admit(crate::desktop::uptime_ms()) {
         Some(0) => crate::println!("{what}"),

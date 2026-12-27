@@ -106,6 +106,14 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     if (class as u64, rest as u64 & 0xffff_ffff) != (Class::Session.as_u64(), APP_UID as u64) {
         fail(1, "not an unprivileged process with the app uid");
     }
+    // no handle but the two it was given: every other number of the table is dead. Asked before anything
+    // here can make one, and by closing it, which works on a handle of any kind
+    for h in 2..64u64 {
+        attempt();
+        if cap_close(h) != EBADF_SYS {
+            fail(35, "a handle it was never given exists");
+        }
+    }
     // handle 0 is the confined file-service session capability
     let fs = Fs::connect(0).unwrap_or_else(|_| fail(2, "cannot open the file session"));
     if fs.whoami() != Ok((APP_UID, APP_UID)) {
@@ -293,14 +301,7 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
     if spawn("hello", NO_CAP, 0) < 0 || wait().1 != 0 {
         fail(34, "cannot start an ordinary program");
     }
-    // 6. no handle but the ones it was given: every other number is dead
-    for h in 40..64u64 {
-        attempt();
-        if send(h, b"x", NO_CAP) != EBADF_SYS {
-            fail(35, "a handle it was never given exists");
-        }
-    }
-    // 7. no console: not to print a login prompt on, and none to be had
+    // 6. no console: not to print a login prompt on, and none to be had
     for fd in [1, 2] {
         attempt();
         if write(fd, b"login: ") != EPERM_SYS {
