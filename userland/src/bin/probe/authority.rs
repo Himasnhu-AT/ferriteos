@@ -807,8 +807,9 @@ fn console_messages() {
         let (Ok((none, unused)), Ok((r, w))) = (pipe(), pipe()) else {
             fail(286, "no pipe")
         };
-        // handle 0 is no file service, 1 is an empty input and 2 what the program prints to
-        let caps = [(unused, R_SEND), (none, R_RECV), (w, R_SEND | R_GRANT)];
+        // handle 0 is no file service; a program has its messages in 2 and the shell its terminal in 1
+        let out = R_SEND | R_GRANT;
+        let caps = [(unused, R_SEND), (w, out), (w, out)];
         let pid = spawn_caps_user(name, args, &caps, UID);
         for c in [none, unused, w] {
             cap_close(c);
