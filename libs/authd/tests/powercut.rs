@@ -599,7 +599,10 @@ fn a_file_changed_by_hand_is_not_overwritten_by_an_earlier_change() {
             m.replace(path, edited.as_bytes()).unwrap();
             let files = account_files(&mut m);
             let got = accounts::finish(&mut m, &change);
-            assert_eq!(got, Err(accounts::Unfinished::Changed(path)), "{cut}");
+            let Err(accounts::Unfinished::Changed { path: said, .. }) = got else {
+                panic!("{cut}: {got:?}");
+            };
+            assert_eq!(said, path, "{cut}");
             assert_eq!(account_files(&mut m), files, "{cut}: something was written");
             // the change counts all the same
             assert_eq!(accounts::read(&mut m).unwrap().0, new);
@@ -607,6 +610,76 @@ fn a_file_changed_by_hand_is_not_overwritten_by_an_earlier_change() {
             accounts::finish(&mut m, &change).unwrap();
             assert_eq!(account_files(&mut m), new);
         }
+    }
+}
+
+/// An edit by hand that leaves the file valid, or one that does not.
+fn edited(path: &str, text: &str, valid: bool) -> String {
+    let line = |l: &str| match path {
+        _ if !valid => format!("eve:{l}"),
+        "/etc/passwd" => l.replace(":/bin/sh", ":/bin/ush"),
+        "/etc/shadow" if l.starts_with("alice:") => String::from("alice:!"),
+        _ => String::from(l),
+    };
+    let mut s: String = text.lines().map(|l| line(l) + "\n").collect();
+    if valid && path == "/etc/group" {
+        s += "eve:x:2000:\n";
+    }
+    assert_ne!(s, text);
+    s
+}
+
+/// A change and an edit by hand are in each other's way. The advice to drop the change by deleting the
+/// file it waits in is given only where the accounts are whole without it: else nobody could sign in.
+#[test]
+fn a_change_is_said_to_be_droppable_only_if_the_accounts_are_whole_without_it() {
+    let old = files();
+    let deletion = accounts::State {
+        last_id: 0,
+        pending: Some(accounts::Change::new(
+            &old,
+            files_of(&db_of(&old).without_user("bob").unwrap()),
+            None,
+        )),
+    };
+    for (what, change) in [("addition", addition()), ("deletion", deletion)] {
+        // how often the advice was given and withheld: before the first file has the change, and after
+        let mut advice = [0, 0];
+        for path in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+            for (valid, cut) in (0..60).flat_map(|cut| [(true, cut), (false, cut)]) {
+                let disk = Disk::blank();
+                let mut m = Machine::boot(&disk);
+                install(&mut m).unwrap();
+                accounts::store(&mut m, &change).unwrap();
+                m.requests = 0;
+                m.budget = cut;
+                let _ = accounts::finish(&mut m, &change);
+                drop(m);
+                let mut m = Machine::boot(&disk);
+                if accounts::state(&mut m).unwrap().pending.is_none() {
+                    break;
+                }
+                let begun = account_files(&mut m) != old;
+                let text = edited(path, &m.read(path).unwrap(), valid);
+                m.replace(path, text.as_bytes()).unwrap();
+                let why = accounts::finish(&mut m, &change).unwrap_err();
+                let accounts::Unfinished::Changed { droppable, .. } = why else {
+                    panic!("{what} {cut}: {why:?}");
+                };
+                assert_eq!(why.to_string().contains("delete"), droppable);
+                assert!(why.to_string().contains("Undo that"));
+                assert_eq!(droppable, valid && !begun, "{what} {path} {cut}");
+                advice[usize::from(droppable)] += 1;
+                if droppable {
+                    // as advised, and the next start has all accounts and the edit
+                    m.unlink(accounts::STATE).unwrap();
+                    let (now, _) = accounts::read(&mut m).unwrap();
+                    assert!(UserDb::parse(&now.passwd, &now.group, &now.shadow).is_ok());
+                    assert_eq!(m.read(path), Some(text));
+                }
+            }
+        }
+        assert!(advice[0] > 0 && advice[1] > 0, "{what}: {advice:?}");
     }
 }
 
