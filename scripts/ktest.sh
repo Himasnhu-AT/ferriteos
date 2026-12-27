@@ -692,6 +692,15 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ -z "$(find "$ro" -newer "$dir/ro.stamp")" ] || { echo "third boot FAILED: a boot without arguments wrote to the disk"; exit 1; }
   echo "third boot passed: a boot without arguments did not write to the disk"
 
+  # The boots from here on are of a machine of their own: a new disk, always 512 MiB and an entropy device,
+  # never a NIC. Only the number of CPUs is this configuration's. So one that differs from another in one
+  # of those would boot the very same machines again; it leaves them to that one.
+  if [ "${KTEST_NO_NET:-0}" = 1 ] || [ "${KTEST_NO_RNG:-0}" = 1 ] || [ "$ram" != 512M ]; then
+    echo "fourth and later boots SKIPPED: the same machines as in the configuration without KTEST_NO_NET, KTEST_NO_RNG and KTEST_RAM, which boots them"
+    echo "boot test passed"
+    exit 0
+  fi
+
   # Fourth and fifth boot: an image built without the development accounts, as a release is (this one
   # has the self-tests in it; scripts/desktop-test.sh boots the image without them). It
   # contains no password; the console asks for root's first one, stores it on a fresh disk, and the
@@ -750,6 +759,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: session ended" 30
   }
   drive_opts=""
+  # the self-tests run once with this image, in the fourth boot; the later ones are about the disk
+  skip=""
   console_boot() { # FEEDER LOG: boots the image with the console login until the feeder is done
     log=$2
     : >"$log"
@@ -759,7 +770,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     pos=0
     timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
       -drive if=none,id=d0,file="$fresh",format=raw$drive_opts -device virtio-blk-device,drive=d0 -device virtio-rng-device \
-      -append "ferrite.login=1" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
+      -append "ferrite.login=1$skip" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!
     ( $1 ) || true
     kill "$qpid" 2>/dev/null || true
@@ -778,7 +789,9 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
   grep -a -q "^authd: the first password is set, hashed with $production" "$dir/log4" || { echo "fourth boot FAILED: the login service of a release does not say that it hashes with the production parameters"; exit 1; }
   echo "fourth boot passed: an image without development accounts has no password until one is chosen"
+  skip=" ferrite.skip-selftests=1"
   console_boot feeder5 "$dir/log5"
+  grep -a -q "^selftest: SKIPPED: boot argument ferrite.skip-selftests=1" "$dir/log5" || { echo "fifth boot FAILED: the self-tests ran again"; exit 1; }
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
   stored_with "$production" "$dir/log5" || { echo "fifth boot FAILED: /etc/shadow does not hold a hash with the production parameters"; exit 1; }
   echo "fifth boot passed: the chosen password survived a reboot, hashed with the production parameters"
