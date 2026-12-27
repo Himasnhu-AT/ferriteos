@@ -34,6 +34,14 @@ static LOGIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 static PERSIST_CHECK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "selftest")]
 static BLK_WRITE_TEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "selftest")]
+static SKIP_SELFTESTS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "selftest")]
+/// `ferrite.skip-selftests=1` was given: another boot of this image has run the long ones.
+pub fn skip_selftests() -> bool {
+    SKIP_SELFTESTS.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(feature = "selftest")]
 /// `ferrite.blk-write-test=1` was given: the disk is scratch and the virtio-blk self-test may write to it.
@@ -102,8 +110,13 @@ pub fn probe_dtb(x0: usize) {
     let blob = unsafe { core::slice::from_raw_parts(blob_va as *const u8, total) };
     let f = fdt::Fdt::parse(blob).expect("device tree is malformed");
     let bootargs = f.string("chosen", "bootargs").unwrap_or("");
-    let opts = fdt::BootOptions::parse(bootargs)
-        .unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
+    let parse = if cfg!(feature = "selftest") {
+        fdt::BootOptions::parse
+    } else {
+        fdt::BootOptions::parse_product
+    };
+    let opts =
+        parse(bootargs).unwrap_or_else(|e| panic!("bad boot argument in '{bootargs}': {e:?}"));
     LOGIN.store(opts.login, core::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "selftest")]
     {
@@ -118,6 +131,7 @@ pub fn probe_dtb(x0: usize) {
         );
         PERSIST_CHECK.store(opts.persist_check, core::sync::atomic::Ordering::Relaxed);
         BLK_WRITE_TEST.store(opts.blk_write_test, core::sync::atomic::Ordering::Relaxed);
+        SKIP_SELFTESTS.store(opts.skip_selftests, core::sync::atomic::Ordering::Relaxed);
     }
     crate::power::set_conduit(f.string("psci", "method"));
     let mut cpu_ids = [0u64; crate::cpu::MAX_CPUS];

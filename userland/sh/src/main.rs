@@ -27,6 +27,7 @@ use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::{PipeConsole, SysConsole};
 use userland::fs::{File, Fs};
 use userland::*;
+use ush::history::History;
 use ush::{E, EFAULT, Procs, Res, Shell, Sys};
 use utilspec::{In, Out, Stage};
 
@@ -175,6 +176,9 @@ impl<'a> Sys for UserSys<'a> {
     fn write(&mut self, f: &File<'a>, off: u64, data: &[u8]) -> Res<usize> {
         f.write(off, data).map_err(code)
     }
+    fn rewrite(&mut self, f: &File<'a>, data: &[u8]) -> Res<()> {
+        f.replace(data).map_err(code)
+    }
     fn close(&mut self, f: File<'a>) -> Res<()> {
         f.close().map_err(code)
     }
@@ -312,6 +316,9 @@ impl<'a> Procs for UserSys<'a> {
     fn pipe(&mut self) -> Res<(u64, u64)> {
         userland::pipe().map_err(|e| e as E)
     }
+    fn read_pipe(&mut self, r: &u64, buf: &mut [u8]) -> Res<usize> {
+        status(stream_read(*r, buf, FOREVER)).map(|n| n as usize)
+    }
     fn close_rd(&mut self, r: u64) {
         cap_close(r);
     }
@@ -388,21 +395,50 @@ fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
     }
 }
 
-/// Tab completion: file names, relative to the shell's working directory.
-struct FileCompleter<'a, 'b> {
+/// Tab completion: command names, and file names relative to the shell's working directory.
+struct ShellCompleter<'a, 'b> {
     sys: &'b mut UserSys<'a>,
     cwd: &'b str,
 }
 
-impl Completer for FileCompleter<'_, '_> {
-    fn complete(&mut self, word: &str, out: &mut Matches) -> Result<(), ()> {
+impl Completer for ShellCompleter<'_, '_> {
+    fn complete(&mut self, before: &str, word: &str, out: &mut Matches) -> Result<(), ()> {
         // a directory that cannot be read, more names than fit, or a name too long for the list:
         // the editor rings the bell and changes nothing
-        for name in ush::complete::candidates(self.sys, self.cwd, word).map_err(|_| ())? {
+        let names = ush::complete::candidates(self.sys, self.cwd, before, word);
+        for name in names.map_err(|_| ())? {
             out.push(&name).map_err(|_| ())?;
         }
         Ok(())
     }
+}
+
+/// Takes over the lines typed in earlier sessions. None, with a message, if there is no file to keep
+/// them in.
+fn open_history(sys: &mut UserSys, home: &str, uid: u32, rd: &mut LineReader) -> Option<History> {
+    let (history, lines) = match History::open(sys, home, uid) {
+        Ok(h) => h,
+        Err(e) => {
+            history_lost(e);
+            return None;
+        }
+    };
+    let unusable = lines.iter().filter(|l| !rd.add_history(l)).count();
+    if unusable > 0 {
+        say(&alloc::format!(
+            "sh: {unusable} line(s) of {} cannot be used\n",
+            ush::history::FILE
+        ));
+    }
+    Some(history)
+}
+
+fn history_lost(e: E) {
+    say(&alloc::format!(
+        "sh: {}: {}; the history is not kept\n",
+        ush::history::FILE,
+        ush::errmsg(e)
+    ));
 }
 
 /// The interactive loop over any console; `term` is the terminal's stream handles, if any.
@@ -434,17 +470,21 @@ fn interactive_on<C: lineedit::Console>(
     if let Err(why) = shell.set_var("HOME", home) {
         say(&alloc::format!("sh: HOME is not set: {why}\n"));
     }
-    let prompt = match fs.whoami() {
-        Ok((0, _)) => "# ",
-        Ok(_) => "$ ",
+    let uid = match fs.whoami() {
+        Ok((uid, _)) => uid,
         Err(_) => {
             say("sh: cannot ask the file service who this is\n");
             exit(1)
         }
     };
+    // "/" is what a shell without a home directory is given
+    let mut history = match home {
+        "/" => None,
+        _ => open_history(&mut sys, home, uid, &mut io.borrow_mut().rd),
+    };
     loop {
         say(prompt);
-        let mut completer = FileCompleter {
+        let mut completer = ShellCompleter {
             sys: &mut sys,
             cwd: &shell.cwd,
         };
@@ -455,6 +495,12 @@ fn interactive_on<C: lineedit::Console>(
         };
         match done {
             Ok(Done::Line) => {
+                if let Some(h) = &mut history
+                    && let Err(e) = h.add(&mut sys, &line)
+                {
+                    history_lost(e);
+                    history = None;
+                }
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {
                     exit(code as u64)
