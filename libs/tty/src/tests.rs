@@ -523,3 +523,118 @@ fn the_settings_as_linux_has_them() {
     assert!(t.set_size(w) && !t.set_size(w));
     assert_eq!(t.size(), w);
 }
+
+/// Offers the keys to a terminal, as login and the desktop's daemon do; the signals they sent.
+fn pass_on(keys: &mut Keys, t: &mut Tty) -> u64 {
+    let mut signals = 0;
+    keys.offer(|k| {
+        let r = t.type_in(k, 0).unwrap();
+        signals = r.signals;
+        r.taken
+    });
+    signals
+}
+
+#[test]
+fn a_signal_gets_through_however_much_was_typed_before() {
+    let (mut keys, mut t) = (Keys::default(), tty());
+    let mut lost = 0;
+    // four times what both have room for, in pieces, to a program that never reads
+    for _ in 0..4 * (INPUT + KEYS) / 16 {
+        lost += usize::from(!keys.typed(b"0123456789abcd\r\n"));
+        assert_eq!(pass_on(&mut keys, &mut t), 0);
+    }
+    assert!(lost > 0 && !t.ready_master().write);
+    // in the middle of a line that has a gap, too
+    keys.typed(b"gap");
+    keys.lost();
+    keys.typed(b"rest \x03 dropped\rnew\r");
+    assert_eq!(pass_on(&mut keys, &mut t), 1 << SIGINT);
+    assert!(keys.is_empty());
+    assert_eq!(read(&mut t).unwrap(), b"new\n");
+    assert!(read(&mut t).is_none());
+}
+
+#[test]
+fn a_line_with_a_gap_is_never_passed_on() {
+    let (mut keys, mut t) = (Keys::default(), tty());
+    keys.typed(b"rm old");
+    pass_on(&mut keys, &mut t);
+    keys.lost();
+    assert!(keys.typed(b"files\recho whole\r"));
+    pass_on(&mut keys, &mut t);
+    assert_eq!(read(&mut t).unwrap(), b"echo whole\n");
+    // the same when it is here that there is no room
+    let mut keys = Keys::default();
+    assert!(keys.typed(&[b'a'; KEYS]));
+    assert!(!keys.typed(b"bc"));
+    assert!(keys.typed(b"d\rwhole\r"));
+    let mut got = Vec::new();
+    keys.offer(|k| {
+        got.extend(k);
+        k.len()
+    });
+    assert_eq!(got, b"\x15whole\r");
+}
+
+#[test]
+fn keys_wait_in_order_and_only_as_many_as_there_is_room_for() {
+    let mut keys = Keys::default();
+    for i in 0..10_000u32 {
+        keys.typed(&[b'a' + (i % 26) as u8]);
+        keys.offer(|k| {
+            assert!(k.len() <= KEYS);
+            0
+        });
+    }
+    let mut keys = Keys::default();
+    keys.typed(b"abcdef");
+    keys.offer(|_| 2);
+    keys.typed(b"gh");
+    keys.offer(|k| {
+        assert_eq!(k, b"cdefgh");
+        usize::MAX
+    });
+    assert!(keys.is_empty());
+    keys.offer(|_| panic!("there is nothing to offer"));
+}
+
+#[test]
+fn the_reset_is_whole_sequences_and_ends_on_a_new_line() {
+    // CAN ends what was begun; behind it every ESC starts a sequence that has its final byte
+    let rest = RESET.strip_prefix("\x18\x1b\\").unwrap();
+    let rest = rest.strip_suffix("\r\n").unwrap();
+    let mut parts = rest.split('\x1b');
+    assert_eq!(parts.next(), Some(""));
+    for p in parts {
+        let p = p.trim_end_matches('\x0f');
+        let whole = match p.strip_prefix('[') {
+            Some(csi) => {
+                let (last, params) = csi.as_bytes().split_last().unwrap();
+                last.is_ascii_alphabetic() && params.iter().all(|b| b"?;0123456789".contains(b))
+            }
+            None => p == "(B" || p == ">",
+        };
+        assert!(whole, "{p:?}");
+    }
+}
+
+#[test]
+fn a_line_editor_gets_every_key_and_nothing_is_shown() {
+    let mut t = with(|s| *s = s.for_line_editor());
+    let all: Vec<u8> = (1..=255).collect();
+    for &b in &all {
+        assert_eq!(typed(&mut t, &[b]), 0);
+        assert_eq!(read(&mut t).unwrap(), [b]);
+    }
+    assert_eq!(shown(&mut t), b"");
+    // lines that it prints still start at the edge
+    t.write(b"a\n").unwrap();
+    assert_eq!(shown(&mut t), b"a\r\n");
+    // a line that was typed for it is a line for the program that comes next
+    let was = t.settings();
+    typed(&mut t, b"next\r");
+    t.set_settings(Termios::default());
+    assert_eq!(t.settings().for_line_editor(), was);
+    assert_eq!(read(&mut t).unwrap(), b"next\r");
+}

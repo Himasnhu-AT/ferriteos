@@ -109,6 +109,18 @@ impl Termios {
         }
     }
 
+    /// These settings for a program that edits a line itself: every key reaches it at once and as it was
+    /// typed, and none is shown or sends a signal. Output is not changed.
+    pub fn for_line_editor(mut self) -> Termios {
+        use iflag::{ICRNL, IGNCR, INLCR, IXON};
+        use lflag::{ECHO, ECHONL, ICANON, IEXTEN, ISIG};
+        self.input &= !(ICRNL | INLCR | IGNCR | IXON);
+        self.local &= !(ICANON | ECHO | ECHONL | ISIG | IEXTEN);
+        self.keys[cc::VMIN] = 1;
+        self.keys[cc::VTIME] = 0;
+        self
+    }
+
     pub fn encode(&self) -> [u8; Self::SIZE] {
         let mut b = [0; Self::SIZE];
         for (i, word) in [self.input, self.output, LINE, self.local]

@@ -17,10 +17,12 @@
 extern crate alloc;
 
 mod access;
+mod keys;
 mod ring;
 mod settings;
 
 pub use access::{Access, Caller, Owner, Refused, Use};
+pub use keys::{KEYS, Keys, RESET};
 use ring::Ring;
 pub use settings::{Termios, Winsize, cc, iflag, lflag, oflag};
 
