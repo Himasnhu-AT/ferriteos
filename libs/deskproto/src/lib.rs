@@ -20,6 +20,7 @@ use alloc::{string::String, vec::Vec};
 pub mod files;
 pub mod session;
 pub mod supervise;
+pub mod typed;
 
 /// Longest payload of one frame: a request that names two paths, and its numbers.
 pub const MAX_PAYLOAD: usize = 2 * MAX_PATH + 64;
@@ -859,7 +860,8 @@ impl Message for FromDeskd {
 /// Reassembles frames from a byte stream read in pieces of any size.
 #[derive(Debug, Default)]
 pub struct Framer {
-    buf: Vec<u8>,
+    /// Frames carry passwords and what is typed at the shell.
+    buf: typed::Typed,
 }
 
 impl Framer {
@@ -868,30 +870,30 @@ impl Framer {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        self.buf.push(bytes);
     }
 
     /// Bytes held that do not make a whole frame yet.
     pub fn pending(&self) -> usize {
-        self.buf.len()
+        self.buf.as_slice().len()
     }
 
     /// The next whole message, `None` when more bytes are needed. After an error the stream is
     /// out of step and cannot be used any more: the caller must stop the session.
     pub fn pop<M: Message>(&mut self) -> Result<Option<M>, ProtoError> {
-        if self.buf.len() < HEADER {
+        let buf = self.buf.as_slice();
+        if buf.len() < HEADER {
             return Ok(None);
         }
-        let len = u16::from_le_bytes([self.buf[1], self.buf[2]]) as usize;
+        let len = u16::from_le_bytes([buf[1], buf[2]]) as usize;
         if len > MAX_PAYLOAD {
             return Err(ProtoError::TooLong(len));
         }
-        if self.buf.len() < HEADER + len {
+        if buf.len() < HEADER + len {
             return Ok(None);
         }
-        let ty = self.buf[0];
-        let m = M::decode(ty, &self.buf[HEADER..HEADER + len])?;
-        self.buf.drain(..HEADER + len);
+        let m = M::decode(buf[0], &buf[HEADER..HEADER + len])?;
+        self.buf.take(HEADER + len);
         Ok(Some(m))
     }
 }

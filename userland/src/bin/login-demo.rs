@@ -828,6 +828,137 @@ fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u
 }
 
 #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+/// Who can change whose password, over the sessions of alice and of root. Nothing is different afterwards.
+fn passwords_test(
+    expect: &impl Fn(u64, &authproto::Request, authproto::Status, &str),
+    auth_ep: u64,
+    alices: u64,
+    roots: u64,
+) {
+    use authproto::{Request, Status};
+    const OLD: &[u8] = b"wonderland";
+    const NEW: &[u8] = b"selftest only";
+    let confirm = |user, password| Request::Confirm { user, password };
+    let set = |user, password| Request::SetPassword { user, password };
+    let sign_in = |password| Request::Login {
+        user: "alice",
+        password,
+    };
+    expect(
+        auth_ep,
+        &set("alice", NEW),
+        Status::BadRequest,
+        "no session",
+    );
+    expect(
+        auth_ep,
+        &confirm("alice", OLD),
+        Status::BadRequest,
+        "no session",
+    );
+    // somebody else's
+    expect(
+        alices,
+        &confirm("root", b"ferrite"),
+        Status::Denied,
+        "root's password",
+    );
+    expect(
+        alices,
+        &confirm("", OLD),
+        Status::Confirmed,
+        "her own password",
+    );
+    expect(
+        alices,
+        &set("root", NEW),
+        Status::Denied,
+        "a new one for root",
+    );
+    // her own, once for each time she says the old one
+    expect(
+        alices,
+        &set("", b"seven c"),
+        Status::TooShort,
+        "a short one",
+    );
+    let machine_cannot = ask_login_service(alices, &set("", NEW)).0 == Status::NoEntropy;
+    if machine_cannot {
+        return; // the caller says so
+    }
+    expect(
+        alices,
+        &set("", OLD),
+        Status::ConfirmFirst,
+        "a second change",
+    );
+    expect(auth_ep, &sign_in(OLD), Status::Denied, "the old password");
+    // what is said here counts like a sign-in
+    for _ in 0..3 {
+        expect(
+            alices,
+            &confirm("alice", OLD),
+            Status::WrongPassword,
+            "the old password",
+        );
+    }
+    expect(
+        alices,
+        &confirm("alice", NEW),
+        Status::Locked,
+        "after four wrong ones",
+    );
+    expect(
+        auth_ep,
+        &sign_in(NEW),
+        Status::Locked,
+        "a sign-in after four wrong ones",
+    );
+    // root needs nothing but its session for another's, which also ends the lock, and more for its own
+    expect(
+        roots,
+        &set("alice", OLD),
+        Status::PasswordSet,
+        "root for alice",
+    );
+    expect(
+        alices,
+        &confirm("", OLD),
+        Status::Confirmed,
+        "the password from root",
+    );
+    expect(roots, &set("root", NEW), Status::ConfirmFirst, "root's own");
+    expect(roots, &set("", NEW), Status::ConfirmFirst, "root's own");
+    expect(
+        roots,
+        &confirm("", b"ferrite"),
+        Status::Confirmed,
+        "root's password",
+    );
+    expect(
+        roots,
+        &set("root", b"ferrite"),
+        Status::PasswordSet,
+        "root's own",
+    );
+    expect(
+        roots,
+        &set("authd", NEW),
+        Status::SystemAccount,
+        "a service's",
+    );
+    expect(
+        roots,
+        &set("nobody-here", NEW),
+        Status::NoSuchUser,
+        "nobody's",
+    );
+    uprintln!(
+        "login-demo: passwords are changed by their owners, who say the old one, and by root"
+    );
+}
+
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
 /// Adding and deleting accounts, put to the login service as a session's shell does. Who asks is the
 /// badge of the capability: only a live session of root's gets anywhere, and a session's capability is
 /// good for nothing else.
@@ -881,6 +1012,7 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     expect(users_way, &add, Status::Denied, "another user's session");
     expect(users_way, &delete, Status::Denied, "another user's session");
     expect(auth_ep, &add, Status::BadRequest, "no session");
+    passwords_test(&expect, auth_ep, users_way, way);
     for req in [
         Request::Share { session },
         Request::Logout { session },

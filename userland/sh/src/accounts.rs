@@ -1,4 +1,4 @@
-//! What the built-ins `useradd` and `userdel` need from the system: a line typed without echo, and the
+//! What the built-ins `useradd`, `userdel` and `passwd` need from the system: a line typed without echo, and the
 //! session's way to the login service.
 use alloc::string::String;
 use authproto::{MAX_MSG, Reply, Request, Status};
