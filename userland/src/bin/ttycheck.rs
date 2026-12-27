@@ -847,6 +847,7 @@ fn nobodys() -> ! {
     check(tty::open(80, 24) == Ok((MASTER, SLAVE)), "no terminal");
     let pid = child(|| {
         check(setsid() > 0, "setsid failed");
+        check(cap_close(MASTER) == 0, "cannot close the master");
         word(1).store(1, SeqCst);
         reads(b"a line\n", "the line is not read");
         check(tty::session(SLAVE) == ENOTTY, "reading took the terminal");
