@@ -85,7 +85,18 @@ pub fn store_shadow_settled<F: SystemFs>(
     text: &str,
     read_back: impl FnOnce(&mut F) -> Option<String>,
 ) -> Stored {
-    let Err(e) = store_shadow(fs, text) else {
+    let done = store_shadow(fs, text);
+    settled(fs, done, text, read_back)
+}
+
+/// What became of `text`, given what the request (or the last of the requests) to store it returned.
+pub fn settled<F: SystemFs>(
+    fs: &mut F,
+    done: Result<(), Errno>,
+    text: &str,
+    read_back: impl FnOnce(&mut F) -> Option<String>,
+) -> Stored {
+    let Err(e) = done else {
         return Stored::Yes;
     };
     if !outcome_unknown(e) {

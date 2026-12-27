@@ -14,6 +14,11 @@
 //! - Logout: unbinds a session this service created, and every session shared from it.
 //! - Share: a second badge with the identity of a live login session (the desktop's session daemon
 //!   reads and writes files for the user next to the user's shell).
+//! - AddUser / DeleteUser: change the accounts (`authd::accounts` keeps such a change whole when the
+//!   power goes out). They come from a session's own programs, not from the login program: over a
+//!   capability whose badge is the session's id, so who asks is not something the request says. Only a
+//!   live session of root's may.
+//! - Account: the accounts one by one, for the desktop's login screen.
 //! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
 //!
@@ -28,13 +33,14 @@
 extern crate alloc;
 
 use alloc::{string::String, vec, vec::Vec};
+use authd::accounts::{self, Change, State, Trouble};
 use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
-use authd::defaults::{PARAMS, POLICY};
+use authd::defaults::{Files, PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
-use authd::phc::NEW_SALT_LEN;
+use authd::phc::{NEW_SALT_LEN, PasswordHash};
 use authd::sysfs::{LOCKOUT, SHADOW, Stored};
-use authd::userdb::UserDb;
+use authd::userdb::{AddError, DeleteError, UserDb};
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
 };
@@ -52,7 +58,10 @@ const HEAP_SIZE: usize = SCRATCH_LIMIT_BLOCKS * size_of::<Block>() + 2 * 1024 * 
 const MAX_LIVE: usize = 8;
 /// How long to wait for a client to take a reply before treating it as gone.
 const REPLY_TIMEOUT_MS: u64 = 2000;
-/// How long to keep trying to read /etc/shadow back after a store that got no answer. Well inside
+/// Where the transfer buffer of the short sessions as root goes; the service's own is at [SHM_BASE].
+const ROOT_BUFFER: u64 = SHM_BASE + 0x10_0000;
+const _: () = assert!(fsproto::wire::BUF_SIZE <= 0x10_0000);
+/// How long to keep trying to read a file back after a store that got no answer. Well inside
 /// the time a client waits for this service's answer.
 const READ_BACK_MS: u64 = 20_000;
 
@@ -77,69 +86,20 @@ fn wipe(b: &mut [u8]) {
     }
 }
 
-fn read_text(fs: &Fs, path: &str) -> String {
-    let f = fs.open(path, fsproto::wire::O_READ).unwrap_or_else(|e| {
-        die(
-            2,
-            &alloc::format!("cannot open {path}: {}", fsproto::wire::status_msg(e.0)),
-        )
-    });
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 2048];
-    loop {
-        let n = f.read(data.len() as u64, &mut chunk).unwrap_or_else(|e| {
-            die(
-                2,
-                &alloc::format!("cannot read {path}: {}", fsproto::wire::status_msg(e.0)),
-            )
-        });
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..n]);
-        if data.len() > 64 * 1024 {
-            die(2, &alloc::format!("{path} is larger than 64 KiB"));
-        }
-    }
-    String::from_utf8(data).unwrap_or_else(|_| die(2, &alloc::format!("{path} is not valid UTF-8")))
-}
-
-/// What /etc/shadow holds after a request to replace it that got no answer; None if the file
-/// service does not come back in time.
-fn read_shadow_back(fs: &mut Fs) -> Option<String> {
+/// What the file `path` holds after a request to replace it that got no answer (nothing, if there is
+/// no such file); None if the file service does not come back in time.
+fn read_back(fs: &mut Fs, path: &str) -> Option<String> {
     let t0 = uptime_ms();
     loop {
         if fs.reattach().is_ok()
-            && let Some(text) = try_read(fs, SHADOW)
+            && let Ok(text) = accounts::text(fs, path)
         {
-            return Some(text);
+            return Some(text.unwrap_or_default());
         }
         if uptime_ms() - t0 >= READ_BACK_MS {
             return None;
         }
         sleep_ms(500);
-    }
-}
-
-fn try_read(fs: &Fs, path: &str) -> Option<String> {
-    let f = fs.open(path, fsproto::wire::O_READ).ok()?;
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 2048];
-    loop {
-        match f.read(data.len() as u64, &mut chunk).ok()? {
-            0 => return String::from_utf8(data).ok(),
-            n if data.len() + n <= 64 * 1024 => data.extend_from_slice(&chunk[..n]),
-            _ => return None,
-        }
-    }
-}
-
-/// The failed-login state an earlier run of this service left, if there is one.
-fn read_lockout(fs: &Fs) -> Result<Option<String>, i32> {
-    match fs.open(LOCKOUT, fsproto::wire::O_READ) {
-        Ok(_) => try_read(fs, LOCKOUT).map(Some).ok_or(fsproto::wire::EIO),
-        Err(e) if e.0 == fsproto::wire::ENOENT => Ok(None),
-        Err(e) => Err(e.0),
     }
 }
 
@@ -159,6 +119,15 @@ impl Clock {
     }
     fn now(&self) -> u64 {
         self.at_boot_ms.saturating_add(uptime_ms())
+    }
+}
+
+fn new_salt() -> Result<[u8; NEW_SALT_LEN], Status> {
+    let mut salt = [0u8; NEW_SALT_LEN];
+    match getrandom(&mut salt) {
+        Ok(()) => Ok(salt),
+        Err(e) if e == errno::ENOTSUP => Err(Status::NoEntropy),
+        Err(_) => Err(Status::Failed),
     }
 }
 
@@ -205,11 +174,13 @@ struct Service {
     /// The service's own file-service session (it owns /etc/shadow).
     fs: Fs,
     control: Control,
-    /// The text of /etc/shadow as this service last read or stored it.
-    shadow: String,
+    /// The account files as this service last read or stored them.
+    files: Files,
+    /// What is known about changes to the accounts; without it they cannot be changed.
+    accounts: Result<State, Trouble>,
     next_badge: u64,
     live: Vec<Live>,
-    /// It is not known what /etc/shadow holds: the service stops once it has said so.
+    /// It is not known what the account files hold: the service stops once it has said so.
     lost: bool,
 }
 
@@ -284,6 +255,10 @@ impl Service {
     }
 
     fn store_new_hash(&mut self, user: &str, password: &[u8]) -> Result<(), String> {
+        // a change of the accounts that is not in the files yet would undo this one
+        if !self.finish() {
+            return Err("an earlier change is not in the account files yet".into());
+        }
         let db = match self.auth.with_new_hash(user, password, &mut self.scratch) {
             Ok(Some(db)) => db,
             Ok(None) => return Err("the account has no password".into()),
@@ -291,20 +266,22 @@ impl Service {
         };
         let text = db.to_shadow();
         // the whole file is replaced: a change root made to it since it was read must not be undone
-        match try_read(&self.fs, SHADOW) {
-            Some(now) if now == self.shadow => {}
-            Some(_) => return Err("/etc/shadow was changed; restart to use it".into()),
-            None => return Err("cannot read /etc/shadow".into()),
+        match accounts::text(&mut self.fs, SHADOW) {
+            Ok(Some(now)) if now == self.files.shadow => {}
+            Ok(_) => return Err("/etc/shadow was changed; restart to use it".into()),
+            Err(_) => return Err("cannot read /etc/shadow".into()),
         }
         // whatever became of a store without an answer, either text lets the same people in
-        match authd::sysfs::store_shadow_settled(&mut self.fs, &text, |fs| try_read(fs, SHADOW)) {
+        match authd::sysfs::store_shadow_settled(&mut self.fs, &text, |fs| {
+            accounts::text(fs, SHADOW).ok().flatten()
+        }) {
             Stored::Yes => {}
             Stored::No(e) | Stored::Unknown(e) => {
                 return Err(fsproto::wire::status_msg(e).into());
             }
         }
         *self.auth.db_mut() = db;
-        self.shadow = text;
+        self.files.shadow = text;
         Ok(())
     }
 
@@ -432,10 +409,14 @@ impl Service {
             Err(s) => s,
         };
         reply(ep, status, 0, "", NO_CAP);
+        self.stop_if_lost();
+    }
+
+    /// Serving on would check passwords against files that may say something else, and could offer the
+    /// first password a second time. The next start reads the files.
+    fn stop_if_lost(&self) {
         if self.lost {
-            // serving on would check passwords against a file that may say something else, and
-            // could offer the first password a second time. The next start reads the file.
-            die(7, "cannot tell whether the password was stored");
+            die(7, "cannot tell whether the account files were stored");
         }
     }
 
@@ -446,12 +427,10 @@ impl Service {
             Refused::NoAccount | Refused::Hash(_) => Status::Failed,
         };
         firstboot::check(self.auth.db(), password).map_err(refused)?;
-        let mut salt = [0u8; NEW_SALT_LEN];
-        match getrandom(&mut salt) {
-            Ok(()) => {}
-            Err(e) if e == errno::ENOTSUP => return Err(Status::NoEntropy),
-            Err(_) => return Err(Status::Failed),
+        if !self.finish() {
+            return Err(Status::Failed);
         }
+        let salt = new_salt()?;
         let db =
             firstboot::with_password(self.auth.db(), password, PARAMS, &salt, &mut self.scratch)
                 .map_err(refused)?;
@@ -463,7 +442,7 @@ impl Service {
             Status::Failed
         };
         let text = db.to_shadow();
-        match authd::sysfs::store_shadow_settled(&mut self.fs, &text, read_shadow_back) {
+        match authd::sysfs::store_shadow_settled(&mut self.fs, &text, |fs| read_back(fs, SHADOW)) {
             Stored::Yes => {}
             Stored::No(e) => return Err(not_stored(e)),
             Stored::Unknown(e) => {
@@ -473,9 +452,236 @@ impl Service {
         }
         // only what is stored becomes what is checked against
         *self.auth.db_mut() = db;
-        self.shadow = text;
+        self.files.shadow = text;
         Ok(())
     }
+
+    /// Answers a request to change the accounts that came from the session `asker`.
+    fn change(&mut self, ep: u64, asker: u64, what: &str, user: &str, password: Option<&[u8]>) {
+        let is_root = |l: &Live| l.badge == asker && l.owner.is_none() && l.cred.uid() == 0;
+        let done = if !self.live.iter().any(is_root) {
+            Err(Status::Denied)
+        } else if let Some(password) = password {
+            self.add_user(user, password)
+        } else {
+            self.delete_user(user)
+        };
+        match done {
+            Ok(uid) => {
+                print(&alloc::format!("authd: {what} the account {user} (uid {uid})\n"));
+                reply(ep, Status::AccountDone, u64::from(uid), "", NO_CAP);
+            }
+            Err(status) => {
+                reply(ep, status, 0, "", NO_CAP);
+            }
+        }
+        self.stop_if_lost();
+    }
+
+    fn add_user(&mut self, name: &str, password: &[u8]) -> Result<u32, Status> {
+        if password.len() < firstboot::MIN_PASSWORD {
+            return Err(Status::TooShort);
+        }
+        let last_id = self.ready_to_change()?;
+        let salt = new_salt()?;
+        let hash = PasswordHash::create(PARAMS, password, &salt, &mut self.scratch)
+            .map_err(|_| Status::Failed)?;
+        let (db, id) = self
+            .auth
+            .db()
+            .with_user(name, last_id, hash)
+            .map_err(|e| match e {
+                AddError::BadName => Status::BadName,
+                AddError::NameTaken => Status::NameTaken,
+                AddError::NoIdLeft => Status::Full,
+            })?;
+        // whatever is there belongs to somebody else, a deleted account of the same name for one
+        let home = alloc::format!("/home/{name}");
+        match self.fs.lstat(&home) {
+            Err(e) if e.0 == fsproto::wire::ENOENT => {}
+            Ok(_) => return Err(Status::HomeTaken),
+            Err(_) => return Err(Status::Failed),
+        }
+        self.store_accounts(db, id, Some((home, id)))?;
+        self.forget_failures(name);
+        Ok(id)
+    }
+
+    fn delete_user(&mut self, name: &str) -> Result<u32, Status> {
+        let last_id = self.ready_to_change()?;
+        let db = self.auth.db().without_user(name).map_err(|e| match e {
+            DeleteError::NoSuchUser => Status::NoSuchUser,
+            DeleteError::System => Status::SystemAccount,
+        })?;
+        let uid = self
+            .auth
+            .db()
+            .user(name)
+            .map(|u| u.uid)
+            .ok_or(Status::NoSuchUser)?;
+        if self.live.iter().any(|l| l.cred.uid() == uid) {
+            return Err(Status::SignedIn);
+        }
+        self.store_accounts(db, last_id.max(uid), None)?;
+        self.forget_failures(name);
+        Ok(uid)
+    }
+
+    /// Sees to it that nothing is in the way of a change, and returns the highest id given out so far.
+    fn ready_to_change(&mut self) -> Result<u32, Status> {
+        let last_id = match &self.accounts {
+            Ok(s) => s.last_id,
+            Err(why) => {
+                print(&alloc::format!(
+                    "authd: accounts cannot be changed: {} is of no use ({why:?})\n",
+                    accounts::STATE
+                ));
+                return Err(Status::Failed);
+            }
+        };
+        if !self.finish() {
+            return Err(Status::Failed);
+        }
+        // the whole files are replaced: a change root made to them must not be undone
+        match accounts::read(&mut self.fs) {
+            Ok((files, _)) if files == self.files => Ok(last_id),
+            Ok(_) => Err(Status::Changed),
+            Err((path, e)) => {
+                print(&alloc::format!(
+                    "authd: cannot read {path}: {}\n",
+                    fsproto::wire::status_msg(e)
+                ));
+                Err(Status::Failed)
+            }
+        }
+    }
+
+    /// Makes `db` the accounts. Once this returns Ok the change is on the disk and counts, whether or
+    /// not it could be carried through to the three files at once.
+    fn store_accounts(
+        &mut self,
+        db: UserDb,
+        last_id: u32,
+        home: Option<(String, u32)>,
+    ) -> Result<(), Status> {
+        let files = Files {
+            passwd: db.to_passwd(),
+            group: db.to_group(),
+            shadow: db.to_shadow(),
+        };
+        let state = State {
+            last_id,
+            pending: Some(Change {
+                files: files.clone(),
+                home,
+            }),
+        };
+        let text = state.encode();
+        if text.len() > fsproto::wire::BUF_SIZE {
+            return Err(Status::Full);
+        }
+        let done = accounts::store(&mut self.fs, &state);
+        let read_back = |fs: &mut Fs| read_back(fs, accounts::STATE);
+        let e = match authd::sysfs::settled(&mut self.fs, done, &text, read_back) {
+            Stored::Yes => {
+                self.files = files;
+                self.accounts = Ok(state);
+                *self.auth.db_mut() = db;
+                self.finish();
+                return Ok(());
+            }
+            Stored::No(e) => e,
+            Stored::Unknown(e) => {
+                self.lost = true;
+                e
+            }
+        };
+        print(&alloc::format!(
+            "authd: cannot store the accounts: {}\n",
+            fsproto::wire::status_msg(e)
+        ));
+        Err(Status::Failed)
+    }
+
+    /// Carries a change that counts through to the account files; true if there is none left to carry.
+    /// /etc is root's, so this takes a session as root, which exists only for as long as that takes.
+    fn finish(&mut self) -> bool {
+        let Ok(state) = &self.accounts else {
+            return true; // nothing is known to be waiting
+        };
+        if state.pending.is_none() {
+            return true;
+        }
+        let badge = self.next_badge;
+        let Some(next) = badge.checked_add(1) else {
+            die(5, "session badges exhausted");
+        };
+        self.next_badge = next;
+        let done = match self.control.bind(badge, 0, 0, &[]) {
+            Ok(()) => {
+                let done = as_root(self.root, badge, |fs| accounts::finish(fs, state));
+                // a badge that stays bound is one nobody has a capability for any more
+                let _ = self.control.unbind(badge);
+                done
+            }
+            Err(e) => Err(("a session as root".into(), e.0)),
+        };
+        match done {
+            Ok(()) => {
+                self.accounts = Ok(State {
+                    last_id: state.last_id,
+                    pending: None,
+                });
+                true
+            }
+            Err((what, e)) => {
+                print(&alloc::format!(
+                    "authd: a change of the accounts counts but is not in all files yet: {what}: {}\n",
+                    fsproto::wire::status_msg(e)
+                ));
+                false
+            }
+        }
+    }
+
+    /// The failed sign-ins of a name say nothing about the account that has it now.
+    fn forget_failures(&mut self, name: &str) {
+        self.auth.forget(name);
+        self.store_lockout(self.clock.now());
+    }
+
+    fn account(&self, ep: u64, index: u32) {
+        let user = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.auth.db().users().get(i));
+        match user.map(|u| Reply::account(&u.name, u.gid, u.hash.is_some())) {
+            Some(Ok(r)) => send_reply(ep, &r, NO_CAP),
+            Some(Err(_)) => reply(ep, Status::Failed, 0, "", NO_CAP),
+            None => reply(ep, Status::NoSuchUser, 0, "", NO_CAP),
+        };
+    }
+}
+
+/// Runs `f` on a file-service session of its own over `badge`, which is bound to root.
+fn as_root(
+    root: u64,
+    badge: u64,
+    f: impl FnOnce(&mut Fs) -> Result<(), (String, i32)>,
+) -> Result<(), (String, i32)> {
+    let cap = cap_derive_badged(root, R_SEND, badge);
+    if cap < 0 {
+        return Err(("a session as root".into(), cap as i32));
+    }
+    let done = match Fs::connect_at(cap as u64, ROOT_BUFFER) {
+        Ok(mut fs) => {
+            let done = f(&mut fs);
+            fs.close();
+            done
+        }
+        Err(e) => Err(("a session as root".into(), e.0)),
+    };
+    cap_close(cap as u64);
+    done
 }
 
 #[unsafe(no_mangle)]
@@ -499,7 +705,7 @@ pub extern "C" fn _start() -> ! {
     if own < 0 {
         die(2, "cannot derive the service session capability");
     }
-    let fs = Fs::connect(own as u64).unwrap_or_else(|e| {
+    let mut fs = Fs::connect(own as u64).unwrap_or_else(|e| {
         die(
             2,
             &alloc::format!(
@@ -508,13 +714,20 @@ pub extern "C" fn _start() -> ! {
             ),
         )
     });
-    let (passwd, group, shadow) = (
-        read_text(&fs, "/etc/passwd"),
-        read_text(&fs, "/etc/group"),
-        read_text(&fs, SHADOW),
-    );
+    let (files, accounts) = accounts::read(&mut fs).unwrap_or_else(|(path, e)| {
+        die(
+            2,
+            &alloc::format!("cannot read {path}: {}", fsproto::wire::status_msg(e)),
+        )
+    });
+    if let Err(why) = &accounts {
+        print(&alloc::format!(
+            "authd: {} is of no use ({why:?}): accounts cannot be added or deleted\n",
+            accounts::STATE
+        ));
+    }
     #[allow(unused_mut)]
-    let mut db = UserDb::parse(&passwd, &group, &shadow).unwrap_or_else(|e| {
+    let mut db = UserDb::parse(&files.passwd, &files.group, &files.shadow).unwrap_or_else(|e| {
         die(
             3,
             &alloc::format!("{:?}:{}: {:?}", e.file, e.line, e.reason),
@@ -522,12 +735,11 @@ pub extern "C" fn _start() -> ! {
     });
     #[cfg(not(feature = "dev-accounts"))]
     firstboot::lock_development_hashes(&mut db);
-    drop((passwd, group));
     let mut auth = Authenticator::new(db, POLICY, PARAMS)
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
     let clock = Clock::new();
     let now = clock.now();
-    let trouble = match read_lockout(&fs) {
+    let trouble = match accounts::text(&mut fs, LOCKOUT) {
         Ok(None) => None,
         Ok(Some(text)) => auth
             .restore_lockout(&text, now)
@@ -569,7 +781,8 @@ pub extern "C" fn _start() -> ! {
         root,
         fs,
         control,
-        shadow,
+        files,
+        accounts,
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
         lost: false,
@@ -577,7 +790,7 @@ pub extern "C" fn _start() -> ! {
     print("authd: serving\n");
 
     loop {
-        let (n, cap, _) = recv_full(0, &mut buf, FOREVER);
+        let (n, cap, badge) = recv_full(0, &mut buf, FOREVER);
         if n < 0 {
             die(6, "receive failed");
         }
@@ -587,6 +800,15 @@ pub extern "C" fn _start() -> ! {
         }
         let ep = cap as u64;
         match Request::decode(&buf[..n as usize]) {
+            // a session's capability is good for a session's requests and for nothing else
+            Ok(req) if req.from_session() != (badge != 0) => {
+                reply(ep, Status::BadRequest, 0, "", NO_CAP);
+            }
+            Ok(Request::AddUser { user, password }) => {
+                svc.change(ep, badge as u64, "added", user, Some(password))
+            }
+            Ok(Request::DeleteUser { user }) => svc.change(ep, badge as u64, "deleted", user, None),
+            Ok(Request::Account { index }) => svc.account(ep, index),
             Ok(Request::Login { user, password }) => svc.login(ep, user, password),
             Ok(Request::Logout { session }) => svc.logout(ep, session),
             Ok(Request::Share { session }) => svc.share(ep, session),
