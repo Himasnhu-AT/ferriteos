@@ -686,7 +686,12 @@ impl Daemon {
             ToDeskd::Size { columns, rows } => {
                 self.size = (columns, rows);
                 if let Some(s) = &self.session {
-                    let _ = tty::set_size(s.term, Winsize { rows, columns });
+                    let size = Winsize {
+                        rows,
+                        columns,
+                        ..Winsize::default()
+                    };
+                    let _ = tty::set_size(s.term, size);
                 }
             }
             // the shell may have ended by itself while the request was on its way
