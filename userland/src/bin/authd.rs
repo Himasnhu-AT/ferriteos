@@ -20,7 +20,8 @@
 //!   live session of root's may.
 //! - Confirm / SetPassword: change a password, as such a change too. Whoever is signed in can change their
 //!   own after saying the old one, which is checked and counted like a sign-in: a terminal that was left
-//!   alone gives nobody free guesses. Root can give anybody else a new one.
+//!   alone gives nobody free guesses. That is good for one attempt to change it, and Withdraw gives it back.
+//!   Root can give anybody else a new one.
 //! - Account: the accounts one by one, for the desktop's login screen.
 //! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
@@ -42,6 +43,7 @@ use alloc::{string::String, vec, vec::Vec};
 use authd::accounts::{self, Accounts, Change, State, Trouble, Unfinished};
 use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
+use authd::confirm::Confirmation;
 use authd::defaults::{Files, PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
 use authd::patience::Patience;
@@ -66,8 +68,6 @@ const HEAP_SIZE: usize = SCRATCH_LIMIT_BLOCKS * size_of::<Block>() + 2 * 1024 * 
 const MAX_LIVE: usize = 8;
 /// How long to wait for a system program to take a reply before treating it as gone.
 const REPLY_TIMEOUT_MS: u64 = 2000;
-/// How long a session that said its password can take to type a new one.
-const CONFIRMED_MS: u64 = 5 * 60_000;
 /// Where the transfer buffer of the short sessions as root goes; the service's own is at [SHM_BASE].
 const ROOT_BUFFER: u64 = SHM_BASE + 0x10_0000;
 const _: () = assert!(fsproto::wire::BUF_SIZE <= 0x10_0000);
@@ -206,8 +206,8 @@ struct Live {
     /// The name it signed in with.
     user: String,
     home: String,
-    /// Until then the session can change its own password (see [CONFIRMED_MS]).
-    confirmed_until: u64,
+    /// Whether the session has just said its own password.
+    confirmed: Confirmation,
 }
 
 struct Service {
@@ -431,7 +431,7 @@ impl Service {
                 cred,
                 user: user.into(),
                 home,
-                confirmed_until: 0,
+                confirmed: Confirmation::default(),
             });
         } else {
             // the client went away: do not leave a usable identity behind
@@ -591,7 +591,10 @@ impl Service {
 
     fn confirm(&mut self, ep: &Client, asker: u64, user: &str, password: &[u8]) {
         let own = match self.session(asker) {
-            Some(l) if user.is_empty() || user == l.user => l.user.clone(),
+            Some(l) if user.is_empty() || user == l.user => {
+                l.confirmed.withdraw(); // a wrong password now, and an earlier right one is no use
+                l.user.clone()
+            }
             _ => {
                 reply(ep, Status::Denied, 0, "", NO_CAP);
                 return;
@@ -606,7 +609,7 @@ impl Service {
         let (status, value) = match result {
             Ok(_) => {
                 if let Some(l) = self.session(asker) {
-                    l.confirmed_until = uptime_ms() + CONFIRMED_MS;
+                    l.confirmed.give(uptime_ms());
                 }
                 (Status::Confirmed, 0)
             }
@@ -621,6 +624,18 @@ impl Service {
             }
         };
         reply(ep, status, value, "", NO_CAP);
+    }
+
+    /// The session does not change its password after all.
+    fn withdraw(&mut self, ep: &Client, asker: u64) {
+        let status = match self.session(asker) {
+            Some(l) => {
+                l.confirmed.withdraw();
+                Status::ConfirmFirst
+            }
+            None => Status::Denied,
+        };
+        reply(ep, status, 0, "", NO_CAP);
     }
 
     fn set_password(&mut self, ep: &Client, asker: u64, user: &str, password: &[u8]) {
@@ -645,7 +660,8 @@ impl Service {
         if !own && l.cred.uid() != 0 {
             return Err(Status::Denied);
         }
-        if own && uptime_ms() >= l.confirmed_until {
+        // used up by the attempt, whatever comes of it
+        if own && !l.confirmed.take(uptime_ms()) {
             return Err(Status::ConfirmFirst);
         }
         let name = if own { l.user.clone() } else { user.into() };
@@ -666,8 +682,9 @@ impl Service {
                 PasswordError::TooMany => Status::TooMany,
             })?;
         self.store_accounts(db, last_id, None)?;
-        if own && let Some(l) = self.session(asker) {
-            l.confirmed_until = 0;
+        // who has said the old password somewhere else has not said this one
+        for l in self.live.iter_mut().filter(|l| l.user == name) {
+            l.confirmed.withdraw();
         }
         self.forget_failures(&name);
         Ok(name)
@@ -1014,6 +1031,7 @@ pub extern "C" fn _start() -> ! {
             }
             Ok(Request::DeleteUser { user }) => svc.change(ep, badge, "deleted", user, None),
             Ok(Request::Confirm { user, password }) => svc.confirm(ep, badge, user, password),
+            Ok(Request::Withdraw) => svc.withdraw(ep, badge),
             Ok(Request::SetPassword { user, password }) => {
                 svc.set_password(ep, badge, user, password)
             }

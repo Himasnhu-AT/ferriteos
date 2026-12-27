@@ -831,11 +831,12 @@ fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u
 }
 
 #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
-/// Who can change whose password, over the sessions of alice and of root. Nothing is different afterwards.
+/// Who can change whose password, over the sessions of alice (two of her own and one shared from the
+/// first) and of root. Nothing is different afterwards.
 fn passwords_test(
     expect: &impl Fn(u64, &authproto::Request, authproto::Status, &str),
     auth_ep: u64,
-    alices: u64,
+    [alices, others, shared]: [u64; 3],
     roots: u64,
 ) {
     use authproto::{Request, Status};
@@ -878,25 +879,53 @@ fn passwords_test(
         Status::Denied,
         "a new one for root",
     );
-    // her own, once for each time she says the old one
+    // a session that was shared for a program is not the one she types in
+    for req in [confirm("", OLD), Request::Withdraw, set("", NEW)] {
+        expect(shared, &req, Status::Denied, "a shared session");
+    }
+    // her own, one attempt for each time she says the old one, and none if she gives that back
+    let says_old = |way| {
+        expect(
+            way,
+            &confirm("", OLD),
+            Status::Confirmed,
+            "the old password",
+        )
+    };
+    let must_say_old = |way, what| expect(way, &set("", NEW), Status::ConfirmFirst, what);
     expect(
         alices,
         &set("", b"seven c"),
         Status::TooShort,
         "a short one",
     );
+    must_say_old(alices, "after an attempt that failed");
+    says_old(alices);
+    expect(
+        alices,
+        &Request::Withdraw,
+        Status::ConfirmFirst,
+        "giving it back",
+    );
+    must_say_old(alices, "after giving it back");
+    says_old(alices);
+    expect(
+        alices,
+        &confirm("", b"wrong"),
+        Status::WrongPassword,
+        "a guess",
+    );
+    must_say_old(alices, "after a wrong password");
+    says_old(others);
+    says_old(alices);
     let machine_cannot = ask_login_service(alices, &set("", NEW)).0 == Status::NoEntropy;
     if machine_cannot {
         return; // the caller says so
     }
-    expect(
-        alices,
-        &set("", OLD),
-        Status::ConfirmFirst,
-        "a second change",
-    );
+    must_say_old(alices, "a second change");
+    must_say_old(others, "the password was changed in another session");
     expect(auth_ep, &sign_in(OLD), Status::Denied, "the old password");
-    // what is said here counts like a sign-in
+    // what is said here counts like a sign-in, and giving it back does not count
     for _ in 0..3 {
         expect(
             alices,
@@ -904,6 +933,14 @@ fn passwords_test(
             Status::WrongPassword,
             "the old password",
         );
+        for _ in 0..3 {
+            expect(
+                alices,
+                &Request::Withdraw,
+                Status::ConfirmFirst,
+                "nothing to give back",
+            );
+        }
     }
     expect(
         alices,
@@ -930,6 +967,8 @@ fn passwords_test(
         Status::Confirmed,
         "the password from root",
     );
+    expect(roots, &set("alice", OLD), Status::PasswordSet, "root again");
+    must_say_old(alices, "root changed the password meanwhile");
     expect(roots, &set("root", NEW), Status::ConfirmFirst, "root's own");
     expect(roots, &set("", NEW), Status::ConfirmFirst, "root's own");
     expect(
@@ -943,6 +982,12 @@ fn passwords_test(
         &set("root", b"ferrite"),
         Status::TooShort,
         "the development password, which is shorter than a new one may be",
+    );
+    expect(
+        roots,
+        &set("root", NEW),
+        Status::ConfirmFirst,
+        "after that attempt",
     );
     expect(
         roots,
@@ -1015,7 +1060,20 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     expect(users_way, &add, Status::Denied, "another user's session");
     expect(users_way, &delete, Status::Denied, "another user's session");
     expect(auth_ep, &add, Status::BadRequest, "no session");
-    passwords_test(&expect, auth_ep, users_way, way);
+    let other = sign_in("alice", b"wonderland");
+    let (status, shared, cap) = ask_login_service(auth_ep, &Request::Share { session: user });
+    check(status == Status::Ok && cap >= 0, "cannot share a session");
+    cap_close(cap as u64);
+    let hers = [users_way, way_of(other), way_of(shared)];
+    passwords_test(&expect, auth_ep, hers, way);
+    cap_close(hers[1]);
+    cap_close(hers[2]);
+    expect(
+        auth_ep,
+        &Request::Logout { session: other },
+        Status::LoggedOut,
+        "her other session",
+    );
     for req in [
         Request::Share { session },
         Request::Logout { session },
