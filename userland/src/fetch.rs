@@ -3,6 +3,7 @@
 use crate::*;
 use core::sync::atomic::{AtomicBool, Ordering};
 use net::http::{Head, Host, MAX_HEAD, Scheme, Url};
+use net::printable::{self, Printable};
 use net::wget_opts::{OptError, TlsOptions, Trust};
 use tls::CipherSuite;
 use tls::client::{Buffers, Client, Event, Seed};
@@ -210,6 +211,41 @@ impl Conn<'_> {
     }
 }
 
+/// Prints what a server sent. Unless it is to be shown as it came, characters that a terminal would obey
+/// are replaced ([`net::printable`]).
+pub struct Output {
+    tool: Tool,
+    filter: Option<Printable>,
+}
+
+impl Output {
+    fn write(&self, data: &[u8]) {
+        if let Err(e) = printable::write_all(data, errno::EIO, |d| write(1, d)) {
+            self.tool.fail("cannot write the output", e)
+        }
+    }
+
+    pub fn print(&mut self, mut data: &[u8]) {
+        let mut out = [0u8; 1024];
+        while !data.is_empty() {
+            let Some(f) = &mut self.filter else {
+                return self.write(data);
+            };
+            let (taken, n) = f.feed(data, &mut out);
+            self.write(&out[..n]);
+            data = &data[taken..];
+        }
+    }
+
+    /// Nothing more comes.
+    pub fn end(&mut self) {
+        if let Some(f) = &mut self.filter {
+            let rest = f.end();
+            self.write(rest);
+        }
+    }
+}
+
 /// The program, by the name it puts in front of its messages.
 #[derive(Clone, Copy)]
 pub struct Tool(pub &'static str);
@@ -218,6 +254,14 @@ impl Tool {
     pub fn fail(self, what: &str, code: i64) -> ! {
         uprintln!("{}: {what} (error {code})", self.0);
         exit(1)
+    }
+
+    /// For what the server sends; `raw`: as it comes.
+    pub fn output(self, raw: bool) -> Output {
+        Output {
+            tool: self,
+            filter: (!raw).then(Printable::default),
+        }
     }
 
     pub fn fail_conn(self, what: &str, e: ConnError) -> ! {

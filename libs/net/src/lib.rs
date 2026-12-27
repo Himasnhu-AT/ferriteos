@@ -4,8 +4,9 @@
 //! The crate is `no_std`, allocation-free and `forbid(unsafe_code)`. It does no I/O and reads no
 //! clock: the caller feeds received frames and the current time in milliseconds to [`Stack`] and
 //! sends whatever frames the stack hands back. Every parser is strict: a packet that is malformed,
-//! truncated, inconsistent, fragmented or uses a feature this stack does not implement is rejected
-//! with a specific [`Error`], never guessed at.
+//! truncated, inconsistent or uses a feature this stack does not implement is rejected with a specific
+//! [`Error`], never guessed at. TCP and UDP packets in fragments are put together ([`reassembly`]);
+//! other fragments are rejected too.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -20,6 +21,7 @@ pub mod http;
 pub mod icmp;
 pub mod ipv4;
 pub mod ntp;
+pub mod printable;
 pub mod reassembly;
 pub mod rng;
 pub mod sack;

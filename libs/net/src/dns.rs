@@ -33,6 +33,13 @@ pub const RESERVED_QUERIES: usize = 4;
 pub const FIRST_QUERIES: usize = 4;
 /// How long an answer nobody collects keeps its place.
 pub const UNCLAIMED_MS: u64 = 10_000;
+/// How long an answer to a query that has ended is still known as one (a question sent again can be
+/// answered twice, and an answer can come after its query timed out or was abandoned).
+pub const LATE_MS: u64 = 15_000;
+/// How many ended queries are remembered for that, and how many of one job: one that asks a lot
+/// pushes out its own.
+const ENDED: usize = 128;
+const JOB_ENDED: usize = 32;
 
 /// Checks a host name: 1..=253 bytes, labels of 1..=63 bytes of ASCII letters, digits, '-' or '_';
 /// one trailing dot is allowed. Returns the length without the trailing dot.
@@ -330,13 +337,27 @@ impl Query {
     }
 }
 
+/// A query that was sent and has ended.
+#[derive(Clone, Copy, Default)]
+struct Ended {
+    /// Until when an answer to it may come; 0 in a place that was never used.
+    until: u64,
+    job: u32,
+    port: u16,
+    id: u16,
+}
+
 /// The queries of all processes. Each has a transaction id, a source port and a random generator of
 /// its own, and its outcome is handed out only for its ticket, so one caller can neither see, supply
-/// nor cancel what another one asked for. Nothing is cached: a forged answer that got through would
-/// reach only the caller whose query it hit, and asking for the same name many times at once does
-/// not make it easier to forge an answer for somebody else.
+/// nor cancel what another one asked for. An answer that comes late is still known as one
+/// ([`Queries::asked`]), so that it is not given to whoever has the port by then.
+///
+/// Nothing is cached: a forged answer that got through would reach only the caller whose query it
+/// hit, and asking for the same name many times at once does not make it easier to forge an answer
+/// for somebody else.
 pub struct Queries {
     table: [Query; MAX_QUERIES],
+    ended: [Ended; ENDED],
     last_ticket: u64,
 }
 
@@ -357,6 +378,7 @@ impl Queries {
                     outcome: None,
                 }
             }),
+            ended: [Ended::default(); ENDED],
             last_ticket: 0,
         }
     }
@@ -430,11 +452,53 @@ impl Queries {
     }
 
     /// Abandons the query `ticket`, whether it is still running or has an unclaimed outcome.
-    pub fn cancel(&mut self, ticket: u64) {
-        if let Some(q) = self.find(ticket) {
-            q.resolver.cancel();
-            q.outcome = None;
+    pub fn cancel(&mut self, now: u64, ticket: u64) {
+        let of_ticket = |q: &Query| q.in_use() && q.ticket == ticket;
+        if let Some(i) = self.table.iter().position(of_ticket) {
+            if self.table[i].resolver.is_active() {
+                self.table[i].resolver.cancel();
+                self.remember(i, now);
+            }
+            self.table[i].outcome = None;
         }
+    }
+
+    /// Remembers what an answer to query `i` looks like, which has just ended.
+    fn remember(&mut self, i: usize, now: u64) {
+        let Query {
+            resolver, owner, ..
+        } = &self.table[i];
+        if resolver.sends == 0 {
+            return; // nobody was asked
+        }
+        let new = Ended {
+            until: now + LATE_MS,
+            job: owner.job,
+            port: resolver.src_port,
+            id: resolver.id,
+        };
+        let of_job = |e: &Ended| e.job == new.job && e.until > now;
+        let full = self.ended.iter().filter(|e| of_job(e)).count() >= JOB_ENDED;
+        // the oldest one of the job, or of all, where the places that are free come first
+        let place = self.ended.iter_mut().filter(|e| !full || of_job(e));
+        if let Some(e) = place.min_by_key(|e| e.until) {
+            *e = new;
+        }
+    }
+
+    /// Whether `m`, which came to `port`, answers a query that is running or ended a short time ago.
+    pub fn asked(&self, now: u64, port: u16, m: &[u8]) -> bool {
+        let Some(&[a, b]) = m.first_chunk() else {
+            return false;
+        };
+        let id = u16::from_be_bytes([a, b]);
+        self.table
+            .iter()
+            .any(|q| q.resolver.is_active() && q.resolver.src_port == port && q.resolver.id == id)
+            || self
+                .ended
+                .iter()
+                .any(|e| e.until > now && e.port == port && e.id == id)
     }
 
     pub fn any_active(&self) -> bool {
@@ -459,24 +523,24 @@ impl Queries {
     /// otherwise the query has ended. An answer that names `ours`, the address of this host, is not an
     /// address: it would reach local listeners just like loopback does.
     pub fn handle(&mut self, i: usize, now: u64, m: &[u8], ours: Ipv4) -> bool {
-        let q = &mut self.table[i];
-        let Some(r) = q.resolver.handle(m) else {
+        let Some(r) = self.table[i].resolver.handle(m) else {
             return false;
         };
         let r = match r {
             Ok(a) if a.addr == ours => Err(Error::NoAddress),
             r => r,
         };
-        q.outcome = Some((now, r));
+        self.remember(i, now);
+        self.table[i].outcome = Some((now, r));
         true
     }
 
     /// Ends query `i` with an error, if it is running.
     pub fn fail(&mut self, i: usize, now: u64, e: Error) {
-        let q = &mut self.table[i];
-        if q.resolver.is_active() {
-            q.resolver.cancel();
-            q.outcome = Some((now, Err(e)));
+        if self.table[i].resolver.is_active() {
+            self.table[i].resolver.cancel();
+            self.remember(i, now);
+            self.table[i].outcome = Some((now, Err(e)));
         }
     }
 
@@ -489,6 +553,7 @@ impl Queries {
             Err(e) => {
                 q.resolver.cancel();
                 q.outcome = Some((now, Err(e)));
+                self.remember(i, now);
                 None
             }
         }

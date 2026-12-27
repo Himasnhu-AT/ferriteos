@@ -17,6 +17,7 @@ fn accepted_command_lines() {
     let o = p(&["http://h/"]).unwrap();
     assert_eq!((o.method, o.url), ("GET", "http://h/"));
     assert_eq!((o.show_head, o.fail, o.body()), (false, false, None));
+    assert!(!o.raw && p(&["--raw", "u"]).unwrap().raw);
     assert_eq!((o.headers.get(), body(&o)), (&[][..], String::new()));
 
     let post = p(&[
@@ -101,6 +102,7 @@ fn refused_command_lines_each_have_their_error() {
         (&["-i", "--include", "u"], OptError::Conflict),
         (&["-f", "-f", "u"], OptError::Conflict),
         (&["-I", "-I", "u"], OptError::Conflict),
+        (&["--raw", "u", "--raw"], OptError::Conflict),
         (&["-XA", "-XB", "u"], OptError::Conflict),
         (&["-I", "-XGET", "u"], OptError::Conflict),
         (&["-I", "-da", "u"], OptError::Conflict),

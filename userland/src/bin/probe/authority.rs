@@ -474,6 +474,7 @@ fn syscall_filters() {
         SYS_PIPE,
         SYS_SOCKET,
         SYS_CONNECT,
+        SYS_SOCK_SEND,
         SYS_RESOLVE,
         SYS_NET_PING,
         SYS_BLK_OPEN,

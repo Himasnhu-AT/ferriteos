@@ -11,6 +11,7 @@ Enforced today:
 - **Syscall filter** (`libs/sandbox/src/filter.rs`): every process has a 64-bit mask of the call numbers it may make, checked first in `dispatch`; a refused call
   is `EPERM`. `SYS_FILTER` (33) intersects the mask of the caller or of its future children with a new one, so it only narrows; a child inherits it, and the
   utilities the shell starts get a small allowlist. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
+  A filter without `SYS_CONNECT` also stops `SYS_SOCK_SEND` from naming a destination.
 - **Declared authority per system call** (`libs/sandbox/src/authority.rs`): one table entry per call number states what the call requires of its caller; the part
   that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
 - **Console input is a capability.** The kernel gives it to the program that runs the login, which passes it on to the session's shell. **Console output is still

@@ -8,7 +8,7 @@ use userland::*;
 
 /// wget: fetches one http:// or https:// URL (no redirects followed) and reports what arrived.
 ///   wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL
-///   -p                 also prints the body
+///   -p                 also prints the body, with a ? for each control character except newline and tab
 ///   --pin HEX          https: the server's leaf certificate must have this SHA-256 (DER) and be Ed25519
 ///   --ca-ed25519 HEX   https: trust anchor, a DER certificate in hex; the chain must be Ed25519 only
 ///   --insecure         https: no authentication at all (prints a warning)
@@ -23,7 +23,8 @@ const WGET: Tool = Tool("wget");
 
 fn usage() -> ! {
     print(
-        "usage: wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL\n",
+        "usage: wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL\n\
+         \x20 -p prints the body, with a ? for each control character\n",
     );
     exit(2)
 }
@@ -64,16 +65,19 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     }
     let mut head = [0u8; MAX_HEAD];
     let (hd, filled) = WGET.read_head(&mut conn, &mut head);
-    if let Some((a, b)) = hd.location
-        && let Ok(l) = core::str::from_utf8(&head[a..b])
-    {
-        uprintln!("wget: Location: {l}");
+    if let Some((a, b)) = hd.location {
+        let mut out = WGET.output(false);
+        print("wget: Location: ");
+        out.print(&head[a..b]);
+        out.end();
+        print("\n");
     }
+    let mut out = WGET.output(false);
     let mut body = Body::new(&hd);
     let mut crc = !0u32;
-    let account = |chunk: &[u8], body: &mut Body, crc: &mut u32| -> bool {
+    let mut account = |chunk: &[u8], body: &mut Body, crc: &mut u32| -> bool {
         if show {
-            write(1, chunk);
+            out.print(chunk);
         }
         *crc = crc32(*crc, chunk);
         match body.feed(chunk.len()) {
@@ -97,6 +101,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         }
         done = account(&buf[..n], &mut body, &mut crc);
     }
+    out.end();
     conn.close();
     if body.finish().is_err() {
         uprintln!(

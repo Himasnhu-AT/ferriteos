@@ -20,7 +20,7 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
         if uptime_ms() >= end {
             with_net(|g| {
                 if let Some(n) = g {
-                    n.stack.cancel_resolve(ticket);
+                    n.stack.cancel_resolve(uptime_ms(), ticket);
                 }
             });
             return Err(Error::Timeout);
@@ -32,11 +32,22 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
 /// Runs embedded programs and waits until `exits` more of them (counting the children they spawn)
 /// have exited with status 0 and none faulted.
 fn run_programs(progs: &[(&str, &[&str])], exits: u32, within_ms: u64) {
+    run_programs_and(progs, exits, within_ms, || {});
+}
+
+/// The same; calls `meanwhile` once they are started.
+fn run_programs_and(
+    progs: &[(&str, &[&str])],
+    exits: u32,
+    within_ms: u64,
+    meanwhile: impl FnOnce(),
+) {
     let ok = crate::syscall::EXITS_OK.load(Ordering::Relaxed);
     let faults = crate::syscall::USER_FAULTS.load(Ordering::Relaxed);
     for (name, args) in progs {
         crate::proc::spawn_program_args(name, args).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
     }
+    meanwhile();
     let t0 = uptime_ms();
     while uptime_ms() < t0 + within_ms
         && crate::syscall::EXITS_OK.load(Ordering::Relaxed) < ok + exits
@@ -88,8 +99,8 @@ fn tcp_selftest() {
         2,
         15_000,
     );
-    // the socket API, its error codes, capability rights and the net_ok ratchet (two children)
-    run_programs(&[("netcheck", &["all"])], 3, 30_000);
+    // the socket API, its error codes, capability rights and the net_ok ratchet (four children)
+    run_programs(&[("netcheck", &["all"])], 5, 30_000);
     // the earlier processes release their sockets as they are reaped, just after their exit status
     let t = uptime_ms();
     while uptime_ms() < t + 2000 && live_sockets() != 0 {
@@ -139,12 +150,56 @@ fn tcp_selftest() {
     crate::println!(
         "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once; {open} slot(s) still lingering)"
     );
+    buffer_selftest();
 }
 
 impl Net {
     fn in_use(&self) -> usize {
         self.stack.tcp_in_use()
     }
+}
+
+/// The memory for I/O that all users share: a program that waits for a socket holds none of it, and one
+/// with a long datagram waits until there is some.
+fn buffer_selftest() {
+    // one for a datagram, a listener and a connection
+    run_programs_and(&[("netcheck", &["idle"])], 4, 30_000, || {
+        let t = uptime_ms();
+        while uptime_ms() < t + 10_000 && live_sockets() != 4 {
+            crate::irq::wait();
+        }
+        assert_eq!(live_sockets(), 4, "netcheck idle did not open its sockets");
+        // they take some while they fill the connection, which is over long before they stop waiting
+        let start = uptime_ms();
+        let mut last_used = start;
+        while uptime_ms() < start + 3000 && uptime_ms() < last_used + 500 {
+            if heap::io_in_use() != 0 {
+                last_used = uptime_ms();
+            }
+            crate::irq::wait();
+        }
+        assert!(
+            uptime_ms() >= last_used + 500,
+            "programs that wait for a socket hold {} bytes of buffers",
+            heap::io_in_use()
+        );
+    });
+    let all = || heap::io_datagram(heap::IO_DATAGRAM_MAX, false).expect("nobody else has any");
+    let held = all();
+    run_programs(&[("netcheck", &["big", "none"])], 2, 30_000);
+    drop(held);
+    let held = all();
+    run_programs_and(&[("netcheck", &["big", "late"])], 2, 30_000, || {
+        let t = uptime_ms();
+        while uptime_ms() < t + 500 {
+            crate::irq::wait();
+        }
+        drop(held);
+    });
+    assert_eq!(heap::io_in_use(), 0, "a buffer's share was not given back");
+    crate::println!(
+        "selftest: net buffers OK (waiting programs hold none, long datagrams wait for theirs)"
+    );
 }
 
 /// Boot self-test: the loopback TCP tests (no NIC needed), then, with a NIC, DHCP, ARP, ICMP echo,
@@ -297,23 +352,37 @@ fn http_selftest(gw: Ipv4) {
     ];
     run_programs(&[("curl", &post)], 1, 60_000);
     crate::println!("selftest: net curl OK (GET and POST with headers)");
+    // a response that would command the terminal, shown by both tools and then as it is; a head; and a
+    // file that does not exist, with -f
+    let url = |path| alloc::format!("http://{}:{port}/{path}", Ip(gw));
+    let (odd, raw) = (url("escapes"), url("escapes?raw"));
+    run_programs(&[("curl", &["-i", &odd])], 1, 60_000);
+    run_programs(&[("wget", &["-p", &odd])], 1, 60_000);
+    run_programs(&[("curl", &["--raw", &raw])], 1, 60_000);
+    run_programs(&[("curl", &["-I", &url("blob.bin")])], 1, 60_000);
+    let missing = url("missing");
+    let fails = ["exits", "22", "curl", "-f", "-i", &missing];
+    run_programs(&[("netcheck", &fails)], 1, 60_000);
+    crate::println!("selftest: net curl output OK (-i, -I, --raw, -f)");
     https_selftest(gw);
 }
 
 /// Fetches a file over TLS 1.3 from the host's test server (an Ed25519 certificate, authenticated
-/// by its SHA-256 pin, which the script passes through fw_cfg together with the port). The server
-/// is reached by IP, so the TLS host name comes from --sni. Without both fw_cfg entries the test
-/// says SKIPPED; a wrong pin, a failed handshake or a wrong byte count fail the boot (the script
+/// by its SHA-256 pin or as its own trust anchor; the script passes both and the port through fw_cfg).
+/// The server is reached by IP, so the TLS host name comes from --sni. Without the fw_cfg entries the
+/// test says SKIPPED; a wrong pin, a failed handshake or a wrong byte count fail the boot (the script
 /// compares the byte count and CRC-32 that wget prints).
 fn https_selftest(gw: Ipv4) {
     let mut port = [0u8; 8];
     let mut pin = [0u8; 64];
-    let (Some(np), Some(nh)) = (
+    let mut cert = [0u8; 1024];
+    let (Some(np), Some(nh), Some(nc)) = (
         crate::fwcfg::read_file("opt/ferrite/https-port", &mut port),
         crate::fwcfg::read_file("opt/ferrite/https-pin", &mut pin),
+        crate::fwcfg::read_file("opt/ferrite/https-cert", &mut cert),
     ) else {
         crate::println!(
-            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin)"
+            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin, https-cert)"
         );
         return;
     };
@@ -327,6 +396,8 @@ fn https_selftest(gw: Ipv4) {
         .map(str::trim)
         .filter(|p| p.len() == 64)
         .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/https-pin is not 64 hex digits"));
+    let cert = core::str::from_utf8(&cert[..nc])
+        .unwrap_or_else(|_| panic!("fw_cfg opt/ferrite/https-cert is not hex digits"));
     let url = alloc::format!("https://{}:{port}/blob.bin", Ip(gw));
     run_programs(
         &[(
@@ -353,4 +424,21 @@ fn https_selftest(gw: Ipv4) {
     ];
     run_programs(&[("curl", &args)], 1, 120_000);
     crate::println!("selftest: net curl https OK (POST with headers)");
+    let ca = ["--ca-ed25519", cert, "--sni", "ferrite.test", &url];
+    run_programs(&[("curl", &ca)], 1, 120_000);
+    // another pin: the server is not the one that was meant
+    let digit = if pin.starts_with('0') { "1" } else { "0" };
+    let wrong = alloc::format!("{digit}{}", &pin[1..]);
+    let fails = [
+        "exits",
+        "1",
+        "curl",
+        "--pin",
+        &wrong,
+        "--sni",
+        "ferrite.test",
+        &url,
+    ];
+    run_programs(&[("netcheck", &fails)], 1, 120_000);
+    crate::println!("selftest: net curl trust OK (--ca-ed25519, and a wrong --pin refused)");
 }

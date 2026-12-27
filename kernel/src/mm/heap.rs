@@ -14,7 +14,8 @@
 //! - a call that was admitted just before, on each of the 8 CPUs: about 1 MiB of bookkeeping (a
 //!   program image copied from the caller is counted below);
 //! - one I/O buffer per thread that is inside a read, write, send or receive: 4 KiB each, 4 MiB, and
-//!   8 MiB for all the larger ones together ([io_len]);
+//!   8 MiB for all the larger ones together ([io_len], [io_datagram]). A thread that waits for a socket
+//!   has none;
 //! - per thread, the endpoints it has received on: 256 entries of 8 bytes, 2 MiB for all, and as many
 //!   entries of 4 bytes in two lists of the endpoints (at most four times what is in use): 8 MiB;
 //! - the queues of waiting threads of pipes and endpoints: a thread waits in one at a time, and a queue
@@ -31,13 +32,16 @@
 //! saved state (one box of under 1 KiB).
 //!
 //! The socket tables are not in that sum: 288 TCP sockets with their buffers (9 MiB) and 64 UDP
-//! sockets with their queues (4 MiB), and the room for 8 packets that arrive in fragments (512 KiB), are allocated once, at boot, and neither programs nor peers can make them grow (see netdev). What a socket adds is one
-//! handle, which is an object behind a capability slot like the others. Who may have how many sockets
-//! is limited by process and by job (sandbox::quota).
+//! sockets with their queues (4 MiB), and the room for 8 packets that arrive in fragments (512 KiB),
+//! are allocated once, at boot, and neither programs nor peers can make them grow (see netdev). What a
+//! socket adds is one handle, which is an object behind a capability slot like the others. Who may
+//! have how many sockets is limited by process and by job (sandbox::quota).
 //!
 //! Free bytes are not contiguous bytes. Buffers whose size a caller chooses above 64 KiB (user
 //! memory copied in, program images) are therefore allocated fallibly as well.
 use crate::syscall;
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering::AcqRel;
 
 /// Free heap that only system processes and the kernel may eat into.
 pub const RESERVE: usize = 32 * 1024 * 1024;
@@ -72,35 +76,80 @@ pub fn admit_copy(len: usize, system: bool) -> Option<CopyPermit> {
 
 /// I/O buffers up to this size need no permission: one per thread is under 4 MiB in all.
 const IO_SMALL: usize = 4096;
-/// Bytes of larger I/O buffers that unprivileged threads can hold together.
-const IO_LARGE_MAX: usize = 8 * 1024 * 1024;
-static IO_LARGE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Bytes of larger I/O buffers that unprivileged threads can hold together, for reads and writes that
+/// can be done in part ([io_len]) and for datagrams, which cannot ([io_datagram]). They are counted
+/// apart: a write may wait for a long time with its buffer, a datagram has one only while it is copied.
+const IO_LARGE_MAX: usize = 7 * 1024 * 1024;
+pub const IO_DATAGRAM_MAX: usize = 1024 * 1024;
+static IO_LARGE: AtomicUsize = AtomicUsize::new(0);
+static IO_DATAGRAM: AtomicUsize = AtomicUsize::new(0);
 
-/// The share of [IO_LARGE_MAX] a system call holds while its buffer exists.
-pub struct IoPermit(usize);
+/// The share a system call holds while its buffer exists. Keep it as long as the buffer.
+pub struct IoPermit {
+    of: &'static AtomicUsize,
+    bytes: usize,
+}
+
+impl IoPermit {
+    const NONE: IoPermit = IoPermit {
+        of: &IO_LARGE,
+        bytes: 0,
+    };
+
+    fn take(of: &'static AtomicUsize, most: usize, bytes: usize) -> Option<IoPermit> {
+        let permit = IoPermit { of, bytes };
+        // dropped if it is too much: the count goes back
+        (of.fetch_add(bytes, AcqRel) + bytes <= most).then_some(permit)
+    }
+}
 
 impl Drop for IoPermit {
     fn drop(&mut self) {
-        IO_LARGE.fetch_sub(self.0, core::sync::atomic::Ordering::AcqRel);
+        self.of.fetch_sub(self.bytes, AcqRel);
     }
+}
+
+/// Whether the buffers of the current process are not counted: those of system processes. Takes the
+/// scheduler lock.
+pub fn io_exempt() -> bool {
+    crate::sched::with_current(|t| t.ident.class == sandbox::Class::System)
 }
 
 /// How much of a read or write of `len` bytes the current thread may do in one go: all of it, or, when
 /// the large buffers of unprivileged threads take up their share of the heap, [IO_SMALL] bytes (a short
-/// count, which these calls may return at any time). Keep the permit as long as the buffer.
+/// count, which these calls may return at any time).
 pub fn io_len(len: u64) -> (u64, IoPermit) {
-    use core::sync::atomic::Ordering::AcqRel;
-    let n = len as usize;
-    if n <= IO_SMALL || crate::sched::with_current(|t| t.ident.class == sandbox::Class::System) {
-        return (len, IoPermit(0));
+    if len <= IO_SMALL as u64 {
+        return (len, IoPermit::NONE);
     }
-    let permit = IoPermit(n);
-    if IO_LARGE.fetch_add(n, AcqRel) + n <= IO_LARGE_MAX {
-        (len, permit)
-    } else {
-        drop(permit);
-        (IO_SMALL as u64, IoPermit(0))
+    io_len_for(len, io_exempt())
+}
+
+/// [io_len] for a caller that asked [io_exempt] before, because it holds a lock now.
+pub fn io_len_for(len: u64, exempt: bool) -> (u64, IoPermit) {
+    if len <= IO_SMALL as u64 || exempt {
+        return (len, IoPermit::NONE);
     }
+    match IoPermit::take(&IO_LARGE, IO_LARGE_MAX, len as usize) {
+        Some(p) => (len, p),
+        None => (IO_SMALL as u64, IoPermit::NONE),
+    }
+}
+
+/// A share for a datagram of `len` bytes; `None` while others have too much. They give it back soon,
+/// so the caller waits, without a share of its own.
+pub fn io_datagram(len: usize, exempt: bool) -> Option<IoPermit> {
+    if len <= IO_SMALL || exempt {
+        return Some(IoPermit::NONE);
+    }
+    IoPermit::take(&IO_DATAGRAM, IO_DATAGRAM_MAX, len)
+}
+
+/// Bytes of large I/O buffers that exist now.
+#[cfg(feature = "selftest")]
+pub fn io_in_use() -> usize {
+    use core::sync::atomic::Ordering::Acquire;
+    IO_LARGE.load(Acquire) + IO_DATAGRAM.load(Acquire)
 }
 
 /// System calls that leave something new on the heap: endpoints, shared memory and its mappings,

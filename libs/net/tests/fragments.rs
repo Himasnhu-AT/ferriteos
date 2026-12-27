@@ -318,7 +318,13 @@ fn slots_once() -> &'static mut [Slot] {
 // ---- through the stack ----
 
 fn world() -> World {
+    world_with_lease(86_400)
+}
+
+/// A configured stack with sockets and room for fragments, whose lease lasts `seconds`.
+fn world_with_lease(seconds: u32) -> World {
     let mut w = World::new();
+    w.dhcp_lease_s = seconds;
     let socks: Vec<udp_sock::Sock> = (0..4)
         .map(|_| udp_sock::Sock::new(Box::leak(vec![0; udp_sock::FULL_QUEUE].into_boxed_slice())))
         .collect();
@@ -353,7 +359,7 @@ fn bound(w: &mut World, port: u16) -> UdpId {
 
 fn recv(w: &mut World, s: UdpId) -> Result<Vec<u8>, Error> {
     let mut b = vec![0u8; MAX_DATA];
-    let r = w.stack.udp().unwrap().recv(s, &mut b, MAX_DATA)?;
+    let r = w.stack.udp().unwrap().recv(s, &mut b)?;
     b.truncate(r.len);
     Ok(b)
 }
@@ -456,12 +462,141 @@ fn a_dns_answer_in_fragments_is_not_believed() {
     let port = u16::from_be_bytes([q[34], q[35]]);
     let id = u16::from_be_bytes([q[42], q[43]]);
     let m = dns_response(id, 0x8180, "a.test", &[(PTR_Q, 1, vec![6, 6, 6, 6])]);
+    let s = bound(&mut w, port);
     for f in frames((DNS, 53), (IP, port), 1, &m, 16) {
         w.deliver(&f);
     }
     assert_eq!(w.stack.take_dns(t), Completion::Pending);
+    // nor is it shown to a program that has the port
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
     w.deliver(&udp_frame(US, GW_MAC, DNS, IP, 53, port, &m));
     assert!(matches!(w.stack.take_dns(t), Completion::Done(Ok(_))));
+}
+
+#[test]
+fn a_dhcp_refusal_in_fragments_does_not_end_the_lease() {
+    let mut w = world_with_lease(100);
+    // nobody answers the renewal that is due after half the time
+    w.dhcp_server = false;
+    let before = w.sent.len();
+    w.run(51_000);
+    let renewal = w.sent[before..]
+        .iter()
+        .rfind(|f| f[12..14] == [8, 0] && f[23] == 17 && f[36..38] == [0, 67])
+        .expect("no renewal was sent");
+    let xid = u32::from_be_bytes(renewal[46..50].try_into().unwrap());
+    let nak = Reply {
+        ty: 6,
+        ..Reply::ack(xid).set(53, &[6])
+    };
+    for f in frames((GW, 67), (IP, 68), 1, &nak.bytes(), 64) {
+        w.deliver(&f);
+    }
+    assert!(w.stack.configured(), "a refusal in fragments was believed");
+    // the same one in one piece is what ends it
+    w.deliver(&udp_frame(US, GW_MAC, GW, IP, 67, 68, &nak.bytes()));
+    assert!(!w.stack.configured());
+}
+
+#[test]
+fn a_datagram_in_fragments_needs_a_checksum() {
+    let mut w = world();
+    let s = bound(&mut w, 700);
+    let mut u = udp_datagram_any((PEER, 9), (IP, 700), &bytes(3000));
+    u[6..8].copy_from_slice(&[0, 0]);
+    for (p, d) in cut(&u, 1480) {
+        w.deliver(&frame(&head(PEER, 1), p, &d));
+    }
+    assert_eq!(w.stack.last_drop(), Some(Error::BadChecksum));
+    assert_eq!(recv(&mut w, s), Err(Error::WouldBlock));
+    // in one piece it may do without, as RFC 768 allows
+    let mut u = udp_datagram_any((PEER, 9), (IP, 700), b"plain");
+    u[6..8].copy_from_slice(&[0, 0]);
+    w.deliver(&frame(&head(PEER, 2), part(0, false), &u));
+    assert_eq!(recv(&mut w, s), Ok(b"plain".to_vec()));
+}
+
+/// The id in the IPv4 header of a frame.
+fn ip_id(f: &[u8]) -> u16 {
+    u16::from_be_bytes([f[18], f[19]])
+}
+
+#[test]
+fn the_ids_of_fragments_are_not_those_that_a_ping_shows() {
+    let mut w = world();
+    let s = bound(&mut w, 700);
+    let far = ([192, 0, 2, 9], 9);
+    let ping = |w: &mut World| {
+        let out = w.deliver(&icmp_echo_frame(US, GW_MAC, GW, IP, false, 1, 1, b"x"));
+        ip_id(&out[0])
+    };
+    let send = |w: &mut World, to| {
+        let mut out = vec![];
+        w.stack
+            .udp_send(s, w.now, Some(to), &[0; 3000], &mut |f| out.push(ip_id(f)))
+            .unwrap();
+        out.dedup();
+        assert_eq!(out.len(), 1, "the parts have one id");
+        out[0]
+    };
+    let first = ping(&mut w);
+    let near: Vec<u16> = (0..5).map(|_| send(&mut w, (GW, 9))).collect();
+    // whoever pings us sees neither the ids nor that there were any
+    assert_eq!(ping(&mut w), first.wrapping_add(1));
+    assert!(near.iter().all(|n| n.wrapping_sub(first) > 16));
+    // one after the other to one address, so that none comes twice soon
+    assert!(near.windows(2).all(|n| n[1] == n[0].wrapping_add(1)));
+    // and from what one receiver sees the ids for another one do not follow
+    assert!(send(&mut w, far).wrapping_sub(near[4]) > 16);
+}
+
+#[test]
+fn a_datagram_can_be_sent_a_few_fragments_at_a_time() {
+    let mut w = world_with_lease(100);
+    let s = bound(&mut w, 700);
+    let data = bytes(MAX_DATA);
+    let mut t = table();
+    let mut whole = None;
+    let mut frames = vec![];
+    let start = |w: &mut World, out: &mut Vec<Vec<u8>>| {
+        w.stack
+            .udp_start(s, w.now, Some((GW, 9)), &data, &mut |f| {
+                out.push(f.to_vec())
+            })
+            .unwrap()
+            .expect("in parts")
+    };
+    let mut rest = start(&mut w, &mut frames);
+    assert_eq!(frames.len(), 1);
+    loop {
+        // other packets go out in between, and use the same buffer
+        frames.extend(w.deliver(&icmp_echo_frame(US, GW_MAC, GW, IP, false, 1, 1, b"x")));
+        let n = frames.len();
+        let done = w
+            .stack
+            .udp_go_on(&mut rest, &data, 8, &mut |f| frames.push(f.to_vec()))
+            .unwrap();
+        assert!(frames.len() - n == 8 || done);
+        if done {
+            break;
+        }
+    }
+    for f in frames.iter().filter(|f| f[23] == ipv4::PROTO_UDP) {
+        let (h, part, body) = ipv4::parse_part(&f[14..]).unwrap();
+        assert!(whole.is_none());
+        whole = t.add(0, &h, part, body).unwrap().map(<[u8]>::to_vec);
+    }
+    let whole = whole.expect("the parts are not the whole");
+    assert_eq!(udp::parse(&whole, IP, GW).unwrap().1, data);
+    // an address that is lost in the middle is not used any more
+    let mut rest = start(&mut w, &mut frames);
+    w.dhcp_server = false;
+    w.run(110_000);
+    assert!(!w.stack.configured());
+    let r = w.stack.udp_go_on(&mut rest, &data, 8, &mut |_| {
+        panic!("sent from an address that is gone")
+    });
+    assert_eq!(r, Err(Error::NotConfigured));
 }
 
 #[test]
