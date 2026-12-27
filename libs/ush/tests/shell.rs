@@ -530,8 +530,9 @@ fn ambiguous_standard_error_redirects_are_refused() {
     t.fails("cat /f > /o 2> /o", 2, "both go to /o");
     t.fails("cat /f >> /o 2>> /o", 2, "both go to /o");
     assert!(t.sys.stat("/o").is_err());
-    // a built-in has no redirects at all
-    t.fails("cd / 2> /o", 2, "cannot be redirected");
+    // a built-in reports its errors on the console only
+    t.fails("cd / 2> /o", 2, "cannot have its error messages redirected");
+    assert!(t.sys.stat("/o").is_err());
     t.fails("cat 2>&1 >&2", 2, "'>&2'");
 }
 
@@ -1384,7 +1385,7 @@ fn run_starts_an_executable_file() {
 fn id_reports_what_the_file_service_says() {
     let mut t = T::new();
     assert_eq!(t.out("id"), "uid=1000 gid=100\n");
-    t.fails("id | cat", 2, "built-in 'id' cannot be part of a pipeline");
+    assert_eq!(t.out("id | cat"), "uid=1000 gid=100\n");
     t.fails("id extra", 2, "usage");
     t.sys.ident = None;
     t.fails("id", 1, "permission denied");
