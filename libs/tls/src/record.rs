@@ -64,6 +64,25 @@ pub fn write_header(out: &mut [u8], content_type: u8, len: usize) -> Result<(), 
     Ok(())
 }
 
+/// Puts the `n` message bytes at `buf[HEADER_LEN..]` into plaintext records, moving them apart where
+/// one record cannot hold them all. Returns the total length on the wire.
+pub fn split_plaintext(buf: &mut [u8], content_type: u8, n: usize) -> Result<usize, Error> {
+    let records = n.div_ceil(MAX_PLAINTEXT);
+    let total = n + records * HEADER_LEN;
+    if buf.len() < total {
+        return Err(Error::OutputTooSmall);
+    }
+    // Last record first, so that nothing is overwritten before it has moved.
+    for i in (0..records).rev() {
+        let len = (n - i * MAX_PLAINTEXT).min(MAX_PLAINTEXT);
+        let from = HEADER_LEN + i * MAX_PLAINTEXT;
+        let at = i * (HEADER_LEN + MAX_PLAINTEXT);
+        buf.copy_within(from..from + len, at + HEADER_LEN);
+        write_header(&mut buf[at..], content_type, len)?;
+    }
+    Ok(total)
+}
+
 /// Per-record nonce: the IV XOR the 64-bit sequence number, left-padded with zeros (section 5.3).
 pub fn nonce(iv: &[u8; IV_LEN], seq: u64) -> [u8; IV_LEN] {
     let mut n = *iv;
