@@ -1,0 +1,13 @@
+[package]
+name = "window"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+
+[lints]
+workspace = true
+
+[dependencies]
+userland = { path = "..", version = "0.1.0" }
+wm = { path = "../../libs/wm", version = "0.1.0" }
+gfx = { path = "../../libs/gfx", version = "0.1.0" }

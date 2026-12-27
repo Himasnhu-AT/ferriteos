@@ -1,7 +1,8 @@
 //! `deskd`: the desktop's session daemon in EL0.
 //!
-//! Started by the kernel at boot with two stream capabilities: handle 0 is the pipe the desktop
-//! sends [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from. The daemon
+//! Started by the kernel at boot with three capabilities: handle 0 is the pipe the desktop sends
+//! [`ToDeskd`] frames on, handle 1 the pipe it reads [`FromDeskd`] frames from, and handle 2 sends
+//! to the window server (and may be passed on). The daemon
 //! starts the file service, runs the installer (the system files and the accounts), starts the
 //! login service authd and says [`FromDeskd::Ready`].
 //!
@@ -15,6 +16,10 @@
 //! that whole job is killed (background programs and what they started included), the shell is
 //! collected and the user's identity is revoked. The file service lives for the whole boot, so
 //! files survive log-outs.
+//!
+//! `Open` starts a program that shows windows, as the user of the session and in a job of its own.
+//! All it is given is a capability to the window server that carries the number the desktop chose
+//! for it, and no network. It ends with the session.
 //!
 //! A frame that does not decode ends the daemon: a stream that is out of step cannot be trusted.
 #![no_std]
@@ -38,6 +43,7 @@ use userland::*;
 const HEAP_SIZE: usize = 1024 * 1024;
 const CMD_IN: u64 = 0;
 const EVENTS_OUT: u64 = 1;
+const WINDOWS: u64 = 2;
 /// How long the daemon waits for the desktop between looks at the shell's output.
 const TICK_MS: u64 = 10;
 /// How long it waits between looks at its services while nobody is signed in.
@@ -169,10 +175,20 @@ struct Grant {
     fs_cap: u64,
 }
 
+/// A program with windows.
+struct App {
+    /// The desktop's number for it.
+    client: u64,
+    pid: i64,
+}
+
 struct Session {
     /// The identity the desktop gave the session; every message about it carries this.
     id: u32,
     shell: i64,
+    uid: u32,
+    /// The programs that were opened and have not been collected yet.
+    apps: Vec<App>,
     /// authd's name for the login session both file-service sessions belong to.
     login: u64,
     /// The identity the user's file requests run under (a second session next to the shell's).
@@ -387,6 +403,18 @@ impl UserFs for UserSession<'_> {
             .replace_from_if(from, to, (expect.ino, expect.uid))
             .map_err(no)
     }
+}
+
+/// Starts the program `app` as `uid` with a capability to the window server that carries `client`.
+/// Returns its process id or a negative error.
+fn start_app(client: u64, app: &str, uid: u32) -> i64 {
+    let cap = cap_derive_badged(WINDOWS, R_SEND | R_GRANT, client);
+    if cap < 0 {
+        return cap;
+    }
+    let pid = spawn_caps_user_nonet(app, &[], &[(cap as u64, R_SEND)], uid);
+    cap_close(cap as u64);
+    pid
 }
 
 impl Daemon {
@@ -625,6 +653,8 @@ impl Daemon {
         self.session = Some(Session {
             id,
             shell,
+            uid,
+            apps: Vec::new(),
             login,
             fs,
             fs_cap: mine,
@@ -649,17 +679,41 @@ impl Daemon {
     /// shell is collected, its pipes and identity are dropped.
     fn end(&mut self) {
         let Some(s) = self.session.take() else { return };
-        // the shell heads the session's job. An error means nothing of the job is left to kill;
-        // either way the shell's exit is collected below
-        let _ = kill_job(s.shell);
-        loop {
+        // the shell heads the session's job, and each program one of its own
+        self.end_children(s.apps.iter().map(|a| a.pid).chain([s.shell]).collect());
+        self.teardown(s);
+    }
+
+    /// Kills the jobs these children head and collects the children.
+    fn end_children(&self, mut children: Vec<i64>) {
+        for &c in &children {
+            // an error means nothing of the job is left to kill
+            let _ = kill_job(c);
+        }
+        while !children.is_empty() {
             let (p, _) = wait();
-            if p == s.shell || p < 0 {
-                break; // collected now, or there is no such child any more
+            if p < 0 {
+                break; // there is no child any more
             }
             self.collected(p);
+            children.retain(|&c| c != p);
         }
-        self.teardown(s);
+    }
+
+    /// Starts a program with windows; tells the desktop if that fails.
+    fn open(&mut self, client: u64, app: &str) {
+        let r = match &mut self.session {
+            Some(s) => match start_app(client, app, s.uid) {
+                pid if pid >= 0 => {
+                    s.apps.push(App { client, pid });
+                    return;
+                }
+                e => e,
+            },
+            None => i64::from(EACCES),
+        };
+        uprintln!("deskd: cannot start {app} (error {r})");
+        send(&FromDeskd::AppEnded { client, code: r });
     }
 
     fn handle(&mut self, m: ToDeskd) {
@@ -700,6 +754,14 @@ impl Daemon {
                     None => FsRep::Err(EACCES),
                 };
                 send(&FromDeskd::Fs { id, rep });
+            }
+            ToDeskd::Open { client, app } => self.open(client, &app),
+            ToDeskd::EndApp { client } => {
+                let apps = self.session.iter().flat_map(|s| &s.apps);
+                if let Some(a) = apps.into_iter().find(|a| a.client == client) {
+                    // its exit is collected in pump()
+                    let _ = kill_job(a.pid);
+                }
             }
         }
     }
@@ -746,9 +808,17 @@ impl Daemon {
                 |b| stream_read(out, b, LAST_OUTPUT_MS.saturating_sub(uptime_ms() - t0)),
                 forward,
             );
+            self.end_children(s.apps.iter().map(|a| a.pid).collect());
             self.teardown(s);
             send(&FromDeskd::Exited { session: id, code });
             return false;
+        } else if let Some(i) = s.apps.iter().position(|a| a.pid == p) {
+            let app = s.apps.remove(i);
+            let _ = kill_job(p); // what it started and left running
+            send(&FromDeskd::AppEnded {
+                client: app.client,
+                code,
+            });
         } else if p >= 0 {
             self.collected(p);
             uprintln!("deskd: unexpected child {p} exited");
