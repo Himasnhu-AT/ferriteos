@@ -203,6 +203,9 @@ feeder() {
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a Linux program from the filesystem, started like any other
+  await '$ ' && feed "run /bin/linuxprog hello from-the-shell 'two words'\n"
+  await '$ ' && feed 'echo linux-status=$?\n'
   # a program under a path of more than 200 characters
   await '$ ' && feed "mkdir $far; cp /bin/diskprog $far/prog; run $far/prog far\n"
   # a program of over 3 MiB: the shell reads all of it and the kernel starts it
@@ -376,8 +379,8 @@ sh_re '^\[[0-9]+\] spin$'
 # 'r' = ready, 'R' = running on another CPU (with more than one CPU the background job is running, not queued)
 sh_re '^ +[0-9]+ [rR] +[0-9]+ spin$'
 # commands that must have been refused ran nothing
-! printf '%s\n' "$clean" | grep -qxF -- "and-skipped"
-! printf '%s\n' "$clean" | grep -qF -- "the shell failed"
+! printf '%s\n' "$clean" | grep -qxF -- "and-skipped" || { echo "boot test FAILED: the shell ran what follows a failed command and &&"; exit 1; }
+! printf '%s\n' "$clean" | grep -qF -- "the shell failed" || { echo "boot test FAILED: the shell failed"; exit 1; }
 # the session ran in order
 a=$(printf '%s\n' "$clean" | grep -nxF "sh: session start" | head -1 | cut -d: -f1)
 b=$(printf '%s\n' "$clean" | grep -nxF "killed-status=137" | head -1 | cut -d: -f1)
@@ -405,6 +408,8 @@ login_text "uid=1000 gid=100"
 sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
 sh_line "disk-status=7"
 sh_line "diskprog: running as uid 1000 class 2, arguments [far]"
+sh_line "linuxprog: hello from Linux, arguments [from-the-shell] [two words]"
+sh_line "linux-status=42"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
@@ -474,6 +479,14 @@ echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
 echo "$out" | grep -q "exec-probe: programs from memory OK"
 echo "$out" | grep -q "selftest: programs from memory OK"
+echo "$out" | grep -q "linux-probe: Linux programs OK"
+echo "$out" | grep -q "selftest: Linux programs OK"
+sh_line "linuxprog: hello from Linux, arguments [fixed]"
+sh_line "linuxprog: hello from Linux, arguments [position] [independent code]"
+sh_line "linuxprog: one line in three parts"
+sh_line "linuxprog: 8 MiB of stack used"
+# a call that is not supported is an error for the program and one line here, however often it is made
+[ "$(printf '%s\n' "$clean" | grep -c "^linux: call 293 is not supported (first made by pid [0-9]*, /t/linux)$")" -eq 1 ] || { echo "boot test FAILED: an unsupported Linux call is not logged exactly once"; exit 1; }
 echo "$out" | grep -q "selftest: kernel heap exhaustion OK"
 [ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then
@@ -484,13 +497,16 @@ else
   echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
   echo "$out" | grep -q "^vfsd: formatted a blank disk ($((disk_mb * 256)) blocks of 4096 bytes)"
-  ! echo "$out" | grep -q "^vfsd: mounted the disk"
+  # once, and before anything mounted it; the restarts of the service later in this boot find it formatted
+  first=$(printf '%s\n' "$clean" | grep -E "^vfsd: (formatted|mounted)" | sed -n 1p)
+  case $first in "vfsd: formatted a blank disk"*) ;; *) echo "boot test FAILED: the first use of the blank disk was: $first"; exit 1 ;; esac
+  [ "$(printf '%s\n' "$clean" | grep -c "^vfsd: formatted")" -eq 1 ] || { echo "boot test FAILED: the disk was formatted more than once"; exit 1; }
   echo "$out" | grep -q "^virtio-blk: flushed at shutdown"
   [ "$(cksum <"$disk")" != "$(head -c $((disk_mb * 1048576)) /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
 fi
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"
-  ! echo "$out" | grep -q "selftest: net DHCP OK"
+  ! echo "$out" | grep -q "selftest: net DHCP OK" || { echo "boot test FAILED: DHCP worked without a network device"; exit 1; }
 else
   # QEMU user networking is deterministic: fixed lease, gateway, DNS server and MAC
   echo "$out" | grep -q "^net: virtio-net up, mac 52:54:00:12:34:56"
@@ -510,7 +526,7 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^net: TCP disabled: no entropy source"
   echo "$out" | grep -q "^net: DNS disabled: no entropy source"
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
-  ! echo "$out" | grep -q "selftest: tcp OK"
+  ! echo "$out" | grep -q "selftest: tcp OK" || { echo "boot test FAILED: TCP worked without an entropy source"; exit 1; }
 else
   echo "$out" | grep -q "^net: TCP on (8 sockets, 16 KiB buffers each way, seed from virtio-rng)"
   echo "$out" | grep -q "nc: connection from 127.0.0.1:"
@@ -537,6 +553,7 @@ fi
 # SYS_GETRANDOM: seeded from virtio-rng, or explicitly disabled (netcheck checks ENOTSUP in that case)
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM disabled: no entropy source"
+  sh_line "linux: no entropy source: the stack guards of Linux programs can be guessed"
 else
   echo "$out" | grep -q "^entropy: SYS_GETRANDOM seeded from virtio-rng"
 fi

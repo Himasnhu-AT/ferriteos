@@ -195,6 +195,8 @@ pub struct Thread {
     /// Address space of a user process (None for kernel threads). It has a lock of its own, taken
     /// only by the process itself, so copies to and from user memory do not hold `SCHED`.
     pub space: Option<Arc<Mutex<AddrSpace>>>,
+    /// The process runs a Linux program: its system calls are Linux's (see [crate::linux]).
+    pub linux: bool,
     ttbr: usize,
     sp_el0: u64,
     /// The thread's TPIDR_EL0, which EL0 can read and write: it must not carry over to another process.
@@ -291,6 +293,7 @@ impl Thread {
             sp: 0,
             _stack: None,
             space: None,
+            linux: false,
             ttbr: mmu::empty_root(),
             sp_el0: 0,
             tpidr_el0: 0,
@@ -750,10 +753,13 @@ fn spawn_inner(
     };
     let top = stack.top();
     let fresh_space = space.is_some();
-    let root = match (&space, &share) {
-        (Some(s), _) => Some(s.root()),
-        (None, Some(a)) => Some(a.lock().root()),
-        _ => None,
+    let (root, linux) = match (&space, &share) {
+        (Some(s), _) => (Some(s.root()), s.linux.is_some()),
+        (None, Some(a)) => {
+            let a = a.lock();
+            (Some(a.root()), a.linux.is_some())
+        }
+        _ => (None, false),
     };
     let space = match (space, share) {
         (Some(s), _) => Some(Arc::new(Mutex::new(*s))),
@@ -873,6 +879,7 @@ fn spawn_inner(
                 .set_meter(meter.clone(), t.ident.class != sandbox::Class::System);
         }
         t.space = space;
+        t.linux = linux;
         t.user_entry = user_entry;
         t.user_sp = user_sp;
         t.user_args = user_args;
@@ -1523,7 +1530,7 @@ pub fn replace_image(
     image: Option<Charge<Arc<Meter>>>,
     utility_filter: Option<u64>,
 ) -> Option<Arc<Mutex<AddrSpace>>> {
-    let root = space.root();
+    let (root, linux) = (space.root(), space.linux.is_some());
     let new = Arc::new(Mutex::new(*space));
     without_irq(|| {
         let mut s = SCHED.lock();
@@ -1533,6 +1540,7 @@ pub fn replace_image(
             .set_meter(t.meter.clone(), t.ident.class != sandbox::Class::System);
         let old = t.space.replace(new);
         t.ttbr = root;
+        t.linux = linux;
         t._image = image;
         t.name = kept_name(name);
         t.tpidr_el0 = 0;

@@ -203,6 +203,8 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Signals: handlers, mask, default actions, delivery from a system call and from the timer interrupt, EINTR, registers (general and FP) restored, a forged frame cannot raise privilege | T (sigcheck) |
 | Floating point and SIMD per thread | T (fpcheck: three programs do float math at once and all get the right answer; with the restore disabled it fails) |
 | A multithreaded program that uses mmap, fork and signals | T (mtcheck on 1, 2 and 4 CPUs in the boot test) |
+| Linux programs (#89): a static aarch64 Linux executable, at a fixed address or position independent, starts with the stack, auxiliary vector and registers Linux gives it, and 30 calls work with Linux's numbers, errors and layouts; the filter, confinement, quota and kill hold for it; other calls are ENOSYS, reported once | T (host: `libs/linuxabi`, `libs/elf`; boot: `linux-probe` runs `userland/linuxprog` in both forms as a system process, an ordinary user and confined, and the console session runs it from the filesystem) |
+| Linux programs: files, `/proc` and `/dev`, input, poll and epoll, sockets, clone and execve, signal handlers, dynamic linking, gid | P (#89) |
 
 ### M5 IPC & capabilities — OSTEP ch. 26, 28, 30-32 (concurrency), seL4/L4
 | Edge case | Status |

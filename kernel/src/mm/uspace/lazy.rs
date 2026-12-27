@@ -259,6 +259,28 @@ impl AddrSpace {
         Ok(start)
     }
 
+    /// Maps [end, to) as private memory with the protection `prot`, as part of the region that ends at
+    /// `end` if that is of the same kind: a heap that grows in small steps stays one region.
+    pub fn grow(&mut self, end: usize, to: usize, prot: u8) -> Result<(), VmError> {
+        if !end.is_multiple_of(PAGE) || !to.is_multiple_of(PAGE) || to <= end || to > USER_HI {
+            return Err(VmError::Invalid);
+        }
+        if self.range_taken(end, to) {
+            return Err(VmError::Exists);
+        }
+        let i = self.regions.partition_point(|r| r.end < end);
+        if let Some(r) = self.regions.get_mut(i)
+            && r.end == end
+            && r.prot == prot
+            && matches!(r.backing, Backing::Anon)
+        {
+            r.end = to;
+            return Ok(());
+        }
+        self.mmap(Some(end), (to - end) / PAGE, prot, Backing::Anon)
+            .map(|_| ())
+    }
+
     /// Splits the region that contains `at` (strictly inside) into two there.
     fn split_at(&mut self, at: usize) -> Result<(), VmError> {
         let Some(i) = self.region_index(at) else {
@@ -457,11 +479,15 @@ impl AddrSpace {
             });
         }
         invalidate_tlbs();
-        for va in exec_pages {
+        // every line of the pages: what was written to them may still be in the data cache only
+        for va in exec_pages
+            .iter()
+            .flat_map(|va| (*va..*va + PAGE).step_by(64))
+        {
             if let Some((pa, _)) = self.translate(va) {
                 // SAFETY: cache maintenance by address on a mapped frame.
                 unsafe {
-                    core::arch::asm!("dc cvau, {}", in(reg) phys_to_virt(pa & !(PAGE - 1)), options(nostack))
+                    core::arch::asm!("dc cvau, {}", in(reg) phys_to_virt(pa), options(nostack))
                 };
             }
         }
@@ -701,6 +727,7 @@ impl AddrSpace {
         child.pins.try_reserve(self.pins.len()).ok()?;
         child.pins.extend(self.pins.iter().cloned());
         child.sig = self.sig;
+        child.linux = self.linux.clone();
         let mut ok = true;
         'walk: for i1 in 0..512usize {
             // SAFETY: l1 is a table frame owned by this space.

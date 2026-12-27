@@ -511,11 +511,11 @@ fn cap_of(h: u64) -> Option<Cap> {
 
 /// The calling process's address space. Only the process itself locks it, so work on it (copies of
 /// up to 64 KiB and their allocations) runs outside the scheduler lock.
-fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
+pub(crate) fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
     sched::with_current(|t| t.space.clone())
 }
 
-fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
+pub(crate) fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
     current_space()?.lock().read(ptr as usize, len as usize)
 }
 
@@ -528,7 +528,7 @@ fn user_readable(ptr: u64, len: u64) -> bool {
     len == 0 || space.ensure(ptr as usize, len as usize, false) && end > ptr
 }
 
-fn user_write(ptr: u64, data: &[u8]) -> bool {
+pub(crate) fn user_write(ptr: u64, data: &[u8]) -> bool {
     current_space().is_some_and(|s| s.lock().write(ptr as usize, data))
 }
 
@@ -622,7 +622,7 @@ fn add_cap_emfile(c: Cap) -> u64 {
     }
 }
 
-fn confined() -> bool {
+pub(crate) fn confined() -> bool {
     sched::with_process(|t| t.confined)
 }
 
@@ -639,7 +639,53 @@ fn stream_deadline(ms: u64) -> Result<Option<u64>, u64> {
 /// Most bytes one stream write or read moves per call.
 const STREAM_MAX: u64 = 64 * 1024;
 /// Pages of one shared-memory object (4 MiB): its frame list is one allocation in the kernel heap.
-const SHM_MAX_PAGES: u64 = 1024;
+pub(crate) const SHM_MAX_PAGES: u64 = 1024;
+
+/// What the calling process is to a system call, read in one go.
+struct Caller {
+    /// It runs a Linux program: see [crate::linux].
+    linux: bool,
+    unfiltered: bool,
+    admitted: Result<(), authority::Refusal>,
+}
+
+fn caller(call: u64) -> Caller {
+    sched::with_process(|t| {
+        let caller = authority::Caller {
+            confined: t.confined,
+            network: t.net_ok,
+            program: &t.name,
+        };
+        Caller {
+            linux: t.linux,
+            unfiltered: sandbox::filter::allows(t.filter, call),
+            admitted: authority::admit(call, &caller),
+        }
+    })
+}
+
+impl Caller {
+    fn admitted(&self, call: u64) -> Result<(), u64> {
+        // the one place the caller's syscall filter is enforced, before any call looks at anything
+        if !self.unfiltered {
+            return Err(EPERM);
+        }
+        if crate::mm::heap::refuses(call) {
+            return Err(ENOMEM);
+        }
+        // after the one above, whose error come first also for a number that is no call
+        self.admitted.map_err(|r| match r {
+            authority::Refusal::Undeclared => ENOSYS,
+            authority::Refusal::NotPermitted => EPERM,
+        })
+    }
+}
+
+/// Whether the calling process may make this call as things are, for a Linux call that does the
+/// same. The error is the one the call would return.
+pub(crate) fn admit(call: u64) -> Result<(), u64> {
+    caller(call).admitted(call)
+}
 
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 ///
@@ -649,29 +695,13 @@ const SHM_MAX_PAGES: u64 = 1024;
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
-    let (unfiltered, admitted) = sched::with_process(|t| {
-        let caller = authority::Caller {
-            confined: t.confined,
-            network: t.net_ok,
-            program: &t.name,
-        };
-        (
-            sandbox::filter::allows(t.filter, call),
-            authority::admit(call, &caller),
-        )
-    });
-    // the one place the caller's syscall filter is enforced, before any call looks at anything
-    if !unfiltered {
-        return f.x[0] = EPERM;
+    let caller = caller(call);
+    if caller.linux {
+        // the number is one of Linux's, which make the checks below for the calls they stand for
+        return crate::linux::dispatch(f);
     }
-    if crate::mm::heap::refuses(call) {
-        return f.x[0] = ENOMEM;
-    }
-    // after the one above, whose error come first also for a number that is no call
-    match admitted {
-        Ok(()) => {}
-        Err(authority::Refusal::Undeclared) => return f.x[0] = ENOSYS,
-        Err(authority::Refusal::NotPermitted) => return f.x[0] = EPERM,
+    if let Err(e) = caller.admitted(call) {
+        return f.x[0] = e;
     }
     f.x[0] = match f.x[8] {
         SYS_FILTER => {
@@ -712,18 +742,7 @@ fn dispatch(f: &mut Frame) {
                 None => EFAULT,
             }
         }
-        SYS_EXIT => {
-            // the self-test counts its demo programs; the utilities the shell starts are not among them
-            #[cfg(feature = "selftest")]
-            if a0 == 0 && !confined() {
-                EXITS_OK.fetch_add(1, Ordering::Relaxed);
-            }
-            #[cfg(feature = "selftest")]
-            if a0 == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
-                WATCHED_OK.store(true, Ordering::Relaxed);
-            }
-            sched::exit_process(a0)
-        }
+        SYS_EXIT => exit(a0),
         SYS_YIELD => {
             sched::yield_now();
             0
@@ -1687,6 +1706,20 @@ fn dispatch(f: &mut Frame) {
     };
 }
 
+/// Ends the calling process.
+pub(crate) fn exit(status: u64) -> ! {
+    // the self-test counts its demo programs; the utilities the shell starts are not among them
+    #[cfg(feature = "selftest")]
+    if status == 0 && !confined() {
+        EXITS_OK.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "selftest")]
+    if status == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
+        WATCHED_OK.store(true, Ordering::Relaxed);
+    }
+    sched::exit_process(status)
+}
+
 fn spawn_fail_errno(name: &str, why: sched::SpawnFail) -> u64 {
     spawn_error(
         name,
@@ -1893,11 +1926,11 @@ fn exec_current(f: &mut Frame) -> u64 {
         }
     };
     let rest = &args[name.len() + 1..];
-    let elf = match crate::proc::parse_image(data) {
-        Ok(e) => e,
+    let program = match crate::proc::parse_image(data) {
+        Ok(p) => p,
         Err(e) => return spawn_error(name, e),
     };
-    let mut img = match crate::proc::build_image(&elf, rest, sched::Origin::Process) {
+    let mut img = match crate::proc::build_image(&program, name, rest, sched::Origin::Process) {
         Ok(i) => i,
         Err(e) => return spawn_error(name, e),
     };
@@ -1926,7 +1959,8 @@ fn exec_current(f: &mut Frame) -> u64 {
         ..
     } = img;
     let old = sched::replace_image(space, name, Some(charge), filter);
-    // the return enters the new program, with the argument block in x0 and x1 and nothing else
+    // the return enters the new program, with the argument block (if it takes one) in x0 and x1 and
+    // nothing else
     f.x = [0; 31];
     f.x[1] = args.1 as u64;
     f.elr = entry as u64;
@@ -2013,7 +2047,9 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         }
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
-        let restart = (f.x[0] == EINTR && again).then_some(a0);
+        // the numbers above are Ferrite's; no Linux call that waits is one to make again yet
+        let restart = f.x[0] == EINTR && again && !sched::with_current(|t| t.linux);
+        let restart = restart.then_some(a0);
         signal::deliver(f, restart);
         return;
     }

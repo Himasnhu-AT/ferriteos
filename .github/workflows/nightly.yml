@@ -26,7 +26,7 @@ jobs:
         with: { tool: "cargo-nextest@0.9" }
       - name: Host tests under Miri
         env: { MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-ignore-leaks" }
-        run: cargo +nightly miri nextest run -j 4 -p elf -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver -p virtq
+        run: cargo +nightly miri nextest run -j 4 -p elf -p linuxabi -p fdt -p blkdev -p fsproto -p perm -p psinfo -p spawnargs -p conin -p authproto -p sandbox -p pipe -p utilspec -p power -p audio -p smp -p deskproto -p fsserver -p virtq
   # Developer tooling only: libfuzzer-sys needs a C++ toolchain and a nightly compiler, neither of which the
   # OS itself may use. fuzz/ is its own workspace, outside the cargo-deny policy.
   fuzz:
