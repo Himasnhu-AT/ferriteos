@@ -803,7 +803,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   }
   console_boot feeder10 "$dir/log10"
   grep -a -q "Login locked: too many failed attempts" "$dir/log10" || { echo "tenth boot FAILED: a restart forgot the failed sign-ins"; exit 1; }
-  ! grep -a -q "^authd: /var/lib/authd/lockout" "$dir/log10" || { echo "tenth boot FAILED: the stored failed sign-ins could not be used"; exit 1; }
+  ! grep -a -q "authd: /var/lib/authd/lockout" "$dir/log10" || { echo "tenth boot FAILED: the stored failed sign-ins could not be used"; exit 1; }
   echo "tenth boot passed: an account that was locked is still locked after a restart"
 fi
 echo "boot test passed"
