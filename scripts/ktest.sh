@@ -463,14 +463,14 @@ echo "$out" | grep -q "selftest: ipc OK"
 # kill takes effect by the next tick (however many processes are runnable) and returns the memory (no sleep-based settling)
 echo "$out" | grep -q "selftest: kill OK (2 of 30 runnable processes gone by the next tick, frames returned)"
 # spawn policy: an unprivileged process cannot start system programs, a spawn bomb and a spawn chain are stopped
-echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 0, depth 1) may not start authd: system program"
-echo "$out" | grep -q "may not start sandbox-probe: job process limit"
-echo "$out" | grep -q "may not start sandbox-probe: spawn depth limit"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 0, depth 1) may not start authd (system program)"
+echo "$out" | grep -q "may not start sandbox-probe (job process limit)"
+echo "$out" | grep -q "may not start sandbox-probe (spawn depth limit)"
 echo "$out" | grep -q "sandbox-probe: unprivileged process confined"
 echo "$out" | grep -q "sandbox-probe: spawn policy OK"
 # a uid is set only through the checked kernel path, by a system process; an unprivileged process cannot choose one
-echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 1000, depth 1) may not start sandbox-probe: only a system process may choose the uid of a child"
-echo "$out" | grep -q "sandbox: pid [0-9]* (class System, uid 0, depth 0) may not start sandbox-probe: not a valid uid"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class Session, uid 1000, depth 1) may not start sandbox-probe (only a system process may choose the uid of a child)"
+echo "$out" | grep -q "sandbox: pid [0-9]* (class System, uid 0, depth 0) may not start sandbox-probe (not a valid uid)"
 echo "$out" | grep -q "sandbox: pid [0-9]* started sandbox-probe as pid [0-9]* with uid 1000"
 # the login session's shell is started as the user by the same path
 echo "$out" | grep -q "sandbox: pid [0-9]* started sh as pid [0-9]* with uid 1000"
@@ -478,12 +478,21 @@ echo "$out" | grep -q "login: starting a session for alice (uid 1000)"
 # sandboxed application: confined file session, no system program, no network, nothing outside its root changed
 echo "$out" | grep -q "escape: all [0-9]* attempts to get out were refused as specified"
 echo "$out" | grep -q "login-demo: sandboxed application stayed in its root"
+# it had the kernel refuse 300 programs called "/login: " and the like: the name is printed as one escaped
+# word that is cut (printf, not echo: the backslashes are part of it) and never followed by a colon, and
+# only some of the lines appear
+login_text 'may not start /login\x3a\x20 (job process limit)'
+login_text 'may not start /\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20... (job process limit)'
+login_text 'may not start /___________login (job process limit)'
+! printf '%s\n' "$clean" | grep -qE 'may not start .*login:' || { echo "boot test FAILED: the kernel printed a login prompt for an application"; exit 1; }
+[ "$(printf '%s\n' "$clean" | grep -c 'uid 10000, .* may not start /')" -lt 100 ] || { echo "boot test FAILED: every refusal of an application was printed"; exit 1; }
 echo "$out" | grep -q "login-demo: a file was mapped, shared with a fork and written back"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   echo "$out" | grep -q "login-demo: a 20 MiB program ran from the disk"
 else
   echo "$out" | grep -q "login-demo: no disk: the big program test is skipped"
 fi
+! echo "$out" | grep -q "a fake login prompt" || { echo "boot test FAILED: a program without the console capability wrote to the console"; exit 1; }
 ! echo "$out" | grep -q "escape: FAILED" || { echo "boot test FAILED: the sandboxed application reported a failed check"; exit 1; }
 # per-job memory quota: the user's memory bomb ends at the limit, in an error
 echo "$out" | grep -q "may not create shared memory: job memory quota (JobLimit)"
@@ -678,11 +687,21 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "Password: " && feed 'correct horse\n'
     await "login: starting a session for root (uid 0)" 90
     await '# ' && feed 'echo kept > /root/kept\n'
+    await '# ' && feed 'cat /etc/shadow\n' # root may: see stored_with
     await '# ' && feed 'exit 0\n'
     await "login: session ended (status 0)" 30
   }
+  # root's password is stored with these parameters, as the shell of a boot that began with it shows
+  stored_with() { # PARAMETERS LOG
+    tr -d '\r' <"$2" | grep -a -qF "root:\$argon2id\$v=19\$$1\$"
+  }
+  # what a build without the development accounts hashes passwords with (OWASP's minimum or more)
+  production='m=19456,t=2,p=1'
   feeder4() {
-    await "New password: " 180 && feed 'correct horse\n'
+    await "New password: " 180
+    # the system is installed and nobody has a password yet: kept for the seventh boot
+    cp "$fresh" "$dir/unset.img"
+    feed 'correct horse\n'
     await "Again: " && feed 'correct house\n'
     await "login: the passwords do not match"
     await "New password: " && feed 'correct horse\n'
@@ -728,6 +747,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     kill "$qpid" 2>/dev/null || true
     wait "$qpid" 2>/dev/null || true
     exec 3>&-
+    rm -f "$fifo4" # the same feeder can drive another boot
     cat "$log"
     if [ -s "$dir/feeder.err" ]; then
       cat "$dir/feeder.err"
@@ -738,10 +758,12 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   console_boot feeder4 "$dir/log4"
   grep -a -q "installer: created .* for root (no password yet" "$dir/log4" || { echo "fourth boot FAILED: the installer did not make a system without a password"; exit 1; }
   grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
+  grep -a -q "^authd: the first password is set, hashed with $production" "$dir/log4" || { echo "fourth boot FAILED: the login service of a release does not say that it hashes with the production parameters"; exit 1; }
   echo "fourth boot passed: an image without development accounts has no password until one is chosen"
   console_boot feeder5 "$dir/log5"
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
-  echo "fifth boot passed: the chosen password survived a reboot"
+  stored_with "$production" "$dir/log5" || { echo "fifth boot FAILED: /etc/shadow does not hold a hash with the production parameters"; exit 1; }
+  echo "fifth boot passed: the chosen password survived a reboot, hashed with the production parameters"
 
   # Sixth boot: the same disk, which now holds a filesystem, attached read-only. It is mounted and
   # served; every change is refused, and not one byte of the image is written.
@@ -760,5 +782,70 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   [ "$(cksum <"$fresh")" = "$sum" ] || { echo "sixth boot FAILED: the read-only disk image changed"; exit 1; }
   [ -z "$(find "$fresh" -newer "$dir/fresh.stamp")" ] || { echo "sixth boot FAILED: the read-only disk image was written to"; exit 1; }
   echo "sixth boot passed: a formatted read-only disk is served read-only"
+
+  # Seventh to ninth boot: a disk whose password was hashed with weaker parameters, as every image
+  # did once (here the kernel with the development accounts sets it). The next sign-in on an image
+  # with the production parameters accepts it and stores it with those; after a reboot it still
+  # signs in, and is not hashed again.
+  fresh=$dir/unset.img
+  drive_opts=""
+  weak='m=4096,t=2,p=1'
+  feeder7() {
+    await "New password: " 180 && feed 'correct horse\n'
+    await "Again: " && feed 'correct horse\n'
+    await "login: password set; sign in as root" 90
+  }
+  feeder8() {
+    await "no display device: headless mode" 180
+    await "login: " 120 && feed 'root\n'
+    root_session
+    await "login: " && feed 'root\n'
+    root_session
+  }
+  release_image=$image
+  image=target/aarch64-unknown-none-softfloat/$profile/kernel
+  console_boot feeder7 "$dir/log7"
+  grep -a -q "^authd: the first password is set, hashed with $weak" "$dir/log7" || { echo "seventh boot FAILED: the password was not stored with the weaker parameters"; exit 1; }
+  image=$release_image
+  console_boot feeder8 "$dir/log8"
+  # (the message can land behind the shell's prompt, so it is not looked for as a line)
+  [ "$(tr -d '\r' <"$dir/log8" | grep -a -oF "authd: the password of root is now hashed with $production (it was $weak)" | wc -l)" -eq 1 ] || { echo "eighth boot FAILED: a password with a weak hash was not hashed again, once, at the sign-in"; exit 1; }
+  # and four wrong passwords lock the account as the production policy says: for 30 s
+  feeder9() {
+    feeder5
+    for pw in wrongone wrongtwo wrongthree wrongfour; do
+      await "login: " && feed 'root\n'
+      await "Password: " && feed "$pw\n"
+      await "Login incorrect" 90
+    done
+    await "login: " && feed 'root\n'
+    await "Password: " && feed 'correct horse\n'
+    await "Login locked: too many failed attempts, try again in " 30
+    await " seconds"
+  }
+  console_boot feeder9 "$dir/log9"
+  # more than the 3 s of an image with the development accounts; the last attempt has to come within
+  # 26 s of the fourth failure
+  tr -d '\r' <"$dir/log9" | grep -a -qE "try again in ([4-9]|[1-2][0-9]|30) seconds$" || { echo "ninth boot FAILED: the lock is not the one of the production policy"; exit 1; }
+  ! grep -a -q "authd: the password of root" "$dir/log9" || { echo "ninth boot FAILED: the stronger hash was not kept"; exit 1; }
+  stored_with "$production" "$dir/log9" || { echo "ninth boot FAILED: /etc/shadow does not hold the stronger hash"; exit 1; }
+  echo "ninth boot passed: a password with a weak hash was hashed again at the next sign-in, and the production lockout holds"
+
+  # Tenth boot: the power went off right after the fourth failure was answered, and the lock is still
+  # there. Its 30 s may have passed meanwhile; then the next failure locks again, which it would not do
+  # if the four had been forgotten. So of two wrong passwords one is refused because of a lock.
+  feeder10() {
+    await "no display device: headless mode" 180
+    for pw in wrongfive wrongsix; do
+      await "login: " 120 && feed 'root\n'
+      await "Password: " && feed "$pw\n"
+      await "Login " 90
+    done
+    await "login: " 30
+  }
+  console_boot feeder10 "$dir/log10"
+  grep -a -q "Login locked: too many failed attempts" "$dir/log10" || { echo "tenth boot FAILED: a restart forgot the failed sign-ins"; exit 1; }
+  ! grep -a -q "authd: /var/lib/authd/lockout" "$dir/log10" || { echo "tenth boot FAILED: the stored failed sign-ins could not be used"; exit 1; }
+  echo "tenth boot passed: an account that was locked is still locked after a restart"
 fi
 echo "boot test passed"

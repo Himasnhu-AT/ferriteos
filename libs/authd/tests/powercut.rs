@@ -2,6 +2,7 @@
 //! real disk format, stopped after every request in turn and then booted again from the disk.
 use authd::argon2::{Params, ZERO_BLOCK};
 use authd::firstboot;
+use authd::lockout::{Policy, Table};
 use authd::phc::PasswordHash;
 use authd::sysfs::{self, Errno, SystemFs};
 use authd::userdb::UserDb;
@@ -241,6 +242,9 @@ fn check_installed(m: &mut Machine, when: &str) {
         ("/etc/passwd", 0o644, 0, 0, Some(f.passwd)),
         ("/etc/group", 0o644, 0, 0, Some(f.group)),
         ("/etc/shadow", 0o600, 50, 50, Some(f.shadow)),
+        ("/var", 0o755, 0, 0, None),
+        ("/var/lib", 0o755, 0, 0, None),
+        (sysfs::STATE_DIR, 0o700, 50, 50, None),
         ("/etc/installed", 0o644, 0, 0, Some("installed\n".into())),
     ];
     for (path, mode, uid, gid, text) in want {
@@ -345,6 +349,68 @@ fn an_installed_system_is_left_alone() {
     assert_eq!(install(&mut m), Ok(true));
     let asked = sysfs::install(&mut m, || panic!("nothing is needed"));
     assert_eq!(asked, Ok(false));
+}
+
+#[test]
+fn a_disk_from_before_the_login_service_had_a_directory_gets_one() {
+    for cut in 0.. {
+        let disk = Disk::blank();
+        let mut m = Machine::boot(&disk);
+        install(&mut m).unwrap();
+        m.server.vfs_mut().rmdir("/", sysfs::STATE_DIR).unwrap();
+        m.server.vfs_mut().rmdir("/", "/var/lib").unwrap();
+        m.server.vfs_mut().commit().unwrap();
+        m.requests = 0;
+        m.budget = cut;
+        let finished = install(&mut m).is_ok();
+        drop(m);
+        let mut m = Machine::boot(&disk);
+        assert_eq!(install(&mut m), Ok(false));
+        drop(m);
+        let when = format!("a directory added, cut behind request {cut}");
+        check_installed(&mut Machine::boot(&disk), &when);
+        if finished {
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_power_cut_while_the_failed_logins_are_stored_leaves_the_old_state_or_the_new_one() {
+    let policy = Policy::DEFAULT;
+    let mut table = Table::new();
+    let mut texts = Vec::new();
+    for _ in 0..4 {
+        table.record_failure("root", 1_000, &policy).unwrap();
+        texts.push(table.save(1_000, &policy));
+    }
+    for (old, new) in [(None, &texts[0]), (Some(&texts[2]), &texts[3])] {
+        for cut in 0.. {
+            let disk = Disk::blank();
+            let mut m = Machine::boot(&disk);
+            install(&mut m).unwrap();
+            if let Some(old) = old {
+                sysfs::store_lockout(&mut m, old).unwrap();
+            }
+            m.requests = 0;
+            m.budget = cut;
+            let finished = sysfs::store_lockout(&mut m, new).is_ok();
+            drop(m);
+            let mut m = Machine::boot(&disk);
+            let found = m.read(sysfs::LOCKOUT);
+            assert!(
+                found.as_ref() == old || found.as_ref() == Some(new),
+                "after a cut behind request {cut}: {found:?}"
+            );
+            // whatever the cut left behind is not in the way of the next store
+            sysfs::store_lockout(&mut m, new).unwrap();
+            assert_eq!(m.read(sysfs::LOCKOUT).as_ref(), Some(new));
+            if finished {
+                assert_eq!(found.as_ref(), Some(new));
+                break;
+            }
+        }
+    }
 }
 
 #[test]

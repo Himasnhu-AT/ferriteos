@@ -14,8 +14,18 @@ Enforced today:
   to 127, x1 = the scope), and an upper half left at zero is closed, not open. `SYS_EXIT` and `SYS_FILTER` cannot be filtered out.
 - **Declared authority per system call** (`libs/sandbox/src/authority.rs`): one table entry per call number states what the call requires of its caller; the part
   that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
-- **Console input is a capability.** The kernel gives it to the program that runs the login, which passes it on to the session's shell. **Console output is still
-  ambient**: any process that is not confined can `SYS_WRITE`.
+- **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the session's shell. Output (`SYS_WRITE`)
+  belongs to the programs the kernel starts. A child has it if its parent holds it and may grant it, unless the parent chose a uid for the child: there, where a
+  user's session or an application starts, it has to be handed over in the spawn call, or the child has none. A forked child is a copy with every capability of
+  its parent, those it may not grant included, so it has output exactly if its parent does; threads share it, and it stays across an exec, except of a utility,
+  which is confined and has none of its own. The login hands it to the shell of a console
+  session. A desktop session and a sandboxed application get neither, so neither can write to the console (T: boot `sandbox-probe`, `escape`, and the desktop
+  session's shell).
+- **What the kernel prints about a program is the kernel's text** (`libs/sandbox/src/report.rs`). It says on the console when it refuses a spawn or memory and
+  when a program faults. A program's name in such a line is one word of at most 64 printable ASCII characters, with spaces, colons and everything else escaped
+  (`\x20`), and a job gets 16 such lines at once and then one per second; the next line that is printed says how many are missing. So an application can make
+  a line of the kernel appear that contains a word it chose, but not a prompt: no colon is printed in the word or behind it
+  (T: `libs/sandbox/tests/report.rs`, boot `escape`).
 - **`SYS_PS` is scoped by uid**: a process sees the processes of its own uid; system processes see all.
 - **Programs from files**: `SYS_SPAWN_IMAGE` (35) starts an ELF from the caller's memory under the same policy, uid, quotas and confinement as `SYS_SPAWN`. The
   execute bit is checked by the shell only; it is not a kernel boundary.
@@ -105,7 +115,7 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G2 | *Closed since: class, uid, job and quotas exist (see Status).* A process has **no class, no uid, no limits, no usage counters**. | `sched.rs:62-91` (`Thread`) |
 | G3 | **Process/thread limit is global**: `MAX_THREADS = 1024` (and, since #82, at most `MAX_UNPRIVILEGED = 128` processes that are not system processes, and `MAX_JOB_THREADS = 512` processes and threads in one job), and `MAX_EXIT_RECORDS = 256`. A spawn bomb is a system-wide denial of service, and it starves `init` restarts and `login`. | `sched.rs:127, 253, 111` |
 | G4 | *Partly closed since: per-job page quota and a kernel heap reserve (see Status).* **No memory quota.** `SYS_SHM_CREATE` allows 16 pages per call and unlimited calls; ELF/stack mapping is unaccounted. Kernel heap exhaustion is a **panic** (the documented, tested behaviour), so a memory bomb takes the whole machine down. | `syscall.rs:224-236`, `mm/uspace.rs:41`, README "Not done: memory quotas", ROADMAP M2/M20 |
-| G5 | *Partly closed since: `SYS_PS` is scoped by uid, console input is a capability, network calls need the per-process network flag; console output is still ambient.* **Ambient syscalls**, usable by every process with no capability: `SYS_PS` (lists all processes: information leak), `SYS_NET_INFO` / `SYS_NET_PING` (network), `SYS_CONSOLE_READ` and `SYS_WRITE` (the one global console: an app can print a fake `login:` prompt and read the password, so there is **no trusted path**), `SYS_UPTIME` (timing source), `SYS_GETPID`. | `syscall.rs:110, 134, 275, 386, 416, 427` |
+| G5 | *Partly closed since: `SYS_PS` is scoped by uid, console input and output are capabilities, network calls need the per-process network flag.* **Ambient syscalls**, usable by every process with no capability: `SYS_PS` (lists all processes: information leak), `SYS_NET_INFO` / `SYS_NET_PING` (network), `SYS_CONSOLE_READ` and `SYS_WRITE` (the one global console: an app can print a fake `login:` prompt and read the password, so there is **no trusted path**), `SYS_UPTIME` (timing source), `SYS_GETPID`. | `syscall.rs:110, 134, 275, 386, 416, 427` |
 | G6 | *Partly closed since: a per-process syscall filter is checked in `dispatch`; a refused call is `EPERM` and an unknown number is still `ENOSYS`, neither kills nor logs.* **No syscall filter.** `dispatch` checks nothing about the caller; an unknown number returns `ENOSYS` and the process carries on instead of being killed and logged. | `syscall.rs:107` (`dispatch`), `syscall.rs:438` (`_ => ENOSYS`) |
 | G7 | **Capabilities are freely forwardable**: new endpoints and shm get `R_GRANT` (`ipc.rs:81`, `syscall.rs:231`), so a client that is handed a service cap can pass it to anyone it can message. No revocation (ROADMAP M5 "Capability revocation: P"). Handle slots are reused immediately (`ipc.rs:123-137`), no generation tag (stale-handle confusion; low risk while processes are single-threaded). `MAX_CAPS = 64` is one global constant. | `ipc.rs:24, 81, 124` |
 | G8 | **IPC is unmetered.** No send rate, no per-process cap on queued messages (bounded only by the thread limit times 256 bytes). `send` may wait forever (`deadline_arg`). | `ipc.rs:send`, `syscall.rs:70` (`deadline_arg`) |

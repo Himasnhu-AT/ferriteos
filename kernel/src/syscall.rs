@@ -7,6 +7,7 @@ use alloc::sync::Arc;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use sandbox::authority;
+use sandbox::report::Shown;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -374,6 +375,20 @@ const NONE: u64 = u64::MAX;
 /// Most capabilities one spawn can hand to the child.
 const MAX_SPAWN_CAPS: u64 = 8;
 
+/// Says on the console that the caller was refused something, or was ended for what it did. A program
+/// can bring that about as often as it likes, so a job gets only so many lines
+/// ([sandbox::report::Reports]); the next one that is printed says how many are missing. A name in
+/// `what` that came from a program goes through [Shown], and no colon follows it: on a terminal where the
+/// line wraps, the name `/xxxlogin` and a colon would make a row that begins with a prompt.
+pub(crate) fn report(what: core::fmt::Arguments) {
+    let meter = sched::with_current(|t| t.meter.clone());
+    match meter.reports().admit(crate::desktop::uptime_ms()) {
+        Some(0) => crate::println!("{what}"),
+        Some(n) => crate::println!("{what} ({n} earlier messages about this job not shown)"),
+        None => {}
+    }
+}
+
 /// Starts a program and records its parent. A table that cannot hold the capabilities, or too many
 /// processes, are errors.
 fn start_program(
@@ -388,8 +403,9 @@ fn start_program(
         Ok(id) => {
             if let sched::Origin::ProcessAs(uid) = origin {
                 crate::println!(
-                    "sandbox: pid {} started {name} as pid {id} with uid {uid}",
-                    current_id()
+                    "sandbox: pid {} started {} as pid {id} with uid {uid}",
+                    current_id(),
+                    Shown(name)
                 );
             }
             500 + id as u64
@@ -399,20 +415,21 @@ fn start_program(
 }
 
 /// The error number for a program that was not started. A refusal by the policy or the quota is
-/// also counted and reported on the console.
+/// also counted and reported on the console ([report]).
 fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     match e {
         crate::proc::SpawnError::Denied(d) => {
             let n = sched::with_current(|t| (t.id, t.ident));
             #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
-            crate::println!(
-                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {name}: {d}",
+            report(format_args!(
+                "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {} ({d})",
                 n.0,
                 n.1.class,
                 n.1.uid,
-                n.1.depth
-            );
+                n.1.depth,
+                Shown(name)
+            ));
             match d {
                 sandbox::Deny::SystemProgram | sandbox::Deny::SetUid => EPERM,
                 sandbox::Deny::BadUid => EINVAL,
@@ -423,7 +440,10 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
             let id = current_id();
-            crate::println!("sandbox: pid {id} may not start {name}: job memory quota ({r:?})");
+            report(format_args!(
+                "sandbox: pid {id} may not start {} (job memory quota: {r:?})",
+                Shown(name)
+            ));
             ENOMEM
         }
         crate::proc::SpawnError::NoMemory | crate::proc::SpawnError::Map(_) => ENOMEM,
@@ -598,9 +618,9 @@ fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
         Ok(()) => 0,
         Err(MapError::Quota(r)) => {
             let id = current_id();
-            crate::println!(
+            report(format_args!(
                 "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
-            );
+            ));
             ENOMEM
         }
         Err(MapError::OutOfMemory) => ENOMEM,
@@ -875,6 +895,11 @@ fn kill_group(group: u64, sig: u64) -> u64 {
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
+    #[cfg(feature = "selftest")]
+    assert!(
+        !sched::with_process(|t| t.confined && t.caps.console_output(0).is_some()),
+        "a confined process holds console output"
+    );
     let (unfiltered, admitted) = sched::with_process(|t| {
         let caller = authority::Caller {
             confined: t.confined,
@@ -927,8 +952,10 @@ fn dispatch(f: &mut Frame) {
             if fd != 1 && fd != 2 || len > 64 * 1024 {
                 return f.x[0] = EINVAL;
             }
-            if confined() {
-                return f.x[0] = EPERM; // a utility writes only to the capabilities it was given
+            // console output is never ambient: the caller must hold it. What is confined never does
+            // and writes only to the streams it was given
+            if sched::with_process(|t| t.caps.console_output(ipc::R_SEND).is_none()) {
+                return f.x[0] = EPERM;
             }
             let (len, _io) = crate::mm::heap::io_len(len);
             match user_read(ptr, len) {
@@ -1010,10 +1037,10 @@ fn dispatch(f: &mut Frame) {
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
                     #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
-                    crate::println!(
+                    report(format_args!(
                         "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
                         current_id()
-                    );
+                    ));
                     ENOMEM
                 }
                 Err(crate::mm::uspace::ShmError::NoMemory) => ENOMEM,
@@ -1346,30 +1373,22 @@ fn dispatch(f: &mut Frame) {
             None => EBADF,
         },
         SYS_CONSOLE_CAP => {
-            // a0 = 0 for input, 1 for output. Output can be minted by any process that is not a
-            // confined utility. Input cannot be minted: the result is a copy of a capability for it
-            // that the caller already holds and may pass on (R_GRANT), and EPERM without one.
+            // a0 = 0 for input, 1 for output. Neither can be made from nothing: the result is a copy
+            // of a capability for it that the caller already holds and may pass on (R_GRANT), and
+            // EPERM without one. The copy has a handle, to be given to a child as a stream.
             if confined() {
                 return f.x[0] = EPERM;
             }
-            let cap = match a0 {
-                0 => {
-                    let held = sched::with_process(|t| {
-                        t.caps.console_input(ipc::R_RECV | ipc::R_GRANT).cloned()
-                    });
-                    match held.map(|c| c.derive(ipc::R_RECV | ipc::R_GRANT, None)) {
-                        Some(Ok(c)) => c,
-                        _ => return f.x[0] = EPERM,
-                    }
-                }
-                1 => Cap {
-                    obj: Obj::Console(ipc::Console::Out),
-                    rights: ipc::R_SEND | ipc::R_GRANT,
-                    badge: 0,
-                },
+            let (input, output) = (ipc::R_RECV | ipc::R_GRANT, ipc::R_SEND | ipc::R_GRANT);
+            let held = match a0 {
+                0 => sched::with_process(|t| t.caps.console_input(input).cloned()),
+                1 => sched::with_process(|t| t.caps.console_output(output).cloned()),
                 _ => return f.x[0] = EINVAL,
             };
-            add_cap_emfile(cap)
+            match held {
+                Some(c) => add_cap_emfile(c),
+                None => EPERM,
+            }
         }
         SYS_STREAM_WRITE => {
             // a0 = stream capability (pipe write end, terminal or console output), a1/a2 = data, a3 = timeout
@@ -2249,14 +2268,14 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         signal::leave_kernel(f, None, false);
         return;
     }
-    crate::println!(
+    report(format_args!(
         "user fault in pid {}: EC={:#x} ESR={:#x} ELR={:#x} FAR={:#x} - process killed",
         500 + sched::current_pid(),
         ec,
         esr,
         f.elr,
         far
-    );
+    ));
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     sched::exit_process(sched::EXIT_FAULT)

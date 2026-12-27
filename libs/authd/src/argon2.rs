@@ -48,8 +48,9 @@ pub enum Error {
 }
 
 impl Params {
-    /// OWASP's minimum for Argon2id (19 MiB, 2 passes, 1 lane): the most a QEMU guest with a
-    /// single-threaded service can reasonably afford per login, and still memory-hard.
+    /// The production parameters: OWASP's minimum for Argon2id (19 MiB, 2 passes, 1 lane), the most
+    /// a QEMU guest with a single-threaded service can reasonably afford per login, and still
+    /// memory-hard.
     pub const DEFAULT: Params = Params {
         m_kib: 19 * 1024,
         t: 2,
@@ -70,8 +71,27 @@ impl Params {
     }
 
     /// Number of 1 KiB blocks actually used (m' in the RFC). Only meaningful after validate().
-    pub fn blocks(&self) -> usize {
+    pub const fn blocks(&self) -> usize {
         (4 * self.p * (self.m_kib / (4 * self.p))) as usize
+    }
+
+    /// The work of one hash: KiB filled, all passes together. The time it takes is proportional to
+    /// this (the lanes are computed one after the other).
+    pub fn work(&self) -> u64 {
+        u64::from(self.m_kib) * u64::from(self.t)
+    }
+
+    /// True if a hash with these parameters costs a guesser less than one with `wanted`: it needs
+    /// less memory, or less work.
+    pub fn weaker_than(&self, wanted: &Params) -> bool {
+        self.m_kib < wanted.m_kib || self.work() < wanted.work()
+    }
+}
+
+/// As in a stored hash: `m=<KiB>,t=<passes>,p=<lanes>`.
+impl core::fmt::Display for Params {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "m={},t={},p={}", self.m_kib, self.t, self.p)
     }
 }
 
@@ -158,7 +178,15 @@ fn compress(r: &Block) -> Block {
     z
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// KiB filled by the hashes this thread computed: the work a test sees being done.
+    pub static FILLED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
 fn fill_block(mem: &mut [Block], prev: usize, refb: usize, cur: usize, xor: bool) {
+    #[cfg(test)]
+    FILLED.set(FILLED.get() + 1);
     let mut r = ZERO_BLOCK;
     for (i, w) in r.iter_mut().enumerate() {
         *w = mem[prev][i] ^ mem[refb][i];
@@ -311,6 +339,8 @@ pub fn argon2id(
     for lane in 0..params.p {
         for j in 0..2u32 {
             blake2b_long(&mut bytes, &[&h0, &j.to_le_bytes(), &lane.to_le_bytes()]);
+            #[cfg(test)]
+            FILLED.set(FILLED.get() + 1);
             let blk = &mut mem[lane as usize * q + j as usize];
             for (w, c) in blk.iter_mut().zip(bytes.chunks_exact(8)) {
                 let mut x = [0u8; 8];
