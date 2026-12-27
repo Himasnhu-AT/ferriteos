@@ -163,7 +163,7 @@ pub struct Codes<'a>(&'a [u8]);
 
 impl<'a> Codes<'a> {
     fn parse(mut list: Reader<'a>) -> Result<Codes<'a>, Error> {
-        if list.is_empty() || list.remaining() % 2 != 0 {
+        if list.is_empty() || !list.remaining().is_multiple_of(2) {
             return Err(Error::BadLength);
         }
         Ok(Codes(list.rest()))
