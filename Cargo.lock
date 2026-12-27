@@ -239,6 +239,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "termios"
+version = "0.1.0"
+
+[[package]]
 name = "tls"
 version = "0.1.0"
 dependencies = [
@@ -250,6 +254,7 @@ name = "tty"
 version = "0.1.0"
 dependencies = [
  "jobctl",
+ "termios",
 ]
 
 [[package]]

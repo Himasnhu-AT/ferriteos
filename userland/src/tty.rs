@@ -1,7 +1,7 @@
 //! Terminals: a pair of handles whose bytes are moved with [crate::stream_read] and
 //! [crate::stream_write]. The functions return 0 or more, or a negative error.
 use crate::{SYS_TTY_CONTROL, SYS_TTY_OPEN, syscall, syscall2};
-pub use tty::{Termios, Winsize, cc, iflag, lflag, oflag};
+pub use termios::{Termios, Winsize, cc, iflag, lflag, oflag};
 
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;

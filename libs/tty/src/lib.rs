@@ -18,11 +18,10 @@ extern crate alloc;
 
 mod access;
 mod ring;
-mod settings;
 
 pub use access::{Access, Caller, Owner, Refused, Use};
 use ring::Ring;
-pub use settings::{Termios, Winsize, cc, iflag, lflag, oflag};
+pub use termios::{Termios, Winsize, cc, iflag, lflag, oflag};
 
 /// Bytes of typed input that wait for a reader, the line that is being typed included.
 pub const INPUT: usize = 4096;
