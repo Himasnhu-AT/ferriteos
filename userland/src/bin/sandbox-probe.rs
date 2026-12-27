@@ -1168,7 +1168,7 @@ fn interrupted<T>(bell: u64, request: impl FnOnce() -> T) -> T {
     WAITER.store(gettid(), SeqCst);
     ANSWERED.store(0, SeqCst);
     let stack = mmap_anon(STACK, PROT_READ | PROT_WRITE);
-    if stack <= 0 || sigaction(SIGUSR1, on_signal as *const () as usize, 0) != 0 {
+    if stack <= 0 || sigaction(SIGUSR1, on_signal as *const () as usize, 0) < 0 {
         fail(265, "no stack or no signal handler");
     }
     let tid = AtomicU32::new(u32::MAX);
@@ -1182,7 +1182,7 @@ fn interrupted<T>(bell: u64, request: impl FnOnce() -> T) -> T {
     let r = request();
     ANSWERED.store(1, SeqCst);
     thread_join(&tid, id as u32);
-    if munmap(stack as u64, STACK) != 0 || sigaction(SIGUSR1, SIG_DFL, 0) != 0 {
+    if munmap(stack as u64, STACK) != 0 || sigaction(SIGUSR1, SIG_DFL, 0) < 0 {
         fail(265, "cannot give the stack or the handler back");
     }
     r

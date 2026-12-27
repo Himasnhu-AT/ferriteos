@@ -107,8 +107,8 @@ struct Binding {
     cred: Cred,
     /// The directory the badge is confined beneath (held with [Vfs::pin] while bound), if any.
     root: Option<Ino>,
-    /// How many sessions were opened with the badge.
-    opened: u64,
+    /// The number of the session opened last with the badge, or where they start.
+    last_number: u64,
 }
 
 struct Session {
@@ -137,7 +137,7 @@ struct Listing {
 pub struct Server {
     vfs: Vfs,
     sessions: [Option<Session>; MAX_SESSIONS],
-    /// Where the numbers of sessions start (see [Server::set_session_base]).
+    /// Where the numbers of the sessions of the next badge that is bound start.
     session_base: u64,
     /// Slots that can never hold a session again (see [Server::retire_slot]).
     retired: [bool; MAX_SESSIONS],
@@ -261,15 +261,15 @@ impl Server {
             .ok_or(EMFILE)?;
         // counted for each badge: from a count of all sessions a confined one could tell when others
         // are opened
-        let mut number = self.session_base;
+        let mut number = 0;
         if let Some(b) = self
             .bindings
             .iter_mut()
             .flatten()
             .find(|b| b.badge == badge)
         {
-            b.opened += 1;
-            number = number.wrapping_add(b.opened);
+            b.last_number = b.last_number.wrapping_add(1);
+            number = b.last_number;
         }
         self.sessions[i] = Some(Session {
             badge,
@@ -283,8 +283,9 @@ impl Server {
     }
 
     /// The number of the session in `slot`, if there is one: another one each time a session is
-    /// opened with the same (bound) badge, so that a client can tell when its session was ended and
-    /// opened again.
+    /// opened with the same badge, also when the badge was unbound and bound again in between, so
+    /// that a client can tell when its session was ended and opened again. 0 if the badge is not
+    /// bound.
     pub fn session_number(&self, slot: usize) -> Option<u64> {
         self.sessions.get(slot)?.as_ref().map(|s| s.number)
     }
@@ -367,8 +368,9 @@ impl Server {
             badge,
             cred,
             root,
-            opened: 0,
+            last_number: self.session_base,
         });
+        self.session_base = self.session_base.wrapping_add(1 << 32);
         Ok(())
     }
 
