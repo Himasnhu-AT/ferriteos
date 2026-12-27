@@ -63,6 +63,24 @@ pub fn live() -> usize {
     LIVE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// A thread that asked for the terminal can get to it just after the first process of its session has
+/// ended, a moment that ttycheck does not meet reliably. The terminal must not go to the dead session.
+#[cfg(feature = "selftest")]
+pub fn dead_session_selftest() {
+    let Ok((_master, slave)) = create(80, 24) else {
+        panic!("no terminal")
+    };
+    let gone = u32::MAX; // no process has this id
+    let late = Caller {
+        id: gone,
+        group: gone,
+        session: gone,
+        system: false,
+    };
+    assert_eq!(slave.become_controlling(late), Err(EPERM));
+    without_irq(|| assert!(SESSIONS.lock().iter().all(|(s, _)| *s != gone)));
+}
+
 #[cfg(feature = "selftest")]
 impl Drop for Shared {
     fn drop(&mut self) {
@@ -550,7 +568,7 @@ impl End {
                 if arg != 0 {
                     return Err(EPERM);
                 }
-                self.become_controlling()
+                self.become_controlling(me())
             }
             Request::LeaveSession => {
                 slave_only()?;
@@ -605,8 +623,7 @@ impl End {
             .map_err(Error::code)
     }
 
-    fn become_controlling(&self) -> Result<u64, u64> {
-        let me = me();
+    fn become_controlling(&self, me: Caller) -> Result<u64, u64> {
         without_irq(|| {
             let mut all = SESSIONS.lock();
             let here = Arc::as_ptr(&self.shared);
