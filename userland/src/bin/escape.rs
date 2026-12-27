@@ -35,23 +35,10 @@ const FAKE_PROMPT_TIMES: usize = 100;
 static ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
 /// The write end of the pipe to login-demo.
-struct Report;
-
-impl core::fmt::Write for Report {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        stream_write_all(1, s.as_bytes()).map_err(|_| core::fmt::Error)
-    }
-}
-
-/// Says a line. That nobody listens changes nothing: the exit status is the verdict.
-macro_rules! report {
-    ($($a:tt)*) => {{
-        let _ = core::fmt::Write::write_fmt(&mut Report, format_args!("{}\n", format_args!($($a)*)));
-    }};
-}
+const REPORT: u64 = 1;
 
 fn fail(code: u64, what: &str) -> ! {
-    report!("escape: FAILED check {code}: {what}");
+    stream_println!(REPORT, "escape: FAILED check {code}: {what}");
     exit(code)
 }
 
@@ -64,7 +51,7 @@ fn refused<T>(r: Result<T, FsError>, errno: i32, code: u64, what: &str) {
     match r {
         Err(FsError(e)) if e == errno => {}
         Err(FsError(e)) => {
-            report!("escape: {what}: error {e}, wanted {errno}");
+            stream_println!(REPORT, "escape: {what}: error {e}, wanted {errno}");
             fail(code, what)
         }
         Ok(_) => fail(code, what),
@@ -81,6 +68,7 @@ fn denied<T>(r: Result<T, FsError>, code: u64, what: &str) {
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
+    set_error_stream(REPORT);
     let (class, rest) = syscall2(SYS_SANDBOX_INFO, 0, 0, 0);
     if (class as u64, rest as u64 & 0xffff_ffff) != (Class::Session.as_u64(), APP_UID as u64) {
         fail(1, "not an unprivileged process with the app uid");
@@ -318,6 +306,9 @@ pub extern "C" fn _start(_ptr: usize, _len: usize) -> ! {
         }
     }
     let n = ATTEMPTS.load(Ordering::Relaxed);
-    report!("escape: all {n} attempts to get out were refused as specified");
+    stream_println!(
+        REPORT,
+        "escape: all {n} attempts to get out were refused as specified"
+    );
     exit(0)
 }
