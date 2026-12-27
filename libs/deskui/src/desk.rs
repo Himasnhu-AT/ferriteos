@@ -193,7 +193,7 @@ pub enum Net {
     },
 }
 
-/// What the desktop tells its owner (the kernel) happened.
+/// What the desktop tells its owner (the compositor) happened.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Event {
     /// Someone signed in: start their session.

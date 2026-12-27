@@ -1,7 +1,7 @@
 //! The Ferrite desktop shell as a library: window manager state, layout, theme, damage tracking and
 //! painting for the top bar (clock, status tray, user menu), windows (minimise, Alt-Tab), dock and
 //! pointer, the login and lock screens, plus the Terminal / System Monitor / About window contents.
-//! Pure code with no hardware access: the kernel feeds it input events, the time and system
+//! Pure code with no hardware access: the compositor feeds it input events, the time and system
 //! statistics, and presents the rectangles it repainted. Because it is deterministic integer code
 //! it is unit-tested on the host and its rendering is pinned by checksums that the boot test also
 //! checks on aarch64 (`scene`).
@@ -13,6 +13,7 @@ extern crate alloc;
 mod appwin;
 pub mod clock;
 mod desk;
+pub mod evdev;
 pub mod gx;
 pub mod host;
 mod icons;
