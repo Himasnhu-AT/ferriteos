@@ -262,6 +262,24 @@ fn http_selftest(gw: Ipv4) {
     let url = alloc::format!("http://{}:{port}/blob.bin", Ip(gw));
     run_programs(&[("wget", &[url.as_str()])], 1, 60_000);
     crate::println!("selftest: net http OK (wget through slirp)");
+    // the server answers with what it was asked; the script compares that
+    let url = alloc::format!("http://{}:{port}/echo?q=1", Ip(gw));
+    let get = ["-H", "X-Ferrite: a get", "-H", "Accept: text/plain", &url];
+    run_programs(&[("curl", &get)], 1, 60_000);
+    let post = [
+        "-XPOST",
+        "-H",
+        "X-Ferrite: a post",
+        "-H",
+        "Accept:",
+        "-d",
+        "name=ferrite",
+        "-d",
+        "n=2",
+        &url,
+    ];
+    run_programs(&[("curl", &post)], 1, 60_000);
+    crate::println!("selftest: net curl OK (GET and POST with headers)");
     https_selftest(gw);
 }
 
@@ -302,4 +320,20 @@ fn https_selftest(gw: Ipv4) {
         120_000,
     );
     crate::println!("selftest: net https OK (wget --pin, TLS 1.3 through slirp)");
+    let url = alloc::format!("https://{}:{port}/echo", Ip(gw));
+    let args = [
+        "--pin",
+        pin,
+        "--sni",
+        "ferrite.test",
+        "-H",
+        "X-Ferrite: a post over TLS",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        "{\"n\": 3}",
+        &url,
+    ];
+    run_programs(&[("curl", &args)], 1, 120_000);
+    crate::println!("selftest: net curl https OK (POST with headers)");
 }

@@ -2,7 +2,8 @@
 //! request line and headers, and a strict response-head parser.
 //!
 //! Scope, deliberately small: `http://` and `https://` (the URL parser only records the scheme and
-//! the default port 80 or 443; the TLS client lives in `libs/tls` and the tool wires it), GET only, one request per connection, no redirects followed (a 3xx is reported with its
+//! the default port 80 or 443; the TLS client lives in `libs/tls` and the tools wire it), one request
+//! per connection, no redirects followed (a 3xx is reported with its
 //! `Location`), no chunked bodies (the request is HTTP/1.0, for which a server may not chunk; a
 //! chunked answer is refused instead of being passed through as if it were the body).
 use crate::Ipv4;
@@ -156,31 +157,119 @@ impl<'a> Url<'a> {
     /// Writes `GET <path> HTTP/1.0` and the headers into `out`; returns the length, or `None` if
     /// it does not fit.
     pub fn request(&self, agent: &str, out: &mut [u8]) -> Option<usize> {
+        Request {
+            method: "GET",
+            url: self,
+            agent,
+            headers: &[],
+            body: None,
+        }
+        .write(out)
+    }
+}
+
+/// Is this a method name we send? CONNECT is not: it takes another form of target.
+pub fn valid_method(m: &str) -> bool {
+    !m.is_empty() && m.len() <= 32 && m.bytes().all(is_token) && m != "CONNECT"
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldError {
+    /// No colon.
+    NoColon,
+    /// The name is empty or has characters a header name cannot have.
+    BadName,
+    /// A control character: a line break would start another header or end the head.
+    BadValue,
+    /// `Content-Length`, `Transfer-Encoding` or `Connection`: they say where the message ends, and the
+    /// client decides that.
+    Framing,
+}
+
+/// Splits `Name: value` of a request header. The value may be empty.
+pub fn parse_field(s: &str) -> Result<(&str, &str), FieldError> {
+    let (name, value) = s.split_once(':').ok_or(FieldError::NoColon)?;
+    if name.is_empty() || !name.bytes().all(is_token) {
+        return Err(FieldError::BadName);
+    }
+    let value = value.trim_matches([' ', '\t']);
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(FieldError::BadValue);
+    }
+    let framing = ["Content-Length", "Transfer-Encoding", "Connection"];
+    if framing.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+        return Err(FieldError::Framing);
+    }
+    Ok((name, value))
+}
+
+/// The body of a request, as far as its head is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReqBody<'a> {
+    pub len: u64,
+    /// The `Content-Type`, unless the caller's headers have one.
+    pub content_type: Option<&'a str>,
+}
+
+/// A request whose head can be written. `method` and `headers` must have passed [`valid_method`] and
+/// [`parse_field`].
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    pub method: &'a str,
+    pub url: &'a Url<'a>,
+    pub agent: &'a str,
+    /// (name, value). One with the name of a header that is sent anyway replaces it; with an empty
+    /// value it removes it.
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: Option<ReqBody<'a>>,
+}
+
+impl Request<'_> {
+    /// Writes the request line and the headers into `out`; returns the length, or `None` if it does not
+    /// fit.
+    pub fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let url = self.url;
+        let ours = |name: &str| {
+            let same = |h: &(&str, &str)| h.0.eq_ignore_ascii_case(name);
+            !self.headers.iter().any(same)
+        };
         let mut w = Writer { buf: out, at: 0 };
-        w.put(b"GET ")?;
-        if self.path.starts_with('?') {
+        w.put(self.method.as_bytes())?;
+        w.put(b" ")?;
+        if url.path.starts_with('?') {
             w.put(b"/")?;
         }
-        w.put(self.path.as_bytes())?;
-        w.put(b" HTTP/1.0\r\nHost: ")?;
-        w.put(self.host_text.as_bytes())?;
-        if self.port != self.scheme.default_port() {
-            w.put(b":")?;
-            let mut digits = [0u8; 5];
-            let mut n = 0;
-            let mut v = self.port;
-            while v > 0 {
-                digits[n] = b'0' + (v % 10) as u8;
-                v /= 10;
-                n += 1;
+        w.put(url.path.as_bytes())?;
+        w.put(b" HTTP/1.0\r\n")?;
+        if ours("Host") {
+            w.put(b"Host: ")?;
+            w.put(url.host_text.as_bytes())?;
+            if url.port != url.scheme.default_port() {
+                w.put(b":")?;
+                w.number(u64::from(url.port))?;
             }
-            for i in (0..n).rev() {
-                w.put(&digits[i..=i])?;
-            }
+            w.put(b"\r\n")?;
         }
-        w.put(b"\r\nUser-Agent: ")?;
-        w.put(agent.as_bytes())?;
-        w.put(b"\r\nAccept: */*\r\nConnection: close\r\n\r\n")?;
+        if ours("User-Agent") {
+            w.field("User-Agent", self.agent)?;
+        }
+        if ours("Accept") {
+            w.field("Accept", "*/*")?;
+        }
+        if let Some(b) = self.body {
+            if let Some(t) = b.content_type
+                && ours("Content-Type")
+            {
+                w.field("Content-Type", t)?;
+            }
+            w.put(b"Content-Length: ")?;
+            w.number(b.len)?;
+            w.put(b"\r\n")?;
+        }
+        for (name, value) in self.headers.iter().filter(|h| !h.1.is_empty()) {
+            w.field(name, value)?;
+        }
+        w.put(b"Connection: close\r\n\r\n")?;
         Some(w.at)
     }
 }
@@ -196,6 +285,26 @@ impl Writer<'_> {
         self.buf.get_mut(self.at..end)?.copy_from_slice(b);
         self.at = end;
         Some(())
+    }
+
+    fn field(&mut self, name: &str, value: &str) -> Option<()> {
+        self.put(name.as_bytes())?;
+        self.put(b": ")?;
+        self.put(value.as_bytes())?;
+        self.put(b"\r\n")
+    }
+
+    fn number(&mut self, mut v: u64) -> Option<()> {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                return self.put(&digits[at..]);
+            }
+        }
     }
 }
 
@@ -348,14 +457,22 @@ pub struct Body {
 }
 
 impl Body {
+    /// The body of an answer to GET.
     pub fn new(head: &Head) -> Body {
+        Body::answering("GET", head)
+    }
+
+    /// The body of an answer to `method`. To HEAD, and with the status 204 or 304, there is none,
+    /// whatever `Content-Length` says.
+    pub fn answering(method: &str, head: &Head) -> Body {
+        let none = method == "HEAD" || matches!(head.status, 204 | 304);
         Body {
-            remaining: head.content_length,
+            remaining: if none { Some(0) } else { head.content_length },
             received: 0,
         }
     }
 
-    /// Accounts for `n` body bytes. Returns true when the announced length has been reached.
+    /// Accounts for `n` body bytes (0 is allowed). Returns true when nothing more is due.
     pub fn feed(&mut self, n: usize) -> Result<bool, BodyError> {
         let n = n as u64;
         if let Some(r) = self.remaining {

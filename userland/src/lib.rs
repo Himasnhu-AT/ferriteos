@@ -2,6 +2,7 @@
 #![no_std]
 
 pub mod console;
+pub mod fetch;
 pub mod fs;
 
 use core::arch::asm;

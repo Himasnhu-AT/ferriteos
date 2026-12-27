@@ -40,6 +40,7 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then rng_args=""; fi
 # With a NIC, throwaway servers on the host, reached through slirp (10.0.2.2 is the host): a DNS server
 # that knows ten names, a UDP server that sends each datagram back reversed, and an HTTP server with a
 # random file, which the guest fetches with wget and of which it prints the byte count and CRC-32 it saw.
+# Its /echo page answers with the request, for curl.
 # The ports reach the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit
 # SKIPPED.
 fw_args=""
@@ -55,6 +56,19 @@ open(os.path.join(www, "blob.bin"), "wb").write(data)
 open(os.path.join(out, "crc"), "w").write("%08x" % (zlib.crc32(data) & 0xFFFFFFFF))
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
+    # /echo answers with the request: the method, the headers and the body, a line each
+    def echo(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        lines = [self.command + " " + self.path] + ["%s: %s" % h for h in self.headers.items() if h[0] != "Host"]
+        answer = "".join("echo " + l + "\n" for l in lines + ["body: " + body]).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(answer)))
+        self.end_headers()
+        self.wfile.write(answer)
+    def do_POST(self): self.echo()
+    def do_GET(self):
+        if self.path.startswith("/echo"): self.echo()
+        else: super().do_GET()
 def dns(sock):
     # n0 to n9.ferrite.test are 10.99.0.0 to 10.99.0.9. No question is answered before all ten have
     # been asked, so the guest gets answers only if its lookups run at the same time. A question that
@@ -565,11 +579,26 @@ else
     crc=$(cat "$dir/crc")
     echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"
     echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
+    # what curl sent, as the server saw it: the lines of each answer directly after one another
+    echo "$out" | grep -q "selftest: net curl OK (GET and POST with headers)"
+    echoed() { # LINE...: these lines are in the output, in this order and with nothing between them
+      printf 'echo %s\n' "$@" >"$dir/want"
+      echo "$clean" >"$dir/have"
+      python3 -c 'import sys; w, h = (open(f, errors="replace").read() for f in sys.argv[1:]); sys.exit("\n" + w not in h)' "$dir/want" "$dir/have" \
+        || { echo "ktest: curl did not send this request:"; cat "$dir/want"; exit 1; }
+    }
+    echoed "GET /echo?q=1" "User-Agent: ferrite-curl" "X-Ferrite: a get" "Accept: text/plain" "Connection: close" "body: "
+    echoed "POST /echo?q=1" "User-Agent: ferrite-curl" "Content-Type: application/x-www-form-urlencoded" \
+      "Content-Length: 16" "X-Ferrite: a post" "Connection: close" "body: name=ferrite&n=2"
     if [ -n "$tls_args" ]; then
       # the guest saw the server only through the pin: wget prints the authentication it achieved
       echo "$out" | grep -q "wget: TLS 1.3 .*, server authentication: Pinned"
       [ "$(echo "$out" | grep -c "wget: HTTP 200, 300000 bytes, crc32 $crc")" = 2 ]
       echo "$out" | grep -q "selftest: net https OK (wget --pin, TLS 1.3 through slirp)"
+      echo "$out" | grep -q "curl: TLS 1.3 .*, server authentication: Pinned"
+      echo "$out" | grep -q "selftest: net curl https OK (POST with headers)"
+      echoed "POST /echo" "User-Agent: ferrite-curl" "Accept: */*" "Content-Length: 8" "X-Ferrite: a post over TLS" \
+        "Content-Type: application/json" "Connection: close" 'body: {"n": 3}'
     else
       echo "$out" | grep -q "selftest: net https SKIPPED"
     fi

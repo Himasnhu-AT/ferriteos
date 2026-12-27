@@ -11,6 +11,7 @@
 
 pub mod arp;
 pub mod checksum;
+pub mod curl_opts;
 pub mod dhcp;
 pub mod dns;
 pub mod eth;
