@@ -191,6 +191,7 @@ pub fn selftest() {
     // the EL0 ping tool, through the syscalls
     run_programs(&[("ping", &[])], 1, 15_000);
     crate::println!("selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)");
+    udp_selftest();
     dns_selftest(gw);
     http_selftest(gw);
 }
@@ -206,6 +207,19 @@ fn announced_port(file: &str) -> Option<u16> {
         .filter(|p| *p != 0)
         .unwrap_or_else(|| panic!("fw_cfg {file} is not a port number"));
     Some(port)
+}
+
+/// A program exchanges datagrams with a server that the script runs on the host.
+fn udp_selftest() {
+    let Some(port) = announced_port("opt/ferrite/udp-port") else {
+        crate::println!(
+            "selftest: net udp SKIPPED: no host server announced (fw_cfg opt/ferrite/udp-port)"
+        );
+        return;
+    };
+    let port = alloc::format!("{port}");
+    run_programs(&[("netcheck", &["udp-echo", &port])], 1, 60_000);
+    crate::println!("selftest: net udp OK (datagrams through slirp)");
 }
 
 /// Ten programs look up a name each, all at the same time. They ask the script's own DNS server,

@@ -38,9 +38,10 @@ if [ "${KTEST_NO_NET:-0}" = 1 ]; then net_args=""; fi
 rng_args="-device virtio-rng-device"
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then rng_args=""; fi
 # With a NIC, throwaway servers on the host, reached through slirp (10.0.2.2 is the host): a DNS server
-# that knows ten names, and an HTTP server with a random file, which the guest fetches with wget and of
-# which it prints the byte count and CRC-32 it saw. The ports reach the guest through fw_cfg. Without a
-# NIC or without TCP the kernel prints an explicit SKIPPED.
+# that knows ten names, a UDP server that sends each datagram back reversed, and an HTTP server with a
+# random file, which the guest fetches with wget and of which it prints the byte count and CRC-32 it saw.
+# The ports reach the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit
+# SKIPPED.
 fw_args=""
 http_port=""
 if [ "${KTEST_NO_NET:-0}" != 1 ] && [ "${KTEST_NO_RNG:-0}" != 1 ]; then
@@ -71,6 +72,14 @@ def dns(sock):
             answer = b"\xc0\x0c" + struct.pack(">HHIH4B", 1, 1, 60, 4, 10, 99, 0, name[2] - ord("0"))
             sock.sendto(m[:2] + struct.pack(">5H", 0x8180, 1, 1, 0, 0) + m[12:] + answer, who)
         asked = {}
+def udp(sock):
+    while True:
+        m, who = sock.recvfrom(65535)
+        sock.sendto(m[::-1], who)
+echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+echo.bind(("127.0.0.1", 0))
+open(os.path.join(out, "udp-port"), "w").write(str(echo.getsockname()[1]))
+threading.Thread(target=udp, args=(echo,), daemon=True).start()
 names = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 names.bind(("127.0.0.1", 0))
 open(os.path.join(out, "dns-port"), "w").write(str(names.getsockname()[1]))
@@ -111,7 +120,7 @@ PYEOF
     sleep 0.1
   done
   http_port=$(cat "$dir/port")
-  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port -fw_cfg name=opt/ferrite/dns-port,string=$(cat "$dir/dns-port")"
+  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port -fw_cfg name=opt/ferrite/dns-port,string=$(cat "$dir/dns-port") -fw_cfg name=opt/ferrite/udp-port,string=$(cat "$dir/udp-port")"
   if [ -n "$tls_args" ]; then
     fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
   fi
@@ -531,10 +540,12 @@ fi
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^net: TCP disabled: no entropy source"
   echo "$out" | grep -q "^net: DNS disabled: no entropy source"
+  echo "$out" | grep -q "^net: UDP sockets disabled: no entropy source"
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
   ! echo "$out" | grep -q "selftest: tcp OK"
 else
   echo "$out" | grep -q "^net: TCP on (288 sockets, 48 per process, 16 KiB buffers each way, seed from virtio-rng)"
+  echo "$out" | grep -q "^net: UDP on (64 sockets, 16 per process, 32 KiB queues)"
   echo "$out" | grep -q "nc: connection from 127.0.0.1:"
   echo "$out" | grep -q "^hello tcp"
   echo "$out" | grep -q "nc: received 9 bytes"
@@ -543,6 +554,9 @@ else
   echo "$out" | grep -q "^netcheck: 256 sockets at once in 6 programs"
   echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"
   if [ -n "$http_port" ]; then
+    # a program sends datagrams to the host and gets the answers
+    echo "$clean" | grep -qxF "netcheck: datagrams of up to 1472 bytes went to the host and came back"
+    echo "$out" | grep -q "selftest: net udp OK (datagrams through slirp)"
     # ten programs, one name each; the test's own DNS server answers only when it has all ten questions
     echo "$out" | grep -q "selftest: net dns OK (10 programs resolved names at the same time)"
     for i in 0 1 2 3 4 5 6 7 8 9; do
