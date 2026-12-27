@@ -131,11 +131,12 @@ pub fn state<F: SystemFs>(fs: &mut F) -> Result<State, Trouble> {
     }
 }
 
+/// The account files, and what [STATE] says.
+pub type Accounts = (Files, Result<State, Trouble>);
+
 /// The account files as they count now, and what [STATE] says. If that is of no use, nobody's sign-in
 /// depends on it: the three files count, and accounts cannot be changed.
-pub fn read<F: SystemFs>(
-    fs: &mut F,
-) -> Result<(Files, Result<State, Trouble>), (&'static str, Errno)> {
+pub fn read<F: SystemFs>(fs: &mut F) -> Result<Accounts, (&'static str, Errno)> {
     let state = state(fs);
     if let Ok(State {
         pending: Some(c), ..

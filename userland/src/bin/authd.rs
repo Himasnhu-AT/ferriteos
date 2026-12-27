@@ -809,9 +809,9 @@ pub extern "C" fn _start() -> ! {
                 reply(ep, Status::BadRequest, 0, "", NO_CAP);
             }
             Ok(Request::AddUser { user, password }) => {
-                svc.change(ep, badge as u64, "added", user, Some(password))
+                svc.change(ep, badge, "added", user, Some(password))
             }
-            Ok(Request::DeleteUser { user }) => svc.change(ep, badge as u64, "deleted", user, None),
+            Ok(Request::DeleteUser { user }) => svc.change(ep, badge, "deleted", user, None),
             Ok(Request::Account { index }) => svc.account(ep, index),
             Ok(Request::Login { user, password }) => svc.login(ep, user, password),
             Ok(Request::Logout { session }) => svc.logout(ep, session),
