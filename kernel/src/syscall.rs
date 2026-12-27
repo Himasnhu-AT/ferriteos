@@ -189,6 +189,7 @@ const _: () = {
     assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK && f::CALL == SYS_CALL);
+    assert!(f::KILL_GROUP == SYS_KILL_GROUP);
 };
 
 // every call is declared in the authority table, under its name: an undeclared number is never

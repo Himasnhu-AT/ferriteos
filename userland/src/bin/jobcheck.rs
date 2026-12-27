@@ -391,35 +391,53 @@ extern "C" fn signals_a_reader(_: usize) -> ! {
     }
 }
 
-/// Two readers of one pipe, as the shell and its utilities on a terminal: a stopped one takes nothing.
+/// Two readers of one pipe, as the shell and its utilities on a terminal: a stopped one takes nothing,
+/// whether the other one comes for the input later or waits for it already.
 fn shared_input() -> ! {
     let Ok((r, w)) = pipe() else {
         check(false, "no pipe");
         exit(1)
     };
     word(1).store(r, SeqCst);
-    let pid = job(|| {
+    word(2).store(w, SeqCst);
+    for waits in [false, true] {
+        word(0).store(0, SeqCst);
+        let pid = job(|| {
+            let mut b = [0u8; 8];
+            word(0).store(1, SeqCst);
+            let n = stream_read(word(1).load(SeqCst), &mut b, FOREVER);
+            check(n == 1 && b[0] == b'2', "not what came afterwards");
+            exit(OK)
+        });
+        passes(word(0), 0, "the reader does not run");
+        sleep_ms(50); // now it waits
+        send_to(pid, SIGSTOP);
+        expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+        if waits {
+            start(writes_later, 0);
+        } else {
+            check(stream_write(w, b"1", SOON) == 1, "cannot write");
+            sleep_ms(50); // time for the stopped one to take it
+        }
         let mut b = [0u8; 8];
-        word(0).store(1, SeqCst);
-        let n = stream_read(word(1).load(SeqCst), &mut b, FOREVER);
-        check(n == 1 && b[0] == b'2', "not what came afterwards");
-        exit(OK)
-    });
-    passes(word(0), 0, "the reader does not run");
-    sleep_ms(50); // now it waits
-    send_to(pid, SIGSTOP);
-    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
-    check(stream_write(w, b"1", SOON) == 1, "cannot write");
-    sleep_ms(50); // time for the stopped one to take it
-    let mut b = [0u8; 8];
-    check(
-        stream_read(r, &mut b, 1000) == 1 && b[0] == b'1',
-        "a stopped process took the input",
-    );
-    send_to(pid, SIGCONT);
-    check(stream_write(w, b"2", SOON) == 1, "cannot write");
-    expect(pid, 0, ChildEvent::Ended(OK as i64), "the reader");
+        check(
+            stream_read(r, &mut b, 1000) == 1 && b[0] == b'1',
+            "a stopped process took the input",
+        );
+        send_to(pid, SIGCONT);
+        check(stream_write(w, b"2", SOON) == 1, "cannot write");
+        expect(pid, 0, ChildEvent::Ended(OK as i64), "the reader");
+    }
     exit(OK)
+}
+
+extern "C" fn writes_later(_: usize) -> ! {
+    sleep_ms(100);
+    let n = stream_write(word(2).load(SeqCst), b"1", SOON);
+    check(n == 1, "cannot write");
+    loop {
+        sleep_ms(1000);
+    }
 }
 
 fn sleeper() -> ! {
