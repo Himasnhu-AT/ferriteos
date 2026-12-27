@@ -173,13 +173,13 @@ fn user_limit_boundaries() {
     }
 }
 
-#[test]
-fn one_user_leaves_room_for_another() {
-    // the kernel has room for 128 unprivileged processes and 1024 threads in all
+// One user leaves room for another: the kernel has room for 128 unprivileged processes and 1024 threads in
+// all. Checked when this is compiled.
+const _: () = {
     assert!(MAX_USER_PROCS + MAX_JOB_PROCS <= 128);
     assert!(MAX_USER_THREADS >= MAX_JOB_THREADS);
     assert!(MAX_USER_THREADS + 256 <= 1024 - SYSTEM_RESERVE);
-}
+};
 
 #[test]
 fn reserve_boundaries() {
