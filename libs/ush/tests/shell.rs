@@ -567,7 +567,7 @@ fn file_name_completion() {
 
 #[test]
 fn history_is_kept_across_sessions() {
-    use ush::history::{History, MAX, TAIL};
+    use ush::history::{History, MAX, RECALL, TAIL};
     const FILE: &str = "/home/.sh_history";
     let mut t = T::new();
     t.out("mkdir /home");
@@ -632,7 +632,7 @@ fn history_is_kept_across_sessions() {
         );
         // where the part that is read starts, a line is dropped: it can be the end of one
         let read = if size == TAIL { size } else { TAIL - 16 };
-        assert_eq!(lines.len() as u64, read / 16, "{size}");
+        assert_eq!(lines.len(), RECALL, "{size}");
         let left = t.file(FILE).len() as u64;
         assert_eq!(left, if cut { read } else { size }, "{size}");
         assert_eq!(open(&mut t).1.last(), lines.last());

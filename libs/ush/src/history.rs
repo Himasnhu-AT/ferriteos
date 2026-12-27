@@ -20,6 +20,9 @@ pub const TAIL: u64 = 32 * 1024;
 /// Length over which the file is cut down to [TAIL].
 pub const MAX: u64 = 4 * TAIL;
 
+/// Most lines a shell is given when it starts: a file of very short ones must not fill its memory.
+pub const RECALL: usize = 64;
+
 /// The history file of one user.
 pub struct History {
     path: String,
@@ -28,8 +31,8 @@ pub struct History {
 }
 
 impl History {
-    /// Opens the history in the directory `home`, or starts one. Returns it with the lines at its end,
-    /// the oldest first.
+    /// Opens the history in the directory `home`, or starts one. Returns it with the last lines in it,
+    /// at most [RECALL], the oldest first.
     pub fn open<S: Sys>(sys: &mut S, home: &str) -> Res<(History, Vec<String>)> {
         let mut history = History {
             path: path::resolve(home, FILE)?,
@@ -40,11 +43,14 @@ impl History {
             return Ok((history, Vec::new()));
         };
         let data = history.tail(sys, size)?;
-        let lines: Vec<String> = String::from_utf8_lossy(&data)
+        let mut lines: Vec<String> = String::from_utf8_lossy(&data)
             .lines()
+            .rev()
             .filter(|l| !l.is_empty())
+            .take(RECALL)
             .map(String::from)
             .collect();
+        lines.reverse();
         history.last = lines.last().cloned().unwrap_or_default();
         Ok((history, lines))
     }
