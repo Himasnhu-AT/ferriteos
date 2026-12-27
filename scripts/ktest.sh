@@ -1023,7 +1023,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "Login incorrect" 90
     sign_in root 'better horse' '# '
     # for the thirteenth boot: a disk from before there was an audit log
-    feed 'rm -r /var/log/audit\n' && await '# '
+    feed 'mv /var/log /var/old\n' && await '# '
     sign_out
   }
   console_boot feeder12 "$dir/log12"
@@ -1042,7 +1042,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   feeder13() {
     await "no display device: headless mode" 180
     sign_in root 'better horse' '# '
-    feed 'ls /var/log\n' && await '# '
+    feed 'ls /var/log\n' && await "/var/log: no such file or directory" && await '# '
     sign_out
   }
   console_boot feeder13 "$dir/log13"
