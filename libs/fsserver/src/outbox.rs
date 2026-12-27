@@ -156,7 +156,7 @@ mod tests {
         let mut o = Outbox::new();
         let mut waited = 0;
         for now in 0..2 * IMPATIENT_MS {
-            let r = o.offer(3, (now, now + 100), (), |_, wait| {
+            let r = o.offer(3, (now, now + 100), 'w', |_, wait| {
                 waited += u32::from(wait);
                 Sent::Waiting
             });
