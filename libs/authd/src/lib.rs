@@ -14,6 +14,7 @@ pub mod blake2b;
 pub mod defaults;
 pub mod firstboot;
 pub mod lockout;
+pub mod patience;
 pub mod phc;
 pub mod sysfs;
 pub mod userdb;

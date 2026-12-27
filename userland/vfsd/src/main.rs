@@ -27,6 +27,7 @@ use fsproto::wire::*;
 use fsserver::{Buf, Channel, MAX_SESSIONS, Outbox, Sent, Server};
 use linked_list_allocator::LockedHeap;
 use persist::{Options, Origin};
+use sandbox::report::Reports;
 use userland::*;
 
 /// The heap of a file service without a disk: the tree (up to FS_CAPACITY) and room to grow a file.
@@ -48,8 +49,8 @@ const EBUSY_BLK: i64 = -16;
 /// waits for it, so one that is alive but slow to get to its receive is not dropped. Nobody waits
 /// for a session's client in the meantime (see [Outbox]).
 const REPLY_TIMEOUT_MS: u64 = CALL_TIMEOUT_MS;
-/// How long the first attempt to answer a client waits for it to get from its request to its receive, if
-/// the [Outbox] says it may: until the second clock tick from now.
+/// How long an attempt to answer a client waits for it to get from its request to its receive, if the
+/// [Outbox] says it may: until the second clock tick from now.
 const A_MOMENT_MS: u64 = 1;
 /// Refusals of unbound badges that can be waiting to be taken at once; further ones are dropped.
 const MAX_REFUSALS: usize = 4;
@@ -437,7 +438,7 @@ fn end_applications(
     release_ended(server, links, outbox);
 }
 
-/// The first attempt to hand over an answer. Returns it if that settled it; else it is in the outbox.
+/// The first attempts to hand over an answer. Returns it if that settled it; else it is in the outbox.
 fn offer(outbox: &mut Outbox<Owed>, key: usize, o: Owed) -> Option<(Owed, Sent)> {
     let now = uptime_ms();
     outbox.offer(key, (now, now + REPLY_TIMEOUT_MS), o, try_reply)
@@ -458,6 +459,29 @@ fn try_reply(o: &Owed, wait: bool) -> Sent {
     }
 }
 
+/// Lines about sessions that were dropped, for the confined ones and for the others: a client can bring one
+/// about with every second request, and an application must not use up what is said about the others.
+static DROPPED: [Reports; 2] = [const { Reports::new() }; 2];
+
+fn say_dropped(server: &Server, badge: u64, outcome: Sent) {
+    let confined = server.root_of(badge).is_some();
+    let Some(unsaid) = DROPPED[usize::from(confined)].admit(uptime_ms()) else {
+        return;
+    };
+    let why = if outcome == Sent::Gone {
+        "client exited before taking its answer"
+    } else {
+        "client unresponsive"
+    };
+    if unsaid == 0 {
+        print(&alloc::format!("vfsd: {why}, dropping session\n"));
+    } else {
+        print(&alloc::format!(
+            "vfsd: {why}, dropping session ({unsaid} more since the last such line)\n"
+        ));
+    }
+}
+
 /// What follows once an answer has been taken or given up on.
 fn settle(
     server: &mut Server,
@@ -474,11 +498,7 @@ fn settle(
     }
     if outcome != Sent::Taken {
         // the client is gone or stuck: forget it and release what it held open
-        print(if outcome == Sent::Gone {
-            "vfsd: client exited before taking its answer, dropping session\n"
-        } else {
-            "vfsd: client unresponsive, dropping session\n"
-        });
+        say_dropped(server, o.badge, outcome);
         if let Some(child) = o.delegated {
             let _ = server.revoke(o.badge, child);
         }
