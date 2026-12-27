@@ -1,4 +1,4 @@
-//! The byte-stream protocol between the desktop in the kernel and the EL0 session daemon `deskd`.
+//! The byte-stream protocol between the desktop and the session daemon `deskd`.
 //!
 //! One pipe carries [`ToDeskd`] messages, the other [`FromDeskd`] messages. Every message is a frame:
 //! one type byte, a 16-bit little-endian payload length, the payload. A frame is never longer than
@@ -18,6 +18,7 @@ extern crate alloc;
 use alloc::{string::String, vec::Vec};
 
 pub mod files;
+pub mod link;
 pub mod session;
 pub mod supervise;
 

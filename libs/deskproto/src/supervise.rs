@@ -1,4 +1,4 @@
-//! When a session daemon that ended is started again. The kernel's supervisor does the starting;
+//! When a session daemon that ended is started again ([crate::link] does it), or a compositor (the kernel does);
 //! the decision is here, where host tests can run it.
 
 /// The pause before the first, second, ... restart in a row. After the last, the daemon is left
