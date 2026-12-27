@@ -55,7 +55,7 @@ class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
 srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), functools.partial(H, directory=www))
 if len(sys.argv) > 4:
-    # a TLS 1.3-only server on a second port, with an Ed25519 certificate; the guest pins its hash
+    # a TLS 1.3-only server on a second port; the guest pins the hash of its certificate, or verifies it
     import ssl, hashlib, threading
     cert, key = sys.argv[3], sys.argv[4]
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -71,13 +71,19 @@ open(os.path.join(out, "port.tmp"), "w").write(str(srv.server_address[1]))
 os.rename(os.path.join(out, "port.tmp"), os.path.join(out, "port"))
 srv.serve_forever()
 PYEOF
-  # an Ed25519 certificate for the TLS test; without openssl's Ed25519 support the TLS test is skipped
+  # an ECDSA test authority and an RSA certificate signed by it; without openssl the TLS test is skipped
   tls_args=""
-  if command -v openssl >/dev/null && openssl req -x509 -newkey ed25519 -nodes -days 2 -subj /CN=ferrite.test \
-    -addext subjectAltName=DNS:ferrite.test -keyout "$dir/tls.key" -out "$dir/tls.crt" 2>/dev/null; then
+  if command -v openssl >/dev/null; then
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -days 2 -subj "/CN=Boot test CA" \
+      -addext keyUsage=critical,keyCertSign -keyout "$dir/ca.key" -out "$dir/ca.crt" 2>/dev/null
+    openssl req -new -newkey rsa:2048 -nodes -subj /CN=ferrite.test -keyout "$dir/tls.key" -out "$dir/tls.csr" 2>/dev/null
+    printf 'subjectAltName=DNS:ferrite.test\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\n' >"$dir/tls.ext"
+    openssl x509 -req -in "$dir/tls.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" -set_serial 2 -days 2 -sha384 \
+      -extfile "$dir/tls.ext" -out "$dir/tls.crt" 2>/dev/null
+    openssl x509 -in "$dir/ca.crt" -outform DER -out "$dir/ca.der"
     tls_args="$dir/tls.crt $dir/tls.key"
   else
-    echo "ktest: the HTTPS test is skipped: openssl with Ed25519 support is not available"
+    echo "ktest: the HTTPS test is skipped: openssl is not available"
   fi
   # shellcheck disable=SC2086
   python3 "$dir/serve.py" "$dir/www" "$dir" $tls_args &
@@ -91,7 +97,7 @@ PYEOF
   http_port=$(cat "$dir/port")
   fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
   if [ -n "$tls_args" ]; then
-    fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
+    fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin") -fw_cfg name=opt/ferrite/https-ca,string=$(od -An -v -tx1 "$dir/ca.der" | tr -d ' \n')"
   fi
 fi
 # KTEST_RAM=4G boots with that much RAM (QEMU -m); the kernel must take its size from the device tree and use all of it.
@@ -523,10 +529,13 @@ else
     echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"
     echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
     if [ -n "$tls_args" ]; then
-      # the guest saw the server only through the pin: wget prints the authentication it achieved
+      # wget prints the authentication it achieved: by the pin, by the chain to the test authority, and
+      # none against the roots of the system, so that the file arrives twice over TLS and not three times
       echo "$out" | grep -q "wget: TLS 1.3 .*, server authentication: Pinned"
-      [ "$(echo "$out" | grep -c "wget: HTTP 200, 300000 bytes, crc32 $crc")" = 2 ]
-      echo "$out" | grep -q "selftest: net https OK (wget --pin, TLS 1.3 through slirp)"
+      echo "$out" | grep -q "wget: TLS 1.3 .*, server authentication: CertificateChain"
+      [ "$(echo "$out" | grep -c "wget: HTTP 200, 300000 bytes, crc32 $crc")" = 3 ]
+      echo "$out" | grep -q "wget: TLS handshake failed: TLS error UntrustedIssuer"
+      echo "$out" | grep -q "selftest: net https OK (wget --pin, --ca and a refused stranger, TLS 1.3 through slirp)"
     else
       echo "$out" | grep -q "selftest: net https SKIPPED"
     fi

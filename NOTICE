@@ -1,4 +1,10 @@
-Ferrite OS bundles data derived from third-party fonts.
+Ferrite OS bundles data derived from third-party fonts and from Mozilla's list of certificate authorities.
+
+libs/roots/roots.der and roots.txt are made by scripts/make-root-store.py from the root certificates that
+Mozilla trusts for servers (certdata.txt of the NSS project, in the PEM form that
+https://curl.se/docs/caextract.html publishes; roots.txt records date and checksum):
+
+  Mozilla CA certificate list          Mozilla Public License 2.0, https://mozilla.org/MPL/2.0/
 
 libs/gfx/fonts/*.fgf are glyph coverage bitmaps (and libs/gfx/fonts/pointer.fgp the arrow pointer image)
 baked by tools/fontgen/gen.py:

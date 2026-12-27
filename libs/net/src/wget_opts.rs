@@ -1,12 +1,11 @@
 //! Command line of the `wget` tool, parsed without a process around it so every rule is tested.
 //!
-//!   wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL
+//!   wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca CERTHEX] URL
 //!
-//! For `https://` exactly one of the three trust options is required: there is no default policy,
-//! because the only policy that would work with most servers (no authentication) must never be
-//! chosen silently, and certificate verification exists for Ed25519 only (no ECDSA or RSA verifier).
-//! The three options are refused on `http://` URLs, and `--sni` is allowed only with https; these
-//! checks need the URL's scheme and are done by [`Options::check_scheme`].
+//! Without a trust option an `https://` server is verified against the roots shipped with the system.
+//! At most one of the three options takes the place of that; none of them is ever chosen silently.
+//! They are refused on `http://` URLs, and `--sni` is allowed only with https; these checks need the
+//! URL's scheme and are done by [`Options::check_scheme`].
 use crate::hex::{self, HexError};
 use crate::http::Scheme;
 
@@ -17,13 +16,14 @@ pub enum Trust<'a> {
     Insecure,
     /// `--pin HEX`: SHA-256 of the server's leaf certificate (DER).
     Pin([u8; 32]),
-    /// `--ca-ed25519 HEX`: a trust-anchor certificate (DER, hex encoded, still undecoded).
+    /// `--ca HEX`: the only trust anchor, a certificate (DER, hex encoded, still undecoded).
     CaHex(&'a str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options<'a> {
     pub show_body: bool,
+    /// `None`: verified against the system's roots.
     pub trust: Option<Trust<'a>>,
     pub sni: Option<&'a str>,
     pub url: &'a str,
@@ -43,12 +43,10 @@ pub enum OptError {
     Conflict,
     /// `--pin` is not exactly 64 hex digits.
     BadPin(HexError),
-    /// `--ca-ed25519` is not a hex string (the certificate itself is checked when it is used).
+    /// `--ca` is not a hex string (the certificate itself is checked when it is used).
     BadCa(HexError),
     /// A TLS option on an `http://` URL.
     TlsOptionOnHttp,
-    /// `https://` without `--insecure`, `--pin` or `--ca-ed25519`.
-    HttpsNeedsPolicy,
 }
 
 pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Options<'a>, OptError> {
@@ -79,7 +77,7 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Options<'a>,
                 let v = args.next().ok_or(OptError::MissingValue)?;
                 set_trust(Trust::Pin(hex::decode32(v).map_err(OptError::BadPin)?))?;
             }
-            "--ca-ed25519" => {
+            "--ca" => {
                 let v = args.next().ok_or(OptError::MissingValue)?;
                 if v.is_empty() {
                     return Err(OptError::BadCa(HexError::BadDigit));
@@ -114,12 +112,9 @@ pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Options<'a>,
 impl Options<'_> {
     /// Cross-checks the options against the URL's scheme.
     pub fn check_scheme(&self, scheme: Scheme) -> Result<(), OptError> {
-        match scheme {
-            Scheme::Http if self.trust.is_some() || self.sni.is_some() => {
-                Err(OptError::TlsOptionOnHttp)
-            }
-            Scheme::Https if self.trust.is_none() => Err(OptError::HttpsNeedsPolicy),
-            _ => Ok(()),
+        if scheme == Scheme::Http && (self.trust.is_some() || self.sni.is_some()) {
+            return Err(OptError::TlsOptionOnHttp);
         }
+        Ok(())
     }
 }

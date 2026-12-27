@@ -5,20 +5,19 @@ use net::http::{Body, BodyError, Head, Host, MAX_HEAD, Scheme, Url};
 use net::wget_opts::{self, OptError, Trust};
 use tls::CipherSuite;
 use tls::client::{Buffers, Client, Event, Seed};
-use tls::config::{Config, TimeSource, VerifyPolicy};
+use tls::config::{Anchors, Config, TimeSource, VerifyPolicy};
 use userland::*;
 
 /// wget: fetches one http:// or https:// URL (no redirects followed) and reports what arrived.
-///   wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL
-///   -p                 also prints the body
-///   --pin HEX          https: the server's leaf certificate must have this SHA-256 (DER) and be Ed25519
-///   --ca-ed25519 HEX   https: trust anchor, a DER certificate in hex; the chain must be Ed25519 only
-///   --insecure         https: no authentication at all (prints a warning)
-///   --sni NAME         https: the DNS name for SNI and certificate matching (required for an IP URL)
-/// https needs exactly one of the three trust options: there is no default and no silent fallback.
-/// ECDSA and RSA certificates cannot be verified (no such verifier exists), so most public sites
-/// work only with --insecure. The kernel has no trusted wall clock, so with --ca-ed25519 the validity
-/// period of the certificates is NOT checked (said on every run).
+///   wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca CERTHEX] URL
+///   -p           also prints the body
+///   --pin HEX    https: the server's own certificate must have this SHA-256 (DER); nothing else counts
+///   --ca HEX     https: trust this certificate (DER in hex) instead of the system's roots
+///   --insecure   https: no authentication at all (prints a warning)
+///   --sni NAME   https: the DNS name for SNI and certificate matching (required for an IP URL)
+/// Without a trust option the certificate chain of an https server has to lead to one of the roots
+/// shipped with the system (libs/roots). Validity periods are checked against the real-time clock,
+/// which the machine's host sets.
 /// Prints "wget: HTTP <status>, <n> bytes, crc32 <hex>". Exit 0 for a complete 2xx response, 1 for
 /// anything else (a redirect shows its Location), 2 for bad usage.
 const TIMEOUT_MS: u64 = 15_000;
@@ -29,9 +28,7 @@ const OUT_LEN: usize = 17 * 1024;
 const PLAIN_LEN: usize = 16 * 1024;
 
 fn usage() -> ! {
-    print(
-        "usage: wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca-ed25519 CERTHEX] URL\n",
-    );
+    print("usage: wget [-p] [--sni NAME] [--insecure | --pin SHA256HEX | --ca CERTHEX] URL\n");
     exit(2)
 }
 
@@ -251,14 +248,8 @@ fn fail_conn(what: &str, e: ConnError) -> ! {
 
 fn opt_error(e: OptError) -> ! {
     match e {
-        OptError::HttpsNeedsPolicy => print(
-            "wget: https needs one of --pin SHA256HEX, --ca-ed25519 CERTHEX or --insecure.\n\
-             wget: there is no default: certificate signatures are verified for Ed25519 only (no\n\
-             wget: ECDSA or RSA verifier exists), so most public sites cannot be verified, and\n\
-             wget: --insecure means nobody is authenticated.\n",
-        ),
         OptError::TlsOptionOnHttp => {
-            print("wget: --insecure, --pin, --ca-ed25519 and --sni apply to https:// URLs only\n")
+            print("wget: --insecure, --pin, --ca and --sni apply to https:// URLs only\n")
         }
         e => uprintln!("wget: bad arguments: {e:?}"),
     }
@@ -292,7 +283,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             Err(e) => fail("name lookup failed", e),
         },
     };
-    let mut anchor = [0u8; 512];
+    let mut anchor = [0u8; 2048];
     let mut anchor_len = 0;
     let mut sni = "";
     if url.scheme == Scheme::Https {
@@ -319,17 +310,14 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     Ok(n) => n,
                     Err(e) => {
                         uprintln!(
-                            "wget: --ca-ed25519: {e:?} (a certificate over {} bytes does not fit)",
+                            "wget: --ca: {e:?} (a certificate over {} bytes does not fit)",
                             anchor.len()
                         );
                         exit(2)
                     }
                 };
-                print(
-                    "wget: no trusted clock: certificate validity periods are NOT checked (expired certificates are accepted)\n",
-                );
             }
-            None => opt_error(OptError::HttpsNeedsPolicy),
+            None => {}
         }
     }
     let h = net_socket();
@@ -366,14 +354,18 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         seed.p256_random.copy_from_slice(&seed_bytes[96..]);
         seed_bytes.fill(0);
         core::hint::black_box(&seed_bytes);
+        let time = TimeSource::Unix(clock_secs());
         let policy = match opts.trust {
             Some(Trust::Insecure) => VerifyPolicy::InsecureNoAuthentication,
             Some(Trust::Pin(fingerprint)) => VerifyPolicy::PinSha256 { fingerprint },
             Some(Trust::CaHex(_)) => VerifyPolicy::Verify {
-                anchors: &anchors,
-                time: TimeSource::NoTrustedClockSkipValidity,
+                anchors: Anchors::Certificates(&anchors),
+                time,
             },
-            None => opt_error(OptError::HttpsNeedsPolicy),
+            None => VerifyPolicy::Verify {
+                anchors: Anchors::Store(roots::STORE),
+                time,
+            },
         };
         let cfg = Config {
             server_name: sni,

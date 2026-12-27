@@ -1,4 +1,4 @@
-//! wget's command line: the TLS policy is always an explicit choice.
+//! wget's command line: https is verified unless a flag says otherwise.
 use net::hex::{self, HexError};
 use net::http::Scheme;
 use net::wget_opts::{OptError, Options, Trust, parse};
@@ -26,7 +26,7 @@ fn accepted_command_lines() {
     assert_eq!(k[0], 0x00);
     assert_eq!(k[15], 0xff);
     assert_eq!(k[31], 0xff);
-    let o = p(&["--ca-ed25519", "0aFF", "https://h"]).unwrap();
+    let o = p(&["--ca", "0aFF", "https://h"]).unwrap();
     assert_eq!(o.trust, Some(Trust::CaHex("0aFF")));
 }
 
@@ -37,7 +37,7 @@ fn refused_command_lines_each_have_their_error() {
     assert_eq!(p(&["a", "b"]), Err(OptError::ExtraArgument));
     assert_eq!(p(&["--pin"]), Err(OptError::MissingValue));
     assert_eq!(p(&["--sni"]), Err(OptError::MissingValue));
-    assert_eq!(p(&["--ca-ed25519"]), Err(OptError::MissingValue));
+    assert_eq!(p(&["--ca"]), Err(OptError::MissingValue));
     assert_eq!(p(&["-x", "u"]), Err(OptError::UnknownOption));
     assert_eq!(p(&["--insecure=1", "u"]), Err(OptError::UnknownOption));
     assert_eq!(
@@ -70,26 +70,24 @@ fn refused_command_lines_each_have_their_error() {
         Err(OptError::BadPin(HexError::BadDigit))
     );
     assert_eq!(
-        p(&["--ca-ed25519", "abc", "u"]),
+        p(&["--ca", "abc", "u"]),
         Err(OptError::BadCa(HexError::OddLength))
     );
     assert_eq!(
-        p(&["--ca-ed25519", "zz", "u"]),
+        p(&["--ca", "zz", "u"]),
         Err(OptError::BadCa(HexError::BadDigit))
     );
     assert_eq!(
-        p(&["--ca-ed25519", "", "u"]),
+        p(&["--ca", "", "u"]),
         Err(OptError::BadCa(HexError::BadDigit))
     );
 }
 
 #[test]
-fn https_has_no_default_policy_and_http_takes_no_tls_options() {
+fn https_defaults_to_the_system_roots_and_http_takes_no_tls_options() {
     let none = p(&["https://h/"]).unwrap();
-    assert_eq!(
-        none.check_scheme(Scheme::Https),
-        Err(OptError::HttpsNeedsPolicy)
-    );
+    assert_eq!(none.trust, None);
+    assert_eq!(none.check_scheme(Scheme::Https), Ok(()));
     assert_eq!(none.check_scheme(Scheme::Http), Ok(()));
     let ins = p(&["--insecure", "http://h/"]).unwrap();
     assert_eq!(

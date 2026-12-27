@@ -6,6 +6,8 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- `wget https://…` verifies the server with no flags: against a root certificate store that ships with the system (Mozilla's roots, `libs/roots`), with validity checked against the clock. `--ca CERTHEX` replaces `--ca-ed25519` and takes any supported key; `--pin` works with every kind of server.
+- TLS client: ECDSA (P-256, P-384) and RSA (2048, 3072, 4096 bits) signatures on certificates and handshakes, and a search for the path through a server's certificates instead of a fixed order.
 - TLS client: servers that answer with a HelloRetryRequest can be reached. The client offers NIST P-256 next to x25519 and switches to it when asked; `libs/crypto` has a constant-time P-256 key exchange for that.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.

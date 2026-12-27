@@ -208,20 +208,24 @@ fn http_selftest(gw: Ipv4) {
     https_selftest(gw);
 }
 
-/// Fetches a file over TLS 1.3 from the host's test server (an Ed25519 certificate, authenticated
-/// by its SHA-256 pin, which the script passes through fw_cfg together with the port). The server
-/// is reached by IP, so the TLS host name comes from --sni. Without both fw_cfg entries the test
-/// says SKIPPED; a wrong pin, a failed handshake or a wrong byte count fail the boot (the script
-/// compares the byte count and CRC-32 that wget prints).
+/// Fetches a file over TLS 1.3 from the host's test server, whose RSA certificate is signed by an
+/// ECDSA test authority: once by the SHA-256 pin of the certificate and once by a chain to that
+/// authority (the script passes port, pin and authority through fw_cfg). Then, with no flags, wget has
+/// to refuse the server, because no root of the system's store knows the authority. The server is
+/// reached by IP, so the TLS host name comes from --sni. Without the fw_cfg entries the test says
+/// SKIPPED; a failed handshake, a wrong byte count or an accepted stranger fail the boot (the script
+/// compares what wget prints).
 fn https_selftest(gw: Ipv4) {
     let mut port = [0u8; 8];
     let mut pin = [0u8; 64];
-    let (Some(np), Some(nh)) = (
+    let mut ca = alloc::vec![0u8; 2048];
+    let (Some(np), Some(nh), Some(nc)) = (
         crate::fwcfg::read_file("opt/ferrite/https-port", &mut port),
         crate::fwcfg::read_file("opt/ferrite/https-pin", &mut pin),
+        crate::fwcfg::read_file("opt/ferrite/https-ca", &mut ca),
     ) else {
         crate::println!(
-            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin)"
+            "selftest: net https SKIPPED: no host TLS server announced (fw_cfg opt/ferrite/https-port, https-pin, https-ca)"
         );
         return;
     };
@@ -235,14 +239,26 @@ fn https_selftest(gw: Ipv4) {
         .map(str::trim)
         .filter(|p| p.len() == 64)
         .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/https-pin is not 64 hex digits"));
+    let ca = core::str::from_utf8(&ca[..nc]).expect("fw_cfg opt/ferrite/https-ca is not text");
     let url = alloc::format!("https://{}:{port}/blob.bin", Ip(gw));
-    run_programs(
-        &[(
-            "wget",
-            &["--pin", pin, "--sni", "ferrite.test", url.as_str()],
-        )],
-        1,
-        120_000,
+    for trust in [["--pin", pin], ["--ca", ca]] {
+        let args = [trust[0], trust[1], "--sni", "ferrite.test", url.as_str()];
+        run_programs(&[("wget", &args)], 1, 120_000);
+    }
+    let ok = crate::syscall::EXITS_OK.load(Ordering::Relaxed);
+    let args = ["--sni", "ferrite.test", url.as_str()];
+    let id = crate::proc::spawn_program_args("wget", &args).expect("spawn wget");
+    let t0 = uptime_ms();
+    while uptime_ms() < t0 + 60_000 && sched::snapshot().iter().any(|t| t.0 == id) {
+        crate::irq::wait();
+    }
+    crate::selftest::wait_gone(id);
+    assert_eq!(
+        crate::syscall::EXITS_OK.load(Ordering::Relaxed),
+        ok,
+        "wget accepted a server that no root of the system vouches for"
     );
-    crate::println!("selftest: net https OK (wget --pin, TLS 1.3 through slirp)");
+    crate::println!(
+        "selftest: net https OK (wget --pin, --ca and a refused stranger, TLS 1.3 through slirp)"
+    );
 }
