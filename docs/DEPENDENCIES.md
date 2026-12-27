@@ -6,7 +6,7 @@ All pure Rust, no_std, no build scripts that invoke a C/C++ compiler (enforced b
 |---|---|---|
 | spin 0.10 | Mutex for frame allocator | tiny, widely used |
 | linked_list_allocator 0.10 | kernel heap | |
-| font8x8 0.3 | legacy 8x8 bitmap font (`Canvas::text` in `libs/gfx`; nothing in the system draws with it today, the desktop uses the baked fonts below) | data only, no code |
+| font8x8 0.3 | legacy 8x8 bitmap font (`Canvas::text` in `libs/gfx`; the kernel writes its one message on the screen with it, the desktop uses the baked fonts below) | data only, no code |
 
 Bundled data, not crates (see `NOTICE`): `libs/gfx/fonts/*.fgf` are anti-aliased glyph coverage atlases baked from Inter (UI, proportional) and JetBrains Mono (Terminal), both SIL OFL 1.1, by `tools/fontgen/gen.py` (developer tooling: Python with Pillow and fontTools, run by hand, not part of any build). Why baked bitmaps and no font crate: the kernel target is soft-float, so a run-time outline rasteriser would be slow and its float rounding could differ from the host; reading integer coverage tables gives bit-identical pixels on the host and on aarch64 (the desktop checksum is checked in both places), adds no third-party code to audit (no new `cargo vet` exemption, no new `cargo deny` licence) and costs about 260 KiB of read-only data. The price is fixed sizes (13 px UI and mono, 11 px captions, 24 px headings) and a Latin-1 plus a few symbols character set; other characters draw as a visible box.
 

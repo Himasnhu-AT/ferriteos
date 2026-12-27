@@ -36,6 +36,8 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - `KTEST_PROFILE=release` runs the boot test against the test kernel built in the release profile.
 
 ### Changed
+- The desktop is drawn by a process, the compositor (`userland/compositor`), and no longer by the kernel ([#83](https://github.com/Himasnhu-AT/ferriteos/issues/83)). Only it gets the screen, the input devices and the power switch, as capabilities of a new system call (`SYS_DEVICE`, 64). If it dies the session ends: the kernel clears the screen, kills what the compositor had started and starts a new one at the login screen.
+- The kernel image may be 16 MiB (it was 12 MiB).
 - The syscall filter covers call numbers 0 to 127 (it was 0 to 63). `SYS_FILTER` takes the mask of calls 64 to 127 in x2 and returns that half in x2, as does `SYS_SANDBOX_INFO` selector 2; a caller that leaves it zero gives those calls up.
 - Release builds keep arithmetic overflow checks (kernel and userland); an overflow is a fail-stop panic, not a silent wrap.
 - The boot self-tests, the scripted scenarios and the programs they run are behind the `selftest` cargo feature. Without it the kernel boots straight to the desktop or the console login. `scripts/release.sh` refuses an image that contains self-tests or development accounts.
