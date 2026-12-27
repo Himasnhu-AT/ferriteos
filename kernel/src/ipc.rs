@@ -24,6 +24,7 @@ use crate::mm::uspace::Shm;
 use crate::sched;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use sandbox::handles::Handles;
 use spin::Mutex;
 
 pub const R_SEND: u8 = 1;
@@ -301,7 +302,7 @@ pub struct Msg {
 
 #[derive(Default)]
 pub struct CapTable {
-    slots: Vec<Option<Cap>>,
+    slots: Handles<Cap, MAX_CAPS>,
     /// The console output that SYS_WRITE goes to, if the process holds any. It has a place of its own
     /// and no handle, because it is what a child gets without being handed it
     /// ([sandbox::inherits_console]) and the handles of a child are those its parent named.
@@ -326,31 +327,22 @@ impl CapTable {
         self.stdout = cap.filter(|c| matches!(c.obj, Obj::Console(Console::Out)));
     }
     pub fn has_free(&self) -> bool {
-        self.slots.len() < MAX_CAPS || self.slots.iter().any(|s| s.is_none())
+        self.slots.free() > 0
     }
     /// Stores a capability; a full table hands it back (it must not be dropped under the
     /// scheduler lock, see [crate::pipe]).
-    pub fn insert(&mut self, cap: Cap) -> Result<usize, Cap> {
-        if let Some(i) = self.slots.iter().position(|s| s.is_none()) {
-            self.slots[i] = Some(cap);
-            return Ok(i);
-        }
-        if self.slots.len() >= MAX_CAPS {
-            return Err(cap);
-        }
-        self.slots.push(Some(cap));
-        Ok(self.slots.len() - 1)
+    pub fn insert(&mut self, cap: Cap) -> Result<u64, Cap> {
+        self.slots.insert(cap)
     }
     /// A capability in the table for console input that carries all of the rights `need`.
     pub fn console_input(&self, need: u8) -> Option<&Cap> {
         self.slots
             .iter()
-            .flatten()
             .find(|c| matches!(c.obj, Obj::Console(Console::In)) && c.rights & need == need)
     }
     /// Removes `rights` from every socket capability in the table.
     pub fn strip_socket_rights(&mut self, rights: u8) {
-        for c in self.slots.iter_mut().flatten() {
+        for c in self.slots.iter_mut() {
             if matches!(c.obj, Obj::Socket(_)) {
                 c.rights &= !rights;
             }
@@ -360,23 +352,19 @@ impl CapTable {
     fn send_caps_to(&self, ep: &Arc<Ep>) -> usize {
         self.slots
             .iter()
-            .flatten()
             .filter(|c| matches!(&c.obj, Obj::Endpoint(r) if r.is_sending_to(ep)))
             .count()
     }
     /// Free slots left.
     pub fn free_slots(&self) -> usize {
-        MAX_CAPS - self.slots.iter().filter(|s| s.is_some()).count()
+        self.slots.free()
     }
     pub fn get(&self, h: u64) -> Option<&Cap> {
-        self.slots.get(usize::try_from(h).ok()?)?.as_ref()
+        self.slots.get(h)
     }
     /// Takes a capability out of the table and gives it to the caller, who drops it outside any lock.
     pub fn remove(&mut self, h: u64) -> Option<Cap> {
-        usize::try_from(h)
-            .ok()
-            .and_then(|i| self.slots.get_mut(i))
-            .and_then(Option::take)
+        self.slots.remove(h)
     }
 }
 

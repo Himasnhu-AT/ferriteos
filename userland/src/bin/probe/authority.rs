@@ -98,6 +98,20 @@ const MAP_STRIDE: u64 = 0x1_0000;
 /// xorshift64*: deterministic, and good enough to pick arguments.
 struct Rng(u64);
 
+/// The last handle each slot of the capability table was seen to have (their numbers change with
+/// every use), so that random calls hit something and everything can be closed again.
+struct Held([u64; 64]);
+
+impl Held {
+    fn learn(&mut self, handle: u64) {
+        if let Some(slot) = self.0.get_mut((handle & 0xff) as usize)
+            && (handle as i64) >= 0
+        {
+            *slot = handle;
+        }
+    }
+}
+
 impl Rng {
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 >> 12;
@@ -140,9 +154,9 @@ impl Rng {
         }
     }
     /// Any argument: a handle, a length, a pointer or noise.
-    fn arg(&mut self) -> u64 {
+    fn arg(&mut self, held: &Held) -> u64 {
         match self.below(8) {
-            0 | 1 => self.below(8),
+            0 | 1 => held.0[self.below(8) as usize],
             2 => self.below(70),
             3 => self.pick(&[
                 15, 16, 17, 31, 32, 63, 64, 65, 255, 256, 257, 4095, 4096, 4097, 65535, 65536,
@@ -179,19 +193,23 @@ impl Rng {
 }
 
 /// Empties the capability table and the mappings, then puts one object of each kind into the first
-/// handles so that random small handles hit something.
-fn fuzz_reset() {
-    for h in 0..64 {
+/// slots so that random calls hit something.
+fn fuzz_reset(held: &mut Held) {
+    for h in held.0 {
         cap_close(h);
     }
     for slot in 0..MAP_SLOTS {
         shm_unmap(MAPS + slot * MAP_STRIDE);
     }
-    let _ = ep_create();
-    let _ = pipe();
-    let _ = shm_create(2);
-    let _ = net_socket();
-    cap_derive_badged(0, R_SEND | R_GRANT, 7);
+    let ep = ep_create();
+    held.learn(ep as u64);
+    if let Ok((r, w)) = pipe() {
+        held.learn(r);
+        held.learn(w);
+    }
+    held.learn(shm_create(2) as u64);
+    held.learn(net_socket() as u64);
+    held.learn(cap_derive_badged(ep as u64, R_SEND | R_GRANT, 7) as u64);
     while wait_timeout(0).0 >= 0 {}
 }
 
@@ -205,6 +223,7 @@ pub fn fuzz() -> ! {
         exit(1);
     }
     let mut rng = Rng(0x00fe_4417_e5ee_d001);
+    let mut held = Held(core::array::from_fn(|i| i as u64));
     let calls: &[u64] = &[
         SYS_WRITE,
         SYS_YIELD,
@@ -259,7 +278,7 @@ pub fn fuzz() -> ! {
     ];
     for i in 0..FUZZ_CALLS {
         if i % 256 == 0 {
-            fuzz_reset();
+            fuzz_reset(&mut held);
         }
         let mut n = match rng.below(16) {
             0 => rng.below(136),
@@ -286,12 +305,12 @@ pub fn fuzz() -> ! {
             n = SYS_GETPID;
         }
         let mut a = [
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
-            rng.arg(),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
+            rng.arg(&held),
         ];
         match n {
             // nothing readable, so nothing reaches the console
@@ -335,9 +354,19 @@ pub fn fuzz() -> ! {
         }
         // the pointers in `a` that the kernel may write through are invalid or inside the scratch
         // mapping, which holds no Rust value
-        syscall6(n, a);
+        let (r0, r1) = syscall6_ret2(n, a);
+        match n {
+            SYS_EP_CREATE | SYS_SHM_CREATE | SYS_CAP_DERIVE | SYS_CONSOLE_CAP | SYS_SOCKET
+            | SYS_ACCEPT | SYS_SERVICE => held.learn(r0 as u64),
+            SYS_PIPE if r0 >= 0 => {
+                held.learn(r0 as u64);
+                held.learn(r1);
+            }
+            SYS_RECV | SYS_RECV_REPLY if r0 >= 0 => held.learn(r1),
+            _ => {}
+        }
     }
-    fuzz_reset();
+    fuzz_reset(&mut held);
     // the process and the calls it lives on still work
     exit(u64::from(getpid() == 0 || ep_create() < 0))
 }

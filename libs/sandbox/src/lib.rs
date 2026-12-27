@@ -208,7 +208,9 @@ pub fn may_end_sibling(utility: &Identity, target: &Identity) -> bool {
 pub mod authority;
 pub mod exits;
 pub mod filter;
+pub mod handles;
 pub mod quota;
+pub mod rate;
 pub mod services;
 
 #[cfg(test)]

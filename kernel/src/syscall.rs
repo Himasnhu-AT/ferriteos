@@ -616,7 +616,7 @@ fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap 
 fn add_cap(c: Cap) -> u64 {
     // a full table hands the capability back; it is dropped here, outside the scheduler lock
     match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(i) => i as u64,
+        Ok(h) => h,
         Err(c) => {
             drop(c);
             ENOMEM
@@ -627,7 +627,7 @@ fn add_cap(c: Cap) -> u64 {
 /// Like [add_cap], but a full table is EMFILE.
 fn add_cap_emfile(c: Cap) -> u64 {
     match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(i) => i as u64,
+        Ok(h) => h,
         Err(c) => {
             drop(c);
             EMFILE
@@ -856,6 +856,14 @@ fn dispatch(f: &mut Frame) {
             }
             if a2 as usize > ipc::MAX_MSG {
                 return f.x[0] = E2BIG;
+            }
+            // over the job's rate the send is refused at once, whatever the timeout: it never waits
+            // for its turn, and the receiver is not bothered
+            if !sched::with_current(|t| {
+                t.ident.class == sandbox::Class::System
+                    || t.meter.may_send(crate::desktop::uptime_ms())
+            }) {
+                return f.x[0] = EAGAIN;
             }
             let Some(data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;

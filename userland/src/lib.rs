@@ -248,20 +248,27 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
 
 /// Raw syscall with all six arguments, returning x0.
 pub fn syscall6(n: u64, a: [u64; 6]) -> i64 {
-    let r: u64;
+    syscall6_ret2(n, a).0
+}
+
+/// Raw syscall with all six arguments, returning x0 and x1.
+pub fn syscall6_ret2(n: u64, a: [u64; 6]) -> (i64, u64) {
+    let (r, r1): (u64, u64);
     // SAFETY: svc traps into the kernel, which validates every argument. The registers a call may
     // set besides x0 (x1 and x2) are declared as outputs.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => _,
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => r1,
              inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
     }
-    r as i64
+    (r as i64, r1)
 }
 
 pub const FOREVER: u64 = u64::MAX;
 pub const ETIMEDOUT: i64 = -110;
 pub const ECHILD: i64 = -10;
 pub const EOVERFLOW: i64 = -75;
+/// The job has sent more messages lately than it may (sandbox::rate): the message was not sent.
+pub const EAGAIN: i64 = -11;
 /// Writing to a pipe nobody reads, or sending to an endpoint whose every receiver has exited.
 pub const EPIPE: i64 = -32;
 
@@ -272,8 +279,27 @@ pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
 }
 
-/// Like send, but gives up with ETIMEDOUT after timeout_ms.
+/// Like send, but gives up with ETIMEDOUT after timeout_ms. A job that is over its rate waits for its
+/// turn within that time, and gets EAGAIN if the time is over first.
 pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
+    let mut left = timeout_ms;
+    loop {
+        let t0 = uptime_ms();
+        let r = send_now(ep, msg, xfer, left);
+        if r != EAGAIN || left == 0 {
+            return r;
+        }
+        // a process whose filter has no SYS_SLEEP asks again at once: the kernel refuses cheaply
+        sleep_ms(1);
+        yield_now();
+        if left != FOREVER {
+            left = left.saturating_sub((uptime_ms() - t0).max(1));
+        }
+    }
+}
+
+/// The bare call behind [send_timeout]: a job that is over its rate gets EAGAIN at once.
+pub fn send_now(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_SEND,
         [ep, msg.as_ptr() as u64, msg.len() as u64, xfer, timeout_ms],
