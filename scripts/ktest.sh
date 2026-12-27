@@ -382,7 +382,7 @@ sh_re '^ +[0-9]+ [rR] +[0-9]+ spin$'
 a=$(printf '%s\n' "$clean" | grep -nxF "sh: session start" | head -1 | cut -d: -f1)
 b=$(printf '%s\n' "$clean" | grep -nxF "killed-status=137" | head -1 | cut -d: -f1)
 c=$(printf '%s\n' "$clean" | grep -nxF "sh: session end" | head -1 | cut -d: -f1)
-[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]
+[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] || { echo "boot test FAILED: the shell session ran out of order"; exit 1; }
 # text login (scripted over the serial console by the feeder above): failures, lockout, then a session
 # (the prompts have no newline, so other output can share their line: match text, not whole lines)
 login_text() { printf '%s\n' "$clean" | grep -qF -- "$1" || { echo "boot test FAILED: missing login output: $1"; exit 1; }; }
