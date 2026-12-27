@@ -45,11 +45,8 @@ impl Pki {
             return None;
         }
         for (name, args) in KEYS {
-            let all = [
-                &["genpkey", "-out", &format!("{name}.key"), "-algorithm"],
-                args,
-            ]
-            .concat();
+            let file = format!("{name}.key");
+            let all = [&["genpkey", "-out", &file, "-algorithm"], args].concat();
             assert!(openssl(&dir, &all), "{name}");
         }
         Some(Pki(dir))
