@@ -365,13 +365,14 @@ fn openssl_with_every_kind_of_key() {
             };
             let what = format!("{kind} {scheme}");
             let chain = Ok(Authentication::CertificateChain);
-            assert_eq!(run(trust(&[&der])), chain, "{what}");
+            let (own, another): ([&[u8]; 1], [&[u8]; 1]) = ([&der], [&pki.ca_der]);
+            assert_eq!(run(trust(&own)), chain, "{what}");
             assert_eq!(run(pin(&der)), Ok(Authentication::Pinned), "{what}");
             let none = Ok(Authentication::Unauthenticated);
             assert_eq!(run(VerifyPolicy::InsecureNoAuthentication), none, "{what}");
             // The policy is never lowered: another anchor and another pin are refused.
             let other = Err(Error::UntrustedIssuer);
-            assert_eq!(run(trust(&[&pki.ca_der])), other, "{what}");
+            assert_eq!(run(trust(&another)), other, "{what}");
             assert_eq!(run(pin(&pki.ca_der)), Err(Error::PinMismatch), "{what}");
             srv.kill().unwrap();
             srv.wait().unwrap();

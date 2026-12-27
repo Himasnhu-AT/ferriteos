@@ -124,7 +124,8 @@ fn time_conversion() {
 fn certificate_fields() {
     let der = leaf_cert();
     let c = Certificate::parse(&der).unwrap();
-    assert_eq!(c.public_key, &crypto::ed25519::public_key(&LEAF_SEED)[..]);
+    let key = crypto::ed25519::public_key(&LEAF_SEED);
+    assert_eq!(c.key, tls::sig::Key::Ed25519(&key));
     assert_eq!(c.not_before, 1_735_689_600);
     assert_eq!(c.not_after, 2_051_222_400);
     assert!(c.matches_hostname("example.test").is_ok());
