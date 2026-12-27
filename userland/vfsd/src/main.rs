@@ -49,9 +49,6 @@ const EBUSY_BLK: i64 = -16;
 /// waits for it, so one that is alive but slow to get to its receive is not dropped. Nobody waits
 /// for a session's client in the meantime (see [Outbox]).
 const REPLY_TIMEOUT_MS: u64 = CALL_TIMEOUT_MS;
-/// How long an attempt to answer a client waits for it to get from its request to its receive, if the
-/// [Outbox] says it may: until the second clock tick from now.
-const A_MOMENT_MS: u64 = 1;
 /// Refusals of unbound badges that can be waiting to be taken at once; further ones are dropped.
 const MAX_REFUSALS: usize = 4;
 /// The place in the [Outbox] of the answer to the holder of the applications' control channel.
@@ -438,21 +435,19 @@ fn end_applications(
     release_ended(server, links, outbox);
 }
 
-/// The first attempts to hand over an answer. Returns it if that settled it; else it is in the outbox.
+/// The first attempt to hand over an answer. Returns it if that settled it; else it is in the outbox.
 fn offer(outbox: &mut Outbox<Owed>, key: usize, o: Owed) -> Option<(Owed, Sent)> {
-    let now = uptime_ms();
-    outbox.offer(key, (now, now + REPLY_TIMEOUT_MS), o, try_reply)
+    outbox.offer(key, uptime_ms() + REPLY_TIMEOUT_MS, o, try_reply)
 }
 
-/// One attempt to hand a client its answer, with the capability that goes with it. Unless it may `wait`
-/// a moment, only a client that is in its receive already gets it.
-fn try_reply(o: &Owed, wait: bool) -> Sent {
+/// One attempt to hand a client its answer, with the capability that goes with it. Only a
+/// client that is in its receive already gets it: nobody is waited for.
+fn try_reply(o: &Owed) -> Sent {
     let mut m = [0u8; MAX_MSG];
     let Ok(n) = o.reply.encode(&mut m) else {
         return Sent::Gone;
     };
-    let wait_ms = if wait { A_MOMENT_MS } else { 0 };
-    match send_timeout(o.to as u64, &m[..n], o.xfer, wait_ms) {
+    match send_timeout(o.to as u64, &m[..n], o.xfer, 0) {
         0 => Sent::Taken,
         ETIMEDOUT => Sent::Waiting,
         _ => Sent::Gone,
@@ -558,17 +553,23 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut buf = [0u8; 256];
     // the storage may have work it put off (freeing the blocks of a large removed file)
     let mut work = true;
+    // the last look for a request found none
+    let mut quiet = false;
     loop {
         // a slot whose session has ended is empty before it can be given to another
         release_ended(&server, &mut links, &mut outbox);
         // what a session that ended let go of
         commit(&mut server);
-        let mut outcome = Sent::Waiting;
-        let settled = outbox.turn(uptime_ms(), |o| {
-            outcome = try_reply(o, false);
-            outcome
-        });
-        if let Some((key, o, _)) = settled {
+        // one answer is tried again between two requests, and all of them when nobody asks anything
+        for _ in 0..if quiet { outbox.len() } else { 1 } {
+            let mut outcome = Sent::Waiting;
+            let settled = outbox.turn(uptime_ms(), |o| {
+                outcome = try_reply(o);
+                outcome
+            });
+            let Some((key, o, _)) = settled else {
+                continue;
+            };
             work = true; // a session may have ended here
             if key == APPS_ANSWER {
                 let reply = &mut apps_reply;
@@ -577,15 +578,16 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 settle(&mut server, &mut links, &mut outbox, key, o, outcome);
             }
         }
-        // with answers still to deliver or work put off, only look for a request (one tick at most, which
-        // is also how often the answers are tried again when nobody asks anything)
+        // with answers still to deliver or work put off, only look for a request: until the next tick, or
+        // until a client that was not there for its answer comes for it
         let wait = if outbox.is_empty() && !work {
             FOREVER
         } else {
             0
         };
         let (n, cap, badge) = recv_full(0, &mut buf, wait);
-        if n == ETIMEDOUT {
+        quiet = n == ETIMEDOUT;
+        if quiet {
             work = work && server.vfs_mut().idle();
             continue;
         }
@@ -883,8 +885,7 @@ fn refuse(outbox: &mut Outbox<Owed>, msg: &[u8], cap: i64, badge: u64) {
             badge,
             delegated: None,
         };
-        // nobody it knows: not worth a moment
-        if try_reply(&o, false) == Sent::Waiting
+        if try_reply(&o) == Sent::Waiting
             && let Some(key) = outbox.free_key(MAX_SESSIONS..MAX_SESSIONS + MAX_REFUSALS)
         {
             outbox.park(key, uptime_ms() + REPLY_TIMEOUT_MS, o);
