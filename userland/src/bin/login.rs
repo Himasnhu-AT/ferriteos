@@ -269,10 +269,12 @@ fn show(master: u64, b: &mut [u8], timeout_ms: u64) -> bool {
     n > 0
 }
 
-/// Leaves the serial terminal as the next user should find it.
-fn clean_up(master: u64) {
+/// Shows what the session left in its terminal, ends the terminal, and leaves the serial terminal as the
+/// next user should find it.
+fn last_output(master: u64) {
     let (t0, mut b) = (uptime_ms(), [0u8; PIECE]);
     while uptime_ms() - t0 < LAST_OUTPUT_MS && show(master, &mut b, 0) {}
+    cap_close(master);
     print(tty::RESET);
     // what was typed for the session is not for the prompt
     while matches!(console_read(&mut b, 0), EOVERFLOW | 1..) {}
@@ -289,17 +291,21 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
             // the shell runs as the account's uid through the kernel's checked path: only a system
             // process (this one) can choose a uid, and the shell and everything it starts cannot
             // change it. It gets no console
-            let caps = [(cap, R_SEND), (slave, R_SEND | R_RECV | R_GRANT)];
+            let caps = [
+                (cap, R_SEND),
+                (slave, R_SEND | R_RECV | R_GRANT | R_CONTROL),
+            ];
             let pid = spawn_caps_user("sh", &["-t", home], &caps, uid);
             cap_close(cap);
             // the shell has its own: the terminal is to notice when the last program is gone
             cap_close(slave);
             if pid < 0 {
+                cap_close(master);
                 uprintln!("login: cannot start the shell (error {pid})");
             } else {
                 let end = converse(master, pid);
                 let stopped = end_job(pid);
-                clean_up(master);
+                last_output(master);
                 match end {
                     Ok(code) => uprintln!("login: session ended (status {code})"),
                     Err(e) => uprintln!("login: lost the session (error {e})"),
@@ -310,7 +316,6 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
                     None => print("login: programs of the session are still running\n"),
                 }
             }
-            cap_close(master);
         }
     }
     // the identity is revoked at the file service whether or not the shell ran
