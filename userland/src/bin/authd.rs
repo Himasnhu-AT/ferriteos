@@ -18,7 +18,10 @@
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
 //!
 //! The failed-login state is stored (`authd::sysfs::LOCKOUT`) before a failed attempt is answered, and
-//! read back at the start, so that restarting this service or the machine buys no guesses.
+//! read back at the start, so that restarting this service or the machine buys no guesses. When it
+//! cannot be stored (a full or read-only disk, a file service that does not answer) this is said on
+//! the console, the state in memory still counts, and every attempt tries to store it again; what is
+//! not stored by the time of a restart is forgotten.
 //!
 //! Anything unexpected on startup (bad bootstrap, unreadable or malformed database, scratch memory
 //! that does not fit) stops the service with a message instead of running with a guess.
@@ -252,14 +255,21 @@ impl Service {
         }
     }
 
-    /// Stores the failed-login state if the last attempt changed it. When that is not possible (a
-    /// read-only or full disk) the service goes on with what it has in memory, and says so once.
+    /// Stores the failed-login state if it is not what is stored. When that is not possible (a
+    /// read-only or full disk, a file service that does not answer) the service goes on with what it
+    /// has in memory, says so once, and tries again at the next attempt.
     fn store_lockout(&mut self, now: u64) {
         let Some(text) = self.auth.lockout_to_save(now) else {
             return;
         };
-        match authd::sysfs::store_lockout(&mut self.fs, &text) {
-            Ok(()) => self.unstored = false,
+        let stored = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            authd::sysfs::store_lockout(fs, &text)
+        });
+        match stored {
+            Ok(()) => {
+                self.auth.lockout_saved();
+                self.unstored = false;
+            }
             Err(e) if !self.unstored => {
                 self.unstored = true;
                 print(&alloc::format!(
@@ -466,6 +476,10 @@ impl Service {
             Status::Failed
         };
         let text = db.to_shadow();
+        if self.in_doubt {
+            reattach(&mut self.fs).map_err(not_stored)?;
+            self.in_doubt = false;
+        }
         match authd::sysfs::store_shadow_settled(&mut self.fs, &text, read_shadow_back) {
             Stored::Yes => {}
             Stored::No(e) => return Err(not_stored(e)),
@@ -502,7 +516,7 @@ pub extern "C" fn _start() -> ! {
     if own < 0 {
         die(2, "cannot derive the service session capability");
     }
-    let fs = Fs::connect(own as u64).unwrap_or_else(|e| {
+    let mut fs = Fs::connect(own as u64).unwrap_or_else(|e| {
         die(
             2,
             &alloc::format!(
@@ -530,7 +544,8 @@ pub extern "C" fn _start() -> ! {
         .unwrap_or_else(|e| die(3, &alloc::format!("bad hash parameters: {e:?}")));
     let clock = Clock::new();
     let now = clock.now();
-    let trouble = match read_lockout(&fs) {
+    let mut in_doubt = false;
+    let trouble = match settled(&mut fs, &mut in_doubt, reattach, |fs| read_lockout(fs)) {
         Ok(None) => None,
         Ok(Some(text)) => auth
             .restore_lockout(&text, now)
@@ -571,7 +586,7 @@ pub extern "C" fn _start() -> ! {
         scratch: vec![ZERO_BLOCK; blocks],
         root,
         fs,
-        in_doubt: false,
+        in_doubt,
         control,
         shadow,
         next_badge: SESSION_BADGE_BASE,

@@ -40,9 +40,11 @@ out for as long as they go on. An image with `dev-accounts` starts at 3 s instea
 
 The counts and locks survive a restart of `authd` and of the machine: `authd` stores them in `/var/lib/authd/lockout` before it answers a failed attempt, in
 its own directory (0700, made by the installer, also on a disk that was installed before there was one). Locks go on by the real-time clock while the machine is off; if that clock
-is behind, no time counts as passed. Only names of accounts are written there (what is typed as a name may be a password); any other name is stored as one of
-1024 hash buckets. If the file is damaged, `authd` says so and the first wrong password for a name locks it until some time has passed. On a disk that is full or read-only it
-cannot be stored: `authd` says so, goes on counting in memory, and a restart then forgets what was not stored.
+is behind, no time counts as passed. What is typed as a name may be a password, so names are stored as one of 1024 hash buckets, and after a restart every name goes on
+from the highest count and the longest lock in its bucket, whether it is an account or not. A restart can therefore lock an account because of failures of another name in
+its bucket. A name that has signed in since then is written down with a count of its own. If the file is damaged, `authd` says so and the first wrong password for a name
+locks it until some time has passed. On a disk that is full or read-only it cannot be stored: `authd` says so, goes on counting in memory, tries again at the next attempt,
+and a restart forgets what was not stored by then.
 
 ### Running a release image
 
