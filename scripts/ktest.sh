@@ -196,6 +196,30 @@ feeder() {
   await '$ ' && feed 'run sandbox-probe deaf\n'
   await 'does not listen' && feed "$(printf '%07000d' 0)\n\003"
   await '$ ' && feed 'echo deaf-status=$?\n'
+  # ^Z stops what runs, and the keys are the shell's again; fg gives them back to the program
+  await '$ ' && feed 'cat\n'
+  sleep 1
+  feed '\032'
+  await 'stopped cat'
+  await '$ ' && feed 'echo for-the-shell; jobs\n'
+  await 'stopped cat'
+  await '$ ' && feed 'fg\n'
+  sleep 1
+  feed 'for-the-program\n'
+  await 'for-the-program'
+  await 'for-the-program' && feed '\004'
+  await '$ ' && feed 'echo fg-status=$?\n'
+  # one that prints without end is silent when it is stopped, and goes on in the background
+  await '$ ' && feed 'run sandbox-probe flood; echo not-reached\n'
+  await 'flood flood'
+  feed '\032'
+  await 'stopped sandbox-probe'
+  await '$ ' && feed 'fg\n'
+  await 'flood flood' && feed '\003'
+  await '$ ' && feed 'sleep 1; echo not-reached\n'
+  sleep 1
+  feed '\032'
+  await '$ ' && feed 'echo after-z=$?; bg; wait; echo bg-status=$?\n'
   # a program from a file is a part of a pipeline like any other
   await '$ ' && feed 'run /bin/diskprog piped | cat > from-a-program; cat < from-a-program\n'
   # cursor keys, history and tab completion (escape sequences as a terminal sends them)
@@ -242,6 +266,14 @@ feeder() {
   await '$ ' && feed 'echo typed-before-the-restart\n'
   # left running on purpose: the end of the session must end it
   await '$ ' && feed 'bg spin\n'
+  # and a stopped one too, of which the shell says something first
+  await '$ ' && feed 'run sandbox-probe deaf\n'
+  await 'does not listen'
+  sleep 1
+  feed '\032'
+  await 'stopped sandbox-probe'
+  await '$ ' && feed 'exit 0\n'
+  await 'sh: there are stopped jobs'
   await '$ ' && feed 'exit 0\n'
   await "login: done" 30
 }
@@ -396,7 +428,7 @@ sh_line 'var=varvalue quoted varvalue single $V esc$V'
 sh_line 'sh: $V: variable is not set'
 # built-ins in a pipeline and with a redirect ("jobs" sees the shell's own background program)
 sh_line "jobs-seen=1"
-sh_line "built-ins: cd exit wait jobs help id sh run bg set unset"
+sh_line "built-ins: cd exit wait jobs fg bg help id sh run set unset"
 sh_line "uid=0 gid=0"
 # command substitution: more than a pipe holds (/big9 is 12288 bytes), an output that is too long, a
 # built-in's output, changes that stay inside, the status of an assignment, the deepest nesting
@@ -443,6 +475,10 @@ sh_line "completed-a-command"
 [ "$(printf '%s\n' "$clean" | grep -cxF "parrot")" -eq 1 ] || { echo "boot test FAILED: a program did not get the line that was typed for it"; exit 1; }
 sh_line "cat-status=0"
 sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
+sh_line "for-the-shell"
+sh_line "fg-status=0"
+sh_line "after-z=148"
+sh_line "bg-status=0"
 sh_line "flood-status=130"
 sh_line "deaf-status=130"
 ! printf '%s\n' "$clean" | grep -qxF "not-reached" || { echo "boot test FAILED: ^C did not end the command line"; exit 1; }
@@ -476,7 +512,7 @@ sh_re "^($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 sh_re '^ +[0-9]+ [rRSBT] +[0-9]+ sh$'
 ! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSBT] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
-login_text "login: stopped 1 program(s) the session left running"
+login_text "login: stopped 2 program(s) the session left running"
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
 # the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on a terminal as alice, file requests, identity

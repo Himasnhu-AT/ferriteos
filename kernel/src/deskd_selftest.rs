@@ -752,6 +752,25 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
     let line = "0123456789\n".repeat(1000);
     let deaf = "run sandbox-probe deaf";
     interrupt(link, deaf, 20, line.as_bytes(), &mut checks);
+    // ^Z stops one, and fg continues it
+    send(link, &ToDeskd::Input(format!("{deaf}\n").into_bytes()));
+    let mut seen = Vec::new();
+    until(link, 60_000, "a program to stop", &mut seen, |s| {
+        text(s).contains("does not listen")
+    });
+    let mut seen = Vec::new();
+    send(link, &ToDeskd::Input(alloc::vec![0x1a]));
+    until(link, 20_000, "the prompt after ^Z", &mut seen, |s| {
+        at_prompt(&text(s))
+    });
+    let listed = command(link, "jobs");
+    checks.expect(
+        text(&seen).contains("stopped sandbox-probe")
+            && listed.contains("stopped sandbox-probe")
+            && !sched::live_named("sandbox-probe").is_empty(),
+        "^Z stops a program",
+    );
+    interrupt(link, "fg", "sandbox-probe\n".len(), b"", &mut checks);
     // a program is a part of a pipeline like any other
     let out = command(
         link,
@@ -906,5 +925,5 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         checks.0.len(),
         checks.0
     );
-    "sign-in through authd, EL0 shell on a terminal as alice, ^C, file requests, identity, output flood, logout and exit kill the job, restart, stop"
+    "sign-in through authd, EL0 shell on a terminal as alice, ^C and ^Z, file requests, identity, output flood, logout and exit kill the job, restart, stop"
 }
