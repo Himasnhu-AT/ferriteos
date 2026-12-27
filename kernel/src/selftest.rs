@@ -371,12 +371,7 @@ fn user_selftest() {
     mm_selftest();
     settle();
     mm::heap::selftest();
-    settle();
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "address space frames leaked"
-    );
+    frames_back(frames, "address spaces");
     assert_eq!(
         ipc::live_objects(),
         (0, 0),
@@ -404,6 +399,19 @@ fn settle() {
         sched::yield_now();
         irq::wait();
     }
+}
+
+/// Waits until as many frames are free as before a test that has ended: `frames`. A process that has said
+/// what the test waited for (by a pipe, by its call to exit) is still there for a moment, and [settle] does
+/// not wait for one that has not ended.
+fn frames_back(frames: usize, what: &str) {
+    settle();
+    let t0 = desktop::uptime_ms();
+    while mm::frame::free_count() != frames && desktop::uptime_ms() < t0 + PATIENCE_MS {
+        sched::yield_now();
+        next_tick();
+    }
+    assert_eq!(mm::frame::free_count(), frames, "{what} leaked frames");
 }
 
 /// A kill takes effect by the next timer tick, however many other processes are runnable: killed
@@ -551,22 +559,17 @@ fn primitives_selftest() {
         "the primitives probe failed (see its output above)"
     );
     syscall::WATCHED.store(u32::MAX, Relaxed);
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "the primitives probe leaked frames"
-    );
+    frames_back(frames, "the primitives probe");
     println!(
         "selftest: kernel primitives OK (dead server detection, exact shared mapping, job kill, spawn with capabilities as a user, EL0 state, no leaks)"
     );
 }
 
-/// What a confined process starts is confined too. No utility starts programs, so the probe is
-/// started under a utility's name; it reports through a pipe.
-fn confinement_selftest() {
-    settle();
+/// Runs the test program `program` in its mode `confined` to its end and returns the letter it answers with.
+/// No utility starts programs, so it is started under a utility's name; it answers through a pipe.
+fn confined_verdict(program: &str) -> u8 {
     let (read, write) = pipe::create().expect("pipe");
-    let image = proc::find_program("sandbox-probe").expect("embedded test program");
+    let image = proc::find_program(program).expect("embedded test program");
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
     let cap = ipc::Cap {
@@ -574,7 +577,7 @@ fn confinement_selftest() {
         rights: ipc::R_SEND,
         badge: 0,
     };
-    proc::spawn_elf(
+    let id = proc::spawn_elf(
         "true",
         image,
         alloc::vec![cap],
@@ -582,27 +585,47 @@ fn confinement_selftest() {
         sched::Origin::Kernel,
         false,
     )
-    .unwrap_or_else(|e| panic!("spawn the confined probe: {e}"));
+    .unwrap_or_else(|e| panic!("spawn the confined {program}: {e}"));
     let t0 = desktop::uptime_ms();
     let mut verdict = [0u8; 1];
     loop {
         match pipe::try_read(&read, &mut verdict) {
             pipe::Poll::Data(_) => break,
-            pipe::Poll::Eof => panic!("the confined probe ended without a verdict"),
+            pipe::Poll::Eof => panic!("the confined {program} ended without a verdict"),
             pipe::Poll::Empty => {}
         }
         assert!(
             desktop::uptime_ms() < t0 + PATIENCE_MS,
-            "the confined probe did not finish"
+            "the confined {program} gave no verdict"
         );
         sched::yield_now();
         next_tick();
     }
+    // it is still there when its verdict is, and [settle] waits only for what has ended
+    while sched::snapshot()
+        .iter()
+        .any(|t| t.0 == id && t.2 != sched::State::Dead)
+    {
+        assert!(
+            desktop::uptime_ms() < t0 + PATIENCE_MS,
+            "the confined {program} did not finish"
+        );
+        sched::yield_now();
+        next_tick();
+    }
+    drop(read);
+    settle();
+    verdict[0]
+}
+
+/// What a confined process starts is confined too.
+fn confinement_selftest() {
+    settle();
     assert_eq!(
-        verdict[0], b'y',
+        confined_verdict("sandbox-probe"),
+        b'y',
         "a program started by a confined process is not confined"
     );
-    settle();
     println!("selftest: confinement OK (a program started by a confined process is confined)");
 }
 
@@ -634,19 +657,13 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
         ok0 + exits_ok,
         "{name} failed (see its output above): {what}"
     );
-    // shared holds and what a child left to its parent can take a moment longer: wait for them
+    frames_back(frames, name);
+    // a shared hold can take a moment longer: wait for it
     let t0 = desktop::uptime_ms();
-    while (mm::frame::free_count() != frames || mm::frame::shared_holds() != 0)
-        && desktop::uptime_ms() < t0 + PATIENCE_MS
-    {
+    while mm::frame::shared_holds() != 0 && desktop::uptime_ms() < t0 + PATIENCE_MS {
         sched::yield_now();
         next_tick();
     }
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "{name} leaked frames: {what}"
-    );
     assert_eq!(mm::frame::shared_holds(), 0, "{name} leaked shared holds");
 }
 
@@ -703,50 +720,12 @@ fn exec_selftest() {
         ok0 + 2,
         "the exec probe failed (see its output above)"
     );
-    let (read, write) = pipe::create().expect("pipe");
-    let image = proc::find_program("exec-probe").expect("embedded test program");
-    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
-    let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
-    let cap = ipc::Cap {
-        obj: ipc::Obj::Pipe(write),
-        rights: ipc::R_SEND,
-        badge: 0,
-    };
-    proc::spawn_elf(
-        "true",
-        image,
-        alloc::vec![cap],
-        &blob[..n],
-        sched::Origin::Kernel,
-        false,
-    )
-    .unwrap_or_else(|e| panic!("spawn the confined exec probe: {e}"));
-    let t1 = desktop::uptime_ms();
-    let mut verdict = [0u8; 1];
-    loop {
-        match pipe::try_read(&read, &mut verdict) {
-            pipe::Poll::Data(_) => break,
-            pipe::Poll::Eof => panic!("the confined exec probe ended without a verdict"),
-            pipe::Poll::Empty => {}
-        }
-        assert!(
-            desktop::uptime_ms() < t1 + PATIENCE_MS,
-            "the confined exec probe did not finish"
-        );
-        sched::yield_now();
-        next_tick();
-    }
     assert_eq!(
-        verdict[0], b'y',
+        confined_verdict("exec-probe"),
+        b'y',
         "a program a confined process starts from memory is not confined"
     );
-    drop(read);
-    settle();
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "the exec probe leaked frames"
-    );
+    frames_back(frames, "the exec probe");
     println!(
         "selftest: programs from memory OK (hostile images refused, no system class or names, uid, network, confinement, job limits)"
     );
@@ -808,11 +787,7 @@ fn sandbox_selftest() {
         1,
         "the user's memory bomb ends with exactly one quota refusal"
     );
-    assert_eq!(
-        mm::frame::free_count(),
-        frames,
-        "the sandbox probe leaked frames"
-    );
+    frames_back(frames, "the sandbox probe");
     println!(
         "selftest: sandbox OK (system programs refused, spawn bomb and spawn chain stopped, uid changes only by a system process, memory bomb stopped by the job quota, no leaks)"
     );
