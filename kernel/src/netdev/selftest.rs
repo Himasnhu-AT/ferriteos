@@ -191,24 +191,60 @@ pub fn selftest() {
     // the EL0 ping tool, through the syscalls
     run_programs(&[("ping", &[])], 1, 15_000);
     crate::println!("selftest: virtio-net OK (DHCP, ARP, ICMP echo from kernel and EL0)");
+    dns_selftest(gw);
     http_selftest(gw);
+}
+
+/// The port of a server that the test script started on the host and announces in the fw_cfg file
+/// `file`; `None` without the file.
+fn announced_port(file: &str) -> Option<u16> {
+    let mut b = [0u8; 8];
+    let n = crate::fwcfg::read_file(file, &mut b)?;
+    let port = core::str::from_utf8(&b[..n])
+        .ok()
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or_else(|| panic!("fw_cfg {file} is not a port number"));
+    Some(port)
+}
+
+/// Ten programs look up a name each, all at the same time. They ask the script's own DNS server,
+/// not the host's resolver: it answers nobody until it has all ten questions, so lookups that waited
+/// for each other would time out. The script checks the addresses that `host` prints.
+fn dns_selftest(gw: Ipv4) {
+    let Some(port) = announced_port("opt/ferrite/dns-port") else {
+        crate::println!(
+            "selftest: net dns SKIPPED: no host server announced (fw_cfg opt/ferrite/dns-port)"
+        );
+        return;
+    };
+    let ask = |server| {
+        with_net(|g| {
+            if let Some(n) = g {
+                n.stack.set_dns_server(server);
+            }
+        });
+    };
+    ask(Some((gw, port)));
+    let names: Vec<_> = (0..10)
+        .map(|i| alloc::format!("n{i}.ferrite.test"))
+        .collect();
+    let args: Vec<_> = names.iter().map(|n| [n.as_str()]).collect();
+    let progs: Vec<(&str, &[&str])> = args.iter().map(|a| ("host", &a[..])).collect();
+    run_programs(&progs, 10, 15_000);
+    ask(None);
+    crate::println!("selftest: net dns OK (10 programs resolved names at the same time)");
 }
 
 /// Fetches a file from a server the test script started on the host (reachable through slirp at the
 /// gateway address). The script passes the port through fw_cfg; without it the test says SKIPPED.
 fn http_selftest(gw: Ipv4) {
-    let mut port = [0u8; 8];
-    let Some(n) = crate::fwcfg::read_file("opt/ferrite/http-port", &mut port) else {
+    let Some(port) = announced_port("opt/ferrite/http-port") else {
         crate::println!(
             "selftest: net http SKIPPED: no host server announced (fw_cfg opt/ferrite/http-port)"
         );
         return;
     };
-    let port = core::str::from_utf8(&port[..n])
-        .ok()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
-        .unwrap_or_else(|| panic!("fw_cfg opt/ferrite/http-port is not a port number"));
     let url = alloc::format!("http://{}:{port}/blob.bin", Ip(gw));
     run_programs(&[("wget", &[url.as_str()])], 1, 60_000);
     crate::println!("selftest: net http OK (wget through slirp)");

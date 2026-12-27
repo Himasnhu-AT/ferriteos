@@ -37,26 +37,48 @@ if [ "${KTEST_NO_NET:-0}" = 1 ]; then net_args=""; fi
 # boots without it and then requires the explicit "TCP disabled" lines (sockets must fail closed).
 rng_args="-device virtio-rng-device"
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then rng_args=""; fi
-# With a NIC, a throwaway HTTP server on the host serves a random file; the guest fetches it with wget
-# through slirp (10.0.2.2 is the host) and the kernel prints the byte count and CRC-32 it saw. The port
-# reaches the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit SKIPPED.
+# With a NIC, throwaway servers on the host, reached through slirp (10.0.2.2 is the host): a DNS server
+# that knows ten names, and an HTTP server with a random file, which the guest fetches with wget and of
+# which it prints the byte count and CRC-32 it saw. The ports reach the guest through fw_cfg. Without a
+# NIC or without TCP the kernel prints an explicit SKIPPED.
 fw_args=""
 http_port=""
 if [ "${KTEST_NO_NET:-0}" != 1 ] && [ "${KTEST_NO_RNG:-0}" != 1 ]; then
   command -v python3 >/dev/null || { echo "ktest: python3 is required for the HTTP test (or set KTEST_NO_NET=1)"; exit 1; }
   mkdir "$dir/www"
   cat >"$dir/serve.py" <<'PYEOF'
-import http.server, os, sys, zlib, functools
+import http.server, os, socket, struct, sys, threading, time, zlib, functools
 www, out = sys.argv[1], sys.argv[2]
 data = os.urandom(300000)
 open(os.path.join(www, "blob.bin"), "wb").write(data)
 open(os.path.join(out, "crc"), "w").write("%08x" % (zlib.crc32(data) & 0xFFFFFFFF))
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
+def dns(sock):
+    # n0 to n9.ferrite.test are 10.99.0.0 to 10.99.0.9. No question is answered before all ten have
+    # been asked, so the guest gets answers only if its lookups run at the same time. A question that
+    # nobody waits for any more (the guest gives up after 5 s) does not count.
+    asked = {}
+    while True:
+        m, who = sock.recvfrom(512)
+        name = m[12:-4]
+        if len(name) != 17 or name[:2] != b"\x02n" or name[3:] != b"\x07ferrite\x04test\x00": continue
+        now = time.monotonic()
+        asked[name] = (now, m, who)
+        asked = {k: v for k, v in asked.items() if now - v[0] < 5}
+        if len(asked) < 10: continue
+        for name, (_, m, who) in sorted(asked.items(), reverse=True):
+            answer = b"\xc0\x0c" + struct.pack(">HHIH4B", 1, 1, 60, 4, 10, 99, 0, name[2] - ord("0"))
+            sock.sendto(m[:2] + struct.pack(">5H", 0x8180, 1, 1, 0, 0) + m[12:] + answer, who)
+        asked = {}
+names = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+names.bind(("127.0.0.1", 0))
+open(os.path.join(out, "dns-port"), "w").write(str(names.getsockname()[1]))
+threading.Thread(target=dns, args=(names,), daemon=True).start()
 srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), functools.partial(H, directory=www))
 if len(sys.argv) > 4:
     # a TLS 1.3-only server on a second port, with an Ed25519 certificate; the guest pins its hash
-    import ssl, hashlib, threading
+    import ssl, hashlib
     cert, key = sys.argv[3], sys.argv[4]
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -89,7 +111,7 @@ PYEOF
     sleep 0.1
   done
   http_port=$(cat "$dir/port")
-  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
+  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port -fw_cfg name=opt/ferrite/dns-port,string=$(cat "$dir/dns-port")"
   if [ -n "$tls_args" ]; then
     fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
   fi
@@ -521,6 +543,11 @@ else
   echo "$out" | grep -q "^netcheck: 256 sockets at once in 6 programs"
   echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"
   if [ -n "$http_port" ]; then
+    # ten programs, one name each; the test's own DNS server answers only when it has all ten questions
+    echo "$out" | grep -q "selftest: net dns OK (10 programs resolved names at the same time)"
+    for i in 0 1 2 3 4 5 6 7 8 9; do
+      echo "$clean" | grep -qxF "n$i.ferrite.test has address 10.99.0.$i"
+    done
     crc=$(cat "$dir/crc")
     echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"
     echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
@@ -534,6 +561,7 @@ else
     fi
   else
     echo "$out" | grep -q "selftest: net http SKIPPED: no NIC"
+    ! echo "$out" | grep -q "selftest: net dns OK"
   fi
 fi
 # SYS_GETRANDOM: seeded from virtio-rng, or explicitly disabled (netcheck checks ENOTSUP in that case)
