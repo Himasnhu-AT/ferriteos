@@ -724,6 +724,81 @@ fn command_substitution_takes_more_than_a_pipe_holds() {
 }
 
 #[test]
+fn a_line_that_expands_to_too_much_stops_while_it_is_expanded() {
+    let mut t = T::new();
+    t.put("/f", "z".repeat(24_000).as_bytes());
+    // as many as fit into a line: 2.2 MiB, more than the heap of the shell
+    let all = "$(cat /f)".repeat(95);
+    let too_long = "echo: arguments too long (at most about 24576 bytes";
+    for (line, runs, why) in [
+        (format!("echo {}", all.replace(")$", ") $")), 2, too_long),
+        (format!("echo {all}"), 5, "longer than 98304 bytes"),
+        (format!("echo a > {all}"), 5, "longer than 98304 bytes"),
+        (format!("X={all}"), 5, "longer than 98304 bytes"),
+        // each command would do, but not all of them
+        (
+            ["echo $(cat /f)"; 20].join("|"),
+            5,
+            "longer than 98304 bytes",
+        ),
+        // nor does it help to nest them
+        (
+            "echo $(cat /f)$(".repeat(6) + "echo $(cat /f)" + &")".repeat(6),
+            5,
+            "longer than 98304 bytes",
+        ),
+    ] {
+        t.sys.started.clear();
+        let (_, o) = t.run(&line);
+        assert!(o.contains(why), "{line}: {o:.300}");
+        let cats = t.sys.started.iter().filter(|s| s.0 == "cat").count();
+        assert_eq!(cats, runs, "{line}");
+    }
+    // a value in a variable counts as well
+    t.out(&format!("V={}", "v".repeat(ush::VAR_VALUE_MAX)));
+    t.fails(&format!("echo {}", "$V".repeat(300)), 2, "98304 bytes");
+    // the count of the words, also when a wildcard brings them
+    t.out("mkdir /many");
+    for i in 0..30 {
+        t.put(&format!("/many/{i}"), b"");
+    }
+    let max = "too many arguments (at most 26)";
+    t.fails("echo /many/* $(echo no > /no)", 2, max);
+    t.fails(&format!("echo {}", "a ".repeat(27)), 2, max);
+    t.out(&format!("echo {}", "a ".repeat(26)));
+    assert!(t.sys.stat("/no").is_err());
+    // nothing stays counted
+    for _ in 0..20 {
+        t.out("echo $(cat /f) > /g; X=$(echo b)");
+    }
+    assert_eq!(t.file("/g").len(), 24_001);
+}
+
+#[test]
+fn a_pipeline_has_at_most_32_commands() {
+    let mut t = T::new();
+    let line = |n: usize| "echo $(echo a >> /f)".to_string() + &"|cat".repeat(n - 1);
+    t.out(&line(32));
+    assert_eq!(t.file("/f"), b"a\n");
+    let started = t.sys.started.len();
+    t.fails(&line(33), 2, "a pipeline of more than 32 commands");
+    // it is refused before any of its words is expanded
+    assert_eq!(t.file("/f"), b"a\n");
+    assert_eq!(t.sys.started.len(), started);
+}
+
+#[test]
+fn wildcards_that_match_too_much() {
+    let mut t = T::new();
+    let dir = t.dir_of_len(3_800);
+    for i in 0..30 {
+        t.put(&format!("{dir}/{i}"), b"");
+    }
+    t.fails(&format!("echo {dir}/*"), 2, "longer than 98304 bytes");
+    assert_eq!(t.out(&format!("cd {dir}; echo ?")), "0 1 2 3 4 5 6 7 8 9\n");
+}
+
+#[test]
 fn command_substitution_status() {
     let mut t = T::new();
     // an assignment has the status of its last substitution, any other command its own
@@ -1034,12 +1109,6 @@ fn built_ins_in_pipelines_and_with_redirects() {
     t.out("bg spin");
     assert_eq!(t.out("jobs | grep -c 'running spin'"), "1\n");
     t.out("kill $!; wait");
-    // in the background; the job has the name of the last stage
-    let o = t.out("cat /h | id & wait");
-    assert!(
-        o.starts_with("uid=1000 gid=100\n[") && o.ends_with("] id\n"),
-        "{o}"
-    );
     // in a substitution, where a pipe holds less than what is printed
     let big = "y".repeat(2 * PIPE);
     t.put("/big.sh", format!("echo {big}\nid\n").as_bytes());
@@ -1079,6 +1148,10 @@ fn built_ins_that_cannot_be_piped_or_redirected_do_nothing() {
         ("cd / 2> /out", "error messages redirected"),
         ("cd / > /out 2>&1", "error messages redirected"),
         ("sh /s.sh &", "cannot run in the background"),
+        // the prompt would come back only when the script has ended
+        ("sh /s.sh | cat &", "cannot run in the background"),
+        ("wait | cat &", "cannot run in the background"),
+        ("cat /s.sh | id &", "cannot run in the background"),
     ] {
         t.fails(line, 2, why);
     }
@@ -1555,6 +1628,99 @@ fn misc_commands() {
     assert!(t.sh.exit.is_none());
     t.run("exit 7");
     assert_eq!(t.sh.exit, Some(7));
+}
+
+#[test]
+fn a_redirect_names_the_file_it_named_when_it_was_typed() {
+    let mut t = T::new();
+    t.out("mkdir /d; cd /d > rel");
+    assert_eq!(t.file("/rel"), b"");
+    assert!(t.sys.stat("/d/rel").is_err());
+    t.out("cd /");
+
+    // a script that goes elsewhere, where there is a file of the same name
+    t.put("/build.sh", b"echo start\ncd /d\necho done\n");
+    t.put("/d/log", b"keep\n");
+    t.out("sh build.sh > log");
+    assert_eq!(t.file("/log"), b"start\ndone\n");
+    assert_eq!(t.out("pwd"), "/d\n");
+    t.out("cd /; sh build.sh >> log");
+    assert_eq!(t.file("/log"), b"start\ndone\n".repeat(2));
+    t.out("cd /; sh build.sh | cat > log; cat < log > copy");
+    assert_eq!(t.file("/log"), b"start\ndone\n");
+    assert_eq!(t.file("/copy"), b"start\ndone\n");
+    // one that takes the directory away
+    t.put("/away.sh", b"cd /\nrm -r /gone\necho x\n");
+    t.out("mkdir /gone; cd /gone");
+    t.fails("sh /away.sh > log", 1, "sh: /gone/log: no such file");
+    t.out("cd /");
+    assert_eq!(t.file("/d/log"), b"keep\n");
+}
+
+#[test]
+fn no_built_in_runs_when_a_file_of_the_pipeline_cannot_be_opened() {
+    let mut t = T::new();
+    t.put("/s.sh", b"echo ran > /ran\n");
+    for (line, status, why) in [
+        ("sh /s.sh | cat > /no/such", 1, "sh: /no/such: no such file"),
+        ("sh /s.sh | cat < /missing", 1, "sh: /missing: no such file"),
+        (
+            "sh /s.sh | cat 2> /no/such",
+            1,
+            "sh: /no/such: no such file",
+        ),
+        ("sh /s.sh | cat > /o 2> /o", 2, "both go to /o"),
+        ("sh /s.sh | cat | nosuch", 127, "nosuch: command not found"),
+    ] {
+        t.fails(line, status, why);
+    }
+    // more commands than a pipeline can have
+    t.fails(&["set"; 33].join("|"), 2, "more than 32 commands");
+    t.fails(
+        &("sh /s.sh".to_string() + &"|cat".repeat(32)),
+        2,
+        "more than 32",
+    );
+    assert!(t.sys.stat("/ran").is_err());
+    assert!(t.sys.started.is_empty());
+}
+
+#[test]
+fn the_output_of_the_built_ins_of_a_pipeline_is_bounded() {
+    let mut t = T::new();
+    for i in 0..5 {
+        t.out(&format!("V{i}={}", "v".repeat(ush::VAR_VALUE_MAX)));
+    }
+    assert!(t.out("set | cat").len() > 20_000);
+    t.out("set | set | set | cat");
+    t.fails(
+        &["set"; 32].join("|"),
+        2,
+        "the output of set is more than the shell can hold",
+    );
+    // it is not counted any more afterwards
+    for _ in 0..10 {
+        t.out("set | cat");
+    }
+}
+
+#[test]
+fn what_goes_wrong_with_the_output_of_a_built_in_bears_its_name() {
+    let mut t = T::new();
+    t.sys.fail_write_after = Some(0);
+    let (s, o) = t.run("id > /f");
+    assert_eq!((s, o.as_str()), (1, "id: write error: no space left on device\n"));
+    // the limits of what `echo` can be given say who printed that much
+    t.sys.fail_write_after = None;
+    t.put("/max", "y".repeat(ush::SUBST_MAX - 10).as_bytes());
+    t.put("/max.sh", b"cat /max\n");
+    t.fails("sh /max.sh | cat", 2, "sh: arguments too long");
+    // it is refused in such a script, and the message fits
+    t.put("/bg.sh", b"echo a &\n");
+    let why =
+        "'&' is not supported inside $(...), nor in a script whose output goes to a pipe or a file";
+    t.fails("sh /bg.sh > /f", 2, why);
+    t.fails("sh /bg.sh | cat; false", 1, why);
 }
 
 #[test]

@@ -20,14 +20,19 @@
 //!   variables and `exit` they change are their own. At most [SUBST_MAX] bytes of UTF-8 without a
 //!   zero byte, or the command does not run. `run`, `bg` and `&` are refused in there: such a program
 //!   prints to the console, not to the shell.
+//! - The words of a command are bounded as they are expanded: by what a program can be started with
+//!   (the limits of [spawnargs]), and by [WORDS_MAX] bytes for all that is held at a time. A pipeline
+//!   has at most [STAGES_MAX] commands.
 //! - Wildcards (`* ? [..]`) are expanded by the shell: sorted, never matching names that start with a
 //!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
 //!   Quote a word to use it literally.
 //! - `cmd &` runs a pipeline in the background (its input is empty, its output goes to the console);
 //!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
 //! - A built-in with a redirect or in a pipeline runs before the processes of the pipeline start, and
-//!   an `echo` takes its place that prints what it printed (at most [SUBST_MAX] bytes). In a pipeline
-//!   it changes nothing in the shell, as in other shells: `cd / | cat` stays where it is.
+//!   an `echo` takes its place that prints what it printed (about [SUBST_MAX] bytes at most, less the
+//!   header of the stage). In a pipeline it changes nothing in the shell, as in other shells:
+//!   `cd / | cat` stays where it is. It cannot run in the background, and in a script that is run this
+//!   way `run`, `bg` and `&` are refused as in a `$(...)`.
 //! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
 //!   program of the kernel's built-in set (it talks to the console directly), and
@@ -193,19 +198,70 @@ pub(crate) const BULK: usize = fsproto::wire::BUF_SIZE;
 pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 /// Most bytes a `$(...)` can print: what the arguments of a command can hold.
 pub const SUBST_MAX: usize = spawnargs::MAX_BYTES;
+/// Most commands in one pipeline.
+pub const STAGES_MAX: usize = 32;
+/// Most bytes of expanded words the shell holds at a time: those of one pipeline and, while a
+/// `$(...)` or a script in it runs, of the pipelines in there. The shell's heap has to hold them.
+pub const WORDS_MAX: usize = 4 * spawnargs::MAX_BYTES;
+
+/// An expanded word.
+#[derive(Default)]
+struct Expanded {
+    text: String,
+    /// For each character of the text, whether it can be part of a wildcard: it was not quoted.
+    active: Vec<bool>,
+}
+
+impl Expanded {
+    fn push(&mut self, c: char, active: bool) {
+        self.text.push(c);
+        self.active.push(active);
+    }
+
+    fn push_quoted(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.active.extend(text.chars().map(|_| false));
+    }
+
+    /// The pattern to match files against, if there is a wildcard in the word.
+    fn pattern(&self) -> Option<Vec<(char, bool)>> {
+        let chars = || self.text.chars().zip(self.active.iter().copied());
+        chars()
+            .any(glob::is_wildcard)
+            .then(|| chars().collect::<Vec<_>>())
+    }
+}
 
 /// An expanded command: its words and its redirects (operator, target).
 struct StageCmd {
     args: Vec<String>,
     redirs: Vec<(Redir, String)>,
-    /// The command's name in messages; not `args[0]` when a built-in has become an `echo`.
+}
+
+/// A redirect whose target cannot change any more, whatever a built-in does to the directory.
+struct Target {
+    redir: Redir,
+    /// What was typed, for messages.
+    shown: String,
+    path: String,
+}
+
+/// A command of a pipeline, ready to start.
+struct Plan {
+    /// The command's name in messages. The program is `echo` when it is a built-in.
     name: String,
+    args: Vec<String>,
+    targets: Vec<Target>,
+    stage: Stage,
+}
+
+impl Plan {
+    fn is_builtin(&self) -> bool {
+        builtins::is_builtin(&self.name)
+    }
 }
 
 /// Shell state that persists across lines.
-/// The input file and the output file (path, append) a command redirects to, if any.
-type Redirects = (Option<String>, Option<(String, bool)>);
-
 pub struct Shell {
     pub cwd: String,
     /// Exit status of the last pipeline (`$?`).
@@ -231,6 +287,8 @@ pub struct Shell {
     substitutions: usize,
     /// Status of the last `$(...)`: that of an assignment with one in it.
     substituted: Option<i32>,
+    /// Bytes of expanded words that are in memory (see [WORDS_MAX]).
+    held: usize,
 }
 
 impl Default for Shell {
@@ -259,6 +317,7 @@ impl Shell {
             capture: None,
             substitutions: 0,
             substituted: None,
+            held: 0,
         }
     }
 
@@ -446,10 +505,20 @@ impl Shell {
         self.status
     }
 
-    /// Expands one word: the `$` expansions, which can run commands, and quotes. Each character is
-    /// paired with whether it is an active wildcard (unquoted `*`, `?` or `[`).
-    fn expand<P: Procs>(&mut self, sys: &mut P, w: &Word) -> Result<Vec<(char, bool)>, String> {
-        let mut out: Vec<(char, bool)> = Vec::new();
+    /// Counts `n` more bytes of expanded words, before they are kept.
+    fn hold(&mut self, n: usize) -> Result<(), String> {
+        if n > WORDS_MAX - self.held {
+            return Err(format!(
+                "the words of the command line are longer than {WORDS_MAX} bytes"
+            ));
+        }
+        self.held += n;
+        Ok(())
+    }
+
+    /// Expands one word: the `$` expansions, which can run commands, and quotes.
+    fn expand<P: Procs>(&mut self, sys: &mut P, w: &Word) -> Result<Expanded, String> {
+        let mut out = Expanded::default();
         for seg in &w.0 {
             let literal = match seg.kind {
                 SegKind::Single => Some(seg.text.clone()),
@@ -458,9 +527,11 @@ impl Shell {
                 SegKind::Plain | SegKind::Double => None,
             };
             if let Some(text) = literal {
-                out.extend(text.chars().map(|c| (c, false)));
+                self.hold(text.len())?;
+                out.push_quoted(&text);
                 continue;
             }
+            self.hold(seg.text.len())?;
             let plain = seg.kind == SegKind::Plain;
             let mut it = seg.text.chars().peekable();
             while let Some(c) = it.next() {
@@ -468,12 +539,12 @@ impl Shell {
                     '$' => match it.peek().copied() {
                         Some('?') => {
                             it.next();
-                            out.extend(self.status.to_string().chars().map(|c| (c, false)))
+                            out.push_quoted(&self.status.to_string());
                         }
                         Some('!') => {
                             it.next();
                             match self.last_bg {
-                                Some(p) => out.extend(p.to_string().chars().map(|c| (c, false))),
+                                Some(p) => out.push_quoted(&p.to_string()),
                                 None => {
                                     return Err("$!: no background job has been started".into());
                                 }
@@ -488,7 +559,9 @@ impl Shell {
                                 name.push(n);
                                 it.next();
                             }
-                            out.extend(self.value(&name)?.chars().map(|c| (c, false)));
+                            let value = self.value(&name)?;
+                            self.hold(value.len())?;
+                            out.push_quoted(&value);
                         }
                         other => {
                             let what: String = other.into_iter().collect();
@@ -497,7 +570,7 @@ impl Shell {
                             ));
                         }
                     },
-                    '*' | '?' | '[' if plain => out.push((c, true)),
+                    '*' | '?' | '[' if plain => out.push(c, true),
                     '(' | ')' if plain => {
                         return Err(format!(
                             "'{c}' is not supported (quote it to use it literally)"
@@ -507,7 +580,7 @@ impl Shell {
                         return Err("command substitution with backticks is not supported".into());
                     }
                     // unquoted characters stay "active" so a character class can see its `]`, `-` and `!`
-                    c => out.push((c, plain)),
+                    c => out.push(c, plain),
                 }
             }
         }
@@ -518,18 +591,18 @@ impl Shell {
         let mut args: Vec<String> = Vec::new();
         for (i, w) in c.words.iter().enumerate() {
             let e = self.expand(sys, w)?;
-            if !glob::has_wildcard(&e) {
-                args.push(e.into_iter().map(|(c, _)| c).collect());
-                continue;
+            if let Some(pattern) = e.pattern() {
+                if i == 0 {
+                    return Err("a wildcard in a command name is not supported".into());
+                }
+                let found = glob::expand(sys, &self.cwd, &pattern).map_err(|g| g.text(&e.text))?;
+                self.hold(found.iter().map(String::len).sum())?;
+                args.extend(found);
+            } else {
+                args.push(e.text);
             }
-            if i == 0 {
-                return Err("a wildcard in a command name is not supported".into());
-            }
-            let shown: String = e.iter().map(|(c, _)| *c).collect();
-            match glob::expand(sys, &self.cwd, &e) {
-                Ok(v) => args.extend(v),
-                Err(g) => return Err(g.text(&shown)),
-            }
+            // now, and not when the command starts: the next word can bring as much again
+            check_words(&args).map_err(|why| format!("{}: {why}", args[0]))?;
         }
         let mut redirs = Vec::new();
         for (r, w) in &c.redirs {
@@ -539,17 +612,16 @@ impl Shell {
                 continue;
             }
             let e = self.expand(sys, w.as_ref().ok_or("missing redirection target")?)?;
-            if glob::has_wildcard(&e) {
+            if e.pattern().is_some() {
                 return Err(
                     "a wildcard in a redirection target is not supported (quote it to use it literally)"
                         .into(),
                 );
             }
-            let target: String = e.into_iter().map(|(c, _)| c).collect();
-            if target.is_empty() {
+            if e.text.is_empty() {
                 return Err("empty redirection target".into());
             }
-            redirs.push((*r, target));
+            redirs.push((*r, e.text));
         }
         if args.is_empty() {
             return Err("a redirection needs a command".into());
@@ -557,8 +629,7 @@ impl Shell {
         if args[0].is_empty() {
             return Err("empty command name".into());
         }
-        let name = args[0].clone();
-        Ok(StageCmd { args, redirs, name })
+        Ok(StageCmd { args, redirs })
     }
 
     /// `NAME=value` as a command of its own: sets a variable. The value is expanded like any word
@@ -583,10 +654,9 @@ impl Shell {
             return Some(2);
         }
         self.substituted = None;
-        let result = self.expand(sys, &value).and_then(|e| {
-            let v: String = e.into_iter().map(|(c, _)| c).collect();
-            self.set_var(name, &v)
-        });
+        let result = self
+            .expand(sys, &value)
+            .and_then(|e| self.set_var(name, &e.text));
         match result {
             Ok(()) => Some(self.substituted.unwrap_or(0)),
             Err(why) => {
@@ -597,6 +667,18 @@ impl Shell {
     }
 
     fn run_pipeline<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> i32 {
+        let held = self.held;
+        let status = self.expand_and_run(sys, p, bg);
+        self.held = held;
+        status
+    }
+
+    fn expand_and_run<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> i32 {
+        if p.cmds.len() > STAGES_MAX {
+            let why = format!("a pipeline of more than {STAGES_MAX} commands");
+            Self::err(sys, "sh", &why);
+            return 2;
+        }
         if let Some(status) = self.assign(sys, p, bg) {
             return status;
         }
@@ -618,7 +700,9 @@ impl Shell {
             Self::err(
                 sys,
                 "sh",
-                &format!("'{what}' is not supported inside $(...)"),
+                &format!(
+                    "'{what}' is not supported inside $(...), nor in a script whose output goes to a pipe or a file"
+                ),
             );
             return 2;
         }
@@ -643,17 +727,35 @@ impl Shell {
             let s = &stages[0];
             return builtins::run(self, sys, &s.args[0], &s.args[1..]);
         }
+        // every command is planned, and every file it names opened once, before the first built-in runs:
+        // it can change the directory and take long
+        let mut plans = Vec::new();
+        for (i, s) in stages.into_iter().enumerate() {
+            match self.plan(s, i == 0 && bg) {
+                Ok(plan) => plans.push(plan),
+                Err((status, who, why)) => {
+                    Self::err(sys, &who, &why);
+                    return status;
+                }
+            }
+        }
+        for plan in &plans {
+            if let Err(msg) = prepare_redirects(sys, &plan.targets) {
+                Self::err(sys, "sh", &msg);
+                return 1;
+            }
+        }
         let mut last = 0;
-        for s in &mut stages {
+        for plan in &mut plans {
             last = 0;
-            if builtins::is_builtin(&s.args[0]) {
-                match self.run_builtin_stage(sys, s, alone) {
+            if plan.is_builtin() {
+                match self.run_builtin_stage(sys, plan, alone) {
                     Ok(status) => last = status,
                     Err(status) => return status,
                 }
             }
         }
-        match self.run_stages(sys, stages, bg) {
+        match self.run_stages(sys, plans, bg) {
             0 if !bg => last,
             status => status,
         }
@@ -665,144 +767,91 @@ impl Shell {
     fn run_builtin_stage<P: Procs>(
         &mut self,
         sys: &mut P,
-        s: &mut StageCmd,
+        plan: &mut Plan,
         alone: bool,
     ) -> Result<i32, i32> {
-        // a redirect that cannot work stops the command before it does anything
-        if alone && let Err(msg) = self.prepare_redirects(sys, &s.redirs) {
-            Self::err(sys, "sh", &msg);
-            return Err(1);
-        }
-        let (status, out) = self.capturing(!alone, |sh| {
-            builtins::run(sh, sys, &s.args[0], &s.args[1..])
+        let name = plan.name.clone();
+        let args = core::mem::take(&mut plan.args);
+        let (status, out) = self.capturing(!alone, |sh| builtins::run(sh, sys, &name, &args));
+        let text = out.and_then(|text| match self.hold(text.len()) {
+            Ok(()) => Ok(text),
+            Err(_) => Err(format!(
+                "is more than the shell can hold with the rest of the line ({WORDS_MAX} bytes)"
+            )),
         });
-        let text = out.map_err(|why| {
-            Self::err(sys, "sh", &format!("the output of {} {why}", s.name));
+        let text = text.map_err(|why| {
+            Self::err(sys, "sh", &format!("the output of {name} {why}"));
             2
         })?;
-        s.args = vec!["echo".into(), "-n".into(), text];
+        plan.args = vec!["-n".into(), text];
+        if let Err(why) = check_args(&plan.stage, &plan.args) {
+            Self::err(sys, &name, &why);
+            return Err(2);
+        }
         Ok(status)
     }
 
-    /// Resolves and checks the redirects of one stage; returns (input file, output file and
-    /// whether to append). Every named file is opened once here (outputs are created or truncated
-    /// as the shell always did, even when a later redirect replaces them), so a redirect that cannot
-    /// work stops the command before anything runs.
-    fn prepare_redirects<P: Procs>(
-        &mut self,
-        sys: &mut P,
-        redirs: &[(Redir, String)],
-    ) -> Result<Redirects, String> {
-        let (mut input, mut output) = (None, None);
-        for (r, target) in redirs {
-            if *r == Redir::ErrToOut {
-                continue;
-            }
-            let path =
-                path::resolve(&self.cwd, target).map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            let flags = match r {
-                Redir::ErrToOut => continue,
-                Redir::In => O_READ,
-                Redir::Append | Redir::ErrAppend => O_WRITE | O_CREATE | O_APPEND,
-                Redir::Out | Redir::ErrOut => O_WRITE | O_CREATE | O_TRUNC,
+    /// Plans a stage: where its files are, and its header. One that cannot be described stops the whole
+    /// pipeline: the status, who says it, and why. `no_input`: it must not compete for the console.
+    fn plan(&self, mut s: StageCmd, no_input: bool) -> Result<Plan, (i32, String, String)> {
+        // moved, not copied: together they can be long
+        let args = s.args.split_off(1);
+        let name = s.args.swap_remove(0);
+        let mut targets = Vec::new();
+        for (redir, shown) in s.redirs {
+            let path = match redir {
+                Redir::ErrToOut => String::new(),
+                _ => path::resolve(&self.cwd, &shown)
+                    .map_err(|e| (1, "sh".into(), format!("{shown}: {}", errmsg(e))))?,
             };
-            let f = sys
-                .open(&path, flags)
-                .map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            sys.close(f)
-                .map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            match r {
-                Redir::In => input = Some(path),
-                Redir::Out | Redir::Append => output = Some((path, *r == Redir::Append)),
-                // standard error files are opened here only to create or truncate them
-                Redir::ErrOut | Redir::ErrAppend | Redir::ErrToOut => {}
-            }
+            targets.push(Target { redir, shown, path });
         }
-        Ok((input, output))
+        let last = |wanted: &[Redir]| targets.iter().rev().find(|t| wanted.contains(&t.redir));
+        let input = last(&[Redir::In]).map(|t| t.path.clone());
+        let output =
+            last(&[Redir::Out, Redir::Append]).map(|t| (t.path.clone(), t.redir == Redir::Append));
+        let stderr = plan_stderr(&targets, output.as_ref().map(|o| o.0.as_str()))
+            .map_err(|why| (2, "sh".into(), why))?;
+        let builtin = builtins::is_builtin(&name);
+        let fs = (!builtin && utilspec::needs_fs(&name, &args))
+            || input.is_some()
+            || output.is_some()
+            || matches!(stderr, ErrOut::File { .. });
+        let stage = Stage {
+            stands_for: builtin.then(|| name.clone()),
+            cwd: self.cwd.clone(),
+            fs,
+            stdin: match input {
+                Some(p) => In::File(p),
+                None if no_input => In::Null,
+                None => In::Cap,
+            },
+            stdout: match output {
+                Some((path, append)) => Out::File { path, append },
+                None => Out::Cap,
+            },
+            stderr,
+        };
+        // a built-in's arguments are not those of the `echo`
+        if !builtin {
+            check_args(&stage, &args).map_err(|why| (2, name.clone(), why))?;
+        }
+        Ok(Plan {
+            name,
+            args,
+            targets,
+            stage,
+        })
     }
 
-    fn run_stages<P: Procs>(&mut self, sys: &mut P, stages: Vec<StageCmd>, bg: bool) -> i32 {
-        // plan every stage first (paths, header size) so a stage that cannot be described stops the
-        // whole pipeline before any process exists
-        struct Plan {
-            stage: Stage,
-            args: Vec<String>,
-        }
-        let mut plans: Vec<Plan> = Vec::new();
-        for (i, st) in stages.iter().enumerate() {
-            let name = st.args[0].as_str();
-            let shown = st.name.as_str();
-            let mut paths = Vec::new();
-            for (r, t) in &st.redirs {
-                if *r == Redir::ErrToOut {
-                    paths.push((*r, String::new()));
-                    continue;
-                }
-                match path::resolve(&self.cwd, t) {
-                    Ok(p) => paths.push((*r, p)),
-                    Err(e) => {
-                        Self::err(sys, "sh", &format!("{t}: {}", errmsg(e)));
-                        return 1;
-                    }
-                }
-            }
-            let input = paths
-                .iter()
-                .rev()
-                .find(|(r, _)| *r == Redir::In)
-                .map(|(_, p)| p.clone());
-            let output = paths
-                .iter()
-                .rev()
-                .find(|(r, _)| matches!(r, Redir::Out | Redir::Append))
-                .map(|(r, p)| (p.clone(), *r == Redir::Append));
-            let stderr = match plan_stderr(&paths, output.as_ref().map(|o| o.0.as_str())) {
-                Ok(e) => e,
-                Err(why) => {
-                    Self::err(sys, "sh", &why);
-                    return 2;
-                }
-            };
-            let args = st.args[1..].to_vec();
-            let fs = utilspec::needs_fs(name, &args)
-                || input.is_some()
-                || output.is_some()
-                || matches!(stderr, ErrOut::File { .. });
-            let stage = Stage {
-                cwd: self.cwd.clone(),
-                fs,
-                stdin: match input {
-                    Some(p) => In::File(p),
-                    // the first stage of a background job must not compete for the console
-                    None if i == 0 && bg => In::Null,
-                    None => In::Cap,
-                },
-                stdout: match output {
-                    Some((path, append)) => Out::File { path, append },
-                    None => Out::Cap,
-                },
-                stderr,
-            };
-            if let Err(why) = check_args(&stage, &args) {
-                Self::err(sys, shown, &why);
-                return 2;
-            }
-            plans.push(Plan { stage, args });
-        }
-        // redirect files: opened (and created or truncated) once by the shell
-        for st in &stages {
-            if let Err(msg) = self.prepare_redirects(sys, &st.redirs) {
-                Self::err(sys, "sh", &msg);
-                return 1;
-            }
-        }
+    fn run_stages<P: Procs>(&mut self, sys: &mut P, plans: Vec<Plan>, bg: bool) -> i32 {
         let n = plans.len();
         let mut pids: Vec<u64> = Vec::new();
         let mut prev: Option<P::Rd> = None;
         let mut failed = false;
         for (i, plan) in plans.iter().enumerate() {
-            let name = stages[i].args[0].as_str();
-            let shown = stages[i].name.as_str();
+            let name = plan.name.as_str();
+            let program = if plan.is_builtin() { "echo" } else { name };
             // the output of the last stage goes to the console, or to the shell for a `$(...)`
             let last = i + 1 == n;
             let (nrd, nwr) = if last && (self.capture.is_none() || plan.stage.stdout != Out::Cap) {
@@ -814,7 +863,7 @@ impl Shell {
                         Self::err(
                             sys,
                             "sh",
-                            &format!("{shown}: cannot create a pipe: {}", errmsg(e)),
+                            &format!("{name}: cannot create a pipe: {}", errmsg(e)),
                         );
                         failed = true;
                         break;
@@ -832,7 +881,7 @@ impl Shell {
             } else {
                 None
             };
-            let started = sys.start_util(name, &plan.stage, &plan.args, stdin, stdout);
+            let started = sys.start_util(program, &plan.stage, &plan.args, stdin, stdout);
             // the shell's copies of the pipe ends go now, started or not: that is what lets a reader
             // see end of file and a writer see a broken pipe
             if let Some(r) = prev.take() {
@@ -848,7 +897,7 @@ impl Shell {
                     pids.push(pid);
                 }
                 Err(e) => {
-                    Self::err(sys, "sh", &format!("{shown}: cannot start: {}", errmsg(e)));
+                    Self::err(sys, "sh", &format!("{name}: cannot start: {}", errmsg(e)));
                     failed = true;
                     break;
                 }
@@ -875,7 +924,7 @@ impl Shell {
         };
         if bg {
             self.last_bg = Some(last);
-            let label = stages[n - 1].name.clone();
+            let label = plans[n - 1].name.clone();
             self.say(sys, &format!("[{last}] {label}\n"));
             self.jobs.push((last, label));
             return 0;
@@ -920,12 +969,30 @@ impl Shell {
     }
 }
 
+/// Opens every file a command redirects to once (outputs are created or truncated as the shell always
+/// did, even when a later redirect replaces them), so a redirect that cannot work stops the pipeline
+/// before anything runs.
+fn prepare_redirects<P: Procs>(sys: &mut P, targets: &[Target]) -> Result<(), String> {
+    for t in targets {
+        let flags = match t.redir {
+            Redir::ErrToOut => continue,
+            Redir::In => O_READ,
+            Redir::Append | Redir::ErrAppend => O_WRITE | O_CREATE | O_APPEND,
+            Redir::Out | Redir::ErrOut => O_WRITE | O_CREATE | O_TRUNC,
+        };
+        sys.open(&t.path, flags)
+            .and_then(|f| sys.close(f))
+            .map_err(|e| format!("{}: {}", t.shown, errmsg(e)))?;
+    }
+    Ok(())
+}
+
 /// Why the built-in `s`, the `i`-th stage of its pipeline, cannot run there, if it cannot.
 fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str> {
     let has = |list: &[Redir]| s.redirs.iter().any(|(r, _)| list.contains(r));
     let apart = !alone || !s.redirs.is_empty();
     match s.args[0].as_str() {
-        _ if alone && bg => Some("cannot run in the background"),
+        _ if bg => Some("cannot run in the background"),
         _ if has(&[Redir::ErrOut, Redir::ErrAppend, Redir::ErrToOut]) => {
             Some("cannot have its error messages redirected")
         }
@@ -970,16 +1037,16 @@ fn assignment(w: &Word) -> Option<(&str, Word)> {
 /// the `>` it should follow (it would mean "the old standard output", which is not supported), and
 /// standard output and standard error written to the same file by two separate opens (their
 /// offsets would overwrite each other; `>file 2>&1` shares one).
-fn plan_stderr(paths: &[(Redir, String)], output: Option<&str>) -> Result<ErrOut, String> {
+fn plan_stderr(targets: &[Target], output: Option<&str>) -> Result<ErrOut, String> {
     let mut err = ErrOut::Cap;
     let mut to_out_at = None;
     let mut last_out = None;
-    for (i, (r, p)) in paths.iter().enumerate() {
-        match r {
+    for (i, t) in targets.iter().enumerate() {
+        match t.redir {
             Redir::ErrOut | Redir::ErrAppend => {
                 err = ErrOut::File {
-                    path: p.clone(),
-                    append: *r == Redir::ErrAppend,
+                    path: t.path.clone(),
+                    append: t.redir == Redir::ErrAppend,
                 };
             }
             Redir::ErrToOut => {
@@ -1005,6 +1072,37 @@ fn plan_stderr(paths: &[(Redir, String)], output: Option<&str>) -> Result<ErrOut
     Ok(err)
 }
 
+fn too_many(max: usize) -> String {
+    format!("too many arguments (at most {max})")
+}
+
+fn too_long() -> String {
+    format!(
+        "arguments too long (at most about {} bytes in all, counting the working directory and redirect names)",
+        spawnargs::MAX_BYTES
+    )
+}
+
+/// Refuses the first words of a command, its name included, when they are already more than it can
+/// be given. What passes can still be too much with the header of the stage (see [check_args]).
+fn check_words(words: &[String]) -> Result<(), String> {
+    let (own, max) = match words[0].as_str() {
+        // the name of the program is not one of its arguments
+        "run" | "bg" => (2, spawnargs::MAX_ARGS),
+        // `unset` can name every variable
+        name if builtins::is_builtin(name) => (1, VARS_MAX),
+        _ => (1, spawnargs::MAX_ARGS - utilspec::HEADER_ARGS),
+    };
+    let args = words.get(own..).unwrap_or_default();
+    if args.len() > max {
+        return Err(too_many(max));
+    }
+    if args.iter().map(|a| a.len() + 1).sum::<usize>() > spawnargs::MAX_BYTES {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
 /// Checks that the header and arguments of a stage fit one spawn call.
 fn check_args(stage: &Stage, args: &[String]) -> Result<(), String> {
     let all = stage.encode(args);
@@ -1012,14 +1110,10 @@ fn check_args(stage: &Stage, args: &[String]) -> Result<(), String> {
     let mut blob = vec![0u8; spawnargs::MAX_BYTES];
     match spawnargs::encode(&refs, &mut blob) {
         Ok(_) => Ok(()),
-        Err(spawnargs::ArgsError::TooMany) => Err(format!(
-            "too many arguments (at most {})",
-            spawnargs::MAX_ARGS - utilspec::HEADER_ARGS
-        )),
-        Err(_) => Err(format!(
-            "arguments too long (at most about {} bytes in all, counting the working directory and redirect names)",
-            spawnargs::MAX_BYTES
-        )),
+        Err(spawnargs::ArgsError::TooMany) => {
+            Err(too_many(spawnargs::MAX_ARGS - utilspec::HEADER_ARGS))
+        }
+        Err(_) => Err(too_long()),
     }
 }
 
