@@ -210,10 +210,10 @@ pub fn deliver(f: &mut Frame, restart: Option<u64>) {
             }
             if !enter_handler(f, sig, act, &space) {
                 drop(space);
-                crate::println!(
+                crate::syscall::report(format_args!(
                     "user fault in pid {}: no room on the stack for a signal frame - process killed",
                     500 + sched::current_pid()
-                );
+                ));
                 sched::exit_process(sched::EXIT_FAULT)
             }
         }

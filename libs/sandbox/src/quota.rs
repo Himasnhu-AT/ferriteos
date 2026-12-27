@@ -6,6 +6,7 @@
 //! Pure logic with atomics only: the kernel owns one [Meter] per job and passes the numbers in.
 use crate::Class;
 use crate::rate::Bucket;
+use crate::report::Reports;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -77,11 +78,13 @@ impl<M: Deref<Target = Meter>> Drop for Charge<M> {
     }
 }
 
-/// What one job uses: pages against a fixed limit, and messages against a rate.
+/// What one job uses of what is limited per job: pages against a fixed limit, messages against a rate, and
+/// lines on the console.
 #[derive(Debug)]
 pub struct Meter {
     used: AtomicUsize,
     limit: usize,
+    reports: Reports,
     sends: Bucket,
 }
 
@@ -95,6 +98,7 @@ impl Meter {
         Meter {
             used: AtomicUsize::new(0),
             limit,
+            reports: Reports::new(),
             sends: Bucket::new(JOB_SENDS_PER_SEC, JOB_SEND_BURST),
         }
     }
@@ -104,6 +108,11 @@ impl Meter {
     /// system processes, which are not limited).
     pub fn may_send(&self, own: &Bucket, now_ms: u64) -> bool {
         own.take(now_ms) || self.sends.take(now_ms)
+    }
+
+    /// What the kernel has printed about the job.
+    pub fn reports(&self) -> &Reports {
+        &self.reports
     }
 
     pub fn used(&self) -> usize {

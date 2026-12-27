@@ -58,10 +58,13 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - The attack table of `docs/SANDBOXING.md` (9.1) runs in the boot test, every row: a sandboxed application tries to leave its directory, guess handles, flood services, exhaust memory and processes, and run data, and login and `init` work meanwhile.
 - A closed handle never names another capability later: handles are no longer small consecutive numbers. `SYS_CAP_DERIVE` with a right the capability does not have is `EPERM` (the right was left out silently).
 - A job that is not the system's may send 10 000 messages per second, and each of its processes 100 besides; over that `SYS_SEND` is `EAGAIN`.
-- Shared memory (`MAP_SHARED`) cannot be mapped or made executable: `SYS_MMAP` and `SYS_MPROTECT` answer `EINVAL`.
+- Shared memory (`MAP_SHARED`) cannot be mapped or made executable: `SYS_MMAP` and `SYS_MPROTECT` answer `EINVAL`. A private view of a shared-memory object that may be run has its own copy of the pages.
+- `SYS_SEND` with a timeout of 0 does not wait at all (it waited until the next clock tick). A client that asks the file service to answer on an endpoint nobody receives on cannot hold up the others.
+- A file session that starts in the place of one that ended with its parent finds nothing of it there: its buffer and its reply endpoint are let go.
 - The file service has a control channel that can only start confined application sessions, each in a directory that the application owns, and limits how many sessions an application can hold.
 - A process with a syscall filter gets `EPERM` for a call number that does not exist (it was `ENOSYS`).
 - Service registry (`SYS_SERVICE`, 104): providing a service under a name and finding one need a capability, and the names of system services can be registered only by a system process. When a provider ends, its clients are told instead of waiting.
+- A name that a program chose is printed by the kernel as one escaped word of at most 64 characters, and what the kernel prints about refusals and faults is limited per job (16 lines at once, then one per second), so a program without console output cannot have the kernel print a login prompt for it.
 - Console output is a capability: a program that is started as a user, such as a desktop session's shell or a sandboxed application, can write to the console only if it was handed it. Programs that print with `SYS_WRITE` in a desktop session now get `EPERM` (nothing they printed there was shown in the Terminal).
 - Failed sign-ins and the locks they cause are kept across restarts of the login service and of the machine.
 - Production lockout policy in every image without the development accounts: the 4th wrong password for a name locks it for 30 s (it was 3 s), then for 1, 2, 4, 8 and at most 15 minutes; a day without a wrong attempt clears the count.

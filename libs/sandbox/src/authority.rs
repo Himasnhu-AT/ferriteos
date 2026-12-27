@@ -240,7 +240,7 @@ pub const TABLE: &[Rule] = &[
             Held(
                 "service registry, receive to register, send to connect and grant to narrow, for the name",
             ),
-            Held("endpoint, send and grant, to offer it"),
+            Held("endpoint, send, receive and grant, to offer it"),
             Relation("a system process, to register a reserved name"),
         ],
     ),

@@ -91,6 +91,9 @@ static ALLOC: ShellAlloc = ShellAlloc {
 #[unsafe(link_section = ".bss.heap")]
 static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
+/// Handles of the streams a shell on a terminal reads and prints to.
+const TERM: (u64, u64) = (1, 2);
+
 /// Handle of the stream the shell prints to in terminal mode (`NO_CAP` on the serial console).
 static TERM_OUT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NO_CAP);
 
@@ -404,9 +407,6 @@ impl Completer for FileCompleter<'_, '_> {
 
 /// The interactive loop over any console; `term` is the terminal's stream handles, if any.
 fn interactive(fs: &Fs, home: &str, term: Option<(u64, u64)>) -> ! {
-    if let Some((_, o)) = term {
-        TERM_OUT.store(o, core::sync::atomic::Ordering::Relaxed);
-    }
     match term {
         Some((i, o)) => interactive_on(fs, home, term, &mut PipeConsole::new(i, o)),
         None => interactive_on(fs, home, term, &mut SysConsole),
@@ -496,10 +496,15 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         print("usage: sh [-i [HOME] | -t HOME]\n");
         exit(2)
     };
+    // from here on every message goes where the shell's output goes
+    if let Mode::Terminal { .. } = mode {
+        TERM_OUT.store(TERM.1, core::sync::atomic::Ordering::Relaxed);
+        set_error_stream(TERM.1);
+    }
     let fs = match Fs::connect(0) {
         Ok(f) => f,
         Err(e) => {
-            print(&alloc::format!(
+            say(&alloc::format!(
                 "sh: cannot connect to the file service: {}\n",
                 ush::errmsg(e.0)
             ));
@@ -508,7 +513,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     };
     match &mode {
         Mode::Interactive { home } => interactive(&fs, home, None),
-        Mode::Terminal { home } => interactive(&fs, home, Some((1, 2))),
+        Mode::Terminal { home } => interactive(&fs, home, Some(TERM)),
         Mode::Script => {}
     }
     let mut sys = UserSys::new(&fs, None);

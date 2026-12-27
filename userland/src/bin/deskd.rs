@@ -641,7 +641,7 @@ impl Daemon {
             "sh",
             &["-t", &home],
             // the shell passes its stream capabilities on to the programs it starts, so it needs the
-            // right to grant them (as the console capabilities it mints for itself have)
+            // right to grant them (as the shell of a console session has for the console, from login)
             &[
                 (theirs, R_SEND),
                 (in_r, R_RECV | R_GRANT),
