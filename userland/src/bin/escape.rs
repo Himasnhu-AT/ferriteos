@@ -14,6 +14,7 @@ use fsproto::wire::{
     O_READ, O_WRITE, Request,
 };
 use sandbox::{Class, MAX_JOB_PROCS, SYSTEM_PROGRAMS};
+use userland::errno::EAGAIN;
 use userland::fs::{Fs, FsError};
 use userland::*;
 
