@@ -1666,7 +1666,10 @@ fn what_goes_wrong_with_the_output_of_a_built_in_bears_its_name() {
     let mut t = T::new();
     t.sys.fail_write_after = Some(0);
     let (s, o) = t.run("id > /f");
-    assert_eq!((s, o.as_str()), (1, "id: write error: no space left on device\n"));
+    assert_eq!(
+        (s, o.as_str()),
+        (1, "id: write error: no space left on device\n")
+    );
     // the limits of what `echo` can be given say who printed that much
     t.sys.fail_write_after = None;
     t.put("/max", "y".repeat(ush::SUBST_MAX - 10).as_bytes());
