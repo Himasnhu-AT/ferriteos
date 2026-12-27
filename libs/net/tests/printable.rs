@@ -92,7 +92,7 @@ fn whatever_comes_nothing_that_controls_a_terminal_goes_out() {
 fn a_write_that_takes_a_part_is_followed_by_the_rest() {
     let data: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
     for most in [1, 3, 4096, 9000] {
-        let mut got = Vec::new();
+        let mut got: Vec<u8> = Vec::new();
         let r = write_all(&data, -5, |d| {
             let n = d.len().min(most);
             got.extend(&d[..n]);
