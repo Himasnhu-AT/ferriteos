@@ -495,13 +495,24 @@ fn kill_race_selftest() {
     println!("selftest: kill race OK (a kill just before recv and just before sleep takes effect)");
 }
 
+/// The first of the boots of `scripts/ktest.sh`. The checks that wait out timeouts run in this one
+/// only: the later ones are there for what the disk keeps.
+fn first_boot() -> bool {
+    crate::sys::login_test() && !crate::sys::persist_check()
+}
+
 /// Process and IPC primitives, checked from EL0 by sandbox-probe in its `kernel` mode.
 fn primitives_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     settle();
     let frames = mm::frame::free_count();
     syscall::WATCHED_OK.store(false, Relaxed);
-    let id = proc::spawn_program_args("sandbox-probe", &["kernel"])
+    let args: &[&str] = if first_boot() {
+        &["kernel", "slow"]
+    } else {
+        &["kernel"]
+    };
+    let id = proc::spawn_program_args("sandbox-probe", args)
         .unwrap_or_else(|e| panic!("spawn sandbox-probe: {e}"));
     syscall::WATCHED.store(id, Relaxed);
     let t0 = desktop::uptime_ms();
@@ -510,7 +521,7 @@ fn primitives_selftest() {
         .any(|t| t.0 == id && t.2 != sched::State::Dead)
     {
         assert!(
-            desktop::uptime_ms() < t0 + 30_000,
+            desktop::uptime_ms() < t0 + 60_000,
             "the primitives probe did not finish"
         );
         sched::yield_now();
