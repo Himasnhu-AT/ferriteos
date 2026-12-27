@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["kernel", "libs/vfs", "libs/fsh", "libs/fdt", "libs/elf", "libs/gfx", "libs/ffs", "libs/blkdev", "libs/fsproto", "libs/fsserver", "libs/perm", "libs/authd", "libs/kvm", "libs/psinfo", "libs/ush", "libs/spawnargs", "libs/conin", "libs/lineedit", "libs/authproto", "libs/wm", "libs/net", "libs/manifest", "libs/deskui", "libs/sandbox", "libs/pipe", "libs/utilspec", "libs/power", "libs/audio", "libs/persist", "libs/smp", "libs/jobctl", "libs/tty", "libs/termios", "libs/crypto", "libs/tls", "libs/deskproto", "libs/apps", "libs/virtq"]
+members = ["kernel", "libs/vfs", "libs/fsh", "libs/fdt", "libs/elf", "libs/gfx", "libs/ffs", "libs/blkdev", "libs/fsproto", "libs/fsserver", "libs/perm", "libs/authd", "libs/kvm", "libs/psinfo", "libs/ush", "libs/spawnargs", "libs/conin", "libs/lineedit", "libs/authproto", "libs/wm", "libs/net", "libs/manifest", "libs/deskui", "libs/sandbox", "libs/pipe", "libs/utilspec", "libs/power", "libs/audio", "libs/persist", "libs/smp", "libs/jobctl", "libs/tty", "libs/termios", "libs/crypto", "libs/tls", "libs/deskproto", "libs/apps", "libs/virtq", "libs/handles"]
 exclude = ["userland"]
 
 [workspace.package]

@@ -19,7 +19,7 @@ const E_ENCODE: i32 = EINVAL;
 pub struct Fs {
     ep: u64,
     reply: Cell<u64>,
-    /// The transfer buffer, kept to attach it again should the service drop the session.
+    /// The transfer buffer, kept to attach it again (see [Fs::reattach]).
     shm: u64,
     /// The last request was sent and its answer not received: the service can still be busy with it,
     /// and with the buffer.
@@ -28,8 +28,6 @@ pub struct Fs {
     number: Cell<u64>,
     /// Counts the sessions the service had for this client: a file is open in one of them.
     session: Cell<u16>,
-    /// The session has the transfer buffer.
-    has_buffer: Cell<bool>,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -54,7 +52,6 @@ impl Fs {
             owed: Cell::new(false),
             number: Cell::new(0),
             session: Cell::new(0),
-            has_buffer: Cell::new(false),
         };
         // 1. give the server a send-only endpoint to answer on
         let tx = cap_derive(fs.reply.get(), R_SEND | R_GRANT);
@@ -90,7 +87,6 @@ impl Fs {
             tx as u64,
         );
         cap_close(tx as u64);
-        self.has_buffer.set(r.is_ok());
         r.map(|_| ())
     }
 
@@ -100,8 +96,9 @@ impl Fs {
     /// call; a file that call opened is closed, and a session it delegated is ended. Every request does
     /// this first when it is needed: the service drops a session that sends anything else while an
     /// answer is owed. It also drops one that lets an answer wait for as long as a call can take, and
-    /// makes a new one here (its number tells), which is given the buffer again; the files that were
-    /// open in the old one are closed then, and using one is EBADF.
+    /// makes a new one here (its number tells); the files that were open in the old one are closed then,
+    /// and using one is EBADF. The service is given the buffer again in any case: it lets go of the old one
+    /// when it gets a new endpoint, so it never works on a buffer that is not this one.
     pub fn reattach(&self) -> Res<()> {
         let reply = ep_create();
         if reply < 0 {
@@ -118,20 +115,10 @@ impl Fs {
         // only now: a service that finds nobody at the old one gives the session up
         cap_close(self.reply.replace(reply));
         self.owed.set(false);
-        let new = self.number.replace(number) != number;
-        if new {
+        if self.number.replace(number) != number {
             self.session.set(self.session.get().wrapping_add(1));
-        } else if self.has_buffer.get() {
-            return Ok(());
         }
-        let r = match self.attach_buffer() {
-            // the session got it before, and the answer to that was lost
-            Err(FsError(EBUSY)) if !new => {
-                self.has_buffer.set(true);
-                Ok(())
-            }
-            r => r,
-        };
+        let r = self.attach_buffer();
         // without the buffer the session is of no use: the next request starts over
         self.owed.set(r.is_err());
         r
@@ -173,6 +160,12 @@ impl Fs {
 
     fn call(&self, req: Request) -> Res<Reply> {
         self.call_with(req, NO_CAP)
+    }
+
+    /// Any request at all, with a capability to go with it, for tests of what a session may ask for.
+    /// The capability is copied, not given away.
+    pub fn request(&self, req: Request, xfer: u64) -> Res<Reply> {
+        self.call_with(req, xfer)
     }
 
     fn call_with(&self, req: Request, xfer: u64) -> Res<Reply> {
@@ -813,25 +806,68 @@ impl Control {
         groups: &[u32],
         root: &str,
     ) -> Res<()> {
-        let mut g = [0u32; MAX_GROUPS];
-        if groups.len() > MAX_GROUPS {
-            return Err(FsError(EINVAL));
-        }
-        g[..groups.len()].copy_from_slice(groups);
-        let r = Request::BindConfined {
-            badge,
-            uid,
-            gid,
-            groups: g,
-            ngroups: groups.len() as u8,
-            root,
-        };
+        let r = confined_request(badge, uid, gid, groups, root)?;
         self.call(r, NO_CAP).map(|_| ())
     }
 
     pub fn unbind(&self, badge: u64) -> Res<()> {
         self.call(Request::Unbind { badge }, NO_CAP).map(|_| ())
     }
+}
+
+/// The applications' control channel: a capability with the badge [CONTROL_APPS], which starts and
+/// ends sessions of sandboxed applications and can do nothing else. A service that starts
+/// applications gets this one and not the unbadged capability.
+pub struct AppControl(Control);
+
+impl AppControl {
+    /// Connecting starts anew: sessions that were started over the channel before end.
+    pub fn connect(ep: u64) -> Res<AppControl> {
+        Control::connect(ep).map(AppControl)
+    }
+
+    /// A session for an application: its ids and groups (all from 10000 up; EPERM for any other) and
+    /// the directory it cannot leave, which its uid must own (else EPERM too). EMFILE when half of the
+    /// service's bindings are applications'. Returns (the capability to give it, the badge to end it with).
+    pub fn open(&self, uid: u32, gid: u32, groups: &[u32], root: &str) -> Res<(u64, u64)> {
+        let (r, cap) = rpc_cap(
+            self.0.ep,
+            self.0.reply,
+            confined_request(0, uid, gid, groups, root)?,
+            NO_CAP,
+        )?;
+        if cap < 0 {
+            return Err(FsError(EPROTO)); // the service answered OK without the capability
+        }
+        Ok((cap as u64, r.a))
+    }
+
+    /// Ends a session that [AppControl::open] started, and what it delegated.
+    pub fn end(&self, badge: u64) -> Res<()> {
+        self.0.unbind(badge)
+    }
+}
+
+fn confined_request<'a>(
+    badge: u64,
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+    root: &'a str,
+) -> Res<Request<'a>> {
+    let mut g = [0u32; MAX_GROUPS];
+    if groups.len() > MAX_GROUPS {
+        return Err(FsError(EINVAL));
+    }
+    g[..groups.len()].copy_from_slice(groups);
+    Ok(Request::BindConfined {
+        badge,
+        uid,
+        gid,
+        groups: g,
+        ngroups: groups.len() as u8,
+        root,
+    })
 }
 
 impl Drop for Control {
@@ -860,6 +896,8 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
 
 /// Why a request came to nothing.
 enum Failed {
+    /// It was not sent: the service knows nothing of it.
+    Unsent(FsError),
     /// There is no answer, whatever the reason (too late, no room for a capability). The service may have
     /// the request all the same: then it does it, and still owes the answer.
     Unanswered(FsError),
@@ -878,9 +916,11 @@ impl From<Failed> for FsError {
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Failed> {
     let mut b = [0u8; 256];
     let (n, cap) = loop {
-        // a signal that this program handles can only end the call before the service has the request
         match call(ep, m, xfer, reply, &mut b, CALL_TIMEOUT_MS) {
+            // a signal that this program handles can only end the call before the service has the request
             (errno::EINTR, _) => {}
+            // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
+            (errno::EAGAIN, _) => return Err(Failed::Unsent(FsError(ETIMEDOUT as i32))),
             r => break r,
         }
     };

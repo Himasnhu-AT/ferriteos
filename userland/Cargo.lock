@@ -244,6 +244,7 @@ dependencies = [
  "fsserver",
  "linked_list_allocator",
  "persist",
+ "sandbox",
  "userland",
 ]
 

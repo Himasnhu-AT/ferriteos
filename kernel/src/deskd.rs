@@ -43,6 +43,7 @@ pub fn spawn(disk: bool) -> Result<Link, String> {
             rights: ipc::R_SEND,
             badge: 0,
         },
+        crate::service::root_cap(),
     ];
     let image = crate::proc::find_program("deskd").ok_or("the deskd program is not embedded")?;
     let pid = crate::proc::spawn_elf(
