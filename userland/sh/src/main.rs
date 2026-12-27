@@ -477,6 +477,7 @@ fn interactive_on<C: lineedit::Console>(
             exit(1)
         }
     };
+    let prompt = if uid == 0 { "# " } else { "$ " };
     // "/" is what a shell without a home directory is given
     let mut history = match home {
         "/" => None,
