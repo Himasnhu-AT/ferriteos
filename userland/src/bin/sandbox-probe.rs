@@ -70,6 +70,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("provider-execs"), _) => authority::provider_execs(),
         (Some("provider-after-exec"), _) => authority::provider_after_exec(),
         (Some("provider-threads"), _) => authority::provider_threads(),
+        (Some("provider-refused"), _) => authority::provider_refused(),
         (Some("impostor"), _) => authority::impostor(),
         (Some("borrower"), what) => lending::borrower(what.unwrap_or("")),
         (Some("passer"), _) => lending::passer(),
