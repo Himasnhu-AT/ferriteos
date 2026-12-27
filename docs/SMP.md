@@ -75,7 +75,7 @@ thread holds; other CPUs simply spin until it is released.
 | `entropy::POOL` | spin mutex, IRQs masked |
 | `console::RX` (input ring) | spin mutex; only CPU 0's timer drains the UART, readers take it with IRQs masked |
 | `sys::KLOG` | spin mutex, IRQs masked |
-| `netdev::NET` (stack, NIC, sockets) | spin mutex via `with_net` (IRQs masked); `CLOSE_REQ`, `LIVE_SOCKETS` atomics |
+| `netdev::NET` (stack, NIC, sockets) | spin mutex via `with_net` (IRQs masked); `CLOSE_REQ`, `CLOSE_ANY`, `LIVE_SOCKETS` atomics (a drop sets its `CLOSE_REQ` entry and then `CLOSE_ANY`; the pump clears `CLOSE_ANY` before it reads the entries, so a request is never missed) |
 | endpoints (`ipc::Endpoint`), pipes (`pipe::State`) | one spin mutex each inside an `Arc`; taken with IRQs masked, before SCHED |
 | `ipc::LIVE_ENDPOINTS`, `pipe::LIVE_PIPES`, `uspace::LIVE_SHM`, `syscall::EXITS_OK/USER_FAULTS/SPAWN_DENIALS` | atomics (counters) |
 | capability table, filters, network right of a process; mailbox of a thread | the first three in the `Thread` record of the process's first thread, reached by every thread of it under SCHED (`with_process`); the mailbox in the receiving thread's record |

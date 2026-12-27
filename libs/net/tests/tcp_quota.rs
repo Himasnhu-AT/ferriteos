@@ -202,6 +202,104 @@ fn an_accepted_connection_is_charged_to_the_process_that_accepts() {
 }
 
 #[test]
+fn accepting_respects_the_limit_of_the_job_as_well() {
+    let mut d = duo(limited(3, 3, 0), 16);
+    let l = listener(&mut d.b, owner(10, 7), 80, 4);
+    knock(&mut d, 80);
+    knock(&mut d, 80);
+    d.run(50);
+    // job 7 is full with the listener and two connections; moving one within the job adds nothing
+    assert_eq!(d.b.open_for(owner(11, 7)), Err(Error::SocketQuota));
+    d.b.accept_for(l, owner(11, 7)).unwrap();
+    // process 20 has one socket of its three, but its job has all it may have
+    d.b.open_for(owner(20, 8)).unwrap();
+    d.b.open_for(owner(21, 8)).unwrap();
+    let held = d.b.open_for(owner(21, 8)).unwrap();
+    assert_eq!(d.b.accept_for(l, owner(20, 8)), Err(Error::SocketQuota));
+    assert!(d.b.status(l).unwrap().acceptable);
+    d.b.close(held, d.now).unwrap();
+    d.b.accept_for(l, owner(20, 8)).unwrap();
+    // the connection left job 7 and fills job 8
+    d.b.open_for(owner(11, 7)).unwrap();
+    assert_eq!(d.b.open_for(owner(20, 8)), Err(Error::SocketQuota));
+}
+
+#[test]
+fn accepting_from_a_system_process_does_not_get_around_the_reserve() {
+    let mut d = duo(limited(99, 99, 3), 8);
+    let l = listener(&mut d.b, SYSTEM, 80, 4);
+    for _ in 0..3 {
+        knock(&mut d, 80);
+    }
+    d.run(50);
+    d.b.open_for(owner(30, 30)).unwrap();
+    // three are free: the whole reserve, so the connection does not come out of it
+    d.b.accept_for(l, owner(20, 8)).unwrap();
+    let last = d.b.open_for(SYSTEM).unwrap();
+    // two are free
+    assert_eq!(d.b.accept_for(l, owner(20, 8)), Err(Error::TooManySockets));
+    assert!(d.b.status(l).unwrap().acceptable, "it goes on waiting");
+    let other_system = Owner {
+        process: 2,
+        job: 2,
+        system: true,
+    };
+    d.b.accept_for(l, other_system).unwrap();
+    assert_eq!(d.b.accept_for(l, owner(20, 8)), Err(Error::TooManySockets));
+    d.b.close(last, d.now).unwrap();
+    d.b.accept_for(l, owner(20, 8)).unwrap();
+}
+
+#[test]
+fn accepting_from_a_system_process_makes_room_among_closed_connections() {
+    let cfg = Config {
+        msl_ms: 60_000,
+        ..limited(99, 99, 3)
+    };
+    let mut d = duo(cfg, 8);
+    let l = listener(&mut d.b, SYSTEM, 80, 4);
+    let c = knock(&mut d, 80);
+    d.run(50);
+    let (old, _) = d.b.accept(l).unwrap();
+    d.b.close(old, d.now).unwrap();
+    d.run(30);
+    d.a.close(c, d.now).unwrap();
+    d.run(30);
+    assert_eq!(d.b.status(old).unwrap().state, State::TimeWait);
+    knock(&mut d, 80);
+    d.run(50);
+    for _ in 0..3 {
+        d.b.open_for(SYSTEM).unwrap();
+    }
+    // two are free, and the connection in TIME-WAIT gives up its place
+    let (s, _) = d.b.accept_for(l, owner(20, 8)).unwrap();
+    assert_eq!(d.b.status(s).unwrap().state, State::Established);
+    assert_eq!(d.b.status(old), Err(Error::BadSocket));
+}
+
+#[test]
+fn a_job_is_closing_while_a_connection_it_closed_is_unfinished() {
+    let mut d = duo(limited(99, 99, 0), 16);
+    let l = listener(&mut d.a, SYSTEM, 80, 4);
+    let me = owner(10, 7);
+    let c = d.b.open_for(me).unwrap();
+    d.b.connect(c, d.now, B_IP, (A_IP, 80)).unwrap();
+    d.run(30);
+    let (s, _) = d.a.accept(l).unwrap();
+    // shut down but still held: it frees nothing, however long one waits
+    d.b.shutdown_write(c).unwrap();
+    d.run(30);
+    assert!(!d.b.closing(me));
+    d.b.close(c, d.now).unwrap();
+    assert!(d.b.closing(me));
+    assert!(d.b.closing(owner(11, 7)), "another process of the job");
+    assert!(!d.b.closing(owner(20, 8)));
+    d.a.close(s, d.now).unwrap();
+    d.run(1500);
+    assert!(!d.b.closing(me));
+}
+
+#[test]
 fn a_closed_connection_counts_until_it_is_finished() {
     let mut d = duo(limited(2, 99, 0), 16);
     let l = listener(&mut d.a, SYSTEM, 80, 4);
