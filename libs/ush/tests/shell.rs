@@ -681,6 +681,81 @@ fn command_substitution_takes_more_than_a_pipe_holds() {
 }
 
 #[test]
+fn a_line_that_expands_to_too_much_stops_while_it_is_expanded() {
+    let mut t = T::new();
+    t.put("/f", "z".repeat(24_000).as_bytes());
+    // as many as fit into a line: 2.2 MiB, more than the heap of the shell
+    let all = "$(cat /f)".repeat(95);
+    let too_long = "echo: arguments too long (at most about 24576 bytes";
+    for (line, runs, why) in [
+        (format!("echo {}", all.replace(")$", ") $")), 2, too_long),
+        (format!("echo {all}"), 5, "longer than 98304 bytes"),
+        (format!("echo a > {all}"), 5, "longer than 98304 bytes"),
+        (format!("X={all}"), 5, "longer than 98304 bytes"),
+        // each command would do, but not all of them
+        (
+            ["echo $(cat /f)"; 20].join("|"),
+            5,
+            "longer than 98304 bytes",
+        ),
+        // nor does it help to nest them
+        (
+            "echo $(cat /f)$(".repeat(6) + "echo $(cat /f)" + &")".repeat(6),
+            5,
+            "longer than 98304 bytes",
+        ),
+    ] {
+        t.sys.started.clear();
+        let (_, o) = t.run(&line);
+        assert!(o.contains(why), "{line}: {o:.300}");
+        let cats = t.sys.started.iter().filter(|s| s.0 == "cat").count();
+        assert_eq!(cats, runs, "{line}");
+    }
+    // a value in a variable counts as well
+    t.out(&format!("V={}", "v".repeat(ush::VAR_VALUE_MAX)));
+    t.fails(&format!("echo {}", "$V".repeat(300)), 2, "98304 bytes");
+    // the count of the words, also when a wildcard brings them
+    t.out("mkdir /many");
+    for i in 0..30 {
+        t.put(&format!("/many/{i}"), b"");
+    }
+    let max = "too many arguments (at most 26)";
+    t.fails("echo /many/* $(echo no > /no)", 2, max);
+    t.fails(&format!("echo {}", "a ".repeat(27)), 2, max);
+    t.out(&format!("echo {}", "a ".repeat(26)));
+    assert!(t.sys.stat("/no").is_err());
+    // nothing stays counted
+    for _ in 0..20 {
+        t.out("echo $(cat /f) > /g; X=$(echo b)");
+    }
+    assert_eq!(t.file("/g").len(), 24_001);
+}
+
+#[test]
+fn a_pipeline_has_at_most_32_commands() {
+    let mut t = T::new();
+    let line = |n: usize| "echo $(echo a >> /f)".to_string() + &"|cat".repeat(n - 1);
+    t.out(&line(32));
+    assert_eq!(t.file("/f"), b"a\n");
+    let started = t.sys.started.len();
+    t.fails(&line(33), 2, "a pipeline of more than 32 commands");
+    // it is refused before any of its words is expanded
+    assert_eq!(t.file("/f"), b"a\n");
+    assert_eq!(t.sys.started.len(), started);
+}
+
+#[test]
+fn wildcards_that_match_too_much() {
+    let mut t = T::new();
+    let dir = t.dir_of_len(3_800);
+    for i in 0..30 {
+        t.put(&format!("{dir}/{i}"), b"");
+    }
+    t.fails(&format!("echo {dir}/*"), 2, "longer than 98304 bytes");
+    assert_eq!(t.out(&format!("cd {dir}; echo ?")), "0 1 2 3 4 5 6 7 8 9\n");
+}
+
+#[test]
 fn command_substitution_status() {
     let mut t = T::new();
     // an assignment has the status of its last substitution, any other command its own

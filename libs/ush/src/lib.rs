@@ -20,6 +20,9 @@
 //!   variables and `exit` they change are their own. At most [SUBST_MAX] bytes of UTF-8 without a
 //!   zero byte, or the command does not run. `run`, `bg` and `&` are refused in there: such a program
 //!   prints to the console, not to the shell.
+//! - The words of a command are bounded as they are expanded: by what a program can be started with
+//!   (the limits of [spawnargs]), and by [WORDS_MAX] bytes for all that is held at a time. A pipeline
+//!   has at most [STAGES_MAX] commands.
 //! - Wildcards (`* ? [..]`) are expanded by the shell: sorted, never matching names that start with a
 //!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
 //!   Quote a word to use it literally.
@@ -193,6 +196,39 @@ pub(crate) const BULK: usize = fsproto::wire::BUF_SIZE;
 pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 /// Most bytes a `$(...)` can print: what the arguments of a command can hold.
 pub const SUBST_MAX: usize = spawnargs::MAX_BYTES;
+/// Most commands in one pipeline.
+pub const STAGES_MAX: usize = 32;
+/// Most bytes of expanded words the shell holds at a time: those of one pipeline and, while a
+/// `$(...)` or a script in it runs, of the pipelines in there. The shell's heap has to hold them.
+pub const WORDS_MAX: usize = 4 * spawnargs::MAX_BYTES;
+
+/// An expanded word.
+#[derive(Default)]
+struct Expanded {
+    text: String,
+    /// For each character of the text, whether it can be part of a wildcard: it was not quoted.
+    active: Vec<bool>,
+}
+
+impl Expanded {
+    fn push(&mut self, c: char, active: bool) {
+        self.text.push(c);
+        self.active.push(active);
+    }
+
+    fn push_quoted(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.active.extend(text.chars().map(|_| false));
+    }
+
+    /// The pattern to match files against, if there is a wildcard in the word.
+    fn pattern(&self) -> Option<Vec<(char, bool)>> {
+        let chars = || self.text.chars().zip(self.active.iter().copied());
+        chars()
+            .any(glob::is_wildcard)
+            .then(|| chars().collect::<Vec<_>>())
+    }
+}
 
 /// An expanded command: its words and its redirects (operator, target).
 struct StageCmd {
@@ -231,6 +267,8 @@ pub struct Shell {
     substitutions: usize,
     /// Status of the last `$(...)`: that of an assignment with one in it.
     substituted: Option<i32>,
+    /// Bytes of expanded words that are in memory (see [WORDS_MAX]).
+    held: usize,
 }
 
 impl Default for Shell {
@@ -259,6 +297,7 @@ impl Shell {
             capture: None,
             substitutions: 0,
             substituted: None,
+            held: 0,
         }
     }
 
@@ -446,10 +485,20 @@ impl Shell {
         self.status
     }
 
-    /// Expands one word: the `$` expansions, which can run commands, and quotes. Each character is
-    /// paired with whether it is an active wildcard (unquoted `*`, `?` or `[`).
-    fn expand<P: Procs>(&mut self, sys: &mut P, w: &Word) -> Result<Vec<(char, bool)>, String> {
-        let mut out: Vec<(char, bool)> = Vec::new();
+    /// Counts `n` more bytes of expanded words, before they are kept.
+    fn hold(&mut self, n: usize) -> Result<(), String> {
+        if n > WORDS_MAX - self.held {
+            return Err(format!(
+                "the words of the command line are longer than {WORDS_MAX} bytes"
+            ));
+        }
+        self.held += n;
+        Ok(())
+    }
+
+    /// Expands one word: the `$` expansions, which can run commands, and quotes.
+    fn expand<P: Procs>(&mut self, sys: &mut P, w: &Word) -> Result<Expanded, String> {
+        let mut out = Expanded::default();
         for seg in &w.0 {
             let literal = match seg.kind {
                 SegKind::Single => Some(seg.text.clone()),
@@ -458,9 +507,11 @@ impl Shell {
                 SegKind::Plain | SegKind::Double => None,
             };
             if let Some(text) = literal {
-                out.extend(text.chars().map(|c| (c, false)));
+                self.hold(text.len())?;
+                out.push_quoted(&text);
                 continue;
             }
+            self.hold(seg.text.len())?;
             let plain = seg.kind == SegKind::Plain;
             let mut it = seg.text.chars().peekable();
             while let Some(c) = it.next() {
@@ -468,12 +519,12 @@ impl Shell {
                     '$' => match it.peek().copied() {
                         Some('?') => {
                             it.next();
-                            out.extend(self.status.to_string().chars().map(|c| (c, false)))
+                            out.push_quoted(&self.status.to_string());
                         }
                         Some('!') => {
                             it.next();
                             match self.last_bg {
-                                Some(p) => out.extend(p.to_string().chars().map(|c| (c, false))),
+                                Some(p) => out.push_quoted(&p.to_string()),
                                 None => {
                                     return Err("$!: no background job has been started".into());
                                 }
@@ -488,7 +539,9 @@ impl Shell {
                                 name.push(n);
                                 it.next();
                             }
-                            out.extend(self.value(&name)?.chars().map(|c| (c, false)));
+                            let value = self.value(&name)?;
+                            self.hold(value.len())?;
+                            out.push_quoted(&value);
                         }
                         other => {
                             let what: String = other.into_iter().collect();
@@ -497,7 +550,7 @@ impl Shell {
                             ));
                         }
                     },
-                    '*' | '?' | '[' if plain => out.push((c, true)),
+                    '*' | '?' | '[' if plain => out.push(c, true),
                     '(' | ')' if plain => {
                         return Err(format!(
                             "'{c}' is not supported (quote it to use it literally)"
@@ -507,7 +560,7 @@ impl Shell {
                         return Err("command substitution with backticks is not supported".into());
                     }
                     // unquoted characters stay "active" so a character class can see its `]`, `-` and `!`
-                    c => out.push((c, plain)),
+                    c => out.push(c, plain),
                 }
             }
         }
@@ -518,18 +571,18 @@ impl Shell {
         let mut args: Vec<String> = Vec::new();
         for (i, w) in c.words.iter().enumerate() {
             let e = self.expand(sys, w)?;
-            if !glob::has_wildcard(&e) {
-                args.push(e.into_iter().map(|(c, _)| c).collect());
-                continue;
+            if let Some(pattern) = e.pattern() {
+                if i == 0 {
+                    return Err("a wildcard in a command name is not supported".into());
+                }
+                let found = glob::expand(sys, &self.cwd, &pattern).map_err(|g| g.text(&e.text))?;
+                self.hold(found.iter().map(String::len).sum())?;
+                args.extend(found);
+            } else {
+                args.push(e.text);
             }
-            if i == 0 {
-                return Err("a wildcard in a command name is not supported".into());
-            }
-            let shown: String = e.iter().map(|(c, _)| *c).collect();
-            match glob::expand(sys, &self.cwd, &e) {
-                Ok(v) => args.extend(v),
-                Err(g) => return Err(g.text(&shown)),
-            }
+            // now, and not when the command starts: the next word can bring as much again
+            check_words(&args).map_err(|why| format!("{}: {why}", args[0]))?;
         }
         let mut redirs = Vec::new();
         for (r, w) in &c.redirs {
@@ -539,17 +592,16 @@ impl Shell {
                 continue;
             }
             let e = self.expand(sys, w.as_ref().ok_or("missing redirection target")?)?;
-            if glob::has_wildcard(&e) {
+            if e.pattern().is_some() {
                 return Err(
                     "a wildcard in a redirection target is not supported (quote it to use it literally)"
                         .into(),
                 );
             }
-            let target: String = e.into_iter().map(|(c, _)| c).collect();
-            if target.is_empty() {
+            if e.text.is_empty() {
                 return Err("empty redirection target".into());
             }
-            redirs.push((*r, target));
+            redirs.push((*r, e.text));
         }
         if args.is_empty() {
             return Err("a redirection needs a command".into());
@@ -583,10 +635,9 @@ impl Shell {
             return Some(2);
         }
         self.substituted = None;
-        let result = self.expand(sys, &value).and_then(|e| {
-            let v: String = e.into_iter().map(|(c, _)| c).collect();
-            self.set_var(name, &v)
-        });
+        let result = self
+            .expand(sys, &value)
+            .and_then(|e| self.set_var(name, &e.text));
         match result {
             Ok(()) => Some(self.substituted.unwrap_or(0)),
             Err(why) => {
@@ -597,6 +648,18 @@ impl Shell {
     }
 
     fn run_pipeline<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> i32 {
+        let held = self.held;
+        let status = self.expand_and_run(sys, p, bg);
+        self.held = held;
+        status
+    }
+
+    fn expand_and_run<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> i32 {
+        if p.cmds.len() > STAGES_MAX {
+            let why = format!("a pipeline of more than {STAGES_MAX} commands");
+            Self::err(sys, "sh", &why);
+            return 2;
+        }
         if let Some(status) = self.assign(sys, p, bg) {
             return status;
         }
@@ -721,7 +784,7 @@ impl Shell {
         Ok((input, output))
     }
 
-    fn run_stages<P: Procs>(&mut self, sys: &mut P, stages: Vec<StageCmd>, bg: bool) -> i32 {
+    fn run_stages<P: Procs>(&mut self, sys: &mut P, mut stages: Vec<StageCmd>, bg: bool) -> i32 {
         // plan every stage first (paths, header size) so a stage that cannot be described stops the
         // whole pipeline before any process exists
         struct Plan {
@@ -729,7 +792,9 @@ impl Shell {
             args: Vec<String>,
         }
         let mut plans: Vec<Plan> = Vec::new();
-        for (i, st) in stages.iter().enumerate() {
+        for (i, st) in stages.iter_mut().enumerate() {
+            // moved, not copied: together they can be long
+            let args = st.args.split_off(1);
             let name = st.args[0].as_str();
             let shown = st.name.as_str();
             let mut paths = Vec::new();
@@ -763,7 +828,6 @@ impl Shell {
                     return 2;
                 }
             };
-            let args = st.args[1..].to_vec();
             let fs = utilspec::needs_fs(name, &args)
                 || input.is_some()
                 || output.is_some()
@@ -1005,6 +1069,37 @@ fn plan_stderr(paths: &[(Redir, String)], output: Option<&str>) -> Result<ErrOut
     Ok(err)
 }
 
+fn too_many(max: usize) -> String {
+    format!("too many arguments (at most {max})")
+}
+
+fn too_long() -> String {
+    format!(
+        "arguments too long (at most about {} bytes in all, counting the working directory and redirect names)",
+        spawnargs::MAX_BYTES
+    )
+}
+
+/// Refuses the first words of a command, its name included, when they are already more than it can
+/// be given. What passes can still be too much with the header of the stage (see [check_args]).
+fn check_words(words: &[String]) -> Result<(), String> {
+    let (own, max) = match words[0].as_str() {
+        // the name of the program is not one of its arguments
+        "run" | "bg" => (2, spawnargs::MAX_ARGS),
+        // `unset` can name every variable
+        name if builtins::is_builtin(name) => (1, VARS_MAX),
+        _ => (1, spawnargs::MAX_ARGS - utilspec::HEADER_ARGS),
+    };
+    let args = words.get(own..).unwrap_or_default();
+    if args.len() > max {
+        return Err(too_many(max));
+    }
+    if args.iter().map(|a| a.len() + 1).sum::<usize>() > spawnargs::MAX_BYTES {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
 /// Checks that the header and arguments of a stage fit one spawn call.
 fn check_args(stage: &Stage, args: &[String]) -> Result<(), String> {
     let all = stage.encode(args);
@@ -1012,14 +1107,10 @@ fn check_args(stage: &Stage, args: &[String]) -> Result<(), String> {
     let mut blob = vec![0u8; spawnargs::MAX_BYTES];
     match spawnargs::encode(&refs, &mut blob) {
         Ok(_) => Ok(()),
-        Err(spawnargs::ArgsError::TooMany) => Err(format!(
-            "too many arguments (at most {})",
-            spawnargs::MAX_ARGS - utilspec::HEADER_ARGS
-        )),
-        Err(_) => Err(format!(
-            "arguments too long (at most about {} bytes in all, counting the working directory and redirect names)",
-            spawnargs::MAX_BYTES
-        )),
+        Err(spawnargs::ArgsError::TooMany) => {
+            Err(too_many(spawnargs::MAX_ARGS - utilspec::HEADER_ARGS))
+        }
+        Err(_) => Err(too_long()),
     }
 }
 
