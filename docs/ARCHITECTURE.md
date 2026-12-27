@@ -35,7 +35,8 @@ image with `dev-accounts`, whose passwords are public anyway. A password is chec
 image gives new passwords, `authd` hashes it again and stores it right after the next successful sign-in. Three wrong attempts
 for a name are free. The 4th locks the name for 30 s, and each further one for twice as long as the one before, up to 15 minutes; while it is locked no
 password is checked. A successful sign-in clears the count, and so does a day without a wrong attempt. Somebody at the keyboard can so try 9 passwords in the
-first 16 minutes and 96 a day after that, and can shut the owner out for 15 minutes at most. An image with `dev-accounts` starts at 3 s instead of 30.
+first 16 minutes and 96 a day after that. One wrong attempt shuts the owner out for at most 15 minutes, but somebody who tries again each time a lock ends keeps them
+out for as long as they go on. An image with `dev-accounts` starts at 3 s instead of 30.
 
 The counts and locks survive a restart of `authd` and of the machine: `authd` stores them in `/var/lib/authd/lockout` before it answers a failed attempt, in
 its own directory (0700, made by the installer, also on a disk that was installed before there was one). Locks go on by the real-time clock while the machine is off; if that clock

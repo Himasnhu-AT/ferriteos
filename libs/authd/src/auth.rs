@@ -581,6 +581,10 @@ mod tests {
 
     /// root's hash is as new ones are, alice's is from a time of cheaper ones.
     fn mixed(salt: &[u8]) -> Authenticator {
+        accounts(STRONG, salt)
+    }
+
+    fn accounts(root: Params, salt: &[u8]) -> Authenticator {
         let hash = |p: Params, pw: &[u8], salt: &[u8]| {
             let mut mem = vec![ZERO_BLOCK; p.blocks()];
             PasswordHash::create(p, pw, salt, &mut mem)
@@ -588,11 +592,11 @@ mod tests {
                 .encode()
         };
         let db = UserDb::parse(
-            "root:x:0:0::/root:/bin/sh\nalice:x:1000:0::/home/alice:/bin/sh\n",
+            "root:x:0:0::/root:/bin/sh\nalice:x:1000:0::/home/alice:/bin/sh\nsvc:x:50:0::/:/bin/false\n",
             "root:x:0:\n",
             &format!(
-                "root:{}\nalice:{}\n",
-                hash(STRONG, b"toor", &[3; 16]),
+                "root:{}\nalice:{}\nsvc:!\n",
+                hash(root, b"toor", &[3; 16]),
                 hash(P, b"correct horse", salt)
             ),
         )
@@ -661,6 +665,35 @@ mod tests {
 
     #[test]
     fn every_failure_costs_the_same_work() {
+        let dear = Params {
+            m_kib: 36,
+            t: 9,
+            p: 1,
+        };
+        for root in [STRONG, dear] {
+            let mut a = accounts(root, &[7; 16]);
+            let mut s = scratch(&a);
+            for (name, password) in [
+                ("root", "wrong"),
+                ("alice", "wrong"), // her hash is a cheap one
+                ("svc", "wrong"),   // no password
+                ("ghost", "wrong"), // no account
+                ("No Name", "wrong"),
+                ("", ""),
+            ] {
+                let before = argon2::FILLED.get();
+                let got = a.authenticate(name, password.as_bytes(), 0, &mut s);
+                let work = argon2::FILLED.get() - before;
+                assert_eq!(got, Err(AuthError::Denied), "{name:?}");
+                // less than the smallest hash there is
+                let short = root.work() - work;
+                assert!(short < 8, "{name:?}: {short} of {} KiB short", root.work());
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_made_up_reaches_the_work_of_the_most_expensive_hash() {
         let p = |m_kib, t| Params { m_kib, t, p: 1 };
         // what is made up for a hash of each kind, up to the work of the most expensive one
         for (done, work, m) in [

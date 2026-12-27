@@ -11,7 +11,8 @@
 //! failure forgets them. Somebody who tries a password whenever that is possible gets 9 in the first
 //! 16 minutes and at most 96 a day from then on, and gains nothing by letting a day pass
 //! (four quick ones). There is no lock that lasts: on a machine with one account it would let anybody
-//! at the keyboard shut its owner out for good, and the longest one is the most a bystander can do.
+//! at the keyboard shut its owner out for good. As it is, a bystander who tries again each time a
+//! lock ends can keep the owner out for as long as they go on, and for 15 minutes after that.
 //!
 //! Time is a caller-supplied millisecond counter; it is only compared, never assumed to start at
 //! zero, and a clock that steps backwards cannot shorten a lock.
