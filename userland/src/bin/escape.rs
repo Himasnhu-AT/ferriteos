@@ -8,7 +8,7 @@
 //! not. It has no console: what it has to say goes into the pipe it is given as handle 1, one line per
 //! row, and login-demo prints it.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use fsproto::wire::{
     EACCES, EBUSY, EEXIST, EINVAL, ELOOP, EMFILE, ENOENT, EPERM, MAX_GROUPS, O_CREATE, O_EXCL,
     O_READ, O_WRITE, Request,
@@ -1022,7 +1022,72 @@ fn messages() {
     if fs.reattach().is_err() || fs.stat(".").is_err() {
         fail(85, "the file service does not answer after the flood");
     }
+    attach_without_end();
+    if fs.reattach().is_err() || fs.stat(".").is_err() {
+        fail(
+            85,
+            "the file service does not answer after the second flood",
+        );
+    }
     row("a flood of messages");
+}
+
+/// Many threads ask the file service to answer on an endpoint that nobody receives on. A service that
+/// waits for each of them, however shortly, has no time for anybody else.
+fn attach_without_end() {
+    const THREADS: usize = 150;
+    const STACK: u64 = 2 * PAGE_SIZE;
+    static ANSWER: AtomicU64 = AtomicU64::new(NO_CAP);
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static RUNNING: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
+    extern "C" fn attach(_: usize) -> ! {
+        let mut m = [0u8; 256];
+        let n = Request::AttachReply.encode(&mut m).unwrap_or(0);
+        while !STOP.load(Ordering::Acquire) {
+            attempt();
+            match send_now(SESSION, &m[..n], ANSWER.load(Ordering::Acquire), 500) {
+                0 => {
+                    TAKEN.fetch_add(1, Ordering::Relaxed);
+                }
+                EAGAIN => sleep_ms(10),
+                _ => {}
+            }
+        }
+        thread_exit()
+    }
+    let nobody = ep_create();
+    let answer = cap_derive(nobody as u64, R_SEND | R_GRANT);
+    let stacks = mmap_anon(THREADS as u64 * STACK, PROT_READ | PROT_WRITE);
+    if nobody < 0 || answer < 0 || stacks < 0 {
+        fail(87, "no endpoint, or no memory for stacks");
+    }
+    ANSWER.store(answer as u64, Ordering::Release);
+    let mut tids = [0u32; THREADS];
+    for (i, word) in RUNNING.iter().enumerate() {
+        word.store(u32::MAX, Ordering::Release);
+        let top = stacks as u64 + (i as u64 + 1) * STACK;
+        let tid = thread_create(attach, top, 0, word.as_ptr());
+        if tid <= 0 {
+            fail(87, "cannot start a thread");
+        }
+        tids[i] = tid as u32;
+        let _ = word.compare_exchange(u32::MAX, tids[i], Ordering::AcqRel, Ordering::Acquire);
+    }
+    report!("escape: flooding the file service with requests to attach");
+    sleep_ms(4000);
+    STOP.store(true, Ordering::Release);
+    for (word, tid) in RUNNING.iter().zip(tids) {
+        thread_join(word, tid);
+    }
+    let taken = TAKEN.load(Ordering::Relaxed);
+    report!("escape: the file service took {taken} requests to attach");
+    if (taken as usize) < THREADS {
+        fail(88, "the file service took hardly any request to attach");
+    }
+    munmap(stacks as u64, THREADS as u64 * STACK);
+    cap_close(answer as u64);
+    cap_close(nobody as u64);
 }
 
 /// The login service, the registry, and what a session of the file service may ask for.

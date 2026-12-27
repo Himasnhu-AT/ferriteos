@@ -907,9 +907,13 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            let deadline = match deadline_arg(f.x[4]) {
-                Ok(d) => d,
-                Err(e) => return f.x[0] = e,
+            let deadline = match f.x[4] {
+                // not even until the next tick: a service answers a client that may never receive
+                0 => Some(0),
+                ms => match deadline_arg(ms) {
+                    Ok(d) => d,
+                    Err(e) => return f.x[0] = e,
+                },
             };
             let msg = ipc::Msg {
                 data,

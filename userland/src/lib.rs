@@ -302,7 +302,8 @@ pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
 }
 
-/// Like send, but gives up with ETIMEDOUT after timeout_ms. A job that is over its rate waits for its
+/// Like send, but gives up with ETIMEDOUT after timeout_ms; with 0 it does not wait at all, and only a
+/// receiver that is waiting already gets the message. A job that is over its rate waits for its
 /// turn within that time, and gets EAGAIN if the time is over first.
 pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
     let mut left = timeout_ms;

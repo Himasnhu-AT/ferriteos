@@ -81,10 +81,11 @@ impl Fs {
     /// For after a call that got no answer in time: the service gets a new endpoint to answer on, so
     /// that the answer to that call, if it still comes, is not taken for the answer to a later one.
     /// The service takes requests in order, so once this has succeeded it is done with the earlier
-    /// call. The identity and the buffer stay. The session may not have: the service drops one that
-    /// sends anything else while an answer is owed (the Close of a [File] dropped on the timeout,
-    /// say), and makes a new one here, which is given the buffer again. Files that were open in the
-    /// old one are closed then.
+    /// call. The identity stays, and the service is given the buffer again: it lets go of the old one when
+    /// it gets a new endpoint, so it never works on a buffer that is not this one. The session may not have
+    /// stayed: the service drops one that sends anything else while an answer is owed (the Close of a
+    /// [File] dropped on the timeout, say), and makes a new one here. Files that were open in the old one
+    /// are closed then.
     pub fn reattach(&mut self) -> Res<()> {
         let reply = ep_create();
         if reply < 0 {
@@ -99,11 +100,7 @@ impl Fs {
         let r = self.call_with(Request::AttachReply, tx as u64);
         cap_close(tx as u64);
         r?;
-        match self.attach_buffer() {
-            // EBUSY: the session is the old one and still has it
-            Ok(()) | Err(FsError(EBUSY)) => Ok(()),
-            Err(e) => Err(e),
-        }
+        self.attach_buffer()
     }
 
     /// Ends the client side of the session: the transfer buffer is unmapped (so another session

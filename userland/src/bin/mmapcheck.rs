@@ -391,7 +391,34 @@ fn shared() {
         56,
         "a private view cannot be made to run",
     );
-    for (m, pages) in [(a, 2), (b, 2), (c, 2), (d as u64, 1), (p as u64, 1)] {
+    // what a private view runs does not change when the object does: neither in a view made to be run ...
+    let x = mmap(0, PAGE_SIZE, rx, h, 0) as u64;
+    let before = rd(x);
+    wr(a, 10);
+    check(
+        before == 7 && rd(x) == 7 && rd(c) == 10,
+        57,
+        "a write to shared memory changed what another view runs",
+    );
+    // ... nor in one that was read first and is made to run later
+    let y = mmap(0, PAGE_SIZE, PROT_READ, h, 0) as u64;
+    let before = rd(y);
+    check(mprotect(y, PAGE_SIZE, rx) == 0, 58, "mprotect failed");
+    wr(a, 11);
+    check(
+        before == 10 && rd(y) == 10 && rd(c) == 11,
+        58,
+        "a write to shared memory changed what was made to run",
+    );
+    for (m, pages) in [
+        (a, 2),
+        (b, 2),
+        (c, 2),
+        (d as u64, 1),
+        (p as u64, 1),
+        (x, 1),
+        (y, 1),
+    ] {
         check(munmap(m, pages * PAGE_SIZE) == 0, 54, "munmap failed");
     }
     cap_close(h);

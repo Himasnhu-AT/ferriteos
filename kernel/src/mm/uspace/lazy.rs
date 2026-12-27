@@ -119,6 +119,35 @@ fn attrs(prot: u8, cow: bool) -> u64 {
     mmu::DESC_PAGE_ATTRS | mmu::DESC_PXN | ap | xn | if writable && cow { COW } else { 0 }
 }
 
+/// Copies a whole frame.
+fn copy_frame(from: usize, to: usize) {
+    // SAFETY: both are whole frames in RAM, mapped RW in the linear map; every caller has just allocated
+    // `to`, so nothing else refers to it.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            phys_to_virt(from) as *const u8,
+            phys_to_virt(to) as *mut u8,
+            PAGE,
+        )
+    };
+}
+
+/// Makes what was written to a frame visible to instruction fetches, before [fetch_anew].
+fn clean_code(frame: usize) {
+    for line in (0..PAGE).step_by(64) {
+        // SAFETY: cache maintenance by address on a frame in RAM, mapped in the linear map.
+        unsafe {
+            core::arch::asm!("dc cvau, {}", in(reg) phys_to_virt(frame + line), options(nostack))
+        };
+    }
+}
+
+/// No CPU goes on with instructions it fetched before the last [clean_code].
+fn fetch_anew() {
+    // SAFETY: barriers plus an instruction-cache invalidate; no other effect.
+    unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+}
+
 /// Drops the cached translation of one page on every CPU.
 fn flush_page(va: usize) {
     // SAFETY: invalidates by address for all address spaces on every CPU (inner-shareable broadcast);
@@ -441,6 +470,11 @@ impl AddrSpace {
         self.split_at(end)?;
         let first = self.regions.partition_point(|r| r.end <= start);
         let last = self.regions.partition_point(|r| r.start < end);
+        if prot & PROT_EXEC != 0 {
+            for i in first..last {
+                self.detach(i)?;
+            }
+        }
         let mut exec_pages: Vec<usize> = Vec::new();
         for i in first..last {
             self.regions[i].prot = prot;
@@ -462,14 +496,40 @@ impl AddrSpace {
         invalidate_tlbs();
         for va in exec_pages {
             if let Some((pa, _)) = self.translate(va) {
-                // SAFETY: cache maintenance by address on a mapped frame.
-                unsafe {
-                    core::arch::asm!("dc cvau, {}", in(reg) phys_to_virt(pa & !(PAGE - 1)), options(nostack))
-                };
+                clean_code(pa & !(PAGE - 1));
             }
         }
-        // SAFETY: barriers plus an instruction-cache invalidate so new code is fetched from memory.
-        unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+        fetch_anew();
+        Ok(())
+    }
+
+    /// Gives region `i`, a private view of a shared object, its own copy of the pages it has read through
+    /// the object's frames. Whoever holds the object can go on writing to those, and what is about to be
+    /// run must not change under way.
+    fn detach(&mut self, i: usize) -> Result<(), VmError> {
+        let r = &self.regions[i];
+        let (a, b) = (r.start, r.end);
+        let Backing::Shm {
+            shm,
+            first,
+            shared: false,
+        } = r.backing.clone()
+        else {
+            return Ok(());
+        };
+        let mut theirs: Vec<(usize, *mut u64, u64)> = Vec::new();
+        self.for_present(a, b, |va, slot| {
+            // SAFETY: slot is a present leaf of this space.
+            let e = unsafe { slot.read() };
+            if frame_of(e) == shm.frames[first + (va - a) / PAGE] {
+                theirs.push((va, slot, e));
+            }
+        });
+        for (va, slot, e) in theirs {
+            if !self.replace_with_copy(va, slot, e, 0) {
+                return Err(VmError::NoSpace);
+            }
+        }
         Ok(())
     }
 
@@ -541,18 +601,17 @@ impl AddrSpace {
                 let f = shm.frames[first + (page - self.regions[i].start) / PAGE];
                 if *shared {
                     f as u64 | attrs(prot, false)
-                } else if acc == Access::Write {
+                } else if acc == Access::Write || prot & PROT_EXEC != 0 {
+                    // a write gets a page of its own, and so does code: whoever holds the object can go
+                    // on writing to its frames
                     let Some(n) = frame::alloc() else {
                         return false;
                     };
-                    // SAFETY: both are whole frames in RAM, mapped RW in the linear map; n is new.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            phys_to_virt(f) as *const u8,
-                            phys_to_virt(n) as *mut u8,
-                            PAGE,
-                        )
-                    };
+                    copy_frame(f, n);
+                    if prot & PROT_EXEC != 0 {
+                        clean_code(n);
+                        fetch_anew();
+                    }
                     self.owned.push(n);
                     n as u64 | attrs(prot, false)
                 } else {
@@ -579,6 +638,13 @@ impl AddrSpace {
             flush_page(page);
             return true;
         }
+        self.replace_with_copy(page, slot, e, 1 << 7 | COW)
+    }
+
+    /// Puts a copy of its frame in the place of the one that `page` has, which others hold too. `e` is what
+    /// its entry holds; the bits `clear` of it are cleared.
+    fn replace_with_copy(&mut self, page: usize, slot: *mut u64, e: u64, clear: u64) -> bool {
+        let f = frame_of(e);
         let Some(n) = frame::alloc() else {
             return false;
         };
@@ -586,16 +652,9 @@ impl AddrSpace {
             frame::free(n);
             return false;
         };
-        // SAFETY: both are whole frames in RAM, mapped RW in the linear map; n is new.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                phys_to_virt(f) as *const u8,
-                phys_to_virt(n) as *mut u8,
-                PAGE,
-            )
-        };
+        copy_frame(f, n);
         self.owned[at] = n;
-        let new = (e & !FRAME_MASK & !(1 << 7) & !COW) | n as u64;
+        let new = (e & !FRAME_MASK & !clear) | n as u64;
         // SAFETY: as above. The old entry is gone from every CPU before its frame can be freed.
         unsafe { slot.write(new) };
         flush_page(page);

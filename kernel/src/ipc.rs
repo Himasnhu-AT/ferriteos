@@ -437,6 +437,8 @@ pub enum IpcError {
 }
 
 /// Blocks until a receiver has taken the message (rendezvous).
+/// A deadline that has passed already means not to wait at all: the message goes to a receiver that is
+/// waiting for one, or not.
 pub fn send(ep: &EpRef, me: u32, msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let d = sched::irq_save();
     let r = send_masked(&ep.ep, me, msg, deadline);
@@ -461,6 +463,11 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
         drop(e);
         drop(msg); // the transferred capability is dropped outside the endpoint lock
         return Err(IpcError::PeerDead);
+    }
+    if sched::deadline_passed(deadline) {
+        drop(e);
+        drop(msg);
+        return Err(IpcError::Timeout);
     }
     e.senders.push_back(Sender { id: me, msg });
     loop {
