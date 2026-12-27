@@ -12,9 +12,10 @@
 //! a sign-in, when the password is at hand.
 
 use crate::argon2::{self, Block, MAX_PASSES, Params};
-use crate::lockout::{Locked, Policy, Table};
+use crate::lockout::{BadSave, Locked, Policy, Table};
 use crate::phc::{NEW_SALT_LEN, PasswordHash};
 use crate::userdb::{self, UserDb};
+use alloc::string::String;
 use perm::{Cred, CredError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +68,31 @@ impl Authenticator {
             table: Table::new(),
             policy,
             params,
+        })
+    }
+
+    /// Goes on with the lockout state that was saved as `text` (see [Table::save]). If that is not
+    /// one, says so, and no name has a free attempt until some time has passed.
+    pub fn restore_lockout(&mut self, text: &str, now_ms: u64) -> Result<(), BadSave> {
+        let restored = Table::restore(text, now_ms, &self.policy);
+        let result = restored.as_ref().map(|_| ()).map_err(|e| *e);
+        self.table = restored.unwrap_or_else(|_| Table::distrusting(now_ms, &self.policy));
+        result
+    }
+
+    /// As [Authenticator::restore_lockout] with a text that is not a saved state, for one that is
+    /// there but cannot be read.
+    pub fn distrust_everybody(&mut self, now_ms: u64) {
+        self.table = Table::distrusting(now_ms, &self.policy);
+    }
+
+    /// The lockout state as text, if an attempt has changed it since it was last asked for. It is to
+    /// be stored before the attempt is answered, or a restart right after buys another one.
+    pub fn lockout_to_save(&mut self, now_ms: u64) -> Option<String> {
+        let db = &self.db;
+        self.table.unsaved().then(|| {
+            self.table
+                .save(now_ms, &self.policy, |name| db.user(name).is_some())
         })
     }
 
@@ -345,6 +371,64 @@ mod tests {
             let _ = a.authenticate("alice", b"bad", 0, &mut s);
         }
         assert!(a.authenticate("root", b"toor", 0, &mut s).is_ok());
+    }
+
+    #[test]
+    fn a_service_that_restarts_goes_on_with_the_lockout_it_stored() {
+        const T: u64 = 1_800_000_000_000;
+        let mut s = scratch(&auth());
+        let mut stored = None;
+        for _ in 0..4 {
+            // a new service for every attempt
+            let mut a = auth();
+            if let Some(text) = &stored {
+                a.restore_lockout(text, T).unwrap();
+            }
+            assert_eq!(a.lockout_to_save(T), None, "nothing new yet");
+            assert_eq!(
+                a.authenticate("alice", b"bad", T, &mut s),
+                Err(AuthError::Denied)
+            );
+            stored = a.lockout_to_save(T);
+            assert!(stored.is_some(), "a failure is to be stored");
+        }
+        let mut a = auth();
+        a.restore_lockout(&stored.unwrap(), T + 400).unwrap();
+        assert_eq!(
+            a.authenticate("alice", b"correct horse", T + 400, &mut s),
+            Err(AuthError::Locked {
+                retry_after_ms: 600
+            })
+        );
+        assert_eq!(
+            a.lockout_to_save(T + 400),
+            None,
+            "a refusal changes nothing"
+        );
+        a.authenticate("alice", b"correct horse", T + 1_000, &mut s)
+            .unwrap();
+        let cleared = a.lockout_to_save(T + 1_000).unwrap();
+        let mut a = auth();
+        a.restore_lockout(&cleared, T + 1_000).unwrap();
+        assert_eq!(a.table.state("alice").failures(), 0);
+    }
+
+    #[test]
+    fn a_stored_lockout_that_is_damaged_gives_nobody_free_attempts() {
+        let mut s = scratch(&auth());
+        for damaged in ["", "ferrite-lockout-v1 0\n", "no such thing"] {
+            let mut a = auth();
+            assert!(a.restore_lockout(damaged, 0).is_err());
+            assert!(a.authenticate("root", b"toor", 0, &mut s).is_ok());
+            assert_eq!(
+                a.authenticate("alice", b"bad", 0, &mut s),
+                Err(AuthError::Denied)
+            );
+            assert!(matches!(
+                a.authenticate("alice", b"correct horse", 0, &mut s),
+                Err(AuthError::Locked { .. })
+            ));
+        }
     }
 
     #[test]

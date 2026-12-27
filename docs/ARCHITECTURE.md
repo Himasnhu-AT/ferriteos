@@ -37,6 +37,12 @@ for a name are free. The 4th locks the name for 30 s, and each further one for t
 password is checked. A successful sign-in clears the count, and so does a day without a wrong attempt. Somebody at the keyboard can so try 9 passwords in the
 first 16 minutes and 96 a day after that, and can shut the owner out for 15 minutes at most. An image with `dev-accounts` starts at 3 s instead of 30.
 
+The counts and locks survive a restart of `authd` and of the machine: `authd` stores them in `/var/lib/authd/lockout` before it answers a failed attempt, in
+its own directory (0700, made by the installer, also on a disk that was installed before there was one). Locks go on by the real-time clock while the machine is off; if that clock
+is behind, no time counts as passed. Only names of accounts are written there (what is typed as a name may be a password); any other name is stored as one of
+1024 hash buckets. If the file is damaged, `authd` says so and the first wrong password for a name locks it until some time has passed. On a disk that is full or read-only it
+cannot be stored: `authd` says so, goes on counting in memory, and a restart then forgets what was not stored.
+
 ### Running a release image
 
 `sh scripts/release.sh` builds HEAD without any feature into `dist/`: `ferrite-<version>-kernel.bin`, a blank `ferrite-<version>-disk.img` and
