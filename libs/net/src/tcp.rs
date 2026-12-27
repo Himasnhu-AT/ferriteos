@@ -2374,8 +2374,7 @@ mod tests {
             ack,
             flags: ACK,
             window: 4096,
-            mss: None,
-            wscale: None,
+            ..Header::default()
         };
         let mut seg = [0u8; 64];
         let n = wire::finish(&mut seg, REMOTE, LOCAL, &h, 0).unwrap();
@@ -2461,6 +2460,7 @@ mod tests {
             segs_out: m,
             rto_retx: m,
             fast_retx: m,
+            sack_retx: m,
             ooo_stored: m,
             ooo_dropped: m,
             challenge_acks: m,

@@ -110,12 +110,14 @@ fn parts_in_any_order_and_with_copies_make_the_packet() {
     }
 }
 
+type Piece = (Part, Vec<u8>);
+
 #[test]
 fn what_overlaps_or_contradicts_ends_the_packet() {
     let d = |n| bytes(n);
     let other = |n| vec![0xee; n];
     // parts that are there, and one that must not be added to them
-    let cases: Vec<(Vec<(Part, Vec<u8>)>, (Part, Vec<u8>))> = vec![
+    let cases: Vec<(Vec<Piece>, Piece)> = vec![
         // the same place, other bytes
         (vec![(part(0, true), d(16))], (part(0, true), other(16))),
         // partly the same place, even with the same bytes
