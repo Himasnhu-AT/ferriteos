@@ -367,13 +367,13 @@ impl Procs for TestSys {
     }
     fn job_done(&mut self, group: u64, _stopped: bool) {
         assert!(self.starting.is_none() && self.terminal_lent);
-        assert!(self.jobs.iter().any(|j| j.1[0] == group));
+        assert!(self.jobs.iter().any(|j| j.1.first() == Some(&group)));
         self.terminal_lent = false;
     }
     fn resume(&mut self, group: u64, foreground: bool) -> Res<()> {
         self.resumed.push((group, foreground));
         self.terminal_lent |= foreground;
-        let job = self.jobs.iter().find(|j| j.1[0] == group);
+        let job = self.jobs.iter().find(|j| j.1.first() == Some(&group));
         for pid in job.expect("a job").1.clone() {
             let Some(i) = self.stopped.iter().position(|s| s.0 == pid) else {
                 continue;
