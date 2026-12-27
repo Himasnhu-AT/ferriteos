@@ -347,7 +347,7 @@ mod tests {
             b[34] = kind;
             match Event::decode(&b) {
                 Some(e) => {
-                    assert!((1..=8).contains(&kind) && e.kind as u8 == kind);
+                    assert!((1..=Kind::COUNT as u8).contains(&kind) && e.kind as u8 == kind);
                     assert_eq!(e.encode(), b);
                     assert_eq!(
                         Event {
@@ -357,7 +357,7 @@ mod tests {
                         event(9)
                     );
                 }
-                None => assert!(!(1..=8).contains(&kind)),
+                None => assert!(!(1..=Kind::COUNT as u8).contains(&kind)),
             }
         }
         let b = event(9).encode();
