@@ -914,6 +914,7 @@ fn logged(fs: &Fs, words: &[&str]) -> (u64, u64) {
 fn audit_test(fs: &Fs, auth_ep: u64) {
     const FLOOD: u32 = 10_001;
     const QUIET: u32 = 10_002;
+    const HOARDER: u32 = 10_003;
     let arrives = |words: &[&str]| {
         let t0 = uptime_ms();
         while logged(fs, words).0 == 0 {
@@ -948,15 +949,18 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
         check(fs.stat("/etc/shadow").is_ok(), "the file service is stuck");
     }
     let quiet = start("audit-quiet", QUIET);
-    for _ in 0..2 {
+    let hoarder = start("hoarder", HOARDER);
+    for _ in 0..3 {
         let (pid, code) = wait();
         check(
-            (pid == flood || pid == quiet) && code == HELD,
+            [flood, quiet, hoarder].contains(&pid) && code == HELD,
             "a program that floods the audit log",
         );
     }
     arrives(&["denied", "uid=10002", "call=60"]);
     arrives(&["denied", "uid=10002", "call=105"]);
+    // the one kind that the escape suite does not run into
+    arrives(&["object-quota", "uid=10003", "program=sandbox-probe"]);
     // every refusal of the flood is a line or in the count of one
     let end = uptime_ms() + 10_000;
     let (lines, left_out) = loop {
