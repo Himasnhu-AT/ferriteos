@@ -127,6 +127,10 @@ pub struct Endpoint {
     last_looker: Option<u32>,
     /// Some thread has taken a message from this endpoint, or died while serving it.
     served: bool,
+    /// Names the endpoint is registered under in the service registry.
+    offers: usize,
+    /// A process that had registered it has ended (see [provider_gone]).
+    orphaned: bool,
 }
 
 /// Gives back the memory of a queue that has emptied to less than a quarter: endpoints are many, and
@@ -146,7 +150,10 @@ fn trim_list(v: &mut Vec<u32>) {
 
 impl Endpoint {
     fn peer_dead(&self) -> bool {
-        self.served && self.servers.is_empty()
+        // nobody will come to serve what a provider that is gone offered, unless somebody else offers it
+        // too or has come to receive already
+        let abandoned = self.orphaned && self.offers == 0 && self.lookers.is_empty();
+        self.servers.is_empty() && (self.served || abandoned)
     }
     /// Takes the i-th waiting sender out of the queue.
     fn take_sender(&mut self, i: usize) -> Option<Sender> {
@@ -159,6 +166,38 @@ impl Endpoint {
         self.receivers.retain(|&r| r != id);
         trim(&mut self.receivers);
     }
+}
+
+/// The endpoint behind `offer` is about to be registered as a service (true), or was refused (false).
+pub fn offered(offer: &Cap, yes: bool) {
+    let Obj::Endpoint(r) = &offer.obj else { return };
+    let d = sched::irq_save();
+    let mut e = r.ep.lock();
+    e.offers = if yes { e.offers + 1 } else { e.offers - 1 };
+    drop(e);
+    sched::irq_restore(d);
+}
+
+/// The process that registered the endpoint behind `offer` as a service has ended. If nobody else serves
+/// it, whoever waits to send is told, and so is everybody who tries later: a provider can end before its
+/// first receive, and its clients would wait for ever.
+pub fn provider_gone(offer: &Cap) {
+    let Obj::Endpoint(r) = &offer.obj else { return };
+    let d = sched::irq_save();
+    let waiting: Vec<u32> = {
+        let mut e = r.ep.lock();
+        e.offers -= 1;
+        e.orphaned = true;
+        if e.peer_dead() {
+            e.senders.iter().map(|s| s.id).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for sender in waiting {
+        sched::wake(sender);
+    }
+    sched::irq_restore(d);
 }
 
 /// Called by an exiting thread for every endpoint it received on.
@@ -201,6 +240,8 @@ impl Endpoint {
             lookers: Vec::new(),
             last_looker: None,
             served: false,
+            offers: 0,
+            orphaned: false,
         }
     }
 }
