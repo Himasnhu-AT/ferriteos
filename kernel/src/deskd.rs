@@ -1,10 +1,11 @@
 //! The kernel's end of the link to `deskd`, the EL0 session daemon (see `libs/deskproto`).
 //!
 //! The kernel creates two pipes, starts the daemon with their far ends as capabilities 0 (commands
-//! in) and 1 (events out), and keeps the near ends. Capability 2 is the window server's endpoint,
-//! which the daemon makes the capabilities of the programs it starts from. The desktop loop must
-//! never wait for a process, so everything here uses the pipes' non-blocking calls: frames that do not fit are queued in an
-//! outbox (bounded) and sent on the next call.
+//! in) and 1 (events out), and keeps the near ends. Capability 2 is kept for the registry of
+//! services; capability 3 is the window server's endpoint, which the daemon makes the capabilities of
+//! the programs it starts from. The desktop loop must never wait for a process, so everything here
+//! uses the pipes' non-blocking calls: frames that do not fit are queued in an outbox (bounded) and
+//! sent on the next call.
 use crate::ipc::{self, Cap, Obj};
 use crate::pipe::{self, Poll};
 use alloc::{string::String, sync::Arc, vec::Vec};
