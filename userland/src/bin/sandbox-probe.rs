@@ -15,7 +15,6 @@ mod authority;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
-const EINTR: i64 = -4;
 const EFAULT: i64 = -14;
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
