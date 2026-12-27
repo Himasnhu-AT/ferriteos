@@ -169,6 +169,14 @@ def disk_unusable_dev(dev, release):
         m.close()
 
 
+def wait_for_lease(m):
+    end = time.monotonic() + 30
+    while "net: DHCP lease 10.0.2.15" not in m.text():
+        if time.monotonic() > end:
+            raise Failed("the network did not get its DHCP lease")
+        time.sleep(0.2)
+
+
 def console_login(dev, release):
     """With ferrite.login=1 there is one set of services, the console's, whatever the display shows. With
     ferrite.ntp=off nothing sets the clock, although there is a network."""
@@ -183,8 +191,9 @@ def console_login(dev, release):
         if m.text().split("Hello Ferrite", 1)[1].count("authd: serving") != 1:
             raise Failed("more than one login service was started")
         m.expect_anywhere("desktop: sign-in is on the serial console")
-        m.expect_anywhere("net: DHCP lease 10.0.2.15")
         m.expect_anywhere("clock: ferrite.ntp=off: no time server is asked")
+        wait_for_lease(m)
+        time.sleep(3)  # with a lease the time client would speak up at once
         m.never("timed:")
         m.never("clock: set from")
     except Failed:
@@ -373,11 +382,7 @@ def console_session(dev, release):
         m.expect("$ ")
         m.type("exit 0\n")
         m.expect("login: session ended (status 0)")
-        end = time.monotonic() + 30
-        while "net: DHCP lease 10.0.2.15" not in m.text():
-            if time.monotonic() > end:
-                raise Failed("the network did not get its DHCP lease")
-            time.sleep(0.2)
+        wait_for_lease(m)
     except Failed:
         print(m.text()[-4000:])
         raise
