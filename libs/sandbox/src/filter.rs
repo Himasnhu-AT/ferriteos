@@ -33,6 +33,7 @@ pub const CLOCK: u64 = 51;
 pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
+pub const CALL: u64 = 122;
 
 /// How many call numbers a filter covers. Numbers from here up name no system call: the index of
 /// [crate::authority::TABLE] has this many places, so an entry for a higher number does not compile.
@@ -62,7 +63,13 @@ const ALWAYS: u128 = mask(&[EXIT, FILTER]);
 
 /// May a process with `filter` make system call `n`? Numbers from [LIMIT] up are not filtered: they
 /// name no call (see there), and the dispatcher answers them with ENOSYS.
+///
+/// [CALL] is [SEND] and then [RECV_REPLY] in one: whoever may make both may make it, and nobody else.
+/// It has no bit of its own (bit 122 means nothing), so a mask that names the two is complete.
 pub const fn allows(filter: u128, n: u64) -> bool {
+    if n == CALL {
+        return allows(filter, SEND) && allows(filter, RECV_REPLY);
+    }
     n >= LIMIT || (filter | ALWAYS) & (1 << n) != 0
 }
 
@@ -105,7 +112,7 @@ mod tests {
     #[test]
     fn exiting_and_narrowing_cannot_be_filtered_out() {
         assert!(allows(0, EXIT) && allows(0, FILTER));
-        for n in (0..LIMIT).filter(|&n| n != EXIT && n != FILTER) {
+        for n in (0..LIMIT).filter(|&n| n != EXIT && n != FILTER && n != CALL) {
             assert!(!allows(0, n));
             assert!(allows(ALL, n));
             assert!(allows(1 << n, n));
@@ -114,12 +121,23 @@ mod tests {
 
     #[test]
     fn the_upper_half_is_filtered_like_the_lower() {
-        for n in 64..128 {
+        for n in (64..128).filter(|&n| n != CALL) {
             assert!(!allows(0, n) && !allows(u64::MAX.into(), n), "{n}");
             assert!(allows(from_halves(0, 1 << (n - 64)), n), "{n}");
             assert!(!allows(!(1 << n), n), "{n}");
             assert!(!allows(from_halves(1 << (n - 64), 0), n), "{n}");
         }
+    }
+
+    #[test]
+    fn a_request_and_its_answer_need_both_halves_of_the_exchange() {
+        let both = 1 << SEND | 1 << RECV_REPLY;
+        assert!(allows(both, CALL) && allows(ALL, CALL));
+        assert!(!allows(ALL & !(1 << SEND), CALL));
+        assert!(!allows(ALL & !(1 << RECV_REPLY), CALL));
+        // its own bit neither gives nor takes anything
+        assert!(!allows(1 << CALL, CALL));
+        assert!(allows(ALL & !(1 << CALL), CALL));
     }
 
     #[test]

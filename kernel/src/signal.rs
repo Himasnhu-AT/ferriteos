@@ -11,6 +11,15 @@
 //! it is sent. A parent that asked gets [SIGCHLD] when a child ends, and a memory access the kernel
 //! refuses raises [SIGSEGV] if there is a handler for it.
 //!
+//! SIGSTOP stops the process, and so do SIGTSTP, SIGTTIN and SIGTTOU unless it handles, ignores or
+//! blocks them. The stop is a state of the process, set when the signal is sent
+//! ([sched::stop_process]), and its threads act on it in one place only: [leave_kernel], on the way
+//! back to user mode. A thread in a system call is not woken for it. It finishes the call, takes the
+//! answer it waits for, lets go of what it holds, and stops then. SIGCONT continues the process,
+//! whatever it does about the signal; other signals wait until then. SIGKILL and the end of the job
+//! do not. The parent gets SIGCHLD for a stop and a continue unless it set [SA_NOCLDSTOP], and can
+//! wait for either. Which signals stop, what takes back what and who is told is decided in [jobctl].
+//!
 //! Delivery builds a [SigFrame] on the user stack: every register of the interrupted code, its stack
 //! pointer, its signal mask and its FP/SIMD registers. The handler is entered with the signal number
 //! in x0, the frame's address in x1 and the stack pointer on the frame (so it is 16-byte aligned and
@@ -30,15 +39,19 @@ use crate::syscall::Frame;
 /// Signals are numbered 1 to 31, as on Linux.
 pub const NSIG: usize = 32;
 pub const SIGKILL: u64 = 9;
-pub const SIGSTOP: u64 = 19;
+pub const SIGHUP: u64 = 1;
+pub const SIGSTOP: u64 = jobctl::SIGSTOP;
 pub const SIGSEGV: u64 = 11;
 pub const SIGCHLD: u64 = 17;
-/// Flags of an action, with the values they have on Linux.
+/// Flags of an action, with the values they have on Linux. The first only means something for
+/// [SIGCHLD]: not when a child stops or continues.
+pub const SA_NOCLDSTOP: u64 = 1;
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
 /// The smallest alternate stack: room for a frame and a little for the handler.
 pub const MIN_SIG_STACK: u64 = 2048;
-/// The default action of these is to do nothing; of every other signal, to end the process.
+/// The default action of these is to do nothing; of [jobctl::STOPS], to stop the process; of every
+/// other signal, to end it.
 const IGNORED_BY_DEFAULT: u64 = 1 << 17 | 1 << 18 | 1 << 23 | 1 << 28; // CHLD, CONT, URG, WINCH
 
 /// What a process asked to happen for one signal.
@@ -50,7 +63,7 @@ pub struct SigAction {
     pub restorer: u64,
     /// Signals blocked while the handler runs, besides its own.
     pub mask: u64,
-    /// [SA_ONSTACK] and [SA_RESTART].
+    /// [SA_ONSTACK], [SA_RESTART] and [SA_NOCLDSTOP].
     pub flags: u64,
 }
 
@@ -92,7 +105,7 @@ pub fn set_action(
     mask: u64,
     flags: u64,
 ) -> Result<u64, SigError> {
-    if flags & !(SA_ONSTACK | SA_RESTART) != 0 {
+    if flags & !(SA_ONSTACK | SA_RESTART | SA_NOCLDSTOP) != 0 {
         return Err(SigError::Invalid);
     }
     if !(1..NSIG as u64).contains(&sig) || sig == SIGKILL || sig == SIGSTOP {
@@ -162,10 +175,39 @@ fn user_sp() -> u64 {
 }
 
 /// Sends `sig` to the process `pid`, which the caller has checked it may. A signal the process
-/// ignores is dropped here, so that it cuts no wait short.
+/// ignores is dropped here, so that it cuts no wait short. A stop that the process does nothing
+/// about, and a continue, take effect here.
 pub fn raise(pid: u32, sig: u64) {
-    if sched::space_of(pid).is_some_and(|space| !ignored(&space, sig)) {
+    let Some(space) = sched::space_of(pid) else {
+        return;
+    };
+    let (default, drop_it) = (
+        space.lock().sig[sig as usize].handler == SIG_DFL,
+        ignored(&space, sig),
+    );
+    drop(space);
+    if default && jobctl::stops(sig) {
+        return tell_parent(sched::stop_process(pid, sig));
+    }
+    if drop_it {
+        sched::ignore_signal(pid, sig);
+    } else {
         sched::post_signal(pid, sig);
+    }
+    if sig == jobctl::SIGCONT {
+        tell_parent(sched::continue_process(pid));
+    }
+}
+
+/// SIGCHLD for a child that stopped or was continued.
+fn tell_parent(parent: Option<u32>) {
+    let Some(pid) = parent else {
+        return;
+    };
+    let wanted = sched::space_of(pid)
+        .is_some_and(|space| space.lock().sig[SIGCHLD as usize].flags & SA_NOCLDSTOP == 0);
+    if wanted {
+        raise(pid, SIGCHLD);
     }
 }
 
@@ -185,28 +227,71 @@ fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, 
     handler == SIG_IGN || handler == SIG_DFL && IGNORED_BY_DEFAULT >> sig & 1 == 1
 }
 
+/// The last thing a thread does in the kernel, on every way back to user mode: it ends here if it was
+/// killed, stays here while its process is stopped, and runs the handler of a signal that waits.
+/// `restart` is the first argument of a system call that failed with EINTR and may be made again.
+pub fn leave_kernel(f: &mut Frame, restart: Option<u64>) {
+    let mut held = false;
+    loop {
+        match sched::hold_while_stopped() {
+            sched::Hold::Killed => sched::exit_current(sched::EXIT_KILLED),
+            sched::Hold::Continued => held = true,
+            sched::Hold::None => {}
+        }
+        match deliver(f, restart) {
+            Delivered::Stop => {}
+            Delivered::Handler => return,
+            Delivered::Nothing => break,
+        }
+    }
+    // a call that was cut short for the stop alone is made again: the program does not notice
+    if let Some(a0) = restart.filter(|_| held) {
+        make_again(f, a0);
+    }
+}
+
+/// Returns to the svc instruction instead of behind it, with the first argument put back.
+fn make_again(f: &mut Frame, a0: u64) {
+    f.x[0] = a0;
+    f.elr -= 4;
+}
+
+/// What [deliver] did.
+enum Delivered {
+    /// No signal waited, or one the process ignores.
+    Nothing,
+    /// The thread returns to user mode in a handler.
+    Handler,
+    /// The default action of a stop signal: there may be a stop to act on, and another signal.
+    Stop,
+}
+
 /// Runs the handler of the lowest pending signal that the thread does not block, if there is one, by
-/// changing the registers it returns to user mode with. Called on the way back to EL0. `restart` is
-/// the first argument of a system call that the signal cut short and that may be made again.
-pub fn deliver(f: &mut Frame, restart: Option<u64>) {
+/// changing the registers it returns to user mode with (see [leave_kernel]).
+fn deliver(f: &mut Frame, restart: Option<u64>) -> Delivered {
     let Some((sig, space)) = sched::take_signal() else {
-        return;
+        return Delivered::Nothing;
     };
     let act = space.lock().sig[sig as usize];
     match act.handler {
-        SIG_IGN => {}
+        SIG_IGN => Delivered::Nothing,
+        SIG_DFL if jobctl::stops(sig) => {
+            drop(space);
+            tell_parent(sched::stop_process(sched::current_pid(), sig));
+            Delivered::Stop
+        }
         SIG_DFL => {
             if IGNORED_BY_DEFAULT >> sig & 1 == 0 {
                 // exit_process does not return, so nothing may be left to drop: the space would leak
                 drop(space);
                 sched::exit_process(128 + sig)
             }
+            Delivered::Nothing
         }
         _ => {
             if let Some(a0) = restart.filter(|_| act.flags & SA_RESTART != 0) {
                 // the handler returns to the svc instruction, with the registers it was given
-                f.x[0] = a0;
-                f.elr -= 4;
+                make_again(f, a0);
             }
             if !enter_handler(f, sig, act, &space) {
                 drop(space);
@@ -216,6 +301,7 @@ pub fn deliver(f: &mut Frame, restart: Option<u64>) {
                 );
                 sched::exit_process(sched::EXIT_FAULT)
             }
+            Delivered::Handler
         }
     }
 }

@@ -153,6 +153,25 @@ pub const SYS_CLOCK: u64 = 51;
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
+/// Process groups and sessions, named by pids. a0 = the operation: 0 = the group of the process a1,
+/// 1 = its session (a1 = 0: the caller's); 2 = put the process a1 (0 = the caller) into the group a2
+/// (0 = one of its own), as POSIX's setpgid; 3 = start a session, returns its name; 4 = choose the
+/// group of the children the caller spawns from now on: a1 = 0 the caller's, 1 a new one for each,
+/// or the group to join. Children that fork makes start in the caller's.
+///
+/// ESRCH: no such process, or not one the caller may name; EACCES: the child runs a program of its
+/// own already; EPERM: another session's process or group, or the first process of a session.
+pub const SYS_PROCESS_GROUP: u64 = 120;
+/// Sends the signal a1 (0 = none, only look) to every process of the group a0 that SYS_KILL would let
+/// the caller signal. ESRCH if there is none.
+pub const SYS_KILL_GROUP: u64 = 121;
+/// SYS_SEND and then SYS_RECV_REPLY in one call: a0 to a3 and x4 as for SYS_SEND, x5 = the endpoint
+/// the answer comes to, x6 = a buffer of 256 bytes for it (apart from the message), x7 = how long to
+/// wait for it. Returns what SYS_RECV_REPLY does. A process that is stopped meanwhile stops after it
+/// has the answer: between the two calls it would leave the server waiting. An x0 of EINTR with
+/// x8 = SYS_RECV_REPLY says that the request was sent; the registers then hold that call.
+pub const SYS_CALL: u64 = 122;
+
 // the numbers the filter rules are written in
 const _: () = {
     use sandbox::filter as f;
@@ -165,7 +184,7 @@ const _: () = {
     assert!(f::SLEEP == SYS_SLEEP && f::KILL == SYS_KILL && f::PS == SYS_PS);
     assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
-    assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK);
+    assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK && f::CALL == SYS_CALL);
 };
 
 // every call is declared in the authority table, under its name: an undeclared number is never
@@ -238,6 +257,9 @@ const _: () = {
         SYS_GETRANDOM,
         SYS_CLOCK,
         SYS_PEER_DEAD,
+        SYS_PROCESS_GROUP,
+        SYS_KILL_GROUP,
+        SYS_CALL,
         SYS_BLK_OPEN,
         SYS_BLK_READ,
         SYS_BLK_WRITE,
@@ -292,6 +314,7 @@ const EPERM: u64 = (-1i64) as u64;
 const ENOENT: u64 = (-2i64) as u64;
 const E2BIG: u64 = (-7i64) as u64;
 const EBADF: u64 = (-9i64) as u64;
+const EACCES: u64 = (-13i64) as u64;
 const ENOMEM: u64 = (-12i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
 const EINTR: u64 = (-4i64) as u64;
@@ -646,6 +669,183 @@ const STREAM_MAX: u64 = 64 * 1024;
 /// Pages of one shared-memory object (4 MiB): its frame list is one allocation in the kernel heap.
 const SHM_MAX_PAGES: u64 = 1024;
 
+/// SYS_SEND: `ep` = endpoint, `ptr`/`len` = message, `xfer` = capability to transfer (or -1).
+fn send_message(ep: u64, ptr: u64, len: u64, xfer: u64, timeout: u64) -> u64 {
+    let Some(Cap {
+        obj: Obj::Endpoint(ep),
+        rights,
+        badge,
+    }) = cap_of(ep)
+    else {
+        return EBADF;
+    };
+    if rights & ipc::R_SEND == 0 {
+        return EPERM;
+    }
+    if len as usize > ipc::MAX_MSG {
+        return E2BIG;
+    }
+    let Some(data) = user_read(ptr, len) else {
+        return EFAULT;
+    };
+    let cap = if xfer == NONE {
+        None
+    } else {
+        match cap_of(xfer) {
+            Some(c) if c.rights & ipc::R_GRANT != 0 => Some(c),
+            Some(_) => return EPERM,
+            None => return EBADF,
+        }
+    };
+    let deadline = match deadline_arg(timeout) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    match ipc::send(&ep, current_id(), ipc::Msg { data, cap, badge }, deadline) {
+        Ok(()) => 0,
+        Err(ipc::IpcError::Killed) => EINTR,
+        Err(ipc::IpcError::Timeout) => ETIMEDOUT,
+        Err(ipc::IpcError::PeerDead) => EPIPE,
+        Err(ipc::IpcError::TooMany) => ENOMEM, // only when receiving
+    }
+}
+
+/// Checks everything a receive needs before it waits: the endpoint, the buffer, the timeout, and room
+/// for a capability. Returns the endpoint and the deadline.
+fn receiver(ep: u64, buf: u64, len: u64, timeout: u64) -> Result<(ipc::EpRef, Option<u64>), u64> {
+    let Some(Cap {
+        obj: Obj::Endpoint(ep),
+        rights,
+        ..
+    }) = cap_of(ep)
+    else {
+        return Err(EBADF);
+    };
+    if rights & ipc::R_RECV == 0 {
+        return Err(EPERM);
+    }
+    // The buffer must hold the largest possible message: nothing is ever truncated.
+    if (len as usize) < ipc::MAX_MSG {
+        return Err(EINVAL);
+    }
+    // A transferred capability needs a slot; reserve it before blocking so it cannot be lost.
+    if !sched::with_process(|t| t.caps.has_free()) {
+        return Err(ENOMEM);
+    }
+    // check the buffer is writable before blocking
+    if !user_write(buf, &[0u8; ipc::MAX_MSG]) {
+        return Err(EFAULT);
+    }
+    Ok((ep, deadline_arg(timeout)?))
+}
+
+/// SYS_RECV and SYS_RECV_REPLY (`reply`): sets x1 and x2 and returns x0.
+fn receive_message(f: &mut Frame, ep: u64, buf: u64, len: u64, timeout: u64, reply: bool) -> u64 {
+    let (ep, deadline) = match receiver(ep, buf, len, timeout) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply) {
+        Ok(m) => m,
+        Err(ipc::IpcError::Killed) => return EINTR,
+        Err(ipc::IpcError::Timeout) => return ETIMEDOUT,
+        Err(ipc::IpcError::PeerDead) => return EPIPE, // only for a reply
+        Err(ipc::IpcError::TooMany) => return ENOMEM,
+    };
+    if !user_write(buf, &data) {
+        return EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
+    }
+    f.x[1] = match cap {
+        Some(c) => add_cap(c),
+        None => NONE,
+    };
+    f.x[2] = badge;
+    data.len() as u64
+}
+
+/// The kernel's id for the pid `pid` a program names.
+fn id_of(pid: u64) -> Option<u32> {
+    pid.checked_sub(500).and_then(|i| u32::try_from(i).ok())
+}
+
+/// SYS_PROCESS_GROUP (see the constant).
+fn process_group(op: u64, a: u64, b: u64) -> u64 {
+    use jobctl::{ChildGroup, Refused};
+    let named = |pid| {
+        if pid == 0 {
+            Some(sched::current_pid())
+        } else {
+            id_of(pid)
+        }
+    };
+    let refusal = |why| match why {
+        Refused::NotYours => ESRCH,
+        Refused::Running => EACCES,
+        Refused::NotPermitted => EPERM,
+    };
+    match op {
+        0 | 1 => match named(a).and_then(sched::group_of) {
+            Some((group, session)) => 500 + u64::from(if op == 0 { group } else { session }),
+            None => ESRCH,
+        },
+        2 => {
+            let Some(target) = named(a) else {
+                return ESRCH;
+            };
+            let group = if b == 0 { Some(target) } else { id_of(b) };
+            match group.map(|g| sched::set_group(target, g)) {
+                Some(Some(Ok(()))) => 0,
+                Some(Some(Err(why))) => refusal(why),
+                Some(None) => ESRCH,
+                None => EINVAL,
+            }
+        }
+        3 => match sched::start_session() {
+            Ok(id) => 500 + u64::from(id),
+            Err(why) => refusal(why),
+        },
+        4 => {
+            let choice = match a {
+                0 => ChildGroup::Parents,
+                1 => ChildGroup::New,
+                _ => match id_of(a) {
+                    Some(g) => ChildGroup::Join(g),
+                    None => return EINVAL,
+                },
+            };
+            if sched::set_child_group(choice) {
+                0
+            } else {
+                EPERM
+            }
+        }
+        _ => EINVAL,
+    }
+}
+
+/// SYS_KILL_GROUP (see the constant).
+fn kill_group(group: u64, sig: u64) -> u64 {
+    if sig >= signal::NSIG as u64 {
+        return EINVAL;
+    }
+    let me = sched::current_pid();
+    let targets = id_of(group).map_or_else(alloc::vec::Vec::new, |g| sched::signal_targets(me, g));
+    if targets.is_empty() {
+        return ESRCH;
+    }
+    // the caller is the last one: it may not come back from its own signal
+    for id in targets {
+        match sig {
+            0 => {}
+            signal::SIGKILL if id != me => {
+                sched::kill(id);
+            }
+            _ => signal::raise(id, sig),
+        }
+    }
+    0
+}
+
 /// Dispatches a syscall; sets x0 (and x1 for calls that return two values).
 ///
 /// What a call requires of its caller is declared in [sandbox::authority::TABLE]. The part that
@@ -752,99 +952,29 @@ fn dispatch(f: &mut Frame) {
             u64::from(ipc::peer_is_dead(&ep))
         }
         SYS_EP_CREATE => add_cap(Cap::new_endpoint()),
-        SYS_SEND => {
-            // a0 = endpoint, a1/a2 = message, a3 = capability to transfer (or -1)
-            let Some(Cap {
-                obj: Obj::Endpoint(ep),
-                rights,
-                badge,
-            }) = cap_of(a0)
-            else {
-                return f.x[0] = EBADF;
-            };
-            if rights & ipc::R_SEND == 0 {
-                return f.x[0] = EPERM;
+        SYS_SEND => send_message(a0, a1, a2, a3, f.x[4]),
+        // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
+        // x1 and the badge of the capability the sender used in x2
+        SYS_RECV | SYS_RECV_REPLY => receive_message(f, a0, a1, a2, a3, call == SYS_RECV_REPLY),
+        SYS_CALL => {
+            let (reply, buf, wait) = (f.x[5], f.x[6], f.x[7]);
+            let len = ipc::MAX_MSG as u64;
+            // what is wrong with the second half must be known before the request is out
+            if let Err(e) = receiver(reply, buf, len, wait) {
+                return f.x[0] = e;
             }
-            if a2 as usize > ipc::MAX_MSG {
-                return f.x[0] = E2BIG;
+            let sent = send_message(a0, a1, a2, a3, f.x[4]);
+            if sent != 0 {
+                return f.x[0] = sent;
             }
-            let Some(data) = user_read(a1, a2) else {
-                return f.x[0] = EFAULT;
-            };
-            let xfer = if a3 == NONE {
-                None
-            } else {
-                match cap_of(a3) {
-                    Some(c) if c.rights & ipc::R_GRANT != 0 => Some(c),
-                    Some(_) => return f.x[0] = EPERM,
-                    None => return f.x[0] = EBADF,
-                }
-            };
-            let deadline = match deadline_arg(f.x[4]) {
-                Ok(d) => d,
-                Err(e) => return f.x[0] = e,
-            };
-            let msg = ipc::Msg {
-                data,
-                cap: xfer,
-                badge,
-            };
-            match ipc::send(&ep, current_id(), msg, deadline) {
-                Ok(()) => 0,
-                Err(ipc::IpcError::Killed) => EINTR,
-                Err(ipc::IpcError::Timeout) => ETIMEDOUT,
-                Err(ipc::IpcError::PeerDead) => EPIPE,
-                Err(ipc::IpcError::TooMany) => ENOMEM, // only when receiving
+            let got = receive_message(f, reply, buf, len, wait, true);
+            if got == EINTR {
+                // the request is with the server: only the wait for the answer may be made again
+                // (see [lower_sync_handler])
+                (f.x[1], f.x[2], f.x[3]) = (buf, len, wait);
+                f.x[8] = SYS_RECV_REPLY;
             }
-        }
-        SYS_RECV | SYS_RECV_REPLY => {
-            // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
-            // x1 and the badge of the capability the sender used in x2
-            let Some(Cap {
-                obj: Obj::Endpoint(ep),
-                rights,
-                ..
-            }) = cap_of(a0)
-            else {
-                return f.x[0] = EBADF;
-            };
-            if rights & ipc::R_RECV == 0 {
-                return f.x[0] = EPERM;
-            }
-            // The buffer must hold the largest possible message: nothing is ever truncated.
-            if (a2 as usize) < ipc::MAX_MSG {
-                return f.x[0] = EINVAL;
-            }
-            // A transferred capability needs a slot; reserve it before blocking so it cannot be lost.
-            if !sched::with_process(|t| t.caps.has_free()) {
-                return f.x[0] = ENOMEM;
-            }
-            // check the buffer is writable before blocking
-            if !user_write(a1, &[0u8; ipc::MAX_MSG]) {
-                return f.x[0] = EFAULT;
-            }
-            let deadline = match deadline_arg(a3) {
-                Ok(d) => d,
-                Err(e) => return f.x[0] = e,
-            };
-            let reply = f.x[8] == SYS_RECV_REPLY;
-            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply)
-            {
-                Ok(m) => m,
-                Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
-                Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
-                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
-                Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
-            };
-            if !user_write(a1, &data) {
-                return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
-            }
-            f.x[1] = match cap {
-                Some(c) => add_cap(c),
-                None => NONE,
-            };
-            f.x[2] = badge;
-            data.len() as u64
+            got
         }
         SYS_SHM_CREATE => {
             if a0 == 0 || a0 > SHM_MAX_PAGES {
@@ -1305,14 +1435,37 @@ fn dispatch(f: &mut Frame) {
             if ok { 0 } else { EINVAL }
         }
         SYS_WAIT => {
-            // returns the child's pid in x0 and its exit status in x1; a timeout of 0 only looks
+            // a0 = the timeout (0 only looks); a1 = flags: 2 (WUNTRACED) for stopped and 8
+            // (WCONTINUED) for continued children too; a2 = which children: 0 = any, a pid, or
+            // minus a group. Returns the child's pid in x0 and its exit status in x1. With flags x2
+            // says what happened: 0 = it ended, 1 = it stopped (x1 = the signal), 2 = it continued.
             let deadline = match stream_deadline(a0) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            match sched::wait_child(deadline) {
-                Ok((id, code)) => {
-                    f.x[1] = code;
+            if a1 & !(jobctl::WUNTRACED | jobctl::WCONTINUED) != 0 {
+                return f.x[0] = EINVAL;
+            }
+            let which = match a2 as i64 {
+                0 => Some(jobctl::Which::Any),
+                pid @ 1.. => id_of(pid as u64).map(jobctl::Which::Process),
+                group => id_of(group.unsigned_abs()).map(jobctl::Which::Group),
+            };
+            let Some(which) = which else {
+                return f.x[0] = ECHILD;
+            };
+            match sched::wait_child(deadline, a1, which) {
+                Ok((id, event)) => {
+                    use jobctl::Change;
+                    let (value, kind) = match event {
+                        sched::Event::Ended(code) => (code, 0),
+                        sched::Event::Changed(Change::Stopped(sig)) => (sig, 1),
+                        sched::Event::Changed(Change::Continued) => (0, 2),
+                    };
+                    f.x[1] = value;
+                    if a1 != 0 {
+                        f.x[2] = kind;
+                    }
                     500 + id as u64
                 }
                 Err(sched::WaitError::NoChild) => ECHILD,
@@ -1334,7 +1487,7 @@ fn dispatch(f: &mut Frame) {
         SYS_KILL => {
             // a0 = pid of a process this one spawned, a1 = the signal: 0 or 9 ends the process (it
             // cannot refuse); another signal (1..31) is sent to it, and may be sent to the caller itself
-            let Some(id) = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok()) else {
+            let Some(id) = id_of(a0) else {
                 return f.x[0] = ESRCH;
             };
             match a1 {
@@ -1345,7 +1498,7 @@ fn dispatch(f: &mut Frame) {
                         ESRCH
                     }
                 }
-                s if s < signal::NSIG as u64 && s != signal::SIGSTOP => {
+                s if s < signal::NSIG as u64 => {
                     if sched::may_signal(sched::current_pid(), id) {
                         signal::raise(id, s);
                         0
@@ -1356,6 +1509,8 @@ fn dispatch(f: &mut Frame) {
                 _ => EINVAL,
             }
         }
+        SYS_PROCESS_GROUP => process_group(a0, a1, a2),
+        SYS_KILL_GROUP => kill_group(a0, a1),
         SYS_SIGACTION => match signal::set_action(a0, a1, a2, a3, f.x[4]) {
             Ok(old) => old,
             Err(_) => EINVAL,
@@ -1389,10 +1544,11 @@ fn dispatch(f: &mut Frame) {
                 return f.x[0] = ERANGE;
             }
             let mut out = alloc::vec![0u8; need];
-            for (rec, (id, name, state, ticks)) in
+            for (rec, (id, name, state, ticks, stopped)) in
                 out.chunks_exact_mut(psinfo::RECORD_SIZE).zip(&procs)
             {
                 let st = match state {
+                    _ if *stopped => psinfo::STATE_STOPPED,
                     sched::State::Running => psinfo::STATE_RUNNING,
                     sched::State::Sleeping(_) => psinfo::STATE_SLEEPING,
                     sched::State::Blocked => psinfo::STATE_BLOCKED,
@@ -1978,10 +2134,7 @@ fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
 extern "C" fn lower_irq_tail(f: *mut Frame) {
     // SAFETY: the vector stub passes a pointer to the register frame it just saved on this stack.
     let f = unsafe { &mut *f };
-    if sched::killed_user() {
-        sched::exit_current(sched::EXIT_KILLED);
-    }
-    signal::deliver(f, None);
+    signal::leave_kernel(f, None);
 }
 
 /// System calls that are made again after a handler with SA_RESTART cut them short: those that wait
@@ -1992,6 +2145,7 @@ fn restartable(call: u64) -> bool {
         SYS_SEND
             | SYS_RECV
             | SYS_RECV_REPLY
+            | SYS_CALL
             | SYS_WAIT
             | SYS_STREAM_READ
             | SYS_STREAM_WRITE
@@ -2012,31 +2166,30 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     unsafe { core::arch::asm!("mrs {}, esr_el1", out(reg) esr, options(nomem, nostack)) };
     let ec = esr >> 26;
     if ec == 0x15 {
-        let (call, a0) = (f.x[8], f.x[0]);
+        let (mut call, mut a0) = (f.x[8], f.x[0]);
         dispatch(f);
-        // a process killed while it waited exits here, with its kernel stack fully unwound
-        if sched::killed_user() {
-            sched::exit_current(sched::EXIT_KILLED);
+        if call == SYS_CALL && f.x[0] == EINTR && f.x[8] == SYS_RECV_REPLY {
+            // its second half was cut short, and is what may be made again
+            (call, a0) = (SYS_RECV_REPLY, f.x[5]);
         }
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
         let restart = (f.x[0] == EINTR && again).then_some(a0);
-        signal::deliver(f, restart);
+        // a process killed while it waited exits here, with its kernel stack fully unwound
+        signal::leave_kernel(f, restart);
         return;
     }
     let far: u64;
     // SAFETY: reading FAR_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
     if resolve_fault(ec, esr, far) {
-        if sched::killed_user() {
-            sched::exit_current(sched::EXIT_KILLED);
-        }
-        signal::deliver(f, None);
+        signal::leave_kernel(f, None);
         return;
     }
     // an access the program's memory does not allow (or that there is no memory left for) is its
     // SIGSEGV handler's business, if it has one
     if matches!(ec, 0x20 | 0x24) && signal::deliver_fault(f, far) {
+        signal::leave_kernel(f, None);
         return;
     }
     crate::println!(

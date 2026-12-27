@@ -172,6 +172,11 @@ pub extern "C" fn user_main(_arg: usize) {
             t.ctx.take(),
         )
     });
+    // a process may be stopped or killed before it has run at all
+    if sched::hold_while_stopped() == sched::Hold::Killed {
+        drop(ctx);
+        sched::exit_current(sched::EXIT_KILLED);
+    }
     if let Some(ctx) = ctx {
         // a forked process continues where its parent was; the registers are copied out of the heap
         // because this function never returns
@@ -502,6 +507,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "sigcheck",
     "mtcheck",
     "proccheck",
+    "jobcheck",
     "ptrcheck",
     "init",
     "ipc-demo",

@@ -245,6 +245,18 @@ pub struct Thread {
     pub deadline: Option<u64>,
     /// Process that spawned this one (it can collect the exit status with wait()).
     pub parent: Option<u32>,
+    /// The process group and the session of the process, named by the ids of the processes that
+    /// started them (see [jobctl]); like the next three, valid in the record of the first thread.
+    group: u32,
+    session: u32,
+    /// Whether the process is stopped. Its threads then wait in [hold_while_stopped], each on its way
+    /// back to user mode; a thread in a system call finishes that first.
+    control: jobctl::Control,
+    /// The process runs a program of its own (it was spawned, or called exec): its parent cannot
+    /// change its group any more.
+    execed: bool,
+    /// The group of the children it spawns.
+    child_group: jobctl::ChildGroup,
     pub exit_code: u64,
     pub mailbox: Option<crate::ipc::Msg>,
     /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
@@ -316,6 +328,11 @@ impl Thread {
             killed: false,
             deadline: None,
             parent: None,
+            group: id,
+            session: id,
+            control: jobctl::Control::default(),
+            execed: true,
+            child_group: jobctl::ChildGroup::Parents,
             exit_code: 0,
             mailbox: None,
             serving: Vec::new(),
@@ -385,6 +402,9 @@ struct Sched {
 struct ExitRec {
     parent: u32,
     child: u32,
+    /// The group and the session it was in: the group is there until the parent has waited.
+    group: u32,
+    session: u32,
     code: u64,
 }
 
@@ -712,6 +732,9 @@ pub fn spawn_precheck(name: &str, origin: Origin) -> Result<(), SpawnFail> {
 /// - **job**: a system process's child heads a new job, which that system process owns and may end
 ///   ([kill_job]). Any other child is in its parent's job, with the same owner. The job's page meter
 ///   goes with it, except that a system program always gets a meter of its own.
+/// - **group and session**: the parent's, or for a spawned child the group the parent chose
+///   ([set_child_group]). The first process of a job starts a session: none spans two jobs, so what
+///   job control allows inside a session never reaches another sign-in.
 /// - **capabilities**: none implicitly. The child's table holds exactly `caps`, in order: for a
 ///   process's child, the ones the parent named in the call, each of which needed the grant right
 ///   and was narrowed to the mask given.
@@ -848,6 +871,19 @@ fn spawn_inner(
                 (ident, job, Some(p.id), meter, job_owner, p.confined, filter)
             }
         };
+        // a forked process runs its parent's program until it calls exec
+        let forked = ctx.is_some();
+        let (group, session) = if job == id {
+            (id, id)
+        } else {
+            let p = &s.threads[leader_of(&s, s.current())];
+            let group = if forked {
+                p.group
+            } else {
+                p.child_group.of(id, p.group)
+            };
+            (group, p.session)
+        };
         let image = if image_pages == 0 {
             None
         } else {
@@ -894,6 +930,9 @@ fn spawn_inner(
         t.child_filter = filter;
         t.job_owner = job_owner;
         t.parent = parent;
+        t.group = group;
+        t.session = session;
+        t.execed = !forked;
         t.net_ok = net_ok;
         t.meter = meter;
         t._image = image;
@@ -1187,6 +1226,7 @@ extern "C" fn thread_exit() -> ! {
     // moment it is Dead, whenever the next schedule() call happens.
     let mut group_cpus = 0u64;
     let mut ended_child = None;
+    let mut orphans = Vec::new();
     let (space, caps) = {
         let mut s = SCHED.lock();
         let c = s.current();
@@ -1198,10 +1238,12 @@ extern "C" fn thread_exit() -> ! {
         );
         let t = &s.threads[c];
         let (me, parent) = (t.id, t.parent);
+        let (group, session) = (t.group, t.session);
         let code = t.group_code.unwrap_or(t.exit_code);
         // the end of a process is the end of its threads: they are told to die like a killed process
         if !s.threads[c].is_thread {
             group_cpus = mark_group(&mut s, me);
+            orphans = newly_orphaned(&s, c);
         } else {
             // a signal this thread was picked for and did not run goes to another one
             let l = leader_of(&s, c);
@@ -1231,6 +1273,8 @@ extern "C" fn thread_exit() -> ! {
             s.exits.push(ExitRec {
                 parent: p,
                 child: me,
+                group,
+                session,
                 code,
             });
             ended_child = Some(p);
@@ -1245,11 +1289,69 @@ extern "C" fn thread_exit() -> ! {
     if let Some(p) = ended_child {
         crate::signal::raise(p, crate::signal::SIGCHLD);
     }
+    // nobody is left who could continue these: they are told so, and run again
+    for id in orphans {
+        crate::signal::raise(id, crate::signal::SIGHUP);
+        crate::signal::raise(id, jobctl::SIGCONT);
+    }
     notify_cpus(group_cpus);
     schedule();
     loop {
         crate::irq::wait();
     }
+}
+
+/// What job control looks at in the live processes.
+fn processes(s: &Sched) -> impl Iterator<Item = jobctl::Process> + Clone + '_ {
+    s.threads.iter().filter(|t| is_process(t)).map(|t| place(t))
+}
+
+/// Is this the record of a live user process?
+fn is_process(t: &Thread) -> bool {
+    !t.is_thread && t.space.is_some() && t.state != State::Dead
+}
+
+fn place(t: &Thread) -> jobctl::Process {
+    jobctl::Process {
+        id: t.id,
+        parent: t.parent,
+        group: t.group,
+        session: t.session,
+    }
+}
+
+/// The processes of the groups that the end of the process in slot `c` leaves orphaned while one of
+/// their processes is stopped: its own group, and those of its children. The process is Dead already.
+fn newly_orphaned(s: &Sched, c: usize) -> Vec<u32> {
+    let ended = place(&s.threads[c]);
+    let mut out = Vec::new();
+    if !s
+        .threads
+        .iter()
+        .any(|t| is_process(t) && t.control.stopped())
+    {
+        return out;
+    }
+    let mut seen = Vec::new();
+    for p in processes(s) {
+        let group = p.group;
+        if group != ended.group && p.parent != Some(ended.id) || seen.contains(&group) {
+            continue;
+        }
+        seen.push(group);
+        let members = || {
+            s.threads
+                .iter()
+                .filter(|t| is_process(t) && t.group == group)
+        };
+        if members().any(|t| t.control.stopped())
+            && jobctl::orphaned(group, processes(s))
+            && !jobctl::orphaned(group, processes(s).chain([ended]))
+        {
+            out.extend(members().map(|t| t.id));
+        }
+    }
+    out
 }
 
 /// Index of the record of the first thread of the process that the thread in slot `i` belongs to.
@@ -1333,6 +1435,7 @@ fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
     let now = crate::irq::ticks();
     let mut cpus = 0;
     for sig in (1..64).filter(|n| sigs >> n & 1 != 0) {
+        take_back(s, tgid, jobctl::cancels(sig));
         let can = |t: &Thread| {
             t.tgid == tgid && t.state != State::Dead && !t.killed && t.sig_blocked >> sig & 1 == 0
         };
@@ -1354,6 +1457,238 @@ fn give_signals(s: &mut Sched, l: usize, sigs: u64) -> u64 {
         }
     }
     cpus
+}
+
+/// Drops the pending signals `sigs` of the process `tgid`, whichever of its threads holds them.
+fn take_back(s: &mut Sched, tgid: u32, sigs: u64) {
+    if sigs != 0 {
+        for t in s.threads.iter_mut().filter(|t| t.tgid == tgid) {
+            t.sig_pending &= !sigs;
+            t.sig_direct &= !sigs;
+        }
+    }
+}
+
+/// Wakes the threads of process `tgid` that wait for something. Every wait looks again at what it waits
+/// for, so one that this does not concern goes on waiting.
+fn wake_waiters(s: &mut Sched, tgid: u32) {
+    let now = crate::irq::ticks();
+    for t in s.threads.iter_mut() {
+        if t.tgid == tgid && t.state == State::Blocked {
+            t.wake_up(now);
+        }
+    }
+}
+
+/// The parent of the process in slot `l`, if it is alive; its wait is woken to look at the change.
+fn tell_waiting_parent(s: &mut Sched, l: usize) -> Option<u32> {
+    let parent = s.threads[l].parent?;
+    if !s.threads.iter().any(|t| t.id == parent && is_process(t)) {
+        return None;
+    }
+    wake_waiters(s, parent);
+    Some(parent)
+}
+
+/// The default action of the stop signal `sig` on the process `pid`. Threads in user mode are
+/// interrupted and stop on the way back; a thread in a system call is left alone, and stops when the
+/// call is done (so nothing it holds is held longer, and no service waits for it). Returns the
+/// parent to signal if the process was stopped by this.
+///
+/// Nothing stops while every thread blocks the signal (it stays pending), when the process has been
+/// killed, or, but for SIGSTOP, in an orphaned group.
+pub fn stop_process(pid: u32, sig: u64) -> Option<u32> {
+    let (cpus, parent) = without_irq(|| {
+        let mut s = SCHED.lock();
+        let l = s
+            .threads
+            .iter()
+            .position(|t| t.id == pid && is_process(t) && !t.killed)?;
+        take_back(&mut s, pid, jobctl::cancels(sig));
+        if sig != jobctl::SIGSTOP {
+            if jobctl::orphaned(s.threads[l].group, processes(&s)) {
+                return None;
+            }
+            let blocks = |t: &Thread| t.sig_blocked >> sig & 1 == 1;
+            let live = |t: &&Box<Thread>| t.tgid == pid && t.state != State::Dead && !t.killed;
+            if s.threads.iter().filter(live).all(|t| blocks(t)) {
+                s.threads[l].sig_pending |= 1 << sig;
+                return None;
+            }
+        }
+        if !s.threads[l].control.stop(sig) {
+            return None;
+        }
+        let me = cpu::cpu_id();
+        let cpus = s
+            .threads
+            .iter()
+            .filter(|t| t.tgid == pid && t.state == State::Running && t.cpu != me)
+            .fold(0u64, |m, t| m | 1 << t.cpu);
+        Some((cpus, tell_waiting_parent(&mut s, l)))
+    })?;
+    notify_cpus(cpus);
+    kick_idle();
+    parent
+}
+
+/// What SIGCONT does whatever the process does about the signal: stop signals that wait are dropped,
+/// and a stopped process runs again. Returns the parent to signal if it was stopped.
+pub fn continue_process(pid: u32) -> Option<u32> {
+    let parent = without_irq(|| {
+        let mut s = SCHED.lock();
+        let l = s
+            .threads
+            .iter()
+            .position(|t| t.id == pid && is_process(t))?;
+        take_back(&mut s, pid, jobctl::cancels(jobctl::SIGCONT));
+        if !s.threads[l].control.resume() {
+            return None;
+        }
+        wake_waiters(&mut s, pid);
+        Some(tell_waiting_parent(&mut s, l))
+    })?;
+    kick_idle();
+    parent
+}
+
+/// Drops what a signal takes back that the process ignores, and so is not sent (see [jobctl::cancels]).
+pub fn ignore_signal(pid: u32, sig: u64) {
+    without_irq(|| take_back(&mut SCHED.lock(), pid, jobctl::cancels(sig)));
+}
+
+/// How a thread comes out of [hold_while_stopped].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hold {
+    /// The process was not stopped.
+    None,
+    /// It was, and has been continued.
+    Continued,
+    /// It has been killed.
+    Killed,
+}
+
+/// Keeps the calling thread here while its process is stopped. Called on the way back to user mode
+/// and nowhere else: the thread holds no lock and has nothing left to do in the kernel.
+pub fn hold_while_stopped() -> Hold {
+    let d = irq_save();
+    let mut hold = Hold::None;
+    loop {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        if s.threads[c].killed && s.threads[c].space.is_some() {
+            hold = Hold::Killed;
+            break;
+        }
+        if !s.threads[leader_of(&s, c)].control.stopped() {
+            break;
+        }
+        hold = Hold::Continued;
+        // a wake-up that is for something else (a signal, a child that ended) comes back here
+        s.threads[c].state = State::Blocked;
+        s.threads[c].deadline = None;
+        drop(s);
+        schedule();
+    }
+    irq_restore(d);
+    hold
+}
+
+/// Is the calling process stopped? For a read that would take what the next reader is meant to get.
+pub fn stopping() -> bool {
+    with_process(|t| t.control.stopped())
+}
+
+/// The group and the session of the process `id`, if the caller may see it.
+pub fn group_of(id: u32) -> Option<(u32, u32)> {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let viewer = s.threads[s.current()].ident;
+        s.threads
+            .iter()
+            .find(|t| t.id == id && is_process(t) && sandbox::may_see(&viewer, &t.ident))
+            .map(|t| (t.group, t.session))
+    })
+}
+
+/// Is there a group `group` in `session`: a live process, or a child of `caller` that has ended and was
+/// not waited for (the first process of a pipeline may be done before the last one starts)?
+fn group_exists(s: &Sched, caller: u32, group: u32, session: u32) -> bool {
+    processes(s).any(|p| p.group == group && p.session == session)
+        || s.exits
+            .iter()
+            .any(|e| e.parent == caller && e.group == group && e.session == session)
+}
+
+/// Puts the calling process or a child of it into `group` ([jobctl::may_set_group]). None: there is no
+/// such process.
+pub fn set_group(target: u32, group: u32) -> Option<Result<(), jobctl::Refused>> {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let caller = place(&s.threads[leader_of(&s, s.current())]);
+        let i = s
+            .threads
+            .iter()
+            .position(|t| t.id == target && is_process(t))?;
+        let (to, running) = (place(&s.threads[i]), s.threads[i].execed);
+        let exists = group_exists(&s, caller.id, group, caller.session);
+        let r = jobctl::may_set_group(&caller, &to, running, group, exists);
+        if r.is_ok() {
+            s.threads[i].group = group;
+        }
+        Some(r)
+    })
+}
+
+/// Makes the calling process the first one of a session and of its first group. Returns its id.
+pub fn start_session() -> Result<u32, jobctl::Refused> {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let l = leader_of(&s, s.current());
+        let id = s.threads[l].id;
+        jobctl::may_start_session(processes(&s).any(|p| p.group == id))?;
+        let t = &mut s.threads[l];
+        (t.group, t.session) = (id, id);
+        t.child_group = jobctl::ChildGroup::Parents;
+        Ok(id)
+    })
+}
+
+/// Chooses the group of the children that the calling process spawns from now on. False: the group
+/// to join is not in its session.
+pub fn set_child_group(choice: jobctl::ChildGroup) -> bool {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let l = leader_of(&s, s.current());
+        let me = place(&s.threads[l]);
+        if let jobctl::ChildGroup::Join(group) = choice
+            && !group_exists(&s, me.id, group, me.session)
+        {
+            return false;
+        }
+        s.threads[l].child_group = choice;
+        true
+    })
+}
+
+/// The live processes of `group` that `caller` may signal ([may_signal]), the caller itself last.
+pub fn signal_targets(caller: u32, group: u32) -> Vec<u32> {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let Some(c) = s.threads.iter().find(|t| t.id == caller) else {
+            return Vec::new();
+        };
+        let mut out: Vec<u32> = s
+            .threads
+            .iter()
+            .filter(|t| t.group == group && t.id != caller && signal_allowed(c, t))
+            .map(|t| t.id)
+            .collect();
+        if c.group == group {
+            out.push(caller);
+        }
+        out
+    })
 }
 
 /// Makes `sig` pending for the process `pid` and wakes a thread that can run it. Whether the
@@ -1384,6 +1719,8 @@ pub fn post_thread_signal(id: u32, sig: u64) -> bool {
         if sig == 0 {
             return Some(0);
         }
+        take_back(&mut s, tgid, jobctl::cancels(sig));
+        let t = s.threads.iter_mut().find(|t| t.id == id)?;
         t.sig_direct |= 1 << sig;
         if t.sig_blocked >> sig & 1 != 0 {
             return Some(0);
@@ -1495,6 +1832,8 @@ fn take_over(s: &mut Sched, c: usize, l: usize) {
     let (filter, child_filter, net_ok, confined) =
         (old.filter, old.child_filter, old.net_ok, old.confined);
     let (acts, owner, pending) = (old.acts_for_parent, old.job_owner, old.sig_pending);
+    let (group, session, control) = (old.group, old.session, old.control);
+    let (execed, child_group) = (old.execed, old.child_group);
     let mine_serving = core::mem::replace(&mut s.threads[c].serving, serving);
     s.threads[l].serving = mine_serving;
     let t = &mut s.threads[c];
@@ -1510,6 +1849,11 @@ fn take_over(s: &mut Sched, c: usize, l: usize) {
     t.acts_for_parent = acts;
     t.job_owner = owner;
     t.sig_pending |= pending;
+    t.group = group;
+    t.session = session;
+    t.control = control;
+    t.execed = execed;
+    t.child_group = child_group;
     t.clear_tid = 0;
 }
 
@@ -1535,6 +1879,8 @@ pub fn replace_image(
         t.ttbr = root;
         t._image = image;
         t.name = kept_name(name);
+        t.execed = true;
+        t.child_group = jobctl::ChildGroup::Parents;
         t.tpidr_el0 = 0;
         t.fp = FpState::ZERO;
         t.sig_stack = (0, 0);
@@ -1597,7 +1943,8 @@ pub fn snapshot() -> Vec<(u32, String, State, u64)> {
 
 /// Snapshot of the user processes the calling process may see (no kernel threads, no dead ones;
 /// see [sandbox::may_see]) for the ps system call.
-pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
+/// The flag says that the process is stopped, whatever its first thread is doing.
+pub fn user_snapshot() -> Vec<(u32, String, State, u64, bool)> {
     without_irq(|| {
         let s = SCHED.lock();
         let viewer = s.threads[s.current()].ident;
@@ -1605,7 +1952,7 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
             .iter()
             .filter(|t| t.space.is_some() && t.state != State::Dead && !t.is_thread)
             .filter(|t| sandbox::may_see(&viewer, &t.ident))
-            .map(|t| (t.id, t.name.clone(), t.state, t.ticks))
+            .map(|t| (t.id, t.name.clone(), t.state, t.ticks, t.control.stopped()))
             .collect()
     })
 }
@@ -1786,18 +2133,20 @@ pub fn may_signal(caller: u32, target: u32) -> bool {
         let (Some(c), Some(t)) = (find(caller), find(target)) else {
             return false;
         };
-        t.space.is_some()
-            && t.state != State::Dead
-            && !t.is_thread
-            && (target == caller
-                || if c.acts_for_parent {
-                    c.parent.is_some()
-                        && t.parent == c.parent
-                        && sandbox::may_end_sibling(&c.ident, &t.ident)
-                } else {
-                    t.parent == Some(caller)
-                })
+        signal_allowed(c, t)
     })
+}
+
+fn signal_allowed(c: &Thread, t: &Thread) -> bool {
+    is_process(t)
+        && (t.id == c.id
+            || if c.acts_for_parent {
+                c.parent.is_some()
+                    && t.parent == c.parent
+                    && sandbox::may_end_sibling(&c.ident, &t.ident)
+            } else {
+                t.parent == Some(c.id)
+            })
 }
 
 /// The syscall filter of the live process `child`, if `caller` started it.
@@ -1820,22 +2169,52 @@ pub enum WaitError {
     Timeout,
 }
 
-/// Blocks until a child of the calling process exits; returns (child id, exit status).
-pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
+/// What a wait found out about a child.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Event {
+    /// It has ended, with this exit status.
+    Ended(u64),
+    Changed(jobctl::Change),
+}
+
+/// Blocks until a child of the calling process that `which` names has ended, or, as `flags` ask
+/// ([jobctl::WUNTRACED], [jobctl::WCONTINUED]), was stopped or continued; returns its id and what
+/// happened. Each event is returned once.
+pub fn wait_child(
+    deadline: Option<u64>,
+    flags: u64,
+    which: jobctl::Which,
+) -> Result<(u32, Event), WaitError> {
     let d = irq_save();
     let r = loop {
         let mut s = SCHED.lock();
         let c = s.current();
         let me = s.threads[c].tgid;
-        if let Some(i) = s.exits.iter().position(|e| e.parent == me) {
-            let e = s.exits.remove(i);
-            break Ok((e.child, e.code));
-        }
-        if !s
-            .threads
+        if let Some(i) = s
+            .exits
             .iter()
-            .any(|t| t.parent == Some(me) && t.state != State::Dead)
+            .position(|e| e.parent == me && which.includes(e.child, e.group))
         {
+            let e = s.exits.remove(i);
+            break Ok((e.child, Event::Ended(e.code)));
+        }
+        let (mut any, mut changed) = (false, None);
+        for t in s.threads.iter_mut().filter(|t| {
+            t.parent == Some(me) && t.state != State::Dead && which.includes(t.id, t.group)
+        }) {
+            any = true;
+            // one that was killed is about to end: that is what the parent is told
+            if !t.killed
+                && let Some(change) = t.control.report(flags)
+            {
+                changed = Some((t.id, Event::Changed(change)));
+                break;
+            }
+        }
+        if let Some(found) = changed {
+            break Ok(found);
+        }
+        if !any {
             break Err(WaitError::NoChild);
         }
         if s.threads[c].killed || signal_waiting(&s, c) {

@@ -774,12 +774,8 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
 }
 
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Res<(Reply, i64)> {
-    let s = send_timeout(ep, m, xfer, CALL_TIMEOUT_MS);
-    if s < 0 {
-        return Err(FsError(s as i32));
-    }
     let mut b = [0u8; 256];
-    let (n, cap) = recv_reply(reply, &mut b, CALL_TIMEOUT_MS);
+    let (n, cap) = call(ep, m, xfer, reply, &mut b, CALL_TIMEOUT_MS);
     if n < 0 {
         return Err(FsError(n as i32));
     }

@@ -111,6 +111,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobctl"
+version = "0.1.0"
+
+[[package]]
 name = "kernel"
 version = "0.0.3"
 dependencies = [
@@ -123,6 +127,7 @@ dependencies = [
  "fdt",
  "fsproto",
  "gfx",
+ "jobctl",
  "kvm",
  "linked_list_allocator",
  "net",

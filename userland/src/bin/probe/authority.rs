@@ -222,6 +222,9 @@ pub fn fuzz() -> ! {
         SYS_SLEEP,
         SYS_KILL,
         SYS_KILL_JOB,
+        SYS_PROCESS_GROUP,
+        SYS_KILL_GROUP,
+        SYS_CALL,
         SYS_PS,
         SYS_CONSOLE_READ,
         SYS_CONSOLE_CAP,
@@ -293,7 +296,8 @@ pub fn fuzz() -> ! {
         match n {
             // nothing readable, so nothing reaches the console
             SYS_WRITE => a[1] = rng.bad_ptr(),
-            SYS_SEND => a[4] = rng.short_wait(),
+            // the timeout of its second half is 0 here (see syscall6)
+            SYS_SEND | SYS_CALL => a[4] = rng.short_wait(),
             SYS_RECV | SYS_RECV_REPLY => a[3] = rng.short_wait(),
             SYS_WAIT => a[0] = rng.timeout(),
             SYS_SLEEP => a[0] = rng.short_wait(),

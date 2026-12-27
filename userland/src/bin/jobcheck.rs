@@ -1,0 +1,681 @@
+#![no_std]
+#![no_main]
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use userland::*;
+
+/// Job control: process groups, sessions, stopping and continuing. Every scenario runs in a forked
+/// child of the first process, which makes it the first process of a sandbox job and of a session,
+/// as a login shell is; it ends with [OK] when everything held. Only the first process ends with 0.
+///
+/// The processes of a scenario share a page of counters ([word]): what a stopped process did, or did
+/// not do, is seen there and does not depend on how fast the machine is.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text._start")]
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    let Ok(a) = args(ptr, len) else { exit(100) };
+    if a.get(0) == Some("after-exec") {
+        let kept = a.get(1).and_then(|s| s.parse().ok()) == Some(getpgid(0));
+        check(kept, "exec changed the group");
+        // stopped here until the parent has looked
+        check(kill_signal(getpid() as i64, SIGSTOP) == 0, "cannot stop");
+        exit(OK)
+    }
+    let shm = shm_create(1);
+    check(shm >= 0, "shm_create failed");
+    let flags = PROT_READ | PROT_WRITE | MAP_SHARED;
+    let page = mmap(0, PAGE_SIZE, flags, shm as u64, 0);
+    check(page > 0, "cannot map the shared page");
+    PAGE.store(page as u64, SeqCst);
+    scenario("the names of groups and sessions", names);
+    scenario("stop and continue", stop_and_continue);
+    scenario("a stop signal that is handled or blocked", handled);
+    scenario("a stop signal in an orphaned group", orphaned_group);
+    scenario("a sleep across a stop", sleeper);
+    scenario("a stopped process with threads", threads);
+    scenario("SIGCHLD for a stop", child_signal);
+    scenario("signals to a group", group_signals);
+    scenario("the groups of spawned children", spawned);
+    scenario("exec from a thread", exec_from_a_thread);
+    scenario("a stopped job whose shell ends", abandoned);
+    scenario("a client stopped during a request", stopped_client);
+    scenario("a request that a signal interrupts", interrupted_request);
+    stopped_job_is_ended();
+    print("jobcheck: groups, sessions, stop, continue and wait OK\n");
+    exit(0)
+}
+
+const OK: u64 = 50;
+const EPERM: i64 = -1;
+const ESRCH: i64 = -3;
+const EINTR: i64 = -4;
+const EACCES: i64 = -13;
+const EINVAL: i64 = -22;
+/// Long enough for anything that is going to happen, on a slow machine too.
+const SOON: u64 = 20_000;
+const TOLD: u64 = WUNTRACED | WCONTINUED;
+
+static PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Word `i` of the page that the processes share.
+fn word(i: usize) -> &'static AtomicU64 {
+    assert!(i < 512);
+    // SAFETY: the page was mapped before the first use and stays mapped; the index is inside it, the
+    // address is aligned, and every access to the page is through these atomics.
+    unsafe { AtomicU64::from_ptr((PAGE.load(SeqCst) as *mut u64).add(i)) }
+}
+
+fn check(ok: bool, what: &str) {
+    if !ok {
+        uprintln!("jobcheck: {what}");
+        exit(1);
+    }
+}
+
+fn scenario(what: &str, f: fn() -> !) {
+    for i in 0..512 {
+        word(i).store(0, SeqCst);
+    }
+    let pid = child(f);
+    let (p, code) = wait();
+    if p != pid || code as u64 != OK {
+        uprintln!("jobcheck: failed: {what} (status {code})");
+        exit(1);
+    }
+    end_job(pid);
+}
+
+/// Ends what is left of the job that `head` started, and waits until it is gone.
+fn end_job(head: i64) {
+    let t0 = uptime_ms();
+    while kill_job(head) != ESRCH {
+        check(uptime_ms() < t0 + SOON, "a process of a job does not end");
+        sleep_ms(5);
+    }
+}
+
+fn child(f: fn() -> !) -> i64 {
+    let pid = fork();
+    check(pid >= 0, "fork failed");
+    if pid == 0 {
+        f();
+    }
+    pid
+}
+
+/// A child in a group of its own, for both when this returns and when `f` starts.
+fn job(f: fn() -> !) -> i64 {
+    let pid = fork();
+    check(pid >= 0, "fork failed");
+    if pid == 0 {
+        check(setpgid(0, 0) == 0, "cannot start a group");
+        f();
+    }
+    // ESRCH: it is done already
+    let r = setpgid(pid, 0);
+    check(r == 0 || r == ESRCH, "cannot give a forked child a group");
+    pid
+}
+
+/// Waits until `w` is more than `old`.
+fn passes(w: &AtomicU64, old: u64, what: &str) {
+    let t0 = uptime_ms();
+    while w.load(SeqCst) <= old {
+        check(uptime_ms() < t0 + SOON, what);
+        sleep_ms(5);
+    }
+}
+
+/// Checks that `w` stands still, after a moment for another CPU to stop.
+fn stands_still(w: &AtomicU64, what: &str) {
+    sleep_ms(50);
+    let at = w.load(SeqCst);
+    sleep_ms(150);
+    check(w.load(SeqCst) == at, what);
+}
+
+fn expect(pid: i64, flags: u64, event: ChildEvent, what: &str) {
+    let got = wait_for(pid, flags, SOON);
+    if got != Ok((pid, event)) {
+        uprintln!("jobcheck: {what}: {got:?}, not {event:?} of {pid}");
+        exit(1);
+    }
+}
+
+fn send_to(pid: i64, sig: u64) {
+    check(kill_signal(pid, sig) == 0, "cannot signal a child");
+}
+
+fn counts() -> ! {
+    loop {
+        word(0).fetch_add(1, SeqCst);
+    }
+}
+
+fn naps() -> ! {
+    word(0).store(1, SeqCst);
+    loop {
+        sleep_ms(1000);
+    }
+}
+
+fn state_of(pid: i64) -> char {
+    let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+    let n = ps(&mut buf);
+    check(n > 0, "cannot list the processes");
+    buf.chunks_exact(psinfo::RECORD_SIZE)
+        .take(n as usize)
+        .filter_map(|r| psinfo::PsEntry::decode(r).ok())
+        .find(|e| e.pid == pid as u64)
+        .map_or('?', |e| e.state_char())
+}
+
+fn names() -> ! {
+    let me = getpid() as i64;
+    check(
+        getsid(0) == me && getpgid(0) == me,
+        "the first process of a job does not start a session",
+    );
+    check(setsid() == EPERM, "the first of a group started a session");
+    check(
+        setpgid(0, 0) == EPERM,
+        "the first of a session changed group",
+    );
+    // forked children: in the group of the parent until somebody moves them
+    let a = child(naps);
+    check(getpgid(a) == me && getsid(a) == me, "a child is elsewhere");
+    check(setpgid(a, a + 1000) == EPERM, "joined a group that is not");
+    check(
+        setpgid(a, 0) == 0 && getpgid(a) == a,
+        "no group for a child",
+    );
+    let b = child(naps);
+    check(setpgid(b, a) == 0 && getpgid(b) == a, "cannot join a group");
+    check(getsid(b) == me, "a group left the session");
+    // what is not ours
+    check(setpgid(1, 0) == ESRCH, "moved a stranger");
+    check(getpgid(1) == ESRCH, "looked at a process that is not");
+    check(
+        wait_for(0, 1, 0) == Err(EINVAL),
+        "an unknown flag was taken",
+    );
+    check(wait_for(-me, 0, 0) == Err(ECHILD), "a child in our group?");
+    check(
+        wait_for(-a, 0, 0) == Err(ETIMEDOUT),
+        "no child in its group?",
+    );
+    check(kill_group(a, SIGKILL) == 0, "cannot end the group");
+    for _ in 0..2 {
+        check(
+            wait_for(-a, 0, SOON).is_ok_and(|(_, e)| e == ChildEvent::Ended(137)),
+            "the group did not end",
+        );
+    }
+    // a child that starts a session is out of reach for the group calls
+    let c = child(|| {
+        let me = getpid() as i64;
+        let ok = setsid() == me && getsid(0) == me && getpgid(0) == me;
+        check(ok, "setsid did not start a session");
+        naps()
+    });
+    passes(word(0), 0, "the child did not start");
+    let t0 = uptime_ms();
+    while getsid(c) != c {
+        check(uptime_ms() < t0 + SOON, "the child has no session");
+        sleep_ms(5);
+    }
+    check(setpgid(c, me) == EPERM, "moved a child of another session");
+    check(spawn_into(c) == EPERM, "joined a group of another session");
+    exit(OK)
+}
+
+fn stop_and_continue() -> ! {
+    let pid = job(counts);
+    passes(word(0), 0, "the child does not run");
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    stands_still(word(0), "a stopped process runs");
+    check(state_of(pid) == 'T', "ps does not show the stop");
+    // told once, and not to a wait that did not ask
+    check(wait_for(pid, TOLD, 0) == Err(ETIMEDOUT), "told twice");
+    check(wait_timeout(0).0 == ETIMEDOUT, "a stopped child has ended?");
+    // other signals wait, a second stop is no news
+    send_to(pid, SIGTSTP);
+    send_to(pid, SIGCONT);
+    expect(pid, TOLD, ChildEvent::Continued, "SIGCONT");
+    let at = word(0).load(SeqCst);
+    passes(word(0), at, "a continued process does not run");
+    check(state_of(pid) != 'T', "ps still shows the stop");
+    for sig in [SIGTSTP, SIGTTIN, SIGTTOU] {
+        send_to(pid, sig);
+        expect(pid, TOLD, ChildEvent::Stopped(sig), "a stop signal");
+        stands_still(word(0), "a stopped process runs");
+        send_to(pid, SIGCONT);
+        expect(pid, TOLD, ChildEvent::Continued, "SIGCONT");
+    }
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    send_to(pid, SIGTERM);
+    check(wait_timeout(200).0 == ETIMEDOUT, "SIGTERM ended it stopped");
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(128 + SIGTERM as i64), "SIGTERM");
+    // SIGKILL does not wait for SIGCONT
+    let pid = job(counts);
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    send_to(pid, SIGKILL);
+    expect(pid, TOLD, ChildEvent::Ended(137), "SIGKILL");
+    exit(OK)
+}
+
+extern "C" fn note(sig: u64, _: u64) {
+    word(100 + sig as usize).fetch_add(1, SeqCst);
+}
+
+fn on(sig: u64, handler: extern "C" fn(u64, u64), flags: u64) {
+    let r = sigaction_flags(sig, handler as *const () as usize, 0, flags);
+    check(r >= 0, "sigaction failed");
+}
+
+fn handled() -> ! {
+    let pid = job(|| {
+        let me = getpid() as i64;
+        let ran = word(100 + SIGTSTP as usize);
+        on(SIGTSTP, note, 0);
+        send_to(me, SIGTSTP);
+        check(ran.load(SeqCst) == 1, "the handler of SIGTSTP did not run");
+        check(sigaction(SIGTSTP, SIG_DFL, 0) >= 0, "sigaction failed");
+        // blocked, and taken back by SIGCONT before it is let in
+        check(sigprocmask(0, 1 << SIGTSTP) == 0, "sigprocmask failed");
+        send_to(me, SIGTSTP);
+        send_to(me, SIGCONT);
+        check(sigprocmask(1, 1 << SIGTSTP) > 0, "sigprocmask failed");
+        word(1).store(1, SeqCst);
+        // blocked, and let in: the process stops before the call returns
+        check(sigprocmask(0, 1 << SIGTSTP) == 0, "sigprocmask failed");
+        send_to(me, SIGTSTP);
+        word(2).store(1, SeqCst);
+        sigprocmask(1, 1 << SIGTSTP);
+        word(3).store(1, SeqCst);
+        // the handler of SIGCONT runs, and the process continues without one
+        on(SIGCONT, note, 0);
+        send_to(me, SIGSTOP);
+        let ran = word(100 + SIGCONT as usize).load(SeqCst);
+        check(ran == 1, "the handler of SIGCONT did not run first");
+        exit(OK)
+    });
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTSTP), "let in");
+    check(
+        word(1).load(SeqCst) == 1,
+        "SIGCONT did not take SIGTSTP back",
+    );
+    check(word(2).load(SeqCst) == 1, "stopped while it was blocked");
+    stands_still(word(3), "a stopped process runs");
+    check(word(3).load(SeqCst) == 0, "the stop came late");
+    send_to(pid, SIGCONT);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    send_to(pid, SIGCONT);
+    expect(pid, WUNTRACED, ChildEvent::Ended(OK as i64), "the end");
+    exit(OK)
+}
+
+fn orphaned_group() -> ! {
+    let pid = child(|| {
+        let me = getpid() as i64;
+        check(setsid() == me, "setsid failed");
+        for sig in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            send_to(me, sig);
+            word(0).fetch_add(1, SeqCst);
+        }
+        send_to(me, SIGSTOP);
+        exit(OK)
+    });
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    check(
+        word(0).load(SeqCst) == 3,
+        "stopped with nobody to continue it",
+    );
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the end");
+    exit(OK)
+}
+
+fn sleeper() -> ! {
+    let pid = job(|| {
+        let t0 = uptime_ms();
+        word(0).store(1, SeqCst);
+        let r = syscall(SYS_SLEEP, 600, 0, 0);
+        check(r == 0, "the stop interrupted a sleep");
+        check(uptime_ms() >= t0 + 600, "the sleep was cut short");
+        exit(OK)
+    });
+    passes(word(0), 0, "the child does not run");
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    sleep_ms(100);
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the sleeper");
+    exit(OK)
+}
+
+fn start(entry: extern "C" fn(usize) -> !, arg: usize) {
+    const STACK: u64 = 64 * 1024;
+    static ENDED: AtomicU32 = AtomicU32::new(0);
+    let at = mmap_anon(STACK, PROT_READ | PROT_WRITE);
+    check(at > 0, "cannot map a stack");
+    let r = thread_create(entry, at as u64 + STACK, arg, ENDED.as_ptr());
+    check(r > 0, "cannot start a thread");
+}
+
+extern "C" fn counts_at(i: usize) -> ! {
+    loop {
+        word(i).fetch_add(1, SeqCst);
+    }
+}
+
+fn threads() -> ! {
+    let pid = job(|| {
+        for i in 1..4 {
+            start(counts_at, i);
+        }
+        counts()
+    });
+    for round in 0..3 {
+        for i in 0..4 {
+            let at = word(i).load(SeqCst);
+            passes(word(i), at, "a thread does not run");
+        }
+        send_to(pid, SIGSTOP);
+        expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+        for i in 0..4 {
+            stands_still(word(i), "a thread of a stopped process runs");
+        }
+        if round < 2 {
+            send_to(pid, SIGCONT);
+            expect(pid, WCONTINUED, ChildEvent::Continued, "SIGCONT");
+        }
+    }
+    send_to(pid, SIGKILL);
+    expect(pid, 0, ChildEvent::Ended(137), "SIGKILL");
+    exit(OK)
+}
+
+fn child_signal() -> ! {
+    let told = word(100 + SIGCHLD as usize);
+    on(SIGCHLD, note, SA_RESTART);
+    let pid = job(naps);
+    passes(word(0), 0, "the child does not run");
+    send_to(pid, SIGSTOP);
+    passes(told, 0, "no SIGCHLD for a stop");
+    send_to(pid, SIGCONT);
+    passes(told, 1, "no SIGCHLD for a continue");
+    on(SIGCHLD, note, SA_RESTART | SA_NOCLDSTOP);
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    sleep_ms(50);
+    check(told.load(SeqCst) == 2, "SIGCHLD in spite of SA_NOCLDSTOP");
+    send_to(pid, SIGKILL);
+    passes(told, 2, "no SIGCHLD for the end");
+    exit(OK)
+}
+
+fn group_signals() -> ! {
+    let a = job(naps);
+    let b = child(naps);
+    check(setpgid(b, a) == 0, "cannot join a group");
+    let other = job(naps);
+    check(kill_group(a, 0) == 0, "the group is not there");
+    check(kill_group(a, 32) == EINVAL, "signal 32 was taken");
+    check(kill_group(0, SIGKILL) == ESRCH, "group 0 is somebody");
+    check(
+        kill_group(other + 1000, SIGKILL) == ESRCH,
+        "a group from nowhere",
+    );
+    check(kill_group(a, SIGSTOP) == 0, "cannot stop the group");
+    for _ in 0..2 {
+        let got = wait_for(-a, WUNTRACED, SOON);
+        let stopped = got.is_ok_and(|(_, e)| e == ChildEvent::Stopped(SIGSTOP));
+        check(stopped, "a process of the group did not stop");
+    }
+    check(state_of(other) != 'T', "another group was stopped");
+    check(kill_group(a, SIGCONT) == 0, "cannot continue the group");
+    check(kill_group(a, SIGTERM) == 0, "cannot end the group");
+    for _ in 0..2 {
+        let got = wait_for(-a, 0, SOON);
+        let ended = got.is_ok_and(|(p, e)| (p == a || p == b) && e == ChildEvent::Ended(143));
+        check(ended, "a process of the group did not end");
+    }
+    check(
+        kill_group(a, 0) == ESRCH,
+        "the group outlives its processes",
+    );
+    check(kill_signal(other, 9) == 0, "the other group is gone");
+    expect(other, 0, ChildEvent::Ended(137), "the other group");
+    // the caller is in its own group, and gets the signal too
+    let own = job(|| {
+        kill_group(getpgid(0), SIGKILL);
+        exit(1)
+    });
+    expect(own, 0, ChildEvent::Ended(137), "a signal to its own group");
+    exit(OK)
+}
+
+fn spawned() -> ! {
+    let me = getpid() as i64;
+    let spin = || {
+        let pid = spawn("spin", NO_CAP, 0);
+        check(pid > 0, "cannot spawn");
+        pid
+    };
+    let a = spin();
+    check(getpgid(a) == me, "a spawned child is not in our group");
+    check(
+        setpgid(a, 0) == EACCES,
+        "moved a child that runs its program",
+    );
+    check(spawn_into(GROUP_NEW) == 0, "cannot choose new groups");
+    let (b, c) = (spin(), spin());
+    check(getpgid(b) == b && getpgid(c) == c, "no group of its own");
+    check(spawn_into(b) == 0, "cannot choose a group");
+    let d = spin();
+    check(
+        getpgid(d) == b && getsid(d) == me,
+        "not in the chosen group",
+    );
+    // a group whose processes have ended can be joined until they are waited for
+    check(kill_group(b, SIGKILL) == 0, "cannot end the group");
+    expect(b, 0, ChildEvent::Ended(137), "the first of the group");
+    let t0 = uptime_ms();
+    while getpgid(d) > 0 {
+        check(uptime_ms() < t0 + SOON, "the second one does not end");
+        sleep_ms(5);
+    }
+    check(
+        spawn_into(b) == 0,
+        "the group went before it was waited for",
+    );
+    let e = spin();
+    check(getpgid(e) == b, "not in the chosen group");
+    check(kill_group(b, SIGKILL) == 0, "cannot end the group");
+    for _ in 0..2 {
+        check(wait_for(-b, 0, SOON).is_ok(), "the group does not end");
+    }
+    check(spawn_into(b) == EPERM, "joined a group that is gone");
+    check(spawn_into(2) == EINVAL, "a group from nowhere");
+    // fork does not follow the choice: the child can choose for itself
+    check(spawn_into(GROUP_NEW) == 0, "cannot choose new groups");
+    let f = child(naps);
+    check(getpgid(f) == me, "a forked child is not in our group");
+    check(spawn_into(GROUP_OWN) == 0, "cannot choose our group");
+    check(getpgid(spin()) == me, "not in our group");
+    // the end of the job ends them all
+    exit(OK)
+}
+
+extern "C" fn execs(_: usize) -> ! {
+    let mut line = [0u8; 20];
+    let (mut v, mut i) = (getpgid(0) as u64, line.len());
+    while v > 0 {
+        i -= 1;
+        line[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    let group = core::str::from_utf8(&line[i..]).unwrap_or("");
+    exec_embedded("jobcheck", &["after-exec", group]);
+    exit(1)
+}
+
+fn exec_from_a_thread() -> ! {
+    let pid = child(|| {
+        check(setpgid(0, 0) == 0, "cannot start a group");
+        start(execs, 0);
+        loop {
+            sleep_ms(1000);
+        }
+    });
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "after exec");
+    check(getpgid(pid) == pid, "exec lost the group");
+    check(getsid(pid) == getsid(0), "exec lost the session");
+    check(setpgid(pid, getpgid(0)) == EACCES, "moved it after exec");
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "after exec");
+    exit(OK)
+}
+
+fn abandoned() -> ! {
+    // a shell that ends with a stopped job, in the session of this process
+    let shell = job(|| {
+        let pid = job(|| {
+            on(SIGHUP, note, 0);
+            word(0).store(1, SeqCst);
+            loop {
+                sleep_ms(10);
+                if word(100 + SIGHUP as usize).load(SeqCst) > 0 {
+                    word(1).store(1, SeqCst);
+                    exit(OK)
+                }
+            }
+        });
+        passes(word(0), 0, "the job does not run");
+        send_to(pid, SIGTSTP);
+        expect(pid, WUNTRACED, ChildEvent::Stopped(SIGTSTP), "SIGTSTP");
+        exit(OK)
+    });
+    expect(shell, 0, ChildEvent::Ended(OK as i64), "the shell");
+    passes(word(1), 0, "the stopped job was not told and continued");
+    exit(OK)
+}
+
+/// Handles that a process made before it forked are the same in the child.
+fn endpoints() -> (u64, u64) {
+    let (ep, reply) = (ep_create(), ep_create());
+    check(ep >= 0 && reply >= 0, "cannot create endpoints");
+    (ep as u64, reply as u64)
+}
+
+static EPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn asks() -> ! {
+    let mut b = [0u8; 256];
+    let (ep, reply) = (EPS[0].load(SeqCst), EPS[1].load(SeqCst));
+    word(0).store(1, SeqCst);
+    let (n, cap) = call(ep, b"question", NO_CAP, reply, &mut b, FOREVER);
+    if (n, cap) != (6, -1) || &b[..6] != b"answer" {
+        uprintln!("jobcheck: the client got {n}, {cap}");
+        exit(1);
+    }
+    exit(OK)
+}
+
+fn server() -> (u64, u64) {
+    let (ep, reply) = endpoints();
+    EPS[0].store(ep, SeqCst);
+    EPS[1].store(reply, SeqCst);
+    (ep, reply)
+}
+
+fn question(ep: u64, timeout_ms: u64) -> i64 {
+    let mut b = [0u8; 256];
+    let (n, _) = recv_timeout(ep, &mut b, timeout_ms);
+    check(n < 0 || &b[..n as usize] == b"question", "a wrong message");
+    n
+}
+
+/// The client is stopped while it waits for the server to take the request. The server must be able
+/// to take it and to answer without waiting for the client to continue.
+fn stopped_client() -> ! {
+    let (ep, reply) = server();
+    // a request whose answer could not be received is not sent
+    let mut b = [0u8; 256];
+    let r = call(ep, b"question", NO_CAP, 60, &mut b, 0).0;
+    check(r == -9, "a bad reply endpoint was not refused");
+    check(
+        question(ep, 0) == ETIMEDOUT,
+        "the request was sent all the same",
+    );
+    let pid = job(asks);
+    passes(word(0), 0, "the client does not run");
+    sleep_ms(50); // now it waits in the call: nobody has taken the request
+    send_to(pid, SIGSTOP);
+    expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+    check(question(ep, SOON) == 8, "no request from a stopped client");
+    let sent = send_timeout(reply, b"answer", NO_CAP, 2000);
+    check(sent == 0, "a stopped client does not take its answer");
+    check(
+        wait_timeout(100).0 == ETIMEDOUT,
+        "the client is not stopped",
+    );
+    send_to(pid, SIGCONT);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
+    exit(OK)
+}
+
+/// A handler runs while the client waits for the answer: the wait goes on, and the request is not
+/// sent again.
+fn interrupted_request() -> ! {
+    let (ep, reply) = server();
+    let pid = job(|| {
+        on(SIGUSR1, note, SA_RESTART);
+        asks()
+    });
+    check(question(ep, SOON) == 8, "no request");
+    sleep_ms(50); // now it waits for the answer
+    send_to(pid, SIGUSR1);
+    passes(word(100 + SIGUSR1 as usize), 0, "the handler did not run");
+    check(question(ep, 200) == ETIMEDOUT, "the request was sent twice");
+    let sent = send_timeout(reply, b"answer", NO_CAP, SOON);
+    check(
+        sent == 0,
+        "the client does not wait for the answer any more",
+    );
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
+    // without SA_RESTART the caller is told
+    let pid = job(|| {
+        on(SIGUSR2, note, 0);
+        let mut b = [0u8; 256];
+        let (ep, reply) = (EPS[0].load(SeqCst), EPS[1].load(SeqCst));
+        let r = call(ep, b"question", NO_CAP, reply, &mut b, FOREVER).0;
+        check(r == EINTR, "the call was not interrupted");
+        exit(OK)
+    });
+    check(question(ep, SOON) == 8, "no request");
+    sleep_ms(50);
+    send_to(pid, SIGUSR2);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the client");
+    exit(OK)
+}
+
+/// What the login program does with a session that ends while something in it is stopped.
+fn stopped_job_is_ended() {
+    let head = child(|| {
+        let pid = job(counts);
+        send_to(pid, SIGSTOP);
+        expect(pid, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "SIGSTOP");
+        send_to(getpid() as i64, SIGSTOP);
+        exit(1)
+    });
+    expect(head, WUNTRACED, ChildEvent::Stopped(SIGSTOP), "the shell");
+    check(kill_job(head) == 2, "the job does not have two processes");
+    expect(head, 0, ChildEvent::Ended(137), "the stopped shell");
+    end_job(head);
+}
