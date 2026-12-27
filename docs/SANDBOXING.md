@@ -16,7 +16,9 @@ Enforced today:
   that depends on the caller alone is enforced before the call's handler, and a number without an entry is `ENOSYS`. A new system call needs an entry.
 - **The console is two capabilities.** The kernel gives input to the program that runs the login, which passes it on to the session's shell. Output (`SYS_WRITE`)
   belongs to the programs the kernel starts. A child has it if its parent holds it and may grant it, unless the parent chose a uid for the child: there, where a
-  user's session or an application starts, it has to be handed over in the spawn call, or the child has none. The login hands it to the shell of a console
+  user's session or an application starts, it has to be handed over in the spawn call, or the child has none. A forked child is a copy with every capability of
+  its parent, those it may not grant included, so it has output exactly if its parent does; threads share it, and it stays across an exec, except of a utility,
+  which is confined and has none of its own. The login hands it to the shell of a console
   session. A desktop session and a sandboxed application get neither, so neither can write to the console (T: boot `sandbox-probe`, `escape`, and the desktop
   session's shell).
 - **What the kernel prints about a program is the kernel's text** (`libs/sandbox/src/report.rs`). It says on the console when it refuses a spawn or memory and

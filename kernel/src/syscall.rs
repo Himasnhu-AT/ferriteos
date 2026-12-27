@@ -673,6 +673,11 @@ const SHM_MAX_PAGES: u64 = 1024;
 fn dispatch(f: &mut Frame) {
     let (a0, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
     let call = f.x[8];
+    #[cfg(feature = "selftest")]
+    assert!(
+        !sched::with_process(|t| t.confined && t.caps.console_output(0).is_some()),
+        "a confined process holds console output"
+    );
     let (unfiltered, admitted) = sched::with_process(|t| {
         let caller = authority::Caller {
             confined: t.confined,

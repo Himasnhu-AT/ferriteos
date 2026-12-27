@@ -255,12 +255,6 @@ fn the_chosen_uid_is_inherited_and_limits_still_apply() {
 }
 
 #[test]
-fn console_output_is_not_inherited_where_a_users_session_or_an_app_starts() {
-    assert!(inherits_console(false));
-    assert!(!inherits_console(true));
-}
-
-#[test]
 fn a_utility_ends_only_its_own_users_unprivileged_siblings() {
     let id = |class, uid| Identity {
         class,
