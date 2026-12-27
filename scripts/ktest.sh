@@ -528,6 +528,8 @@ echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memo
 echo "$out" | grep -q "selftest: sandbox OK"
 echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+echo "$out" | grep -q "sandbox-probe: a client of the file service was stopped 60 times in "
+echo "$out" | grep -q "sandbox-probe: a client that took no answer was over after "
 # syscall filter, console and process-list checks are part of that probe; the fuzzer reports itself
 ! echo "$out" | grep -q "sandbox-probe: FAILED" || { echo "boot test FAILED: the sandbox probe reported a failed check"; exit 1; }
 echo "$out" | grep -q "sandbox-probe: syscall fuzz OK ([0-9]* calls in [0-9]* ms)"

@@ -231,14 +231,15 @@ impl Tty {
             match self.key(b, &mut signals) {
                 Key::Taken => {}
                 Key::Bell => bell = true,
-                Key::Full => match self.next_signal(&data[i..]) {
-                    Some(skip) => {
-                        self.literal = false;
-                        i += skip;
-                        continue;
-                    }
-                    None => break,
-                },
+                Key::Full => {
+                    let mut literal = self.literal;
+                    let Some(skip) = self.next_signal(&data[i..], &mut literal) else {
+                        break;
+                    };
+                    self.literal = false;
+                    i += skip;
+                    continue;
+                }
             }
             self.typed_at = now;
             i += 1;
@@ -249,20 +250,43 @@ impl Tty {
         Ok(Typed { taken: i, signals })
     }
 
+    /// For the pieces of a longer text, once [Tty::type_in] has no room for the next byte: looks in
+    /// `part` for a key that sends a signal, and goes on from there. Nothing is taken if there is none.
+    /// `literal` is None for the piece that begins with that byte and is then handed from piece to piece.
+    pub fn type_behind(
+        &mut self,
+        part: &[u8],
+        literal: &mut Option<bool>,
+        now: u64,
+    ) -> Result<Typed, HungUp> {
+        let mut quoted = literal.unwrap_or(self.literal);
+        let Some(skip) = self.next_signal(part, &mut quoted) else {
+            *literal = Some(quoted);
+            return if self.slave_closed {
+                Err(HungUp)
+            } else {
+                Ok(Typed::default())
+            };
+        };
+        self.literal = false;
+        let mut typed = self.type_in(&part[skip..], now)?;
+        typed.taken += skip;
+        Ok(typed)
+    }
+
     /// Where in `rest`, which has no room, the next key is that sends a signal and so throws away what is
-    /// before it.
-    fn next_signal(&self, rest: &[u8]) -> Option<usize> {
+    /// before it. `literal`: the byte before it was ^V.
+    fn next_signal(&self, rest: &[u8], literal: &mut bool) -> Option<usize> {
         if self.local(lflag::NOFLSH) {
             return None;
         }
-        let mut literal = self.literal;
         for (i, &b) in rest.iter().enumerate() {
-            if literal {
-                literal = false;
+            if *literal {
+                *literal = false;
             } else if self.signal(b).is_some() {
                 return Some(i);
             } else {
-                literal = self.local(lflag::IEXTEN) && self.is(b, cc::VLNEXT);
+                *literal = self.local(lflag::IEXTEN) && self.is(b, cc::VLNEXT);
             }
         }
         None

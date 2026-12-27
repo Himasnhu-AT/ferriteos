@@ -51,7 +51,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             sleep_ms(1000);
         },
         (Some("dive"), Some(k)) => dive(k.as_bytes()[0] - b'0'),
-        (Some("kernel"), _) => kernel(),
+        (Some("kernel"), slow) => kernel(slow == Some("slow")),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
         (Some("terminal"), _) => session::terminal(),
@@ -284,13 +284,13 @@ fn nonet_child() -> ! {
 }
 
 /// Checks of the kernel's process and IPC primitives, run by the kernel as a system process. The
-/// exit status names the failing check.
-fn kernel() -> ! {
+/// exit status names the failing check. With `slow` also those that have to wait out timeouts.
+fn kernel(slow: bool) -> ! {
     poller_is_not_a_server();
     poller_that_dies_with_a_client_waiting();
     poller_that_dies_after_the_server_looked();
     poller_that_outlives_the_last_one();
-    file_session_after_an_abandoned_answer();
+    file_session_after_an_abandoned_answer(slow);
     dead_server();
     dead_reply_server();
     map_exact();
@@ -1146,10 +1146,10 @@ fn file_service_that_answers_late(session: u64) {
     cap_close(ep);
 }
 
-/// The file service drops a session that sends a request while an answer is owed to it. After a
-/// reattach the session serves requests again, data included (the login service reads /etc/shadow
-/// back so).
-fn file_session_after_an_abandoned_answer() {
+/// The file service drops a session that sends a request while an answer is owed to it, which is
+/// what the Close of a file does when the answer before it came too late. After a reattach the
+/// session serves requests again, data included (the login service reads /etc/shadow back so).
+fn file_session_after_an_abandoned_answer(slow: bool) {
     use fsproto::wire::{MAX_MSG, O_CREATE, O_READ, O_WRITE, Request};
     use userland::fs::{Control, Fs};
     const BADGE: u64 = 7;
@@ -1219,6 +1219,41 @@ fn file_session_after_an_abandoned_answer() {
         250,
         "a session that was dropped does not read after a reattach",
     );
+    if slow {
+        stopped_clients(&fs, &control, ep);
+        for sig in [SIGSTOP, SIGTSTP] {
+            let sent = kill_signal(service, sig) == 0;
+            if !sent || wait_for(service, WUNTRACED, 100) != Err(ETIMEDOUT) {
+                fail(289, "a system process was stopped");
+            }
+        }
+        if fs.stat("/f").is_err() {
+            fail(289, "a stop signal keeps the file service from answering");
+        }
+    }
+    fs.close();
+    if control.bind(BADGE + 1, 0, 0, &[]).is_err() {
+        fail(243, "cannot bind a session");
+    }
+    let through = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE + 1);
+    if through < 0 {
+        fail(243, "cannot derive the session capability");
+    }
+    if slow {
+        file_service_that_answers_late(through as u64);
+    }
+    drop(control);
+    kill(service);
+    reap();
+    for c in [cap, through as u64, root as u64, ep] {
+        cap_close(c);
+    }
+}
+
+/// Starts clients of the file service behind `ep` and stops them.
+fn stopped_clients(fs: &userland::fs::Fs, control: &userland::fs::Control, ep: u64) {
+    use fsproto::wire::{O_CREATE, O_WRITE};
+    const BADGE: u64 = 20;
     let mut part = [0u8; 4000];
     let big = fs.open(BIG, O_WRITE | O_CREATE);
     for at in (0..BIG_LEN).step_by(part.len()) {
@@ -1242,23 +1277,8 @@ fn file_session_after_an_abandoned_answer() {
         cap_close(cap as u64);
         pid
     };
-    client_that_is_stopped_often(&fs, client(BADGE + 10, "file-reader"));
-    client_that_stops_without_its_answer(&fs, client(BADGE + 11, "mute-client"));
-    fs.close();
-    if control.bind(BADGE + 1, 0, 0, &[]).is_err() {
-        fail(243, "cannot bind a session");
-    }
-    let through = cap_derive_badged(ep, R_SEND | R_GRANT, BADGE + 1);
-    if through < 0 {
-        fail(243, "cannot derive the session capability");
-    }
-    file_service_that_answers_late(through as u64);
-    drop(control);
-    kill(service);
-    reap();
-    for c in [cap, through as u64, root as u64, ep] {
-        cap_close(c);
-    }
+    client_that_is_stopped_often(fs, client(BADGE, "file-reader"));
+    client_that_stops_without_its_answer(fs, client(BADGE + 1, "mute-client"));
 }
 
 const BIG: &str = "/big";
@@ -1321,11 +1341,14 @@ fn client_that_is_stopped_often(fs: &userland::fs::Fs, pid: i64) {
     let t0 = uptime_ms();
     for round in 0..60 {
         stop_client(pid);
-        sleep_ms(if round == 30 { 2500 } else { round % 3 });
+        if round == 30 {
+            sleep_ms(2500);
+        }
         if kill_signal(pid, SIGCONT) != 0 {
             fail(278, "cannot continue the reader");
         }
-        sleep_ms(round % 7);
+        // on one CPU the reader runs only now; a sleep ends at a tick, wherever the reader is then
+        sleep_ms(1);
     }
     if fs.open(ENOUGH, O_WRITE | O_CREATE).is_err() {
         fail(279, "cannot tell the reader to end");
