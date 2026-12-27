@@ -747,19 +747,27 @@ fn delegation_runs_out_of_slots_with_emfile_and_recovers_after_revoke() {
 
 #[test]
 fn a_session_that_is_opened_again_has_another_number() {
-    let mut t = world();
+    let mut t = T::new();
     t.s.set_session_base(700);
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    assert_eq!(t.ctl(bind(BOB, 1001, 100, &[])), OK);
     let number = |t: &mut T, badge| {
         let slot = t.s.session_for(badge).unwrap();
         t.s.session_number(slot).unwrap()
     };
     let first = number(&mut t, ALICE);
+    assert_eq!(first, 701);
     assert_eq!(number(&mut t, ALICE), first, "the same session");
     t.s.close_session(ALICE);
     // in the same slot, and whatever others open in between does not show
     t.s.close_session(BOB);
-    assert_eq!(number(&mut t, BOB), 701);
+    number(&mut t, BOB);
     assert_eq!(number(&mut t, ALICE), first + 1);
+    // the badge is bound anew
+    assert_eq!(t.ctl(Request::Unbind { badge: ALICE }), OK);
+    assert_eq!(t.ctl(bind(ALICE, 1000, 100, &[])), OK);
+    let again = number(&mut t, ALICE);
+    assert!(![first, first + 1].contains(&again), "{again}");
     assert_eq!(t.s.session_number(MAX_SESSIONS - 1), None);
     assert_eq!(t.s.session_number(MAX_SESSIONS), None);
 }

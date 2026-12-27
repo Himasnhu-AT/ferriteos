@@ -90,14 +90,8 @@ impl Fs {
             tx as u64,
         );
         cap_close(tx as u64);
-        match r {
-            // EBUSY: an earlier attempt succeeded and its answer was lost
-            Ok(_) | Err(FsError(EBUSY)) => {
-                self.has_buffer.set(true);
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        self.has_buffer.set(r.is_ok());
+        r.map(|_| ())
     }
 
     /// For after a call whose answer was not received: the service gets a new endpoint to answer on, so
@@ -124,14 +118,20 @@ impl Fs {
         // only now: a service that finds nobody at the old one gives the session up
         cap_close(self.reply.replace(reply));
         self.owed.set(false);
-        if self.number.replace(number) != number {
+        let new = self.number.replace(number) != number;
+        if new {
             self.session.set(self.session.get().wrapping_add(1));
-            self.has_buffer.set(false);
-        }
-        if self.has_buffer.get() {
+        } else if self.has_buffer.get() {
             return Ok(());
         }
-        let r = self.attach_buffer();
+        let r = match self.attach_buffer() {
+            // the session got it before, and the answer to that was lost
+            Err(FsError(EBUSY)) if !new => {
+                self.has_buffer.set(true);
+                Ok(())
+            }
+            r => r,
+        };
         // without the buffer the session is of no use: the next request starts over
         self.owed.set(r.is_err());
         r
