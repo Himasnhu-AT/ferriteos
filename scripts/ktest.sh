@@ -203,6 +203,9 @@ feeder() {
   await '$ ' && feed 'echo disk-status=$?\n'
   await '$ ' && feed 'run /bin/noexec\n'
   await '$ ' && feed 'run /bin/garbage\n'
+  # a Linux program from the filesystem, started like any other
+  await '$ ' && feed "run /bin/linuxprog hello from-the-shell 'two words'\n"
+  await '$ ' && feed 'echo linux-status=$?\n'
   # a program under a path of more than 200 characters
   await '$ ' && feed "mkdir $far; cp /bin/diskprog $far/prog; run $far/prog far\n"
   # a program of over 3 MiB: the shell reads all of it and the kernel starts it
@@ -405,6 +408,8 @@ login_text "uid=1000 gid=100"
 sh_line "diskprog: running as uid 1000 class 2, arguments [one] [two words]"
 sh_line "disk-status=7"
 sh_line "diskprog: running as uid 1000 class 2, arguments [far]"
+sh_line "linuxprog: hello from Linux, arguments [from-the-shell] [two words]"
+sh_line "linux-status=42"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
@@ -474,6 +479,14 @@ echo "$out" | grep -q "selftest: kernel primitives OK"
 echo "$out" | grep -q "selftest: confinement OK"
 echo "$out" | grep -q "exec-probe: programs from memory OK"
 echo "$out" | grep -q "selftest: programs from memory OK"
+echo "$out" | grep -q "linux-probe: Linux programs OK"
+echo "$out" | grep -q "selftest: Linux programs OK"
+sh_line "linuxprog: hello from Linux, arguments [fixed]"
+sh_line "linuxprog: hello from Linux, arguments [position] [independent code]"
+sh_line "linuxprog: one line in three parts"
+sh_line "linuxprog: 8 MiB of stack used"
+# a call that is not supported is an error for the program and one line here, however often it is made
+[ "$(printf '%s\n' "$clean" | grep -c "^linux: call 293 is not supported (first made by pid [0-9]*, /t/linux)$")" -eq 1 ] || { echo "boot test FAILED: an unsupported Linux call is not logged exactly once"; exit 1; }
 echo "$out" | grep -q "selftest: kernel heap exhaustion OK"
 [ "$(echo "$out" | tr -d '\r' | grep -cxF "sandbox-probe: long write line")" -eq 64 ] || { echo "boot test FAILED: a long console write lost or split lines"; exit 1; }
 if [ "${KTEST_NO_DISK:-0}" = 1 ]; then

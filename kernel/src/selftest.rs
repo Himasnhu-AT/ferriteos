@@ -161,11 +161,13 @@ pub fn user_mode() {
     negtest::run();
 }
 
-/// What needs the entropy source: the first-password test and the network's self-test (which is
-/// also what brings the network up in this build), then the tests that end the boot on purpose.
+/// What needs the entropy source: the first-password test, the Linux programs (whose random bytes
+/// come from it if there is one) and the network's self-test (which is also what brings the network
+/// up in this build), then the tests that end the boot on purpose.
 pub fn network() {
     #[cfg(not(feature = "dev-accounts"))]
     deskd_selftest::first_password();
+    linux_selftest();
     netdev::selftest();
 
     #[cfg(feature = "fault-test")]
@@ -649,6 +651,68 @@ fn mm_selftest() {
     );
 }
 
+/// Runs the test program `name` with the argument "confined" as a confined process (under a utility's
+/// name), and checks that it answers `y` on the pipe it is given.
+fn confined_verdict(name: &str) {
+    let (read, write) = pipe::create().expect("pipe");
+    let image = proc::find_program(name).expect("embedded test program");
+    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
+    let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
+    let cap = ipc::Cap {
+        obj: ipc::Obj::Pipe(write),
+        rights: ipc::R_SEND,
+        badge: 0,
+    };
+    proc::spawn_elf(
+        "true",
+        image,
+        alloc::vec![cap],
+        &blob[..n],
+        sched::Origin::Kernel,
+        false,
+    )
+    .unwrap_or_else(|e| panic!("spawn the confined {name}: {e}"));
+    let t1 = desktop::uptime_ms();
+    let mut verdict = [0u8; 1];
+    loop {
+        match pipe::try_read(&read, &mut verdict) {
+            pipe::Poll::Data(_) => break,
+            pipe::Poll::Eof => panic!("the confined {name} ended without a verdict"),
+            pipe::Poll::Empty => {}
+        }
+        assert!(
+            desktop::uptime_ms() < t1 + 10_000,
+            "the confined {name} did not finish"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    assert_eq!(
+        verdict[0], b'y',
+        "{name}: a program a confined process starts from memory is not confined"
+    );
+    drop(read);
+}
+
+/// Linux programs, started from EL0 by linux-probe: as a system process, as an ordinary user and
+/// confined.
+fn linux_selftest() {
+    let slots = mm::kstack::free_slots();
+    // the probe and its user half; the Linux programs and the other children end with 42
+    run_probe("linux-probe", 2, "Linux programs");
+    let frames = mm::frame::free_count();
+    confined_verdict("linux-probe");
+    settle();
+    assert_eq!(
+        (mm::frame::free_count(), mm::kstack::free_slots()),
+        (frames, slots),
+        "a Linux program leaked frames or kernel stacks"
+    );
+    println!(
+        "selftest: Linux programs OK (fixed and position independent, start state, memory, errors, hostile files, filter, confinement, quota, exec, no leaks)"
+    );
+}
+
 fn exec_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
     settle();
@@ -674,44 +738,7 @@ fn exec_selftest() {
         ok0 + 2,
         "the exec probe failed (see its output above)"
     );
-    let (read, write) = pipe::create().expect("pipe");
-    let image = proc::find_program("exec-probe").expect("embedded test program");
-    let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
-    let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
-    let cap = ipc::Cap {
-        obj: ipc::Obj::Pipe(write),
-        rights: ipc::R_SEND,
-        badge: 0,
-    };
-    proc::spawn_elf(
-        "true",
-        image,
-        alloc::vec![cap],
-        &blob[..n],
-        sched::Origin::Kernel,
-        false,
-    )
-    .unwrap_or_else(|e| panic!("spawn the confined exec probe: {e}"));
-    let t1 = desktop::uptime_ms();
-    let mut verdict = [0u8; 1];
-    loop {
-        match pipe::try_read(&read, &mut verdict) {
-            pipe::Poll::Data(_) => break,
-            pipe::Poll::Eof => panic!("the confined exec probe ended without a verdict"),
-            pipe::Poll::Empty => {}
-        }
-        assert!(
-            desktop::uptime_ms() < t1 + 10_000,
-            "the confined exec probe did not finish"
-        );
-        sched::yield_now();
-        irq::wait();
-    }
-    assert_eq!(
-        verdict[0], b'y',
-        "a program a confined process starts from memory is not confined"
-    );
-    drop(read);
+    confined_verdict("exec-probe");
     settle();
     assert_eq!(
         mm::frame::free_count(),

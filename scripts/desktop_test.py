@@ -277,7 +277,7 @@ def no_test_code(dev, release):
     """Neither image contains the self-tests or the programs and files that only they use."""
     markers = [
         "selftest:", "crasher", "sandbox-probe", "escape:", "diskprog", "stress-worker", "blocker-recv",
-        "heap-probe", "exec-probe", "netcheck", "svc-orphan", "argcheck", "wm-demo", "sh-demo",
+        "heap-probe", "exec-probe", "linux-probe", "linuxprog", "netcheck", "svc-orphan", "argcheck", "wm-demo", "sh-demo",
         "hello from EL0", "/etc/canary", "/bin/garbage",
     ]
     for kernel in (dev, release):

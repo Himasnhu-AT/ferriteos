@@ -149,6 +149,10 @@ fn prepare_app(control: &Control, fs: &Fs, ep: u64) -> Option<u64> {
 static DISKPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/diskprog.elf"));
 
 #[cfg(feature = "selftest")]
+/// The Linux program it runs (see userland/linuxprog).
+static LINUXPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/linuxprog.elf"));
+
+#[cfg(feature = "selftest")]
 /// A small program (userland/padprog) whose last segment the boot test makes big.
 static PADPROG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/padprog.elf"));
 
@@ -414,6 +418,7 @@ fn stage_programs(fs: &Fs) {
     }
     for (path, bytes, mode) in [
         ("/bin/diskprog", DISKPROG, 0o755),
+        ("/bin/linuxprog", LINUXPROG, 0o755),
         ("/bin/noexec", DISKPROG, 0o644),
         ("/bin/garbage", b"this is not a program\n".as_slice(), 0o755),
     ] {
