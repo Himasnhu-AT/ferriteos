@@ -236,6 +236,7 @@ feeder() {
   await '$ ' && feed 'echo cat-status=$?\n'
   # a program finds a terminal, and leaves it in a bad state
   await '$ ' && feed 'run sandbox-probe terminal\n'
+  await '$ ' && feed 'echo terminal-status=$?\n'
   # ^C ends a program that prints without end, and one that never reads while its input is full
   await '$ ' && feed 'run sandbox-probe flood; echo not-reached\n'
   await 'flood flood'
@@ -529,6 +530,7 @@ sh_line "completed-a-command"
 [ "$(printf '%s\n' "$clean" | grep -cxF "parrot")" -eq 1 ] || { echo "boot test FAILED: a program did not get the line that was typed for it"; exit 1; }
 sh_line "cat-status=0"
 sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
+sh_line "terminal-status=42"
 sh_line "for-the-shell"
 sh_line "fg-status=0"
 sh_line "after-z=148"
