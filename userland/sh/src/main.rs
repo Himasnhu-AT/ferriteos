@@ -461,11 +461,19 @@ impl<'a> Procs for UserSys<'a> {
                     self.release(pid as u64);
                     return Ok((pid as u64, code));
                 }
-                // stopped for using the terminal just before it was given to its job (see
-                // Terminal::lend); a job in the background stays stopped
-                _ => {
+                // A job in the foreground goes on, the shell could not continue it later. One in the
+                // background stays stopped.
+                event => {
                     let group = getpgid(pid);
                     if self.term.as_ref().is_some_and(|t| t.lent_to == Some(group)) {
+                        // It used the terminal just before it was given to it (see Terminal::lend), or
+                        // has lost it since: a shell that it started was killed, say. Without the
+                        // terminal it would only be stopped again.
+                        if matches!(event, ChildEvent::Stopped(SIGTTIN | SIGTTOU))
+                            && tty::foreground(TERM) != group
+                        {
+                            let _ = tty::set_foreground(TERM, group);
+                        }
                         kill_group(group, SIGCONT);
                     }
                 }
@@ -667,7 +675,8 @@ fn interactive(fs: &Fs, home: &str) -> ! {
         };
         match done {
             Ok(Done::Line) => {
-                // from here on ^C ends what the line does. That includes the history, which waits for the disk
+                // From here on ^C ends what the line does. While the history waits for the disk too: the line
+                // is kept, and not run.
                 sys.interrupted();
                 if let Some(t) = &sys.term {
                     t.set(&t.for_commands);

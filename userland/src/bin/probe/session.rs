@@ -143,3 +143,36 @@ pub fn deaf() -> ! {
         sleep_ms(1000);
     }
 }
+
+/// Gives the terminal to its shell while that waits for it, as if it had been lost, and then reads. The
+/// shell must give it back.
+pub fn gives_away() -> ! {
+    if !stdio::attach() {
+        exit(2)
+    }
+    let t0 = uptime_ms();
+    while tty::foreground(stdio::STDIN) != getpgid(0) {
+        check(
+            uptime_ms() < t0 + 20_000,
+            "the program is not in the foreground",
+        );
+        sleep_ms(5);
+    }
+    let shell = getpgid(getsid(0));
+    check(
+        shell > 0 && tty::set_foreground(stdio::STDIN, shell) == 0,
+        "the terminal cannot be given away",
+    );
+    uprintln!("sandbox-probe: the terminal is with the shell");
+    let mut line = [0; 32];
+    let n = stream_read(stdio::STDIN, &mut line, 60_000);
+    check(
+        n > 0 && line[..n as usize] == *b"for the program\n",
+        "the terminal did not come back",
+    );
+    check(
+        tty::foreground(stdio::STDIN) == getpgid(0),
+        "it reads from the background",
+    );
+    exit(HELD)
+}

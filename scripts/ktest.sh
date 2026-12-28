@@ -249,6 +249,10 @@ feeder() {
   await '$ ' && feed 'run sandbox-probe deaf\n'
   await 'does not listen' && feed "$(printf '%07000d' 0)\n\003"
   await '$ ' && feed 'echo deaf-status=$?\n'
+  # a program that has lost the terminal gets it again when it reads
+  await '$ ' && feed 'run sandbox-probe gives-away\n'
+  await 'the terminal is with the shell' && feed 'for the program\n'
+  await '$ ' && feed 'echo gives-away-status=$?\n'
   # and a utility, which runs with a filter
   await '$ ' && feed 'sleep 60000\n'
   sleep 1
@@ -511,6 +515,7 @@ sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
 sh_line "terminal-status=42"
 sh_line "flood-status=130"
 sh_line "deaf-status=130"
+sh_line "gives-away-status=42"
 sh_line "utility-status=130"
 ! printf '%s\n' "$clean" | grep -qxF "not-reached" || { echo "boot test FAILED: ^C did not end the command line"; exit 1; }
 sh_line "diskprog: running as uid 1000 class 2, arguments [piped]"
