@@ -84,9 +84,11 @@ extern "C" fn limit_thread(_: usize) {
     use core::sync::atomic::Ordering::{Acquire, Relaxed};
     LIMIT_RAN.fetch_add(1, Relaxed);
     // stays alive until the test lets it go, however long that takes, so that all of them exist at
-    // once (and a slow machine cannot make the test fail by being slow)
+    // once (and a slow machine cannot make the test fail by being slow). It sleeps: 1000 threads that look
+    // again every few ticks can keep a slow machine busy with nothing else
     while !LIMIT_RELEASE.load(Acquire) {
-        sched::sleep_ms(20);
+        sched::set_blocked(None);
+        sched::block();
     }
 }
 
@@ -99,10 +101,11 @@ fn thread_limit_selftest() {
     let (frames, slots) = (mm::frame::free_count(), mm::kstack::free_slots());
     LIMIT_RAN.store(0, Relaxed);
     LIMIT_RELEASE.store(false, Relaxed);
-    let mut spawned = 0;
-    while sched::spawn("limit", limit_thread, spawned).is_some() {
-        spawned += 1;
+    let mut ids = alloc::vec::Vec::with_capacity(sched::MAX_THREADS);
+    while let Some(id) = sched::spawn("limit", limit_thread, 0) {
+        ids.push(id);
     }
+    let spawned = ids.len();
     assert_eq!(
         base + spawned,
         sched::MAX_THREADS,
@@ -137,6 +140,8 @@ fn thread_limit_selftest() {
     // they end by themselves and are reaped; stacks and frames come back
     let t1 = desktop::uptime_ms();
     while sched::snapshot().len() > base && desktop::uptime_ms() < t1 + PATIENCE_MS {
+        // each time: one may just have looked and not be asleep yet
+        ids.iter().for_each(|&id| sched::wake(id));
         sched::yield_now();
         irq::wait();
     }
