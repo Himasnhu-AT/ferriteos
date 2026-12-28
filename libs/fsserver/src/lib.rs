@@ -1435,7 +1435,9 @@ impl Server {
         }
         let old = alloc::format!("{path}.1");
         let turned = self.vfs.confined(root, Cred::ROOT, |v| {
-            if v.rename("/", path, &old).is_err() {
+            // Room for the new name is asked for first: the space of the `.1` that goes is not free before
+            // the commit, so on a full volume neither the new log nor the way back would have any.
+            if v.room_for_entry().is_err() || v.rename("/", path, &old).is_err() {
                 return Ok(log); // it can still grow to its limit
             }
             v.create_file_owned("/", path, st.mode, st.uid, st.gid)

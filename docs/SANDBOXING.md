@@ -333,12 +333,14 @@ Done:
 - `SYS_AUDIT` (105) hands the records to the program `auditd` only. It writes them as uid 51 through a file-service session of a new kind (`Request::BindAppend`): all it can do is open a file that
   exists in `/var/log/audit` and add to its end, so whoever takes `auditd` over cannot read, change or remove what is there. Only root reads the log. The file service ends the log at 1/64 of the
   volume (at least 256 KiB, which is also what a file service in memory allows, and at most 4 MiB): `ENOSPC` beyond. A log that is over half of that becomes `log.1` when `auditd` opens it for
-  its next lines, or at the next start, and the `log.1` before it goes. The file service does that itself (`Server::turn_over`), with the new log made in the same step. Whoever takes `auditd` over can push
+  its next lines, or at the next start, and the `log.1` before it goes. The file service does that itself (`Server::turn_over`), with the new log made in the same step; on a full volume it leaves both as they are. Whoever takes `auditd` over can push
   what is there out in that way, by writing twice as much as half the limit.
+- A record names the process whose call was refused. A client can make a service's answer fail, by handing it a reply capability without the send right: that is a `denied` line for the service, and
+  many of them lengthen the pause for that kind in the service's job. The first refusal of every other call still has its line, and the rest are counted.
 - Nobody's work depends on it. If `auditd` ends it is started again, up to four times. On a disk that has no `/var/log/audit` and cannot be given one (read-only, or full) there is no audit log; the
   console says so and why, and people sign in.
 - The first record of every start says whether the image has the development accounts (`detail=0x1`), whose passwords are public. That is the only break-glass there is: 6.12 does not exist.
-- T: `libs/audit`, `an_append_session_only_adds_to_the_end` and `a_long_log_is_turned_over_when_it_is_opened` in `libs/fsserver`, `one_job_cannot_fill_the_log` in `libs/sandbox`, `a_long_audit_log_becomes_the_old_one_at_the_next_start` in `libs/authd`; boot: `login-demo` ends `auditd` while somebody
+- T: `libs/audit`, `an_append_session_only_adds_to_the_end`, `a_long_log_is_turned_over_when_it_is_opened` and `a_long_log_stays_when_the_volume_is_full` in `libs/fsserver`, `one_job_cannot_fill_the_log` in `libs/sandbox`, `a_long_audit_log_becomes_the_old_one_at_the_next_start` in `libs/authd`; boot: `login-demo` ends `auditd` while somebody
   signs in, finds a line of every kind from the escape suite, then has a program refused at least 200 000 times in a loop while the services answer and another program's refusals arrive. That
   program does one other thing that is refused and ends: this has its line, and lines and counts add up. `ktest` signs in on a read-only disk without the directory.
 
