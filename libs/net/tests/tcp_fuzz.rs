@@ -3,7 +3,7 @@
 //! segment the engine answers with must be well-formed, the socket table stays bounded, and a
 //! clean connection must still work afterwards.
 mod tcp_common;
-use net::tcp::{Config, MAX_SOCKETS, State};
+use net::tcp::{Config, State};
 use net::tcp_wire;
 use tcp_common::*;
 
@@ -95,6 +95,7 @@ fn mutated_segments_never_break_the_engine() {
         let corpus: Vec<_> = d.ab.raw.iter().chain(d.ba.raw.iter()).cloned().collect();
         assert!(corpus.len() > 20);
         let mut r = Rng(sd.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (c, s) = d.pair.unwrap();
         for round in 0..6000u64 {
             let (src, dst, seed) = &corpus[r.below(corpus.len() as u64) as usize];
             let mut f = mutate(&mut r, seed);
@@ -120,7 +121,11 @@ fn mutated_segments_never_break_the_engine() {
             for (s, dd, b) in outs {
                 tcp_wire::parse(&b, s, dd).expect("the engine emitted a malformed segment");
             }
-            assert!(d.a.in_use() <= MAX_SOCKETS && d.b.in_use() <= MAX_SOCKETS);
+            assert!(d.a.in_use() <= tcp_common::TABLE && d.b.in_use() <= tcp_common::TABLE);
+            assert!(
+                d.a.status(c).is_ok() && d.b.status(s).is_ok(),
+                "the slot of a socket that nobody closed was given away"
+            );
             if round % 50 == 0 {
                 d.run(30);
             }

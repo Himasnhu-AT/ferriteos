@@ -410,8 +410,12 @@ pub fn fuzz() -> ! {
             SYS_WAIT => a[0] = rng.timeout(),
             SYS_SLEEP => a[0] = rng.short_wait(),
             SYS_CONSOLE_READ => a[2] = rng.short_wait(),
-            SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_SEND | SYS_SOCK_RECV => {
-                a[3] = rng.timeout()
+            SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_RECV => a[3] = rng.timeout(),
+            SYS_SOCKET => a[0] = rng.below(3),
+            SYS_SOCK_SEND => {
+                a[3] = rng.timeout();
+                // a datagram too: only ever towards this machine
+                a[4] = rng.pick(&[0, 0x7f00_0001 << 16 | 9, 1 << 48, u64::MAX]);
             }
             SYS_ACCEPT => a[1] = rng.timeout(),
             SYS_CONNECT => {
@@ -649,6 +653,7 @@ fn syscall_filters() {
         SYS_PIPE,
         SYS_SOCKET,
         SYS_CONNECT,
+        SYS_SOCK_SEND,
         SYS_RESOLVE,
         SYS_NET_PING,
         SYS_BLK_OPEN,
