@@ -1750,6 +1750,12 @@ pub fn has_group(group: u32) -> bool {
     })
 }
 
+/// The id of the process or thread that was started last. Every later one has a higher id: they are counted
+/// up, and the kernel stops (overflow-checks) rather than use one again.
+pub fn newest_id() -> u32 {
+    without_irq(|| SCHED.lock().next_id - 1)
+}
+
 /// Is there a process `id` that has not ended?
 pub fn is_alive(id: u32) -> bool {
     without_irq(|| processes(&SCHED.lock()).any(|p| p.id == id))
@@ -1789,17 +1795,17 @@ fn group_exists(s: &Sched, caller: u32, group: u32, session: u32) -> bool {
             .any(|e| e.parent == caller && e.group == group && e.session == session)
 }
 
-/// Is the process `id` in the group `group` of `session`, or a child of it that is alive or that it has not
-/// waited for (the first process of a pipeline may be done before the last one starts)?
-fn is_kin(s: &Sched, id: u32, group: u32, session: u32) -> bool {
-    processes(s)
-        .any(|p| p.group == group && p.session == session && (p.id == id || p.parent == Some(id)))
-        || s.exits
-            .iter()
-            .any(|e| e.parent == id && e.group == group && e.session == session)
+/// What job control looks at in the processes that have ended and that their parents have not waited for.
+fn unwaited(s: &Sched) -> impl Iterator<Item = jobctl::Process> + '_ {
+    s.exits.iter().map(|e| jobctl::Process {
+        id: e.child,
+        parent: Some(e.parent),
+        group: e.group,
+        session: e.session,
+    })
 }
 
-/// Puts the calling process or a child of it into `group` ([jobctl::may_set_group]). None: there is no
+/// Puts the calling process or a child of it into `group` ([jobctl::set_group]). None: there is no
 /// such process.
 pub fn set_group(target: u32, group: u32) -> Option<Result<(), jobctl::Refused>> {
     let (r, founded) = without_irq(|| {
@@ -1810,18 +1816,11 @@ pub fn set_group(target: u32, group: u32) -> Option<Result<(), jobctl::Refused>>
             .iter()
             .position(|t| t.id == target && is_process(t))?;
         let (to, running) = (place(&s.threads[i]), s.threads[i].execed);
-        let arranges = if to.id == caller.id && !running {
-            caller.parent
-        } else {
-            Some(caller.id)
-        };
-        let kin = arranges.is_some_and(|id| is_kin(&s, id, group, caller.session));
-        let r = jobctl::may_set_group(&caller, &to, running, group, kin);
+        let r = jobctl::set_group(&caller, &to, running, group, processes(&s), unwaited(&s));
         if r.is_ok() {
             s.threads[i].group = group;
         }
-        let founded = r.is_ok() && running && group != to.group;
-        Some((r, founded.then_some(to)))
+        Some((r.map(|_| ()), (r == Ok(true)).then_some(to)))
     })?;
     if let Some(was) = founded {
         crate::tty::group_founded(was.session, was.group, group);
@@ -1836,10 +1835,7 @@ pub fn own_place_and_parents() -> (jobctl::Process, Option<u32>) {
         let s = SCHED.lock();
         let t = &s.threads[leader_of(&s, s.current())];
         let me = place(t);
-        let parents = processes(&s)
-            .find(|p| !t.execed && Some(p.id) == me.parent && p.session == me.session)
-            .map(|p| p.group);
-        (me, parents)
+        (me, jobctl::parents_group(&me, t.execed, processes(&s)))
     })
 }
 
@@ -1861,7 +1857,8 @@ pub fn start_session() -> Result<u32, jobctl::Refused> {
 
 /// May the process `p` start its children in `group` ([jobctl::may_join])?
 fn may_start_in(s: &Sched, p: &jobctl::Process, group: u32) -> bool {
-    jobctl::may_join(p.group, p.session, group, is_kin(s, p.id, group, p.session))
+    let kin = jobctl::is_kin(p.id, group, p.session, processes(s), unwaited(s));
+    jobctl::may_join(p.group, p.session, group, kin)
 }
 
 /// Chooses the group of the children that the calling process spawns from now on. False: it may not

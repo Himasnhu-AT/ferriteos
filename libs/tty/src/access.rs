@@ -26,7 +26,8 @@ pub enum Use {
     /// the background that blocks or ignores SIGTTOU may do that too: that is how a shell takes the
     /// terminal back. Unlike there, it must be one that lent the terminal (see [Owner]).
     Change,
-    /// Changing the size. As on Linux, any process of the session may.
+    /// Changing the size: the foreground, and who lent the terminal. On Linux any process of the session
+    /// may; what an earlier command left running could tell a later one a wrong size. No signal asks for it.
     Resize,
 }
 
@@ -45,19 +46,25 @@ pub enum Refused {
     NotYours,
     /// EPERM
     NotPermitted,
+    /// EUSERS: the terminal is lent through [LENDERS] groups already.
+    TooDeep,
 }
 
 /// Most groups that a terminal is lent through at a time: that many shells, each a job of the one before.
-const LENDERS: usize = 16;
+pub const LENDERS: usize = 16;
 
 #[derive(Debug)]
 struct Held {
     session: u32,
     /// The first group of the session, the one it put in the foreground, the one which that one put there
-    /// and so on. The last one is in the foreground.
+    /// and so on. The last one is in the foreground. The numbers are ids of processes and never used again,
+    /// so none of them can come to mean another group.
     lent: Vec<u32>,
     /// A program in the foreground group put itself in this group of its own.
     founded: Option<u32>,
+    /// The newest process when the foreground last changed. A copy of a shell that is not newer was made for
+    /// something else than the next job, and may have been left running.
+    newest: u32,
 }
 
 impl Held {
@@ -66,10 +73,10 @@ impl Held {
     }
 
     /// For which of the groups in `lent` the caller acts, if any. A forked process that has not called exec
-    /// is a copy of its parent, and shells let it do part of their work. A group that was founded acts for the
+    /// is a copy of its parent, and shells let it put their next job in the foreground. A group that was founded acts for the
     /// foreground: a shell that a program starts puts itself in a group of its own first.
     fn acts_for(&self, c: &Caller) -> Option<usize> {
-        [Some(c.group), c.parents]
+        [Some(c.group), c.parents.filter(|_| c.id > self.newest)]
             .into_iter()
             .flatten()
             .find_map(|group| {
@@ -113,6 +120,7 @@ impl Owner {
             session: c.session,
             lent: Vec::from([c.group]),
             founded: None,
+            newest: c.id,
         });
         Ok(())
     }
@@ -132,13 +140,15 @@ impl Owner {
         }
     }
 
-    /// Puts `group` in the foreground; `in_session`: the caller's session has a group of that name.
+    /// Puts `group` in the foreground; `in_session`: the caller's session has a group of that name;
+    /// `newest`: the process that was started last.
     /// Whether the caller must be stopped first is a question for [Owner::access], before this.
     pub fn set_foreground(
         &mut self,
         c: &Caller,
         group: u32,
         in_session: bool,
+        newest: u32,
     ) -> Result<(), Refused> {
         let held = self.0.as_mut().filter(|h| h.session == c.session);
         let held = held.ok_or(Refused::NotYours)?;
@@ -149,14 +159,19 @@ impl Owner {
         }
         // back to one that has lent it, or on to another one
         if let Some(i) = held.lent.iter().position(|&g| g == group) {
+            // over the head of the shell in between, which could not take it back then
+            if i + 1 < by {
+                return Err(Refused::NotPermitted);
+            }
             held.lent.truncate(i + 1);
         } else if by + 1 < LENDERS {
             held.lent.truncate(by + 1);
             held.lent.push(group);
         } else {
-            return Err(Refused::NotPermitted);
+            return Err(Refused::TooDeep);
         }
         held.founded = None;
+        held.newest = newest;
         Ok(())
     }
 
@@ -187,7 +202,9 @@ impl Owner {
         }
         let sig = match what {
             Use::Read => jobctl::SIGTTIN,
-            Use::Write { tostop: false } | Use::Resize => return Access::Go,
+            Use::Write { tostop: false } => return Access::Go,
+            Use::Resize if held.acts_for(c).is_some() => return Access::Go,
+            Use::Resize => return Access::Refused,
             Use::Write { tostop: true } | Use::Change => jobctl::SIGTTOU,
         };
         if deaf(sig) {
@@ -267,7 +284,7 @@ mod tests {
         );
         // nobody takes it from the session that has it; asking for what one has changes nothing
         assert_eq!(o.take(&OTHER, false), Err(Refused::NotPermitted));
-        assert_eq!(o.set_foreground(&SHELL, 11, true), Ok(()));
+        assert_eq!(o.set_foreground(&SHELL, 11, true, 40), Ok(()));
         assert_eq!(o.take(&SHELL, true), Ok(()));
         assert_eq!(o.foreground(), Some(11));
     }
@@ -285,18 +302,24 @@ mod tests {
     #[test]
     fn the_foreground_is_a_group_of_the_session_and_set_from_within() {
         let mut o = owned();
-        assert_eq!(o.set_foreground(&OTHER, 20, true), Err(Refused::NotYours));
         assert_eq!(
-            o.set_foreground(&SHELL, 20, false),
+            o.set_foreground(&OTHER, 20, true, 40),
+            Err(Refused::NotYours)
+        );
+        assert_eq!(
+            o.set_foreground(&SHELL, 20, false, 40),
             Err(Refused::NotPermitted)
         );
         assert_eq!(o.foreground(), Some(10));
-        assert_eq!(o.set_foreground(&JOB, 11, true), Err(Refused::NotPermitted));
-        assert_eq!(o.set_foreground(&SHELL, 11, true), Ok(()));
+        assert_eq!(
+            o.set_foreground(&JOB, 11, true, 40),
+            Err(Refused::NotPermitted)
+        );
+        assert_eq!(o.set_foreground(&SHELL, 11, true, 40), Ok(()));
         assert_eq!(o.foreground(), Some(11));
         let mut free = Owner::default();
         assert_eq!(
-            free.set_foreground(&SHELL, 10, true),
+            free.set_foreground(&SHELL, 10, true, 40),
             Err(Refused::NotYours)
         );
     }
@@ -304,7 +327,7 @@ mod tests {
     #[test]
     fn the_foreground_does_what_it_likes() {
         let mut o = owned();
-        assert_eq!(o.set_foreground(&SHELL, 11, true), Ok(()));
+        assert_eq!(o.set_foreground(&SHELL, 11, true, 40), Ok(()));
         for what in USES {
             assert_eq!(ask(&o, &JOB, what), Access::Go);
             assert_eq!(ask(&Owner::default(), &JOB, what), Access::Go);
@@ -319,7 +342,7 @@ mod tests {
         };
         use Access::*;
         for foreground in [10, 11] {
-            assert_eq!(o.set_foreground(&SHELL, foreground, true), Ok(()));
+            assert_eq!(o.set_foreground(&SHELL, foreground, true, 40), Ok(()));
             for (deaf, orphaned) in [(false, false), (true, false), (false, true), (true, true)] {
                 assert_eq!(got(&o, deaf, orphaned), [Refused, Go, Go, Refused, Refused]);
             }
@@ -340,11 +363,58 @@ mod tests {
         use Access::*;
         assert_eq!(
             got(false, false),
-            [Stop(SIGTTIN), Go, Stop(SIGTTOU), Stop(SIGTTOU), Go]
+            [Stop(SIGTTIN), Go, Stop(SIGTTOU), Stop(SIGTTOU), Refused]
         );
-        assert_eq!(got(true, false), [Refused, Go, Go, Refused, Go]);
-        assert_eq!(got(false, true), [Refused, Go, Refused, Refused, Go]);
-        assert_eq!(got(true, true), [Refused, Go, Go, Refused, Go]);
+        assert_eq!(got(true, false), [Refused, Go, Go, Refused, Refused]);
+        assert_eq!(got(false, true), [Refused, Go, Refused, Refused, Refused]);
+        assert_eq!(got(true, true), [Refused, Go, Go, Refused, Refused]);
+    }
+
+    /// Who gets what, with the terminal lent from the shell (10) to a shell (20) and to its job (30), where a
+    /// program has founded the group 31.
+    #[test]
+    fn who_gets_what() {
+        use Access::*;
+        const ALL: [Access; 5] = [Go; 5];
+        const LENDER: [Access; 5] = [Refused, Go, Go, Go, Go];
+        const NOTHING: [Access; 5] = [Refused, Go, Go, Refused, Refused];
+        const STRANGER: [Access; 5] = [Refused, Go, Go, Refused, Refused];
+        let mut o = owned();
+        assert!(puts(&mut o, &SHELL, 20) && puts(&mut o, &program(20), 30));
+        o.founded(30, 31);
+        // 40 is the newest process when the foreground changes, see [puts]
+        let copy = |id, group, parents| Caller {
+            id,
+            group,
+            parents: Some(parents),
+            ..JOB
+        };
+        for (c, deaf) in [
+            (SHELL, LENDER),
+            (program(20), LENDER),
+            (program(30), ALL),
+            (program(31), LENDER),
+            (program(32), NOTHING),
+            (copy(41, 41, 10), LENDER),
+            (copy(41, 41, 20), LENDER),
+            (copy(41, 41, 30), LENDER),
+            (copy(41, 41, 31), LENDER),
+            (copy(41, 41, 32), NOTHING),
+            (copy(40, 40, 10), NOTHING),
+            (copy(40, 40, 20), NOTHING),
+            (copy(40, 40, 30), NOTHING),
+            (copy(40, 40, 31), NOTHING),
+            (copy(40, 30, 10), ALL),
+            (OTHER, STRANGER),
+        ] {
+            let got = |deaf| USES.map(|what| o.access(&c, what, |_| deaf, || false));
+            assert_eq!(got(true), deaf, "{c:?}");
+            if deaf != ALL && c.session == 10 {
+                let resize = deaf[4];
+                let asked = [Stop(SIGTTIN), Go, Stop(SIGTTOU), Stop(SIGTTOU), resize];
+                assert_eq!(got(false), asked, "{c:?}");
+            }
+        }
     }
 
     /// A program in `group`, the second process of it.
@@ -359,7 +429,7 @@ mod tests {
     /// Changes something and puts `group` in the foreground, as a process that ignores SIGTTOU.
     fn puts(o: &mut Owner, c: &Caller, group: u32) -> bool {
         let may = o.access(c, Use::Change, |_| true, || false) == Access::Go;
-        let r = o.set_foreground(c, group, true);
+        let r = o.set_foreground(c, group, true, 40);
         assert_eq!(r.is_ok(), may, "{c:?}");
         may
     }
@@ -383,6 +453,9 @@ mod tests {
         }
         // it is stopped and brought back
         assert!(puts(&mut o, &SHELL, 20) && puts(&mut o, &program(20), 32));
+        // its job can give the terminal back to it, not to the shell before it
+        let r = o.set_foreground(&program(32), 10, true, 40);
+        assert_eq!(r, Err(Refused::NotPermitted));
         assert_eq!(o.foreground(), Some(32));
     }
 
@@ -395,6 +468,14 @@ mod tests {
         };
         assert!(puts(&mut o, &copy, 11));
         assert!(puts(&mut o, &SHELL, 10) && !puts(&mut o, &JOB, 11));
+        // one that was there before the shell took the terminal back is not for the next job
+        assert!(!puts(&mut o, &copy, 11));
+        let next = Caller {
+            id: 41,
+            group: 41,
+            ..copy
+        };
+        assert!(puts(&mut o, &next, 41) && puts(&mut o, &SHELL, 10));
         // a copy of what was left running is no better
         let copy = Caller {
             parents: Some(11),
@@ -426,10 +507,10 @@ mod tests {
             assert!(puts(&mut o, &program(last), group));
             last = group;
         }
-        assert_eq!(o.set_foreground(&program(33), 34, true), Ok(()));
+        assert_eq!(o.set_foreground(&program(33), 34, true, 40), Ok(()));
         assert_eq!(
-            o.set_foreground(&program(34), 35, true),
-            Err(Refused::NotPermitted)
+            o.set_foreground(&program(34), 35, true, 40),
+            Err(Refused::TooDeep)
         );
         assert_eq!(o.foreground(), Some(34));
         assert!(puts(&mut o, &SHELL, 10));

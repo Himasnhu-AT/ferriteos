@@ -115,7 +115,10 @@ fn names() -> ! {
         // out of its group: to a brother, but not to the first process of the session
         check(setpgid(0, getsid(0)) == EPERM, "joined the shell");
         let brother = pid_in(2);
-        check(setpgid(0, brother) == 0, "cannot leave the group");
+        check(setpgid(0, brother) == EPERM, "placed itself twice");
+        word(3).store(1, SeqCst);
+        passes(word(4), 0, "the parent does not move it");
+        check(getpgid(0) == brother, "in another group");
         let t0 = uptime_ms();
         while state_of(c) != '?' {
             check(uptime_ms() < t0 + SOON, "the child does not end");
@@ -129,6 +132,10 @@ fn names() -> ! {
     let brother = job(naps);
     word(2).store(brother as u64, SeqCst);
     word(1).store(1, SeqCst);
+    // only its parent can still move it, until it calls exec
+    passes(word(3), 0, "the child does not go on");
+    check(setpgid(d, brother) == 0, "cannot move a child");
+    word(4).store(1, SeqCst);
     expect(d, 0, ChildEvent::Ended(OK as i64), "a new session");
     exit(OK)
 }

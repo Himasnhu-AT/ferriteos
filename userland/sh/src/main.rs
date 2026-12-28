@@ -260,10 +260,15 @@ impl<'a> UserSys<'a> {
         }
         let pid = start();
         if pid >= 0 && group.is_none() {
-            t.starting = Some((foreground, Some(pid)));
-            if foreground {
-                t.lend(pid);
+            let r = if foreground { t.lend(pid) } else { 0 };
+            if r != 0 {
+                // it would wait for the terminal, and the shell for it
+                say("sh: the terminal cannot be given to the job\n");
+                kill(pid);
+                while wait_for(pid, 0, FOREVER) == Err(errno::EINTR) {}
+                return Err(r as E);
             }
+            t.starting = Some((foreground, Some(pid)));
         }
         status(pid)
     }

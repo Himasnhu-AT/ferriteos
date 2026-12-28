@@ -107,6 +107,55 @@ pub fn may_set_group(
     Ok(())
 }
 
+/// Is the process `id` in `group` of `session`, or a child of it that is alive or, in `ended`, that it has
+/// not waited for (the first process of a pipeline may be done before the last one starts)?
+pub fn is_kin(
+    id: u32,
+    group: u32,
+    session: u32,
+    mut live: impl Iterator<Item = Process>,
+    mut ended: impl Iterator<Item = Process>,
+) -> bool {
+    let there = |p: &Process| p.group == group && p.session == session;
+    live.any(|p| there(&p) && (p.id == id || p.parent == Some(id)))
+        || ended.any(|p| there(&p) && p.parent == Some(id))
+}
+
+/// While `p` is a forked copy that has not called exec (not `running`): the group of the process it is a
+/// copy of, if that one is alive and in the same session.
+pub fn parents_group(
+    p: &Process,
+    running: bool,
+    mut live: impl Iterator<Item = Process>,
+) -> Option<u32> {
+    live.find(|q| !running && Some(q.id) == p.parent && q.session == p.session)
+        .map(|q| q.group)
+}
+
+/// [may_set_group] among these processes. Ok(true): `target`, which runs a program of its own, starts a
+/// group with that.
+///
+/// A forked process places itself once, from its parent's group: a copy of a shell that was left running
+/// would otherwise get into the shell's next job.
+pub fn set_group(
+    caller: &Process,
+    target: &Process,
+    running: bool,
+    group: u32,
+    live: impl Iterator<Item = Process> + Clone,
+    ended: impl Iterator<Item = Process>,
+) -> Result<bool, Refused> {
+    let arranges = if target.id == caller.id && !running {
+        let copied = parents_group(target, running, live.clone());
+        target.parent.filter(|_| copied == Some(target.group))
+    } else {
+        Some(caller.id)
+    };
+    let kin = arranges.is_some_and(|id| is_kin(id, group, caller.session, live, ended));
+    may_set_group(caller, target, running, group, kin)?;
+    Ok(running && group != target.group)
+}
+
 /// May a process start a session? Not while a group is named after it (`group_exists`): the new
 /// session's first group would have the same name.
 pub fn may_start_session(group_exists: bool) -> Result<(), Refused> {
@@ -316,6 +365,35 @@ mod tests {
         // a child in another session, and the first process of a session
         assert_eq!(set(&LOGIN, &SHELL, false, 10, true), NO);
         assert_eq!(set(&SHELL, &SHELL, true, 11, true), NO);
+    }
+
+    #[test]
+    fn a_forked_process_places_itself_once() {
+        // two copies of the shell, not placed yet, and the shell's job
+        let (a, b) = (p(14, 10, 10, 10), p(15, 10, 10, 10));
+        let live = [LOGIN, SHELL, JOB[0], a, b];
+        let set = |t: &Process, running, group, live: &[Process], ended: &[Process]| {
+            let (live, ended) = (live.iter().copied(), ended.iter().copied());
+            set_group(t, t, running, group, live, ended)
+        };
+        const NO: Result<bool, Refused> = Err(Refused::NotPermitted);
+        assert_eq!(set(&a, false, 14, &live, &[]), Ok(false));
+        assert_eq!(set(&a, false, 11, &live, &[]), Ok(false));
+        assert_eq!(set(&a, false, 15, &live, &[]), NO, "nobody is there");
+        assert_eq!(set(&a, true, 14, &live, &[]), Ok(true), "a program");
+        // the first one of the pipeline has ended, and the shell has not waited for it
+        assert_eq!(
+            set(&b, false, 14, &live[..3], &[p(14, 10, 14, 10)]),
+            Ok(false)
+        );
+        // in a group of its own it stays there, whatever the shell starts later
+        let placed = Process { group: 14, ..a };
+        for (group, want) in [(14, Ok(false)), (11, NO), (15, NO), (10, NO)] {
+            let live = [SHELL, JOB[0], placed, Process { group: 15, ..b }];
+            assert_eq!(set(&placed, false, group, &live, &[]), want, "{group}");
+        }
+        // nobody arranges anything for a copy whose shell has ended
+        assert_eq!(set(&a, false, 11, &live[2..], &[SHELL]), NO);
     }
 
     #[test]
