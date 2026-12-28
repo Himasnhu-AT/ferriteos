@@ -416,8 +416,11 @@ fn holder(i: usize) -> ! {
     for _ in 0..n {
         check(wait().0 > 0, 54, "a holder's wait failed");
     }
-    // the limits do not count them any more, from the moment the parent knows that they have ended
-    fork_again(56);
+    // the limits do not count them any more, from the moment the parent knows that they have ended. One
+    // that was late and found every place taken has nothing to give back: the others may still have it all
+    if n > 0 {
+        fork_again(56);
+    }
     exit(0)
 }
 
