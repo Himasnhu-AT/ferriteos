@@ -157,6 +157,10 @@ pub fn user_mode() {
         virtio_blk::shutdown_flush();
         semihosting::exit(0)
     }
+    if sys::skip_selftests() {
+        println!("selftest: SKIPPED: boot argument ferrite.skip-selftests=1");
+        return;
+    }
     user_selftest();
     negtest::run();
 }
@@ -164,6 +168,10 @@ pub fn user_mode() {
 /// What needs the entropy source: the first-password test and the network's self-test (which is
 /// also what brings the network up in this build), then the tests that end the boot on purpose.
 pub fn network() {
+    if sys::skip_selftests() {
+        netdev::init("net: no virtio-net device attached");
+        return;
+    }
     #[cfg(not(feature = "dev-accounts"))]
     deskd_selftest::first_password();
     netdev::selftest();
