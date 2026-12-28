@@ -247,7 +247,7 @@ feeder() {
   await 'does not listen' && feed "$(printf '%07000d' 0)\n\003"
   await '$ ' && feed 'echo deaf-status=$?\n'
   # and a utility, which runs with a filter
-  await '$ ' && feed 'sleep 600000\n'
+  await '$ ' && feed 'sleep 60000\n'
   sleep 1
   feed '\003'
   await '$ ' && feed 'echo utility-status=$?\n'
