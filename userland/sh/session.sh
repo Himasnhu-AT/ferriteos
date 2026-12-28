@@ -59,6 +59,11 @@ run nosuchprog
 bg spin
 ps | head -n 1
 ps | grep spin
+echo jobs-seen=$(jobs | grep -c spin)
+help | head -n 1 > /help.txt
+id >> /help.txt
+cat /help.txt
+rm /help.txt
 kill $!
 wait $!
 echo killed-status=$?

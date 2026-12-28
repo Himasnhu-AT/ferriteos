@@ -28,6 +28,11 @@
 //!   Quote a word to use it literally.
 //! - `cmd &` runs a pipeline in the background (its input is empty, its output goes to the console);
 //!   `jobs`, `wait [PID]` and `$!` manage it. There is no terminal job control (^Z, fg).
+//! - A built-in with a redirect or in a pipeline runs before the processes of the pipeline start, and
+//!   an `echo` takes its place that prints what it printed (about [SUBST_MAX] bytes at most, less the
+//!   header of the stage). In a pipeline it changes nothing in the shell, as in other shells:
+//!   `cd / | cat` stays where it is. It cannot run in the background, and in a script that is run this
+//!   way `run`, `bg` and `&` are refused as in a `$(...)`.
 //! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
 //!   program of the kernel's built-in set (it talks to the console directly), and
@@ -233,10 +238,30 @@ struct StageCmd {
     redirs: Vec<(Redir, String)>,
 }
 
-/// Shell state that persists across lines.
-/// The input file and the output file (path, append) a command redirects to, if any.
-type Redirects = (Option<String>, Option<(String, bool)>);
+/// A redirect whose target cannot change any more, whatever a built-in does to the directory.
+struct Target {
+    redir: Redir,
+    /// What was typed, for messages.
+    shown: String,
+    path: String,
+}
 
+/// A command of a pipeline, ready to start.
+struct Plan {
+    /// The command's name in messages. The program is `echo` when it is a built-in.
+    name: String,
+    args: Vec<String>,
+    targets: Vec<Target>,
+    stage: Stage,
+}
+
+impl Plan {
+    fn is_builtin(&self) -> bool {
+        builtins::is_builtin(&self.name)
+    }
+}
+
+/// Shell state that persists across lines.
 pub struct Shell {
     pub cwd: String,
     /// Exit status of the last pipeline (`$?`).
@@ -305,18 +330,17 @@ impl Shell {
         }
     }
 
-    /// Adds to the output of the `$(...)` being expanded.
+    /// Adds to the output that is being captured.
     fn captured(&mut self, bytes: &[u8]) {
         match &mut self.capture {
             Some(Ok(out)) if out.len() + bytes.len() <= SUBST_MAX => out.extend_from_slice(bytes),
-            Some(Ok(_)) => self.capture_failed(format!(
-                "the output of $(...) is longer than {SUBST_MAX} bytes"
-            )),
+            Some(Ok(_)) => self.capture_failed(format!("is longer than {SUBST_MAX} bytes")),
             Some(Err(_)) | None => {}
         }
     }
 
-    /// The output of the `$(...)` being expanded is of no use: its other commands do not run.
+    /// The output that is being captured is of no use: the other commands of a `$(...)` do not run.
+    /// `why` continues "the output of ...".
     fn capture_failed(&mut self, why: String) {
         self.capture = Some(Err(why));
         self.exit = Some(1);
@@ -330,7 +354,7 @@ impl Shell {
                 Ok(0) => return,
                 Ok(n) => self.captured(&buf[..n]),
                 Err(e) => {
-                    self.capture_failed(format!("reading the output of $(...): {}", errmsg(e)))
+                    self.capture_failed(format!("cannot be read: {}", errmsg(e)));
                 }
             }
         }
@@ -343,22 +367,40 @@ impl Shell {
         if self.substitutions == DEPTH {
             return Err(format!("$(...) is nested more than {DEPTH} deep"));
         }
-        let (cwd, vars) = (self.cwd.clone(), self.vars.clone());
-        let (status, exit) = (self.status, self.exit.take());
-        let capture = self.capture.replace(Ok(Vec::new()));
         self.substitutions += 1;
-        let inner = self.run_items(sys, commands);
+        let (inner, out) = self.capturing(true, |sh| sh.run_items(sys, commands));
         self.substitutions -= 1;
-        (self.cwd, self.vars, self.status, self.exit) = (cwd, vars, status, exit);
         self.substituted = Some(if commands.is_empty() { 0 } else { inner });
-        let out = core::mem::replace(&mut self.capture, capture).unwrap_or(Ok(Vec::new()))?;
-        let mut out =
-            String::from_utf8(out).map_err(|_| "the output of $(...) is not valid UTF-8")?;
-        if out.contains('\0') {
-            return Err("the output of $(...) has a zero byte in it".into());
-        }
+        let mut out = out.map_err(|why| format!("the output of $(...) {why}"))?;
         out.truncate(out.trim_end_matches('\n').len());
         Ok(out)
+    }
+
+    /// Runs `f`, which returns a status, and takes what it prints: the text, or what is wrong with it
+    /// (see [Shell::capture_failed]). With `apart`, a change of the directory or of a variable and an
+    /// `exit` have no effect outside `f`.
+    fn capturing(
+        &mut self,
+        apart: bool,
+        f: impl FnOnce(&mut Shell) -> i32,
+    ) -> (i32, Result<String, String>) {
+        let saved = apart.then(|| (self.cwd.clone(), self.vars.clone()));
+        let (status, exit) = (self.status, self.exit.take());
+        let outer = self.capture.replace(Ok(Vec::new()));
+        let inner = f(self);
+        let out = core::mem::replace(&mut self.capture, outer).unwrap_or(Ok(Vec::new()));
+        self.status = status;
+        if let Some((cwd, vars)) = saved {
+            (self.cwd, self.vars, self.exit) = (cwd, vars, exit);
+        } else if out.is_err() {
+            self.exit = exit;
+        }
+        let out = out.and_then(|bytes| match String::from_utf8(bytes) {
+            Ok(text) if text.contains('\0') => Err("has a zero byte in it".into()),
+            Ok(text) => Ok(text),
+            Err(_) => Err("is not valid UTF-8".into()),
+        });
+        (inner, out)
     }
 
     /// The value of a variable.
@@ -658,42 +700,21 @@ impl Shell {
             Self::err(
                 sys,
                 "sh",
-                &format!("'{what}' is not supported inside $(...)"),
+                &format!(
+                    "'{what}' is not supported inside $(...), nor in a script whose output goes to a pipe or a file"
+                ),
             );
             return 2;
         }
-        if stages.len() == 1 && builtins::is_builtin(&stages[0].args[0]) {
-            let s = &stages[0];
-            let name = s.args[0].as_str();
-            if bg {
-                Self::err(
-                    sys,
-                    "sh",
-                    &format!("built-in '{name}' cannot run in the background"),
-                );
-                return 2;
-            }
-            if !s.redirs.is_empty() {
-                Self::err(
-                    sys,
-                    "sh",
-                    &format!("built-in '{name}' cannot be redirected"),
-                );
-                return 2;
-            }
-            return builtins::run(self, sys, name, &s.args[1..]);
-        }
-        for s in &stages {
+        let alone = stages.len() == 1;
+        for (i, s) in stages.iter().enumerate() {
             let name = s.args[0].as_str();
             if builtins::is_builtin(name) {
-                Self::err(
-                    sys,
-                    "sh",
-                    &format!("built-in '{name}' cannot be part of a pipeline"),
-                );
-                return 2;
-            }
-            if !utilspec::is_utility(name) {
+                if let Some(why) = refusal(s, i, alone, bg) {
+                    Self::err(sys, "sh", &format!("built-in '{name}' {why}"));
+                    return 2;
+                }
+            } else if !utilspec::is_utility(name) {
                 Self::err(
                     sys,
                     name,
@@ -702,127 +723,135 @@ impl Shell {
                 return 127;
             }
         }
-        self.run_stages(sys, stages, bg)
-    }
-
-    /// Resolves and checks the redirects of one stage; returns (input file, output file and
-    /// whether to append). Every named file is opened once here (outputs are created or truncated
-    /// as the shell always did, even when a later redirect replaces them), so a redirect that cannot
-    /// work stops the command before anything runs.
-    fn prepare_redirects<P: Procs>(
-        &mut self,
-        sys: &mut P,
-        redirs: &[(Redir, String)],
-    ) -> Result<Redirects, String> {
-        let (mut input, mut output) = (None, None);
-        for (r, target) in redirs {
-            if *r == Redir::ErrToOut {
-                continue;
-            }
-            let path =
-                path::resolve(&self.cwd, target).map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            let flags = match r {
-                Redir::ErrToOut => continue,
-                Redir::In => O_READ,
-                Redir::Append | Redir::ErrAppend => O_WRITE | O_CREATE | O_APPEND,
-                Redir::Out | Redir::ErrOut => O_WRITE | O_CREATE | O_TRUNC,
-            };
-            let f = sys
-                .open(&path, flags)
-                .map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            sys.close(f)
-                .map_err(|e| format!("{target}: {}", errmsg(e)))?;
-            match r {
-                Redir::In => input = Some(path),
-                Redir::Out | Redir::Append => output = Some((path, *r == Redir::Append)),
-                // standard error files are opened here only to create or truncate them
-                Redir::ErrOut | Redir::ErrAppend | Redir::ErrToOut => {}
-            }
+        if alone && stages[0].redirs.is_empty() && builtins::is_builtin(&stages[0].args[0]) {
+            let s = &stages[0];
+            return builtins::run(self, sys, &s.args[0], &s.args[1..]);
         }
-        Ok((input, output))
-    }
-
-    fn run_stages<P: Procs>(&mut self, sys: &mut P, mut stages: Vec<StageCmd>, bg: bool) -> i32 {
-        // plan every stage first (paths, header size) so a stage that cannot be described stops the
-        // whole pipeline before any process exists
-        struct Plan {
-            stage: Stage,
-            args: Vec<String>,
-        }
-        let mut plans: Vec<Plan> = Vec::new();
-        for (i, st) in stages.iter_mut().enumerate() {
-            // moved, not copied: together they can be long
-            let args = st.args.split_off(1);
-            let name = st.args[0].as_str();
-            let mut paths = Vec::new();
-            for (r, t) in &st.redirs {
-                if *r == Redir::ErrToOut {
-                    paths.push((*r, String::new()));
-                    continue;
-                }
-                match path::resolve(&self.cwd, t) {
-                    Ok(p) => paths.push((*r, p)),
-                    Err(e) => {
-                        Self::err(sys, "sh", &format!("{t}: {}", errmsg(e)));
-                        return 1;
-                    }
+        // every command is planned, and every file it names opened once, before the first built-in runs:
+        // it can change the directory and take long
+        let mut plans = Vec::new();
+        for (i, s) in stages.into_iter().enumerate() {
+            match self.plan(s, i == 0 && bg) {
+                Ok(plan) => plans.push(plan),
+                Err((status, who, why)) => {
+                    Self::err(sys, &who, &why);
+                    return status;
                 }
             }
-            let input = paths
-                .iter()
-                .rev()
-                .find(|(r, _)| *r == Redir::In)
-                .map(|(_, p)| p.clone());
-            let output = paths
-                .iter()
-                .rev()
-                .find(|(r, _)| matches!(r, Redir::Out | Redir::Append))
-                .map(|(r, p)| (p.clone(), *r == Redir::Append));
-            let stderr = match plan_stderr(&paths, output.as_ref().map(|o| o.0.as_str())) {
-                Ok(e) => e,
-                Err(why) => {
-                    Self::err(sys, "sh", &why);
-                    return 2;
-                }
-            };
-            let fs = utilspec::needs_fs(name, &args)
-                || input.is_some()
-                || output.is_some()
-                || matches!(stderr, ErrOut::File { .. });
-            let stage = Stage {
-                cwd: self.cwd.clone(),
-                fs,
-                stdin: match input {
-                    Some(p) => In::File(p),
-                    // the first stage of a background job must not compete for the console
-                    None if i == 0 && bg => In::Null,
-                    None => In::Cap,
-                },
-                stdout: match output {
-                    Some((path, append)) => Out::File { path, append },
-                    None => Out::Cap,
-                },
-                stderr,
-            };
-            if let Err(why) = check_args(&stage, &args) {
-                Self::err(sys, name, &why);
-                return 2;
-            }
-            plans.push(Plan { stage, args });
         }
-        // redirect files: opened (and created or truncated) once by the shell
-        for st in &stages {
-            if let Err(msg) = self.prepare_redirects(sys, &st.redirs) {
+        for plan in &plans {
+            if let Err(msg) = prepare_redirects(sys, &plan.targets) {
                 Self::err(sys, "sh", &msg);
                 return 1;
             }
         }
+        let mut last = 0;
+        for plan in &mut plans {
+            last = 0;
+            if plan.is_builtin() {
+                match self.run_builtin_stage(sys, plan, alone) {
+                    Ok(status) => last = status,
+                    Err(status) => return status,
+                }
+            }
+        }
+        match self.run_stages(sys, plans, bg) {
+            0 if !bg => last,
+            status => status,
+        }
+    }
+
+    /// Runs a built-in that is part of a pipeline or has redirects, before any process of the pipeline
+    /// starts, and makes the stage an `echo` that prints what the built-in did. In a pipeline the
+    /// built-in changes nothing in this shell. Returns its status; Err if the pipeline cannot go on.
+    fn run_builtin_stage<P: Procs>(
+        &mut self,
+        sys: &mut P,
+        plan: &mut Plan,
+        alone: bool,
+    ) -> Result<i32, i32> {
+        let name = plan.name.clone();
+        let args = core::mem::take(&mut plan.args);
+        let (status, out) = self.capturing(!alone, |sh| builtins::run(sh, sys, &name, &args));
+        let text = out.and_then(|text| match self.hold(text.len()) {
+            Ok(()) => Ok(text),
+            Err(_) => Err(format!(
+                "is more than the shell can hold with the rest of the line ({WORDS_MAX} bytes)"
+            )),
+        });
+        let text = text.map_err(|why| {
+            Self::err(sys, "sh", &format!("the output of {name} {why}"));
+            2
+        })?;
+        plan.args = vec!["-n".into(), text];
+        if let Err(why) = check_args(&plan.stage, &plan.args) {
+            Self::err(sys, &name, &why);
+            return Err(2);
+        }
+        Ok(status)
+    }
+
+    /// Plans a stage: where its files are, and its header. One that cannot be described stops the whole
+    /// pipeline: the status, who says it, and why. `no_input`: it must not compete for the console.
+    fn plan(&self, mut s: StageCmd, no_input: bool) -> Result<Plan, (i32, String, String)> {
+        // moved, not copied: together they can be long
+        let args = s.args.split_off(1);
+        let name = s.args.swap_remove(0);
+        let mut targets = Vec::new();
+        for (redir, shown) in s.redirs {
+            let path = match redir {
+                Redir::ErrToOut => String::new(),
+                _ => path::resolve(&self.cwd, &shown)
+                    .map_err(|e| (1, "sh".into(), format!("{shown}: {}", errmsg(e))))?,
+            };
+            targets.push(Target { redir, shown, path });
+        }
+        let last = |wanted: &[Redir]| targets.iter().rev().find(|t| wanted.contains(&t.redir));
+        let input = last(&[Redir::In]).map(|t| t.path.clone());
+        let output =
+            last(&[Redir::Out, Redir::Append]).map(|t| (t.path.clone(), t.redir == Redir::Append));
+        let stderr = plan_stderr(&targets, output.as_ref().map(|o| o.0.as_str()))
+            .map_err(|why| (2, "sh".into(), why))?;
+        let builtin = builtins::is_builtin(&name);
+        let fs = (!builtin && utilspec::needs_fs(&name, &args))
+            || input.is_some()
+            || output.is_some()
+            || matches!(stderr, ErrOut::File { .. });
+        let stage = Stage {
+            stands_for: builtin.then(|| name.clone()),
+            cwd: self.cwd.clone(),
+            fs,
+            stdin: match input {
+                Some(p) => In::File(p),
+                None if no_input => In::Null,
+                None => In::Cap,
+            },
+            stdout: match output {
+                Some((path, append)) => Out::File { path, append },
+                None => Out::Cap,
+            },
+            stderr,
+        };
+        // a built-in's arguments are not those of the `echo`
+        if !builtin {
+            check_args(&stage, &args).map_err(|why| (2, name.clone(), why))?;
+        }
+        Ok(Plan {
+            name,
+            args,
+            targets,
+            stage,
+        })
+    }
+
+    fn run_stages<P: Procs>(&mut self, sys: &mut P, plans: Vec<Plan>, bg: bool) -> i32 {
         let n = plans.len();
         let mut pids: Vec<u64> = Vec::new();
         let mut prev: Option<P::Rd> = None;
         let mut failed = false;
         for (i, plan) in plans.iter().enumerate() {
-            let name = stages[i].args[0].as_str();
+            let name = plan.name.as_str();
+            let program = if plan.is_builtin() { "echo" } else { name };
             // the output of the last stage goes to the console, or to the shell for a `$(...)`
             let last = i + 1 == n;
             let (nrd, nwr) = if last && (self.capture.is_none() || plan.stage.stdout != Out::Cap) {
@@ -852,7 +881,7 @@ impl Shell {
             } else {
                 None
             };
-            let started = sys.start_util(name, &plan.stage, &plan.args, stdin, stdout);
+            let started = sys.start_util(program, &plan.stage, &plan.args, stdin, stdout);
             // the shell's copies of the pipe ends go now, started or not: that is what lets a reader
             // see end of file and a writer see a broken pipe
             if let Some(r) = prev.take() {
@@ -895,7 +924,7 @@ impl Shell {
         };
         if bg {
             self.last_bg = Some(last);
-            let label = stages[n - 1].args[0].clone();
+            let label = plans[n - 1].name.clone();
             self.say(sys, &format!("[{last}] {label}\n"));
             self.jobs.push((last, label));
             return 0;
@@ -940,6 +969,41 @@ impl Shell {
     }
 }
 
+/// Opens every file a command redirects to once (outputs are created or truncated as the shell always
+/// did, even when a later redirect replaces them), so a redirect that cannot work stops the pipeline
+/// before anything runs.
+fn prepare_redirects<P: Procs>(sys: &mut P, targets: &[Target]) -> Result<(), String> {
+    for t in targets {
+        let flags = match t.redir {
+            Redir::ErrToOut => continue,
+            Redir::In => O_READ,
+            Redir::Append | Redir::ErrAppend => O_WRITE | O_CREATE | O_APPEND,
+            Redir::Out | Redir::ErrOut => O_WRITE | O_CREATE | O_TRUNC,
+        };
+        sys.open(&t.path, flags)
+            .and_then(|f| sys.close(f))
+            .map_err(|e| format!("{}: {}", t.shown, errmsg(e)))?;
+    }
+    Ok(())
+}
+
+/// Why the built-in `s`, the `i`-th stage of its pipeline, cannot run there, if it cannot.
+fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str> {
+    let has = |list: &[Redir]| s.redirs.iter().any(|(r, _)| list.contains(r));
+    let apart = !alone || !s.redirs.is_empty();
+    match s.args[0].as_str() {
+        _ if bg => Some("cannot run in the background"),
+        _ if has(&[Redir::ErrOut, Redir::ErrAppend, Redir::ErrToOut]) => {
+            Some("cannot have its error messages redirected")
+        }
+        "run" | "bg" if apart => {
+            Some("cannot be redirected or part of a pipeline (the program prints to the console)")
+        }
+        "sh" if i > 0 || has(&[Redir::In]) => Some("cannot read a script's input from elsewhere"),
+        _ => None,
+    }
+}
+
 /// Longest variable name, longest value, and most variables.
 pub const VAR_NAME_MAX: usize = 32;
 pub const VAR_VALUE_MAX: usize = fsproto::wire::MAX_PATH; // a variable can hold any path
@@ -973,16 +1037,16 @@ fn assignment(w: &Word) -> Option<(&str, Word)> {
 /// the `>` it should follow (it would mean "the old standard output", which is not supported), and
 /// standard output and standard error written to the same file by two separate opens (their
 /// offsets would overwrite each other; `>file 2>&1` shares one).
-fn plan_stderr(paths: &[(Redir, String)], output: Option<&str>) -> Result<ErrOut, String> {
+fn plan_stderr(targets: &[Target], output: Option<&str>) -> Result<ErrOut, String> {
     let mut err = ErrOut::Cap;
     let mut to_out_at = None;
     let mut last_out = None;
-    for (i, (r, p)) in paths.iter().enumerate() {
-        match r {
+    for (i, t) in targets.iter().enumerate() {
+        match t.redir {
             Redir::ErrOut | Redir::ErrAppend => {
                 err = ErrOut::File {
-                    path: p.clone(),
-                    append: *r == Redir::ErrAppend,
+                    path: t.path.clone(),
+                    append: t.redir == Redir::ErrAppend,
                 };
             }
             Redir::ErrToOut => {
