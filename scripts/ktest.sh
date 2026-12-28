@@ -234,6 +234,9 @@ feeder() {
   feed 'parroz\177t\n'
   await 'parrot' && feed '\004'
   await '$ ' && feed 'echo cat-status=$?\n'
+  # what is typed ahead behind a program is for the program, not the next command
+  await '$ ' && feed 'cat\ntyped-ahead for the program\n'
+  await 'typed-ahead for the program' && feed '\004'
   # a program finds a terminal, and leaves it in a bad state
   await '$ ' && feed 'run sandbox-probe terminal\n'
   await '$ ' && feed 'echo terminal-status=$?\n'
@@ -529,6 +532,7 @@ sh_line "completed-a-command"
 # the terminal of the session: a program's lines, signals, streams
 [ "$(printf '%s\n' "$clean" | grep -cxF "parrot")" -eq 1 ] || { echo "boot test FAILED: a program did not get the line that was typed for it"; exit 1; }
 sh_line "cat-status=0"
+sh_line "typed-ahead for the program"
 sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
 sh_line "terminal-status=42"
 sh_line "for-the-shell"

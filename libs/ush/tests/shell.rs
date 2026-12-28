@@ -2654,6 +2654,10 @@ fn an_interrupt_ends_the_line_and_the_script() {
         // the next line runs again
         assert_eq!(t.out("echo $?"), "130\n", "{line}");
     }
+    // before the first command starts
+    t.sys.typed_interrupt = true;
+    assert_eq!(t.run("echo x; echo y"), (INTERRUPTED, String::new()));
+    assert_eq!(t.out("echo $?"), "130\n");
     t.put("/s.sh", b"echo one\nrun interrupted\necho two\n");
     assert_eq!(t.run("sh /s.sh; echo three"), (INTERRUPTED, "one\n".into()));
     // while the shell itself waits

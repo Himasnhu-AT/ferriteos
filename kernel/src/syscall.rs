@@ -185,6 +185,10 @@ pub const SYS_PEER_DEAD: u64 = 52;
 /// or the group to join, which a spawn looks for again (EPERM: it is gone). Children that fork makes
 /// start in the caller's.
 ///
+/// The only groups to join are those that have a child of the caller, alive or not waited for, and never
+/// that of the session's first process. A process that runs a program of its own (it was spawned, or called
+/// exec) can start a group and join none; a forked one can join its brothers.
+///
 /// ESRCH: no such process, or not one the caller may name; EACCES: the child runs a program of its
 /// own already; EPERM: another session's process or group, or the first process of a session.
 pub const SYS_PROCESS_GROUP: u64 = 120;
@@ -208,8 +212,9 @@ pub const SYS_TTY_OPEN: u64 = 123;
 /// numbers and structures of Linux on aarch64: TCGETS, TCSETS, TCSETSW, TCSETSF, TCFLSH, TIOCGWINSZ,
 /// TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID. Every handle can look,
 /// changing something takes the right to control, and TIOCSCTTY that to send and to receive as well; a
-/// system process cannot make it. ENOTTY: no terminal, not that of the caller's session, or
-/// another request.
+/// system process cannot make it. ENOTTY: no terminal, another request, or, for TIOCGPGRP, TIOCGSID and
+/// TIOCNOTTY, not the terminal of the caller's session. EIO: changing something while another session has
+/// the terminal, or from the background by a process that cannot be stopped for it.
 pub const SYS_TTY_CONTROL: u64 = 124;
 
 // the numbers the filter rules are written in
@@ -484,9 +489,6 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     }
 }
 
-/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
-/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
-/// memory can be shared with a process that changes it on another CPU.
 /// The capabilities of a list of `count` pairs of (handle, rights mask) at `ptr`, as a child gets them.
 fn granted(ptr: u64, count: u64) -> Result<alloc::vec::Vec<Cap>, u64> {
     if count > MAX_SPAWN_CAPS {
@@ -509,6 +511,9 @@ fn granted(ptr: u64, count: u64) -> Result<alloc::vec::Vec<Cap>, u64> {
         .collect()
 }
 
+/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
+/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
+/// memory can be shared with a process that changes it on another CPU.
 fn spawn_image(f: &Frame) -> u64 {
     let (ptr, len, args_ptr, args_len, handle, a5) =
         (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);

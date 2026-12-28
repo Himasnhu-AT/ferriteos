@@ -43,6 +43,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     scenario("a signal before a request", signals_before_a_request);
     scenario("a request whose answer has no place", no_place);
     scenario("a request that was not sent", unsent);
+    scenario("an answer for a thread that has ended", late_answer);
     scenario("SIGCONT for a grandchild", grandchildren);
     scenario("a job full of stopped processes", stopped_processes_count);
     stopped_job_is_ended();
@@ -111,7 +112,10 @@ fn names() -> ! {
     let d = job(|| {
         passes(word(1), 0, "the parent does not go on");
         let c = child(|| exit(OK));
-        check(setpgid(0, getsid(0)) == 0, "cannot leave the group");
+        // out of its group: to a brother, but not to the first process of the session
+        check(setpgid(0, getsid(0)) == EPERM, "joined the shell");
+        let brother = pid_in(2);
+        check(setpgid(0, brother) == 0, "cannot leave the group");
         let t0 = uptime_ms();
         while state_of(c) != '?' {
             check(uptime_ms() < t0 + SOON, "the child does not end");
@@ -122,6 +126,8 @@ fn names() -> ! {
         check(setsid() == getpid() as i64, "the group is still there");
         exit(OK)
     });
+    let brother = job(naps);
+    word(2).store(brother as u64, SeqCst);
     word(1).store(1, SeqCst);
     expect(d, 0, ChildEvent::Ended(OK as i64), "a new session");
     exit(OK)
@@ -520,14 +526,8 @@ fn spawned() -> ! {
 }
 
 extern "C" fn execs(_: usize) -> ! {
-    let mut line = [0u8; 20];
-    let (mut v, mut i) = (getpgid(0) as u64, line.len());
-    while v > 0 {
-        i -= 1;
-        line[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    let group = core::str::from_utf8(&line[i..]).unwrap_or("");
+    let mut line = [0; 20];
+    let group = decimal(getpgid(0) as u64, &mut line);
     exec_embedded("jobcheck", &["after-exec", group]);
     exit(1)
 }
@@ -748,6 +748,46 @@ fn unsent() -> ! {
         }
     }
     exit(OK)
+}
+
+/// An answer that comes too late waits for the thread that asked. When that thread ends, whoever sends the
+/// answer is told, also if the thread tried another request in the meantime that was not sent.
+fn late_answer() -> ! {
+    server();
+    child(|| {
+        word(1).store(1, SeqCst);
+        check(question(EPS[0].load(SeqCst), SOON) > 0, "no request");
+        naps()
+    });
+    passes(word(1), 0, "the server does not run");
+    start(asks_twice, 0);
+    passes(word(2), 0, "the thread does not ask");
+    let late = child(|| {
+        let r = send_timeout(EPS[1].load(SeqCst), b"answer", NO_CAP, SOON);
+        check(r == EPIPE, "nobody said that the thread has ended");
+        exit(OK)
+    });
+    let t0 = uptime_ms();
+    while state_of(late) != 'B' {
+        check(uptime_ms() < t0 + SOON, "the answer does not wait");
+        sleep_ms(5);
+    }
+    word(3).store(1, SeqCst);
+    expect(late, 0, ChildEvent::Ended(OK as i64), "the late answer");
+    exit(OK)
+}
+
+extern "C" fn asks_twice(_: usize) -> ! {
+    let mut b = [0u8; 256];
+    let (ep, reply) = (EPS[0].load(SeqCst), EPS[1].load(SeqCst));
+    let r = call(ep, b"question", NO_CAP, reply, &mut b, 200).0;
+    check(r == ETIMEDOUT, "an answer from nobody");
+    passes(word(0), 0, "the request was not taken");
+    let r = call(ep, b"question", NO_CAP, reply, &mut b, 20).0;
+    check(r == ETIMEDOUT, "somebody took the second request");
+    word(2).store(1, SeqCst);
+    passes(word(3), 0, "the answer does not come");
+    thread_exit()
 }
 
 extern "C" fn asks_nobody(_: usize) -> ! {

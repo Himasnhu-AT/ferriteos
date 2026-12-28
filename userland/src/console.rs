@@ -19,8 +19,10 @@ impl PipeConsole {
 }
 
 impl Console for PipeConsole {
+    /// One byte at a time: what was typed behind the end of a line is for the program that the line starts.
     fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, IoError> {
-        match stream_read(self.input, buf, timeout_ms) {
+        let one = buf.len().min(1);
+        match stream_read(self.input, &mut buf[..one], timeout_ms) {
             n if n > 0 => Ok(n as usize),
             ETIMEDOUT => Err(IoError::Timeout),
             // a signal that the program handles: nothing was read, as if nothing had been typed yet
