@@ -92,13 +92,29 @@ extern "C" fn limit_thread(_: usize) {
     }
 }
 
+/// The number of free kernel stacks when no finished thread still has one. [settle] is not enough for that: it
+/// waits for the memory of processes, and the scheduler takes a thread's record and stack away later.
+fn stacks_at_rest() -> usize {
+    settle();
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot().iter().any(|t| t.2 == sched::State::Dead) {
+        assert!(
+            desktop::uptime_ms() < t0 + PATIENCE_MS,
+            "finished threads were not reaped"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    mm::kstack::free_slots()
+}
+
 /// The scheduler holds [sched::MAX_THREADS] threads at once, all of them run, and the next spawn is
 /// refused (for a kernel thread and for a user program alike); finished threads give everything back.
 fn thread_limit_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
-    settle();
+    let slots = stacks_at_rest();
     let base = sched::snapshot().len();
-    let (frames, slots) = (mm::frame::free_count(), mm::kstack::free_slots());
+    let frames = mm::frame::free_count();
     LIMIT_RAN.store(0, Relaxed);
     LIMIT_RELEASE.store(false, Relaxed);
     let mut ids = alloc::vec::Vec::with_capacity(sched::MAX_THREADS);
@@ -674,7 +690,7 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
 
 /// Memory management seen from user programs: mmap, demand paging, copy-on-write.
 fn mm_selftest() {
-    let slots = mm::kstack::free_slots();
+    let slots = stacks_at_rest();
     run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
     run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
     run_probe(
