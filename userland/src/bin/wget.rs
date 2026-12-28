@@ -22,8 +22,8 @@ use userland::*;
 /// Prints "wget: HTTP <status>, <n> bytes, crc32 <hex>". Exit 0 for a complete 2xx response, 1 for
 /// anything else (a redirect shows its Location), 2 for bad usage.
 const TIMEOUT_MS: u64 = 15_000;
-/// The kernel's entropy call refuses more than this per request.
-const SEED_LEN: usize = 96;
+/// Random bytes for one handshake: hello random, session id, x25519 secret, P-256 key material.
+const SEED_LEN: usize = 32 + 32 + 32 + 48;
 const HS_LEN: usize = 16 * 1024;
 const OUT_LEN: usize = 17 * 1024;
 const PLAIN_LEN: usize = 16 * 1024;
@@ -358,10 +358,12 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             random: [0; 32],
             session_id: [0; 32],
             x25519_secret: [0; 32],
+            p256_random: [0; 48],
         };
         seed.random.copy_from_slice(&seed_bytes[..32]);
         seed.session_id.copy_from_slice(&seed_bytes[32..64]);
-        seed.x25519_secret.copy_from_slice(&seed_bytes[64..]);
+        seed.x25519_secret.copy_from_slice(&seed_bytes[64..96]);
+        seed.p256_random.copy_from_slice(&seed_bytes[96..]);
         seed_bytes.fill(0);
         core::hint::black_box(&seed_bytes);
         let policy = match opts.trust {

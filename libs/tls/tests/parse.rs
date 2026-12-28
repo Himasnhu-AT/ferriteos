@@ -2,10 +2,10 @@
 
 mod common;
 use common::*;
-use tls::client_hello::{self, Params};
+use tls::client_hello::{self, GROUP_SECP256R1, GROUP_X25519, Params};
 use tls::config::SIG_ALGS_VERIFIED;
 use tls::der::{self, Der};
-use tls::handshake::{self, HRR_RANDOM};
+use tls::handshake::{self, HRR_RANDOM, HelloRetryRequest, KeyShare, ServerHello, ServerReply};
 use tls::schedule::{self, Secret};
 use tls::x509::{Certificate, dns_name_matches};
 use tls::{CipherSuite, Error};
@@ -191,7 +191,8 @@ fn client_hello_layout_and_output_bounds() {
         random: &random,
         session_id: &sid,
         server_name: "example.test",
-        x25519_public: &key,
+        share: (GROUP_X25519, &key),
+        cookie: None,
         suites: &[
             CipherSuite::Chacha20Poly1305Sha256,
             CipherSuite::Aes128GcmSha256,
@@ -211,22 +212,46 @@ fn client_hello_layout_and_output_bounds() {
     assert_eq!(m[38], 32);
     assert_eq!(&m[39..71], &sid);
     assert_eq!(&m[71..79], &[0, 4, 0x13, 0x03, 0x13, 0x01, 1, 0]);
-    // Extensions: exactly SNI, supported_versions(1.3 only), groups(x25519), sigalgs(ed25519), key_share.
-    let tail = &m[79..];
-    let total = u16::from_be_bytes([tail[0], tail[1]]) as usize;
-    assert_eq!(total, tail.len() - 2);
-    let mut types = vec![];
-    let mut e = &tail[2..];
-    while !e.is_empty() {
-        let l = u16::from_be_bytes([e[2], e[3]]) as usize;
-        types.push((u16::from_be_bytes([e[0], e[1]]), e[4..4 + l].to_vec()));
-        e = &e[4 + l..];
-    }
+    // Extensions: exactly SNI, supported_versions(1.3 only), groups(x25519, P-256), sigalgs(ed25519),
+    // key_share.
+    let extensions = |m: &[u8]| {
+        let tail = &m[79..];
+        let total = u16::from_be_bytes([tail[0], tail[1]]) as usize;
+        assert_eq!(total, tail.len() - 2);
+        let mut types = vec![];
+        let mut e = &tail[2..];
+        while !e.is_empty() {
+            let l = u16::from_be_bytes([e[2], e[3]]) as usize;
+            types.push((u16::from_be_bytes([e[0], e[1]]), e[4..4 + l].to_vec()));
+            e = &e[4 + l..];
+        }
+        types
+    };
+    let types = extensions(m);
     let ids: Vec<u16> = types.iter().map(|t| t.0).collect();
     assert_eq!(ids, vec![0, 43, 10, 13, 51]);
     assert_eq!(types[1].1, vec![2, 3, 4]);
-    assert_eq!(types[2].1, vec![0, 2, 0, 0x1d]);
+    assert_eq!(types[2].1, vec![0, 4, 0, 0x1d, 0, 0x17]);
     assert_eq!(types[3].1, vec![0, 2, 8, 7]);
+    assert_eq!(types[4].1, [&[0, 36, 0, 0x1d, 0, 32][..], &key].concat());
+    // The second hello after a retry: another share and the cookie, nothing else.
+    let point = [4u8; 65];
+    let q = Params {
+        share: (GROUP_SECP256R1, &point),
+        cookie: Some(b"abc"),
+        ..p
+    };
+    let mut out2 = [0u8; 512];
+    let n2 = client_hello::build(&q, &mut out2).unwrap();
+    assert_eq!(out2[4..79], m[4..79]);
+    let mut second = extensions(&out2[..n2]);
+    assert_eq!(second[..4], types[..4]);
+    assert_eq!(second.remove(4), (44, vec![0, 3, b'a', b'b', b'c']));
+    assert_eq!(
+        second.remove(4).1,
+        [&[0, 69, 0, 0x17, 0, 65][..], &point].concat()
+    );
+    assert!(second.len() == 4);
     for cut in 0..n {
         let mut small = vec![0u8; cut];
         assert_eq!(
@@ -243,7 +268,8 @@ fn client_hello_layout_and_output_bounds() {
                 random: &random,
                 session_id: &sid,
                 server_name: "",
-                x25519_public: &key,
+                share: p.share,
+                cookie: None,
                 suites: p.suites,
                 sig_algs: p.sig_algs,
             }
@@ -279,9 +305,16 @@ fn server_hello_parser() {
     let sid = [2u8; 32];
     let offered = [CipherSuite::Aes128GcmSha256];
     let ok = server_hello_body([1; 32], &sid, 0x1301, &good_exts());
-    let sh = handshake::parse_server_hello(&ok, &sid, &offered).unwrap();
-    assert_eq!(sh.suite, CipherSuite::Aes128GcmSha256);
-    assert_eq!(sh.x25519_public, [0x42; 32]);
+    let hello = |share| {
+        Ok(ServerReply::Hello(ServerHello {
+            suite: CipherSuite::Aes128GcmSha256,
+            share,
+        }))
+    };
+    assert_eq!(
+        handshake::parse_server_hello(&ok, &sid, &offered),
+        hello(KeyShare::X25519([0x42; 32]))
+    );
     // Every strict prefix is an error, and so is trailing data.
     for n in 0..ok.len() {
         assert!(
@@ -292,79 +325,213 @@ fn server_hello_parser() {
     let mut t = ok.clone();
     t.push(0);
     assert!(handshake::parse_server_hello(&t, &sid, &offered).is_err());
-    let p = |b: &[u8]| handshake::parse_server_hello(b, &sid, &offered);
-    assert_eq!(
-        p(&server_hello_body(HRR_RANDOM, &sid, 0x1301, &good_exts())),
-        Err(Error::HelloRetryRequest)
-    );
+    fn parse<'a>(
+        sid: &[u8],
+        offered: &[CipherSuite],
+        b: &'a [u8],
+    ) -> Result<ServerReply<'a>, Error> {
+        handshake::parse_server_hello(b, sid, offered)
+    }
+    macro_rules! p {
+        ($b:expr) => {
+            parse(&sid, &offered, $b)
+        };
+    }
     let mut dg = [1u8; 32];
     dg[24..].copy_from_slice(b"DOWNGRD\x00");
     assert_eq!(
-        p(&server_hello_body(dg, &sid, 0x1301, &good_exts())),
+        p!(&server_hello_body(dg, &sid, 0x1301, &good_exts())),
         Err(Error::DowngradeDetected)
     );
     dg[31] = 1;
     assert_eq!(
-        p(&server_hello_body(dg, &sid, 0x1301, &good_exts())),
+        p!(&server_hello_body(dg, &sid, 0x1301, &good_exts())),
         Err(Error::DowngradeDetected)
     );
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1302, &good_exts())),
+        p!(&server_hello_body([1; 32], &sid, 0x1302, &good_exts())),
         Err(Error::UnsupportedCipherSuite)
     );
     assert_eq!(
-        p(&server_hello_body([1; 32], &[2; 31], 0x1301, &good_exts())),
+        p!(&server_hello_body([1; 32], &[2; 31], 0x1301, &good_exts())),
         Err(Error::SessionIdMismatch)
     );
     assert_eq!(
-        p(&server_hello_body([1; 32], &[], 0x1301, &good_exts())),
+        p!(&server_hello_body([1; 32], &[], 0x1301, &good_exts())),
         Err(Error::SessionIdMismatch)
     );
     // Version 1.2 only.
     let mut e12 = good_exts();
     e12[5] = 3;
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1301, &e12)),
+        p!(&server_hello_body([1; 32], &sid, 0x1301, &e12)),
         Err(Error::VersionNotTls13)
     );
     // No supported_versions at all.
     let only_ks = good_exts()[6..].to_vec();
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1301, &only_ks)),
+        p!(&server_hello_body([1; 32], &sid, 0x1301, &only_ks)),
         Err(Error::VersionNotTls13)
     );
     // No key_share.
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1301, &good_exts()[..6])),
+        p!(&server_hello_body([1; 32], &sid, 0x1301, &good_exts()[..6])),
         Err(Error::MissingExtension)
     );
-    // Wrong group, short key.
+    // P-256: 65 bytes, no more and no fewer.
+    let p256 = |n: u8| {
+        let mut e = vec![0, 43, 0, 2, 3, 4, 0, 51, 0, n + 4, 0, 0x17, 0, n];
+        e.extend(vec![4u8; n as usize]);
+        server_hello_body([1; 32], &sid, 0x1301, &e)
+    };
+    assert_eq!(p!(&p256(65)), hello(KeyShare::Secp256r1([4; 65])));
+    for n in [0, 32, 33, 64, 66] {
+        assert_eq!(p!(&p256(n)), Err(Error::IllegalParameter), "{n}");
+    }
+    // Wrong group (P-384), short key.
     let mut g = good_exts();
-    g[11] = 0x17;
+    g[11] = 0x18;
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1301, &g)),
+        p!(&server_hello_body([1; 32], &sid, 0x1301, &g)),
         Err(Error::UnsupportedGroup)
     );
     let mut short = vec![0, 43, 0, 2, 3, 4, 0, 51, 0, 35, 0, 0x1d, 0, 31];
     short.extend([1u8; 31]);
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1301, &short)),
+        p!(&server_hello_body([1; 32], &sid, 0x1301, &short)),
         Err(Error::IllegalParameter)
     );
     // An extension nobody asked for.
     let mut extra = good_exts();
     extra.extend([0, 0x10, 0, 0]);
     assert_eq!(
-        p(&server_hello_body([1; 32], &sid, 0x1301, &extra)),
+        p!(&server_hello_body([1; 32], &sid, 0x1301, &extra)),
         Err(Error::UnsupportedExtension)
     );
     // Compression, legacy_version.
     let mut c = ok.clone();
     c[2 + 32 + 1 + 32 + 2] = 1;
-    assert!(p(&c).is_err());
+    assert!(p!(&c).is_err());
     let mut v = ok.clone();
     v[1] = 2;
-    assert!(p(&v).is_err());
+    assert!(p!(&v).is_err());
+}
+
+#[test]
+fn hello_retry_request_parser() {
+    let sid = [2u8; 32];
+    let offered = [CipherSuite::Aes128GcmSha256];
+    let p = |b: &[u8]| {
+        handshake::parse_server_hello(b, &sid, &offered).map(|r| match r {
+            ServerReply::Retry(HelloRetryRequest {
+                suite,
+                group,
+                cookie,
+            }) => {
+                assert_eq!(suite, CipherSuite::Aes128GcmSha256);
+                (group, cookie.map(<[u8]>::to_vec))
+            }
+            ServerReply::Hello(_) => panic!("taken for a ServerHello"),
+        })
+    };
+    let body = |exts: &[&[u8]]| server_hello_body(HRR_RANDOM, &sid, 0x1301, &exts.concat());
+    const VERSION: &[u8] = &[0, 43, 0, 2, 3, 4];
+    const GROUP: &[u8] = &[0, 51, 0, 2, 0, 0x17];
+    const COOKIE: &[u8] = &[0, 44, 0, 5, 0, 3, 7, 8, 9];
+    // Whether a request makes sense is for the client to say; the parser takes all four forms.
+    let c = Some(vec![7, 8, 9]);
+    assert_eq!(p(&body(&[VERSION])), Ok((None, None)));
+    assert_eq!(p(&body(&[VERSION, GROUP])), Ok((Some(0x17), None)));
+    assert_eq!(p(&body(&[COOKIE, VERSION])), Ok((None, c.clone())));
+    let full = body(&[VERSION, COOKIE, GROUP]);
+    assert_eq!(p(&full), Ok((Some(0x17), c)));
+    for n in 0..full.len() {
+        assert!(p(&full[..n]).is_err(), "prefix {n}");
+    }
+    let bad: [(&[&[u8]], Error); 12] = [
+        (&[GROUP], Error::VersionNotTls13),
+        (&[&[0, 43, 0, 2, 3, 3], GROUP], Error::VersionNotTls13),
+        (&[VERSION, GROUP, GROUP], Error::DuplicateExtension),
+        (&[VERSION, COOKIE, COOKIE], Error::DuplicateExtension),
+        (&[VERSION, &[0, 51, 0, 2, 0, 0x18]], Error::UnsupportedGroup),
+        (&[VERSION, &[0, 51, 0, 1, 0]], Error::Truncated),
+        // a whole key share, as in a ServerHello
+        (&[&good_exts()], Error::TrailingData),
+        (&[VERSION, &[0, 44, 0, 2, 0, 0]], Error::BadLength),
+        (&[VERSION, &[0, 44, 0, 0]], Error::Truncated),
+        (&[VERSION, &[0, 44, 0, 4, 0, 1, 7, 7]], Error::TrailingData),
+        (&[VERSION, &[0, 44, 0, 3, 0, 2, 7]], Error::Truncated),
+        (
+            &[VERSION, GROUP, &[0, 0, 0, 0]],
+            Error::UnsupportedExtension,
+        ),
+    ];
+    for (exts, e) in bad {
+        assert_eq!(p(&body(exts)), Err(e), "{exts:?}");
+    }
+    let other =
+        |sid: &[u8], suite| server_hello_body(HRR_RANDOM, sid, suite, &[VERSION, GROUP].concat());
+    assert_eq!(p(&other(&[1; 32], 0x1301)), Err(Error::SessionIdMismatch));
+    assert_eq!(p(&other(&sid, 0x1302)), Err(Error::UnsupportedCipherSuite));
+    // A cookie does not belong in a ServerHello.
+    let hello = [&good_exts()[..], COOKIE].concat();
+    assert_eq!(
+        p(&server_hello_body([1; 32], &sid, 0x1301, &hello)),
+        Err(Error::UnsupportedExtension)
+    );
+}
+
+#[test]
+fn message_hash_stands_for_the_first_hello() {
+    use crypto::sha2::{Sha256, Sha384};
+    let (hello, rest) = (b"any first hello", b"request and more");
+    for suite in [CipherSuite::Aes128GcmSha256, CipherSuite::Aes256GcmSha384] {
+        let mut t = schedule::Transcript::new();
+        t.update(hello);
+        assert_eq!(t.replace_with_message_hash(), Err(Error::WrongState));
+        t.select(suite);
+        t.replace_with_message_hash().unwrap();
+        t.update(rest);
+        let want = if suite == CipherSuite::Aes256GcmSha384 {
+            let inner = Sha384::digest(hello);
+            Sha384::digest(&[&[254, 0, 0, 48][..], &inner, rest].concat()).to_vec()
+        } else {
+            let inner = Sha256::digest(hello);
+            Sha256::digest(&[&[254, 0, 0, 32][..], &inner, rest].concat()).to_vec()
+        };
+        assert_eq!(t.hash().unwrap().as_slice(), want);
+    }
+}
+
+#[test]
+fn long_messages_are_split_into_records() {
+    use tls::record::{MAX_PLAINTEXT, parse_header, split_plaintext};
+    for n in [
+        1,
+        MAX_PLAINTEXT,
+        MAX_PLAINTEXT + 1,
+        3 * MAX_PLAINTEXT,
+        70_000,
+    ] {
+        let msg: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+        let records = n.div_ceil(MAX_PLAINTEXT);
+        let mut buf = vec![0; n + 5 * records];
+        buf[5..5 + n].copy_from_slice(&msg);
+        let mut short = buf[..buf.len() - 1].to_vec();
+        assert_eq!(
+            split_plaintext(&mut short, 22, n),
+            Err(Error::OutputTooSmall)
+        );
+        assert_eq!(split_plaintext(&mut buf, 22, n), Ok(buf.len()));
+        let recs = split_records(&buf);
+        assert_eq!(recs.len(), records);
+        let mut got: Vec<u8> = vec![];
+        for r in recs {
+            assert_eq!(parse_header(&r).unwrap().unwrap().content_type, 22);
+            got.extend(&r[5..]);
+        }
+        assert_eq!(got, msg);
+    }
 }
 
 #[test]
