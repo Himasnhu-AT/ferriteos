@@ -908,7 +908,7 @@ enum Failed {
 impl From<Failed> for FsError {
     fn from(f: Failed) -> FsError {
         match f {
-            Failed::Unanswered(e) | Failed::Answered(e) => e,
+            Failed::Unsent(e) | Failed::Unanswered(e) | Failed::Answered(e) => e,
         }
     }
 }
