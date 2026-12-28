@@ -22,7 +22,8 @@
 //!   prints to the console, not to the shell.
 //! - The words of a command are bounded as they are expanded: by what a program can be started with
 //!   (the limits of [spawnargs]), and by [WORDS_MAX] bytes for all that is held at a time. A pipeline
-//!   has at most [STAGES_MAX] commands.
+//!   has at most [STAGES_MAX] commands. A line, together with the lines that run it, has at most
+//!   [parse::TOKENS_MAX] words and operators.
 //! - Wildcards (`* ? [..]`) are expanded by the shell: sorted, never matching names that start with a
 //!   dot unless the pattern does, and a pattern that matches nothing is an error, not a literal word.
 //!   Quote a word to use it literally.
@@ -66,7 +67,7 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use fsh::parse::{self, Conn, Item, Pipeline, Redir, SegKind, SimpleCmd, Word};
+use fsh::parse::{self, Conn, Item, Pipeline, Redir, Seg, SegKind, SimpleCmd, Word};
 use fsproto::wire::*;
 use psinfo::PsEntry;
 use utilspec::{ErrOut, In, Out, Stage};
@@ -307,6 +308,9 @@ pub struct Shell {
     substituted: Option<i32>,
     /// Bytes of expanded words that are in memory (see [WORDS_MAX]).
     held: usize,
+    /// How many tokens a line may still have, while the lines that run it are held (a script, the
+    /// line that started it).
+    tokens_left: usize,
 }
 
 impl Default for Shell {
@@ -336,6 +340,7 @@ impl Shell {
             substitutions: 0,
             substituted: None,
             held: 0,
+            tokens_left: parse::TOKENS_MAX,
         }
     }
 
@@ -494,16 +499,20 @@ impl Shell {
 
     fn run_line_at<P: Procs>(&mut self, sys: &mut P, at: Option<(&str, usize)>, line: &str) -> i32 {
         self.reap_finished(sys);
-        let items = match parse::parse_strict(line) {
+        let before = self.tokens_left;
+        let items = match parse::parse_strict_within(line, &mut self.tokens_left) {
             Ok(i) => i,
             Err(e) => {
+                self.tokens_left = before;
                 let loc = at.map(|(f, n)| format!("{f}:{n}: ")).unwrap_or_default();
                 Self::err(sys, "sh", &format!("{loc}syntax error: {e}"));
                 self.status = 2;
                 return 2;
             }
         };
-        self.run_items(sys, &items)
+        let status = self.run_items(sys, &items);
+        self.tokens_left = before;
+        status
     }
 
     fn run_items<P: Procs>(&mut self, sys: &mut P, items: &[Item]) -> i32 {
@@ -535,9 +544,20 @@ impl Shell {
     }
 
     /// Expands one word: the `$` expansions, which can run commands, and quotes.
-    fn expand<P: Procs>(&mut self, sys: &mut P, w: &Word) -> Result<Expanded, String> {
+    fn expand<P: Procs>(&mut self, sys: &mut P, segs: &[Seg]) -> Result<Expanded, String> {
+        self.expand_after(sys, "", segs)
+    }
+
+    /// Expands the unquoted text `head` and what follows it in the same word.
+    fn expand_after<P: Procs>(
+        &mut self,
+        sys: &mut P,
+        head: &str,
+        segs: &[Seg],
+    ) -> Result<Expanded, String> {
         let mut out = Expanded::default();
-        for seg in &w.0 {
+        self.expand_text(head, true, &mut out)?;
+        for seg in segs {
             let literal = match seg.kind {
                 SegKind::Single => Some(seg.text.clone()),
                 SegKind::Param => Some(self.value(&seg.text)?),
@@ -549,66 +569,71 @@ impl Shell {
                 out.push_quoted(&text);
                 continue;
             }
-            self.hold(seg.text.len())?;
-            let plain = seg.kind == SegKind::Plain;
-            let mut it = seg.text.chars().peekable();
-            while let Some(c) = it.next() {
-                match c {
-                    '$' => match it.peek().copied() {
-                        Some('?') => {
-                            it.next();
-                            out.push_quoted(&self.status.to_string());
-                        }
-                        Some('!') => {
-                            it.next();
-                            match self.last_bg {
-                                Some(p) => out.push_quoted(&p.to_string()),
-                                None => {
-                                    return Err("$!: no background job has been started".into());
-                                }
-                            }
-                        }
-                        Some(n) if n.is_ascii_alphabetic() || n == '_' => {
-                            let mut name = String::new();
-                            while let Some(&n) = it.peek() {
-                                if !(n.is_ascii_alphanumeric() || n == '_') {
-                                    break;
-                                }
-                                name.push(n);
-                                it.next();
-                            }
-                            let value = self.value(&name)?;
-                            self.hold(value.len())?;
-                            out.push_quoted(&value);
-                        }
-                        other => {
-                            let what: String = other.into_iter().collect();
-                            return Err(format!(
-                                "unsupported expansion '${what}' (only $?, $!, $NAME, ${{NAME}} and $(COMMANDS) exist; quote a literal $ with single quotes)"
-                            ));
-                        }
-                    },
-                    '*' | '?' | '[' if plain => out.push(c, true),
-                    '(' | ')' if plain => {
-                        return Err(format!(
-                            "'{c}' is not supported (quote it to use it literally)"
-                        ));
-                    }
-                    '`' => {
-                        return Err("command substitution with backticks is not supported".into());
-                    }
-                    // unquoted characters stay "active" so a character class can see its `]`, `-` and `!`
-                    c => out.push(c, plain),
-                }
-            }
+            self.expand_text(&seg.text, seg.kind == SegKind::Plain, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Expands `$NAME`, `$?` and `$!` in the text of one segment.
+    fn expand_text(&mut self, text: &str, plain: bool, out: &mut Expanded) -> Result<(), String> {
+        self.hold(text.len())?;
+        let mut it = text.chars().peekable();
+        while let Some(c) = it.next() {
+            match c {
+                '$' => match it.peek().copied() {
+                    Some('?') => {
+                        it.next();
+                        out.push_quoted(&self.status.to_string());
+                    }
+                    Some('!') => {
+                        it.next();
+                        match self.last_bg {
+                            Some(p) => out.push_quoted(&p.to_string()),
+                            None => {
+                                return Err("$!: no background job has been started".into());
+                            }
+                        }
+                    }
+                    Some(n) if n.is_ascii_alphabetic() || n == '_' => {
+                        let mut name = String::new();
+                        while let Some(&n) = it.peek() {
+                            if !(n.is_ascii_alphanumeric() || n == '_') {
+                                break;
+                            }
+                            name.push(n);
+                            it.next();
+                        }
+                        let value = self.value(&name)?;
+                        self.hold(value.len())?;
+                        out.push_quoted(&value);
+                    }
+                    other => {
+                        let what: String = other.into_iter().collect();
+                        return Err(format!(
+                            "unsupported expansion '${what}' (only $?, $!, $NAME, ${{NAME}} and $(COMMANDS) exist; quote a literal $ with single quotes)"
+                        ));
+                    }
+                },
+                '*' | '?' | '[' if plain => out.push(c, true),
+                '(' | ')' if plain => {
+                    return Err(format!(
+                        "'{c}' is not supported (quote it to use it literally)"
+                    ));
+                }
+                '`' => {
+                    return Err("command substitution with backticks is not supported".into());
+                }
+                // unquoted characters stay "active" so a character class can see its `]`, `-` and `!`
+                c => out.push(c, plain),
+            }
+        }
+        Ok(())
     }
 
     fn expand_cmd<P: Procs>(&mut self, sys: &mut P, c: &SimpleCmd) -> Result<StageCmd, String> {
         let mut args: Vec<String> = Vec::new();
         for (i, w) in c.words.iter().enumerate() {
-            let e = self.expand(sys, w)?;
+            let e = self.expand(sys, &w.0)?;
             if let Some(pattern) = e.pattern() {
                 if i == 0 {
                     return Err("a wildcard in a command name is not supported".into());
@@ -629,7 +654,8 @@ impl Shell {
                 redirs.push((*r, String::new()));
                 continue;
             }
-            let e = self.expand(sys, w.as_ref().ok_or("missing redirection target")?)?;
+            let w = w.as_ref().ok_or("missing redirection target")?;
+            let e = self.expand(sys, &w.0)?;
             if e.pattern().is_some() {
                 return Err(
                     "a wildcard in a redirection target is not supported (quote it to use it literally)"
@@ -656,11 +682,11 @@ impl Shell {
     fn assign<P: Procs>(&mut self, sys: &mut P, p: &Pipeline, bg: bool) -> Option<i32> {
         let mut found = None;
         for c in &p.cmds {
-            if let Some((name, value)) = c.words.first().and_then(assignment) {
-                found = Some((c, name, value));
+            if let Some((name, head, rest)) = c.words.first().and_then(assignment) {
+                found = Some((c, name, head, rest));
             }
         }
-        let (c, name, value) = found?;
+        let (c, name, head, rest) = found?;
         if p.cmds.len() != 1 || c.words.len() != 1 || !c.redirs.is_empty() || bg {
             Self::err(
                 sys,
@@ -673,7 +699,7 @@ impl Shell {
         }
         self.substituted = None;
         let result = self
-            .expand(sys, &value)
+            .expand_after(sys, head, rest)
             .and_then(|e| self.set_var(name, &e.text));
         match result {
             Ok(()) => Some(self.substituted.unwrap_or(0)),
@@ -1038,20 +1064,12 @@ fn valid_var_name(s: &str) -> bool {
         && s.len() <= VAR_NAME_MAX
 }
 
-/// `NAME=value` (the name unquoted): the name and the word holding the value.
-fn assignment(w: &Word) -> Option<(&str, Word)> {
-    let first = w.plain_text()?;
-    let (name, rest) = first.split_once('=')?;
-    if !valid_var_name(name) {
-        return None;
-    }
-    let mut value = w.clone();
-    if rest.is_empty() {
-        value.0.remove(0);
-    } else {
-        value.0[0].text = String::from(rest);
-    }
-    Some((name, value))
+/// `NAME=value` (the name unquoted): the name, the unquoted text that the value begins with, and the
+/// rest of the value. Nothing is copied: the commands of a `$(...)` in it can be as long as the line, and
+/// a copy would be held at every level while they run.
+fn assignment(w: &Word) -> Option<(&str, &str, &[Seg])> {
+    let (name, head) = w.plain_text()?.split_once('=')?;
+    valid_var_name(name).then(|| (name, head, &w.0[1..]))
 }
 
 /// Where standard error goes, from the redirects in the order written (the last one about standard

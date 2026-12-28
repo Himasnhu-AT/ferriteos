@@ -218,7 +218,16 @@ pub const TABLE: &[Rule] = &[
             "listening socket, receive; the new socket has no more rights",
         )],
     ),
-    rule(45, "SOCK_SEND", Open, &[Held("socket, send")]),
+    // connect and network: only for a datagram with a destination of its own
+    rule(
+        45,
+        "SOCK_SEND",
+        Open,
+        &[
+            Held("socket, send; connect to name a destination"),
+            Check::Network,
+        ],
+    ),
     rule(46, "SOCK_RECV", Open, &[Held("socket, receive")]),
     rule(47, "SHUTDOWN", Open, &[Held("socket, send")]),
     rule(48, "RESOLVE", Gate::Network, &[]),
