@@ -108,7 +108,7 @@ fn serve(reply: &mut u64, silent: bool) -> bool {
 }
 
 /// A file service that comes late for one request of each session and does not answer it.
-extern "C" fn late_service(_: usize) -> ! {
+fn late_service() -> ! {
     let mut b = [0u8; 256];
     let mut reply = NO_CAP;
     loop {
@@ -138,17 +138,18 @@ extern "C" fn late_service(_: usize) -> ! {
 /// A program that is about to end waits [TOGETHER_MS] for the file service and no longer, also when the
 /// service takes the request late and then does not answer.
 fn hurried_client() {
-    const STACK: u64 = 4 * PAGE_SIZE;
-    static SERVICE: AtomicU32 = AtomicU32::new(u32::MAX);
     let (files, bell) = (ep_create(), ep_create());
-    let stack = mmap(0, STACK, PROT_READ | PROT_WRITE, NO_CAP, 0);
-    if files < 0 || bell < 0 || stack < 0 {
+    if files < 0 || bell < 0 {
         exit(40);
     }
     FILES.store(files as u64, Ordering::Release);
     BELL.store(bell as u64, Ordering::Release);
-    if thread_create(late_service, stack as u64 + STACK, 0, SERVICE.as_ptr()) <= 0 {
-        exit(41);
+    // a process of its own: nobody waits for an answer that only its own process could send
+    let service = fork();
+    match service {
+        0 => late_service(),
+        ..0 => exit(41),
+        _ => {}
     }
     let late = Err(FsError(ETIMEDOUT as i32));
     let mut best = u64::MAX;
@@ -176,11 +177,22 @@ fn hurried_client() {
         }
         fs.close();
         if best <= TOGETHER_MS + 20 {
+            if kill(service) != 0 || wait_timeout(5000) != (service, 137) {
+                exit(48);
+            }
             return;
         }
     }
     uprintln!("timeouts: the last requests took {best} ms instead of {TOGETHER_MS}");
     exit(47)
+}
+
+/// Ends the program with the number of the check that failed.
+fn exit(code: u64) -> ! {
+    if code != 0 {
+        uprintln!("timeouts: check {code} failed");
+    }
+    userland::exit(code)
 }
 
 #[unsafe(no_mangle)]
