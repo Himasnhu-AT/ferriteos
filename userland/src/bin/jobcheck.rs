@@ -315,9 +315,10 @@ fn sleeper() -> ! {
     let pid = job(|| {
         let t0 = uptime_ms();
         word(0).store(1, SeqCst);
-        let r = syscall(SYS_SLEEP, 600, 0, 0);
+        // long enough for the stop to come in time on a slow machine
+        let r = syscall(SYS_SLEEP, 3000, 0, 0);
         check(r == 0, "the stop interrupted a sleep");
-        check(uptime_ms() >= t0 + 600, "the sleep was cut short");
+        check(uptime_ms() >= t0 + 3000, "the sleep was cut short");
         exit(OK)
     });
     passes(word(0), 0, "the child does not run");
