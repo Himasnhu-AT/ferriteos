@@ -1484,6 +1484,7 @@ pub fn output_child() -> ! {
 /// Mode `no-login-service`, run from a session's shell: what the shell starts has no way to the login
 /// service, which the shell itself has. Nor can it ask the kernel about other users' processes.
 pub fn no_login_service() -> ! {
+    stdio::attach();
     let mut m = [0u8; authproto::MAX_MSG];
     let request = authproto::Request::DeleteUser { user: "root" };
     let n = request.encode(&mut m).unwrap_or(0);
