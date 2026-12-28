@@ -31,7 +31,8 @@ pub const SYS_NET_INFO: u64 = 19;
 pub const SYS_NET_PING: u64 = 20;
 /// a0 = 0: the caller's sandbox identity, x0 = class (sandbox::Class number), x1 = uid | spawn depth
 /// << 32. a0 = 1: x0 = pages the caller's job holds, x1 = the job's limit. a0 = 2: the syscall filter
-/// of the caller's child with pid a1, x0 = 0, x1 = calls 0 to 63, x2 = calls 64 to 127.
+/// of the caller's child with pid a1, x0 = 0, x1 = calls 0 to 63, x2 = calls 64 to 127. a0 = 4: x0 =
+/// live processes that run as the uid a1 (EPERM unless the caller is a system process).
 pub const SYS_SANDBOX_INFO: u64 = 21;
 pub const SYS_PIPE: u64 = 22;
 pub const SYS_STREAM_READ: u64 = 23;
@@ -1881,6 +1882,12 @@ fn dispatch(f: &mut Frame) {
                 (f.x[1], f.x[2]) = (endpoints as u64, shm as u64);
                 crate::mm::frame::free_count() as u64
             }
+            // live processes that run as the uid a1, for the service that deletes accounts
+            4 => match u32::try_from(a1) {
+                _ if sched::with_current(|t| t.ident.class != sandbox::Class::System) => EPERM,
+                Ok(uid) => sched::live_with_uid(uid) as u64,
+                Err(_) => EINVAL,
+            },
             _ => EINVAL,
         },
         // x0 = size in blocks, x1 = 1 for a read-only device

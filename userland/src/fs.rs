@@ -21,6 +21,8 @@ pub struct Fs {
     reply: Cell<u64>,
     /// The transfer buffer, kept to attach it again (see [Fs::reattach]).
     shm: u64,
+    /// Where the transfer buffer is mapped.
+    buffer: u64,
     /// The last request was sent and its answer not received: the service can still be busy with it,
     /// and with the buffer.
     owed: Cell<bool>,
@@ -28,6 +30,8 @@ pub struct Fs {
     number: Cell<u64>,
     /// Counts the sessions the service had for this client: a file is open in one of them.
     session: Cell<u16>,
+    /// The time ([uptime_ms]) after which no answer is waited for any more, see [Fs::hurry].
+    until: Cell<u64>,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -41,6 +45,12 @@ fn wire(e: WireError) -> FsError {
 impl Fs {
     /// Connects through `ep`, a send capability whose badge identifies this client to the server.
     pub fn connect(ep: u64) -> Res<Fs> {
+        Fs::connect_at(ep, SHM_BASE)
+    }
+
+    /// [Fs::connect] for a session next to the one that has its transfer buffer at the usual address:
+    /// this one has it at `buffer`, which must be free for [BUF_SIZE] bytes of shared memory.
+    pub fn connect_at(ep: u64, buffer: u64) -> Res<Fs> {
         let reply = ep_create();
         if reply < 0 {
             return Err(FsError(reply as i32));
@@ -49,30 +59,36 @@ impl Fs {
             ep,
             reply: Cell::new(reply as u64),
             shm: NO_CAP,
+            buffer,
             owed: Cell::new(false),
             number: Cell::new(0),
             session: Cell::new(0),
+            until: Cell::new(u64::MAX),
         };
-        // 1. give the server a send-only endpoint to answer on
-        let tx = cap_derive(fs.reply.get(), R_SEND | R_GRANT);
-        if tx < 0 {
-            return Err(FsError(tx as i32));
+        match fs.attach() {
+            Ok(()) => Ok(fs),
+            Err(e) => {
+                // the next attempt needs the address, and handles
+                fs.close();
+                Err(e)
+            }
         }
-        let r = fs.call_with(Request::AttachReply, tx as u64);
-        cap_close(tx as u64);
-        fs.number.set(r?.a);
-        // 2. share the transfer buffer
+    }
+
+    /// Gives the service an endpoint to answer on, then the transfer buffer.
+    fn attach(&mut self) -> Res<()> {
+        self.number.set(self.attach_reply(self.reply.get())?);
         let shm = shm_create(BUF_PAGES as u64);
         if shm < 0 {
             return Err(FsError(shm as i32));
         }
-        let m = shm_map(shm as u64, SHM_BASE);
+        let m = shm_map(shm as u64, self.buffer);
         if m < 0 {
+            cap_close(shm as u64);
             return Err(FsError(m as i32));
         }
-        fs.shm = shm as u64;
-        fs.attach_buffer()?;
-        Ok(fs)
+        self.shm = shm as u64;
+        self.attach_buffer()
     }
 
     fn attach_buffer(&self) -> Res<()> {
@@ -134,9 +150,23 @@ impl Fs {
         let r = Request::AttachReply
             .encode(&mut m)
             .map_err(wire)
-            .and_then(|n| Ok(exchange(self.ep, reply, &m[..n], tx as u64)?));
+            .and_then(|n| {
+                Ok(exchange(
+                    self.ep,
+                    reply,
+                    &m[..n],
+                    tx as u64,
+                    self.until.get(),
+                )?)
+            });
         cap_close(tx as u64);
         r.map(|(r, _)| r.a)
+    }
+
+    /// For a program that is about to end: all requests from now on have `ms` together, instead of
+    /// [CALL_TIMEOUT_MS] each. When the time is up they are not sent any more, and fail with ETIMEDOUT.
+    pub fn hurry(&self, ms: u64) {
+        self.until.set(uptime_ms().saturating_add(ms));
     }
 
     /// Makes sure that the service is done with the last request, before the buffer is used for the
@@ -153,8 +183,11 @@ impl Fs {
     /// can be opened in this process) and the reply endpoint is closed. The caller ends the identity
     /// at the service (unbind or revoke) and closes the capability it connected with.
     pub fn close(self) {
-        shm_unmap(SHM_BASE);
-        cap_close(self.shm);
+        // without a buffer of its own there may be another session's at that address
+        if self.shm != NO_CAP {
+            shm_unmap(self.buffer);
+            cap_close(self.shm);
+        }
         cap_close(self.reply.get());
     }
 
@@ -187,9 +220,10 @@ impl Fs {
             if self.shm == NO_CAP {
                 return Err(FsError(EPROTO));
             }
-            fill_buffer(&spill[..spilled]);
+            self.fill_buffer(&spill[..spilled]);
         }
-        exchange(self.ep, self.reply.get(), &m[..n], xfer).map_err(|f| {
+        let until = self.until.get();
+        exchange(self.ep, self.reply.get(), &m[..n], xfer, until).map_err(|f| {
             if matches!(f, Failed::Unanswered(_)) {
                 self.owed.set(true);
             }
@@ -286,7 +320,7 @@ impl Fs {
             0 => Ok(None),
             FsStat::BYTES => {
                 let mut b = [0u8; FsStat::BYTES];
-                take_buffer(&mut b);
+                self.take_buffer(&mut b);
                 Ok(Some((FsStat::from_bytes(&b), r.b == 1)))
             }
             _ => Err(FsError(EPROTO)),
@@ -316,7 +350,7 @@ impl Fs {
             buf: [0u8; MAX_NAME],
             len,
         };
-        take_buffer(&mut name.buf[..len]);
+        self.take_buffer(&mut name.buf[..len]);
         check_string(&name.buf[..len])?;
         Ok(Some(name))
     }
@@ -364,7 +398,7 @@ impl Fs {
         };
         match r.buffered() {
             Some(len) if len > INLINE_MAX && len <= MAX_PATH => {
-                take_buffer(&mut t.buf[..len]);
+                self.take_buffer(&mut t.buf[..len]);
                 t.len = len;
             }
             Some(_) => return Err(FsError(EPROTO)),
@@ -379,12 +413,25 @@ impl Fs {
     }
 }
 
-/// Copies the answer to the last request out of the buffer shared with the file service.
-fn take_buffer(out: &mut [u8]) {
-    assert!(out.len() <= BUF_SIZE);
-    // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at SHM_BASE by Fs::connect, out fits
-    // it, and the server is idle until the next request.
-    unsafe { core::ptr::copy_nonoverlapping(shm_slice(), out.as_mut_ptr(), out.len()) };
+impl Fs {
+    /// Copies the answer to the last request out of the buffer shared with the file service.
+    fn take_buffer(&self, out: &mut [u8]) {
+        assert!(self.shm != NO_CAP && out.len() <= BUF_SIZE);
+        // SAFETY: the transfer buffer of BUF_SIZE bytes is mapped at this address since `shm` was set
+        // and until the session is closed, out fits it, and the server is idle until the next request.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.buffer as *const u8, out.as_mut_ptr(), out.len())
+        };
+    }
+
+    /// Puts the data of the next request into the buffer shared with the file service.
+    fn fill_buffer(&self, data: &[u8]) {
+        assert!(self.shm != NO_CAP && data.len() <= BUF_SIZE);
+        // SAFETY: as in take_buffer: the buffer is mapped, and the data fits it.
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.buffer as *mut u8, data.len())
+        };
+    }
 }
 
 /// A string the service answered with: anything but UTF-8 without NUL is a protocol error.
@@ -395,13 +442,6 @@ fn check_string(b: &[u8]) -> Res<&str> {
     }
 }
 
-/// Puts the data of the next request into the buffer shared with the file service.
-fn fill_buffer(data: &[u8]) {
-    assert!(data.len() <= BUF_SIZE);
-    // SAFETY: as in read: the buffer is mapped, and the data fits it.
-    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), shm_slice(), data.len()) };
-}
-
 impl fsproto::sysfs::SystemFs for Fs {
     fn size(&mut self, path: &str) -> Result<Option<u64>, i32> {
         match self.stat(path) {
@@ -409,6 +449,20 @@ impl fsproto::sysfs::SystemFs for Fs {
             Err(FsError(ENOENT)) => Ok(None),
             Err(e) => Err(e.0),
         }
+    }
+    fn read_all(&mut self, path: &str, buf: &mut [u8]) -> Result<Option<usize>, i32> {
+        let f = match self.open(path, O_READ) {
+            Ok(f) => f,
+            Err(FsError(ENOENT)) => return Ok(None),
+            Err(e) => return Err(e.0),
+        };
+        let n = f.read(0, buf).map_err(|e| e.0)?;
+        // a full buffer may be all of the file or not
+        if n == buf.len() && f.read(n as u64, &mut [0]).map_err(|e| e.0)? != 0 {
+            return Err(EINVAL);
+        }
+        f.close().map_err(|e| e.0)?;
+        Ok(Some(n))
     }
     fn mkdir(&mut self, path: &str) -> Result<(), i32> {
         Fs::mkdir(self, path).map_err(|e| e.0)
@@ -591,10 +645,6 @@ pub struct File<'a> {
     h: u32,
 }
 
-fn shm_slice() -> *mut u8 {
-    SHM_BASE as *mut u8
-}
-
 impl File<'_> {
     pub fn handle(&self) -> u32 {
         self.h
@@ -680,7 +730,7 @@ impl File<'_> {
             if n > want {
                 return Err(FsError(EPROTO));
             }
-            take_buffer(&mut buf[done..done + n]);
+            self.fs.take_buffer(&mut buf[done..done + n]);
             done += n;
             if n < want {
                 break; // end of file
@@ -695,7 +745,7 @@ impl File<'_> {
         let mut done = 0;
         while done < data.len() {
             let n = (data.len() - done).min(BUF_SIZE);
-            fill_buffer(&data[done..done + n]);
+            self.fs.fill_buffer(&data[done..done + n]);
             let r = self.fs.call(Request::Write {
                 handle,
                 offset: offset + done as u64,
@@ -716,7 +766,7 @@ impl File<'_> {
             return Err(FsError(EINVAL));
         }
         let handle = self.ready()?;
-        fill_buffer(data);
+        self.fs.fill_buffer(data);
         self.fs
             .call(Request::Replace {
                 handle,
@@ -767,11 +817,16 @@ impl Control {
             reply: reply as u64,
         };
         let tx = cap_derive(c.reply, R_SEND | R_GRANT);
-        if tx < 0 {
-            return Err(FsError(tx as i32));
+        let r = if tx < 0 {
+            Err(FsError(tx as i32))
+        } else {
+            let r = c.call(Request::AttachReply, tx as u64);
+            cap_close(tx as u64);
+            r
+        };
+        if r.is_err() {
+            cap_close(c.reply);
         }
-        let r = c.call(Request::AttachReply, tx as u64);
-        cap_close(tx as u64);
         r.map(|_| c)
     }
 
@@ -891,7 +946,7 @@ fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
 fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
     let mut m = [0u8; MAX_MSG];
     let n = req.encode(&mut m).map_err(wire)?;
-    Ok(exchange(ep, reply, &m[..n], xfer)?)
+    Ok(exchange(ep, reply, &m[..n], xfer, u64::MAX)?)
 }
 
 /// Why a request came to nothing.
@@ -913,10 +968,16 @@ impl From<Failed> for FsError {
     }
 }
 
-fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Failed> {
+/// Sends the request `m` and waits for its answer, for [CALL_TIMEOUT_MS] each but not beyond `until`.
+fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64, until: u64) -> Result<(Reply, i64), Failed> {
     let mut b = [0u8; 256];
     let (n, cap) = loop {
-        match call(ep, m, xfer, reply, &mut b, CALL_TIMEOUT_MS) {
+        // [call] can take this long to send and then again to receive
+        let patience = CALL_TIMEOUT_MS.min(until.saturating_sub(uptime_ms()) / 2);
+        if patience == 0 {
+            return Err(Failed::Unsent(FsError(ETIMEDOUT as i32)));
+        }
+        match call(ep, m, xfer, reply, &mut b, patience) {
             // a signal that this program handles can only end the call before the service has the request
             (errno::EINTR, _) => {}
             // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
@@ -924,6 +985,7 @@ fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Fa
             r => break r,
         }
     };
+    // ETIMEDOUT does not tell whether the service has taken the request
     if n < 0 {
         return Err(Failed::Unanswered(FsError(n as i32)));
     }

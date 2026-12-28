@@ -8,7 +8,8 @@
 //! session is over, all its programs are ended, the serial terminal is reset and keys that were typed
 //! ahead are thrown away.
 //!
-//! Handle 0 is a send capability for authd's request endpoint and handle 1 the capability for
+//! Handle 0 is a send capability for authd's request endpoint (each session's shell gets one of its
+//! own made from it, with the session's badge) and handle 1 the capability for
 //! console input. Options: `--sessions N` leaves
 //! after N completed sessions (used by the boot test); without it login runs forever.
 //!
@@ -119,6 +120,7 @@ fn ask(req: &Request) -> Answer {
             Status::SetupDone => Answer::SetupDone,
             Status::TooShort => Answer::TooShort,
             Status::NoEntropy => Answer::NoEntropy,
+            _ => Answer::Garbled, // an answer to a request this program does not make
         },
         Err(_) => Answer::Garbled,
     };
@@ -298,11 +300,22 @@ fn run_session(user: &str, session: u64, uid: u32, cap: u64, home: &str) -> bool
             // the shell runs as the account's uid through the kernel's checked path: only a system
             // process (this one) can choose a uid, and the shell and everything it starts cannot
             // change it. It gets no console
+            // the shell's own way to the login service: its badge says which session asks, and it is
+            // not for passing on
+            let accounts = cap_derive_badged(0, R_SEND | R_GRANT, session);
             let caps = [
                 (cap, R_SEND),
                 (slave, R_SEND | R_RECV | R_GRANT | R_CONTROL),
+                (accounts as u64, R_SEND),
             ];
-            let pid = spawn_caps_user("sh", &["-t", home], &caps, uid);
+            let pid = if accounts < 0 {
+                accounts
+            } else {
+                spawn_caps_user("sh", &["-t", home], &caps, uid)
+            };
+            if accounts >= 0 {
+                cap_close(accounts as u64);
+            }
             cap_close(cap);
             // the shell has its own: the terminal is to notice when the last program is gone
             cap_close(slave);

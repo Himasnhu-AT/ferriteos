@@ -107,6 +107,11 @@ impl Authenticator {
         &mut self.db
     }
 
+    /// Forgets the failed sign-ins of an account that is gone.
+    pub fn forget(&mut self, name: &str) {
+        self.table.record_success(name);
+    }
+
     /// Blocks needed by authenticate() for the current database: the largest of every stored
     /// hash's parameters and the stand-in's.
     pub fn scratch_blocks(&self) -> usize {
@@ -281,6 +286,41 @@ mod tests {
                 .unwrap()
                 .is_root()
         );
+    }
+
+    /// Whoever gets the name of a deleted account starts without its lock, also after a restart.
+    #[test]
+    fn a_forgotten_account_leaves_no_lock_to_the_next_one_of_its_name() {
+        let mut a = auth();
+        let mut s = scratch(&a);
+        for _ in 0..4 {
+            a.authenticate("alice", b"nope", 0, &mut s).unwrap_err();
+        }
+        assert!(matches!(
+            a.authenticate("alice", b"correct horse", 0, &mut s),
+            Err(AuthError::Locked { .. })
+        ));
+        let locked = a.lockout_to_save(0).expect("a lock to save");
+        a.forget("alice");
+        let forgotten = a.lockout_to_save(0).expect("the change is to be saved");
+        // names are saved as buckets
+        let line = format!("\nbucket {} ", crate::lockout::bucket("alice"));
+        assert!(locked.contains(&line) && !forgotten.contains(&line));
+        assert!(a.authenticate("alice", b"correct horse", 0, &mut s).is_ok());
+        // the lock was saved, the machine restarted, and the account is deleted after that
+        for (saved, forget, open) in [
+            (&locked, false, false),
+            (&locked, true, true),
+            (&forgotten, false, true),
+        ] {
+            let mut a = auth();
+            a.restore_lockout(saved, 0).unwrap();
+            if forget {
+                a.forget("alice");
+            }
+            let got = a.authenticate("alice", b"correct horse", 0, &mut s);
+            assert_eq!(got.is_ok(), open);
+        }
     }
 
     #[test]

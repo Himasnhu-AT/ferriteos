@@ -34,7 +34,9 @@
 //!   header of the stage). In a pipeline it changes nothing in the shell, as in other shells:
 //!   `cd / | cat` stays where it is. It cannot run in the background, and in a script that is run this
 //!   way `run`, `bg` and `&` are refused as in a `$(...)`.
-//! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`; everything
+//! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`, and
+//!   `useradd userdel passwd` are built in because only the shell can reach the login service: they work
+//!   at the terminal only, not in a pipeline, a `$(...)`, the background or with a redirect. Everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
 //!   program of the kernel's built-in set (it talks to the console directly), and
 //!   `run PATH [ARG...]` (a name with a `/`) starts an executable file.
@@ -46,6 +48,7 @@
 
 extern crate alloc;
 
+mod accounts;
 mod builtins;
 mod cmds;
 pub mod complete;
@@ -201,6 +204,17 @@ pub trait Procs: Sys {
     fn console(&mut self, bytes: &[u8]);
     /// The (uid, gid) the file service says this shell acts as.
     fn whoami(&mut self) -> Res<(u32, u32)>;
+    /// Prints `prompt` and reads a line that is not shown while it is typed and not remembered. None
+    /// if it was given up (^C, ^D). ENOSYS where there is no terminal, EINVAL for a line with
+    /// characters that cannot be used.
+    fn hidden_line(&mut self, _prompt: &str) -> Res<Option<String>> {
+        Err(ENOSYS)
+    }
+    /// Puts a session's request to the login service and returns the status and value of its reply.
+    /// ENOSYS in a shell that was given no way to it.
+    fn change_account(&mut self, _request: &authproto::Request) -> Res<(authproto::Status, u64)> {
+        Err(ENOSYS)
+    }
     /// Starts a program with these arguments (already checked against the limits of [spawnargs]) and
     /// streams; returns its pid. For a file `args[0]` is its absolute path, and the program receives the
     /// arguments after it.
@@ -804,7 +818,8 @@ impl Shell {
             return INTERRUPTED; // in a `$(...)`
         }
         let name = stages[0].args[0].as_str();
-        if self.capture.is_some() && (bg || name == "bg") {
+        let unfit = name == "bg" || builtins::changes_accounts(name);
+        if self.capture.is_some() && (bg || unfit) {
             let what = if bg { "&" } else { name };
             Self::err(
                 sys,
@@ -1253,6 +1268,9 @@ fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str
             Some("cannot have its error messages redirected")
         }
         "bg" if apart => Some("cannot be redirected or part of a pipeline (write 'run NAME &')"),
+        name if apart && builtins::changes_accounts(name) => Some(
+            "cannot be redirected or part of a pipeline (it changes the accounts, and says so at the terminal)",
+        ),
         "sh" if i > 0 || has(&[Redir::In]) => Some("cannot read a script's input from elsewhere"),
         _ => None,
     }

@@ -294,6 +294,11 @@ feeder() {
   # a program the session's shell starts is not given the console the shell reads
   await '$ ' && feed 'run sandbox-probe no-console\n'
   await '$ ' && feed 'echo console-probe=$?\n'
+  # nor the shell's way to the login service, which gets her nowhere either
+  await '$ ' && feed 'run sandbox-probe no-login-service\n'
+  await '$ ' && feed 'echo login-service-probe=$?\n'
+  await '$ ' && feed 'userdel bob\n'
+  await '$ ' && feed 'useradd eve\n'
   # ps shows her her own processes and nobody else's
   await '$ ' && feed 'ps\n'
   # recalled from the history after the restart
@@ -386,6 +391,7 @@ echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, ea
 echo "$out" | grep -q "killrules: a process can only kill its own children OK"
 echo "$out" | grep -q "vfsd: serving"
 echo "$out" | grep -q "vfs-client: misdeclared transfer buffers refused"
+echo "$out" | grep -q "vfs-client: failed connections leave nothing behind"
 echo "$out" | grep -q "vfs-client: file API OK"
 echo "$out" | grep -q "vfs-client2: isolated session OK"
 echo "$out" | grep -q "vfs-demo: file service OK"
@@ -454,7 +460,7 @@ sh_line 'var=varvalue quoted varvalue single $V esc$V'
 sh_line 'sh: $V: variable is not set'
 # built-ins in a pipeline and with a redirect ("jobs" sees the shell's own background program)
 sh_line "jobs-seen=1"
-sh_line "built-ins: cd exit wait jobs help id sh run bg set unset"
+sh_line "built-ins: cd exit wait jobs help id sh run bg set unset useradd userdel passwd"
 sh_line "uid=0 gid=0"
 # command substitution: more than a pipe holds (/big9 is 12288 bytes), an output that is too long, a
 # built-in's output, changes that stay inside, the status of an assignment, the deepest nesting
@@ -530,6 +536,15 @@ login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 1000 characters); not run"
 login_text "sandbox-probe: console input refused, also to what this program starts"
 sh_line "console-probe=42"
+sh_line "login-service-probe=42"
+sh_line "userdel: bob: only root can change the accounts"
+sh_line "useradd: only root can change the accounts"
+if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
+  login_text "login-demo: adding an account SKIPPED: no random number source"
+else
+  login_text "login-demo: accounts are added and deleted by root's session and by nobody else"
+  login_text "login-demo: passwords are changed by their owners, who say the old one, and by root"
+fi
 # a file that was just written has today's date, from the real-time clock (either day, over midnight)
 sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 # the `date` program prints the real-time clock's date and time (either day, over midnight)
@@ -904,7 +919,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     mkfifo "$fifo4"
     exec 3<>"$fifo4"
     pos=0
-    timeout 300 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
+    timeout 480 qemu-system-aarch64 -M virt,gic-version=3 -cpu max -smp "$smp" -m 512M -nographic -semihosting \
       -drive if=none,id=d0,file="$fresh",format=raw$drive_opts -device virtio-blk-device,drive=d0 -device virtio-rng-device \
       -append "ferrite.login=1$skip" -kernel "$image" <"$fifo4" >"$log" 2>&1 &
     qpid=$!
@@ -924,6 +939,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   grep -a -q "installer: created .* for root (no password yet" "$dir/log4" || { echo "fourth boot FAILED: the installer did not make a system without a password"; exit 1; }
   grep -a -q "^selftest: first password OK" "$dir/log4" || { echo "fourth boot FAILED: a first password was not set through the desktop's daemon"; exit 1; }
   grep -a -q "^authd: the first password is set, hashed with $production" "$dir/log4" || { echo "fourth boot FAILED: the login service of a release does not say that it hashes with the production parameters"; exit 1; }
+  grep -a -q "^selftest: accounts OK" "$dir/log4" || { echo "fourth boot FAILED: an account was not added and deleted at the desktop"; exit 1; }
   echo "fourth boot passed: an image without development accounts has no password until one is chosen"
   skip=" ferrite.skip-selftests=1"
   console_boot feeder5 "$dir/log5"
@@ -931,6 +947,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   ! grep -a -q "This system has no password yet" "$dir/log5" || { echo "fifth boot FAILED: the chosen password was not kept"; exit 1; }
   stored_with "$production" "$dir/log5" || { echo "fifth boot FAILED: /etc/shadow does not hold a hash with the production parameters"; exit 1; }
   echo "fifth boot passed: the chosen password survived a reboot, hashed with the production parameters"
+  cp "$fresh" "$dir/people.img" # for the eleventh boot
 
   # Sixth boot: the same disk, which now holds a filesystem, attached read-only. It is mounted and
   # served; every change is refused, and not one byte of the image is written.
@@ -1023,5 +1040,109 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   grep -a -q "Login locked: too many failed attempts" "$dir/log10" || { echo "tenth boot FAILED: a restart forgot the failed sign-ins"; exit 1; }
   ! grep -a -q "authd: /var/lib/authd/lockout" "$dir/log10" || { echo "tenth boot FAILED: the stored failed sign-ins could not be used"; exit 1; }
   echo "tenth boot passed: an account that was locked is still locked after a restart"
+
+  # Eleventh and twelfth boot: root makes an account, its owner signs in, and the power goes off. The
+  # account is still there, is deleted, and cannot sign in any more. Its files stay and belong to
+  # nobody else: neither its name nor its uid is given to a new account as long as they are there.
+  fresh=$dir/people.img
+  sign_in() { # NAME PASSWORD PROMPT
+    await "login: " 120 && feed "$1\n"
+    await "Password: " && feed "$2\n"
+    await "login: starting a session for $1 " 90
+    await "$3"
+  }
+  sign_out() {
+    feed 'exit 0\n'
+    await "login: session ended (status 0)" 30
+  }
+  new_account() { # NAME PASSWORD, at root's prompt
+    feed "useradd $1\n"
+    await "New password: " && feed "$2\n"
+    await "Again: " && feed "$2\n"
+  }
+  new_password() { # PASSWORD, for a passwd that has just been typed (or has the old password)
+    await "New password: " && feed "$1\n"
+    await "Again: " && feed "$1\n"
+    await "passwd: the password is changed" 90
+  }
+  feeder11() {
+    await "no display device: headless mode" 180
+    sign_in root 'correct horse' '# '
+    new_account carol 'short'
+    await "useradd: carol: a password has at least 8 characters" 30
+    await '# '
+    new_account carol 'battery staple'
+    await "useradd: carol can sign in now (uid 1000, home /home/carol)" 90
+    await '# '
+    feed 'passwd carol\n'
+    new_password 'from root'
+    await '# '
+    sign_out
+    # her own she changes herself, and only with the old one
+    sign_in carol 'from root' '$ '
+    feed 'passwd\n'
+    await "Current password: " && feed 'battery staple\n'
+    await "passwd: that is not the password" 90
+    await '$ '
+    feed 'passwd\n'
+    await "Current password: " && feed 'from root\n'
+    new_password 'battery staple'
+    await '$ '
+    for c in 'id' 'pwd' 'echo mine > note' 'userdel root'; do
+      feed "$c\n" && await '$ '
+    done
+    sign_out
+  }
+  console_boot feeder11 "$dir/log11"
+  clean11=$(tr -d '\r' <"$dir/log11")
+  p11() { printf '%s\n' "$clean11" | grep -qxF -- "$1" || { echo "eleventh boot FAILED: missing: $1"; exit 1; }; }
+  p11 "uid=1000 gid=1000"
+  p11 "/home/carol"
+  p11 "userdel: root: only root can change the accounts"
+  echo "eleventh boot passed: root made an account and its owner signed in"
+  feeder12() {
+    await "no display device: headless mode" 180
+    sign_in carol 'battery staple' '$ '
+    feed 'cat note\n' && await '$ '
+    sign_out
+    sign_in root 'correct horse' '# '
+    feed 'userdel carol\n'
+    await "userdel: carol is deleted; its files stay, and still belong to uid 1000" 60
+    await '# '
+    new_account carol 'other password'
+    await "useradd: carol: its home directory exists already" 60
+    await '# '
+    new_account dave 'other password'
+    await "useradd: dave can sign in now (uid 1001, home /home/dave)" 90
+    await '# '
+    sign_out
+    await "login: " && feed 'carol\n'
+    await "Password: " && feed 'battery staple\n'
+    await "Login incorrect" 90
+    sign_in dave 'other password' '$ '
+    feed 'cat /home/carol/note\n' && await '$ '
+    sign_out
+    # the first password was not for ever
+    sign_in root 'correct horse' '# '
+    feed 'passwd\n'
+    await "Current password: " && feed 'correct horse\n'
+    new_password 'better horse'
+    await '# '
+    sign_out
+    await "login: " && feed 'root\n'
+    await "Password: " && feed 'correct horse\n'
+    await "Login incorrect" 90
+    sign_in root 'better horse' '# '
+    sign_out
+  }
+  console_boot feeder12 "$dir/log12"
+  clean12=$(tr -d '\r' <"$dir/log12")
+  p12() { printf '%s\n' "$clean12" | grep -qxF -- "$1" || { echo "twelfth boot FAILED: missing: $1"; exit 1; }; }
+  [ "$(printf '%s\n' "$clean12" | grep -cxF "mine")" -eq 1 ] || { echo "twelfth boot FAILED: the new account's file did not survive, or somebody else read it"; exit 1; }
+  p12 "cat: /home/carol/note: permission denied"
+  for pw in 'battery staple' 'other password' 'from root' 'better horse'; do
+    ! printf '%s\n' "$clean11$clean12" | grep -qF -- "$pw" || { echo "twelfth boot FAILED: a password appeared in the console output"; exit 1; }
+  done
+  echo "twelfth boot passed: an account and its changed password outlived the power going off, a deleted one cannot sign in, and root changed its own password"
 fi
 echo "boot test passed"

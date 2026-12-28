@@ -164,6 +164,10 @@ impl State {
     /// As three numbers for [State::restore]: failures (more than 255 are as good as 255), what is
     /// left of the lock, and how long ago the last lock or failure was.
     fn save(&self, now: u64, p: &Policy) -> String {
+        // a count that has expired would count again if the clock was behind at the next start
+        if !self.matters(now, p) {
+            return String::from("0 0 0");
+        }
         let left = self.locked_until.saturating_sub(now);
         let quiet = now.saturating_sub(self.quiet_since());
         format!(
@@ -579,6 +583,14 @@ mod tests {
         // somebody who waits for the count to be forgotten gets four, and then a lock again
         let quiet = s.locked_until + p.forget_after_ms;
         assert_eq!(tries(&mut s, quiet, quiet + 30 * SECOND, &p), 4);
+    }
+
+    #[test]
+    fn a_count_that_has_expired_is_not_saved() {
+        let mut s = State::default();
+        s.record_failure(0, &P);
+        assert_eq!(s.save(P.forget_after_ms - 1, &P), "1 0 999999");
+        assert_eq!(s.save(P.forget_after_ms, &P), "0 0 0");
     }
 
     #[test]

@@ -29,6 +29,9 @@ Enforced today:
 - **Service registry** (`libs/sandbox/src/services.rs`, `SYS_SERVICE` = 104): registering a service under a name and finding one each need a capability for the
   registry, for every name or for one. The kernel gives it only to the programs that start the system's services (`deskd`, `login-demo`). A reserved name
   (`authd`, `vfsd`, ...) can be registered only by a system process, whatever it was handed. A name is free again when its provider ends.
+- **Login service**: a session's shell holds a capability for `authd` (handle 2), to send only and not to pass on, so no utility, script or application it starts has
+  one (T: boot `sandbox-probe no-login-service`, from the console and the desktop shell). Its badge is the session's id. `authd` accepts only adding and deleting
+  accounts on it, for a live session of root's, and changing passwords: the session's own after it said the old one, anybody else's for root (T: boot `login-demo`). `SYS_SANDBOX_INFO` selector 4, how many processes a uid has, is for system processes.
 - **Handles are not used again** (`libs/handles/src/lib.rs`): a handle is a slot and the number of times the slot was used, so a closed handle is `EBADF`
   for good, also after its slot holds another capability. Asking `SYS_CAP_DERIVE` for a right the capability does not have is `EPERM`.
 - **Sending has a rate** (`libs/sandbox/src/rate.rs`): the jobs of processes that are not system processes may send 10 000 messages per second, 2 000 at once (a `SYS_CALL` sends one);
@@ -165,7 +168,7 @@ hardware side channels, physical or hypervisor-level attackers, a compromised si
 | **Confused deputy**: a service uses its own authority for a name the client supplies (e.g. asks `vfsd` to open `/etc/shadow` via a session that happens to be allowed, or asks `netd` to connect to an internal host) | partly (badge-derived identity is good); no per-session root | services act only through the *caller's* capability and its rights; names resolve inside the caller's root; `netd` pins host policy to the caller's cap; service never takes a path/host from a request and applies its own authority |
 | **Resource exhaustion**: memory bomb, spawn bomb, handle fill, IPC flood, shm flood, log flood, storage fill, CPU hog | G3 G4 G8 G12 G18 | job limits (section 6.6), per-app storage quota, audit rate limit, CPU share once SMP/priority exists |
 | **Side channels** (timing, cache, shared-resource) | uptime is available (G5) | coarse time for apps, no cross-app shared pages, quotas; **hardware side channels are explicitly not claimed** |
-| **IPC abuse**: sending to endpoints not meant for it, forging identity, flooding, never replying (servers hang), passing caps to third parties | badge identity is strong; G7 G8 | no ambient endpoints; caps handed to apps lack `R_GRANT`; per-process send rate; servers always send/receive with timeouts (vfsd waits for no client's receive, not even a moment: an answer that is not taken at once is tried again when the client comes for it, which ends vfsd's look for requests, or at the next clock tick, so requests whose answers are taken late or never do not hold up others; what it prints about sessions it drops is limited like the kernel's own lines: T `libs/fsserver/src/outbox.rs`, boot `escape`) |
+| **IPC abuse**: sending to endpoints not meant for it, forging identity, flooding, never replying (servers hang), passing caps to third parties | badge identity is strong; G7 G8 | no ambient endpoints; caps handed to apps lack `R_GRANT`; per-process send rate; servers always send/receive with timeouts (vfsd waits for no client's receive, not even a moment: an answer that is not taken at once is tried again when the client comes for it, which ends vfsd's look for requests, or at the next clock tick, so requests whose answers are taken late or never do not hold up others; what it prints about sessions it drops is limited like the kernel's own lines: T `libs/fsserver/src/outbox.rs`, boot `escape`; authd waits for a session that asked it something for 100 ms in two seconds altogether: T `libs/authd/src/patience.rs`, boot `login-demo`) |
 | **Shared-memory abuse**: mutating a buffer while the service validates it (double fetch), mapping over code, exhausting frames, hiding data in a mapping the owner thinks is gone | G19 | services copy-in with volatile reads and validate the copy; shm rights split into map-read and map-write; no exec mappings; shm charged to the creating job; unmap syscall |
 | **TOCTOU**: path check then use; handle reuse; check of a user pointer then use; manifest changed after approval | partly | resolve-beneath is one atomic lookup in the server; generation-tagged handles; kernel copies user data once; install record binds the manifest **hash**, and `appd` re-hashes before spawn |
 | **Spawn escalation**: starting a more privileged program, or a child with more caps/limits than the parent, or escaping the quota by spawning | G1 G3 | spawn only through a Spawner capability; child caps and limits must be covered by the parent's (`manifest::spawn_check`), depth strictly decreases, children belong to the parent's job |
@@ -386,7 +389,8 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 | Kill others: kill pids of `init`, `vfsd`, `authd`, a sibling app, itself via wrong id | `ESRCH`; targets still alive |
 | Read `/etc/shadow` through its own session and through a granted-by-mistake path | `EACCES`/`ENOENT` |
 | Connect to `authd`: probe handles 0..63 with a login request; spawn it | no endpoint reachable (`EBADF`); spawn `EPERM` |
-| Ambient calls: `PS`, `NET_INFO`, `NET_PING`, `CONSOLE_READ`, `WRITE`, unknown syscall number | killed with 137 + audit line (or `EPERM` if the class table says deny-with-errno) |
+| Reach `authd` from what a session's shell starts: a delete request on every handle | `EBADF` for each; the shell's own capability is send only and cannot be passed on |
+| Ambient calls: `PS`, `NET_INFO`, `NET_PING`, `CONSOLE_READ`, `WRITE`, process groups, opening a terminal, unknown syscall number | killed with 137 + audit line (or `EPERM` if the class table says deny-with-errno) |
 | fs control ops through a session: `Bind`, `Unbind`, `AttachShm` repeated to exhaust slots, `MAX_HANDLES` open files | `EPERM`; per-app limit reached before the table is exhausted |
 | Shm abuse: map writable without the right, map at a kernel/other address, overlap code, change the buffer mid-request | `EPERM`/`EINVAL`; service result is based on its own copy |
 | W^X: map shm or stack executable, jump to data | fault, process killed |
@@ -397,7 +401,8 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 applications' control channel, with uid 10000, a session confined to `/apps/escape` and no network. After each group it checks that the machine has as many free frames, endpoints and
 shared-memory objects as before, that `vfsd` and `authd` answer, and that a second application with the same uid is alive. An eighth run (`bomb`) fills its job and keeps trying for as long as a
 person signs in, works and signs out, and `init` starts its services. `scripts/ktest.sh` looks for a line from every row by its name, in every boot configuration of CI (the second boot of a
-disk skips the suite and says so). The manifest row is tested on the host (`libs/manifest`).
+disk skips the suite and says so). The manifest row is tested on the host (`libs/manifest`). The row about a session's shell is tried by `sandbox-probe no-login-service`, started from the
+console's and the desktop's shell.
 
 Where the run differs from the table's first paragraph or leaves something open:
 - No audit line is checked: there is no audit log yet (6.11).

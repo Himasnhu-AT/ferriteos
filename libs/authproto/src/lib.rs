@@ -57,6 +57,44 @@ pub enum Request<'a> {
     /// program that needs one next to the shell's. Answered like an accepted login; it ends with
     /// the login session.
     Share { session: u64 },
+    /// Adds an account that signs in with this password. Only over a session's capability (see
+    /// [session requests](Request::from_session)), and only root's. Answered with
+    /// [Status::AccountDone] or [Status::AccountUnfinished] and the new uid.
+    AddUser { user: &'a str, password: &'a [u8] },
+    /// Deletes an account; its files stay. As [Request::AddUser], with the uid it had.
+    DeleteUser { user: &'a str },
+    /// The password of the account that the asking session belongs to, checked and counted like a sign-in.
+    /// Only over a session's capability. Answered with [Status::Confirmed]: for the next few minutes the
+    /// session may try once to change that password. An empty `user` is the session's own; anybody else's
+    /// is [Status::Denied].
+    Confirm { user: &'a str, password: &'a [u8] },
+    /// Gives back what [Request::Confirm] allowed: the password is not changed after all. Only over a
+    /// session's capability. Answered with [Status::ConfirmFirst], also if there was nothing to give back.
+    Withdraw,
+    /// A new password for an account; an empty `user` is the asking session's own. Only over a session's
+    /// capability. One's own needs [Request::Confirm] first, also for root (else [Status::ConfirmFirst]),
+    /// and again after every attempt, whether it worked or not;
+    /// anybody else's is for root to change. Answered with [Status::PasswordSet].
+    SetPassword { user: &'a str, password: &'a [u8] },
+    /// The `index`th account. Answered with [Status::Account] or, past the end,
+    /// [Status::NoSuchUser].
+    Account { index: u32 },
+}
+
+impl Request<'_> {
+    /// Whether this is a request for the programs of a login session. They hold a capability whose
+    /// badge is the session's id, so the login service knows who asks. Every other request is for the
+    /// programs that start sessions, whose capability has no badge.
+    pub fn from_session(&self) -> bool {
+        matches!(
+            self,
+            Request::AddUser { .. }
+                | Request::DeleteUser { .. }
+                | Request::Confirm { .. }
+                | Request::Withdraw
+                | Request::SetPassword { .. }
+        )
+    }
 }
 
 const OP_LOGIN: u8 = 1;
@@ -64,6 +102,12 @@ const OP_LOGOUT: u8 = 2;
 const OP_SETUP: u8 = 16;
 const OP_SET_FIRST: u8 = 17;
 const OP_SHARE: u8 = 18;
+const OP_ADD_USER: u8 = 19;
+const OP_DELETE_USER: u8 = 20;
+const OP_ACCOUNT: u8 = 21;
+const OP_CONFIRM: u8 = 22;
+const OP_SET_PASSWORD: u8 = 23;
+const OP_WITHDRAW: u8 = 24;
 
 fn put(out: &mut [u8], n: &mut usize, b: &[u8]) -> Result<(), WireError> {
     let end = n.checked_add(b.len()).ok_or(WireError::NoSpace)?;
@@ -99,6 +143,20 @@ impl<'a> In<'a> {
     fn u8(&mut self) -> Result<u8, WireError> {
         Ok(self.take(1)?[0])
     }
+    fn user(&mut self) -> Result<&'a str, WireError> {
+        let len = self.u8()? as usize;
+        if len > MAX_USER {
+            return Err(WireError::TooLong);
+        }
+        let user = core::str::from_utf8(self.take(len)?).map_err(|_| WireError::BadString)?;
+        text_ok(user, MAX_USER)?;
+        Ok(user)
+    }
+    fn u32(&mut self) -> Result<u32, WireError> {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(a))
+    }
     fn u64(&mut self) -> Result<u64, WireError> {
         let mut a = [0u8; 8];
         a.copy_from_slice(self.take(8)?);
@@ -117,12 +175,21 @@ impl<'a> Request<'a> {
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
         let mut n = 0;
         match *self {
-            Request::Login { user, password } => {
+            Request::Login { user, password }
+            | Request::AddUser { user, password }
+            | Request::Confirm { user, password }
+            | Request::SetPassword { user, password } => {
                 text_ok(user, MAX_USER)?;
                 if password.len() > MAX_PASSWORD {
                     return Err(WireError::TooLong);
                 }
-                put(out, &mut n, &[OP_LOGIN, user.len() as u8])?;
+                let op = match self {
+                    Request::Login { .. } => OP_LOGIN,
+                    Request::Confirm { .. } => OP_CONFIRM,
+                    Request::SetPassword { .. } => OP_SET_PASSWORD,
+                    _ => OP_ADD_USER,
+                };
+                put(out, &mut n, &[op, user.len() as u8])?;
                 put(out, &mut n, user.as_bytes())?;
                 put(out, &mut n, &[password.len() as u8])?;
                 put(out, &mut n, password)?;
@@ -132,6 +199,7 @@ impl<'a> Request<'a> {
                 put(out, &mut n, &session.to_le_bytes())?;
             }
             Request::Setup => put(out, &mut n, &[OP_SETUP])?,
+            Request::Withdraw => put(out, &mut n, &[OP_WITHDRAW])?,
             Request::SetFirst { password } => {
                 if password.len() > MAX_PASSWORD {
                     return Err(WireError::TooLong);
@@ -143,6 +211,15 @@ impl<'a> Request<'a> {
                 put(out, &mut n, &[OP_SHARE])?;
                 put(out, &mut n, &session.to_le_bytes())?;
             }
+            Request::DeleteUser { user } => {
+                text_ok(user, MAX_USER)?;
+                put(out, &mut n, &[OP_DELETE_USER, user.len() as u8])?;
+                put(out, &mut n, user.as_bytes())?;
+            }
+            Request::Account { index } => {
+                put(out, &mut n, &[OP_ACCOUNT])?;
+                put(out, &mut n, &index.to_le_bytes())?;
+            }
         }
         Ok(n)
     }
@@ -150,24 +227,25 @@ impl<'a> Request<'a> {
     pub fn decode(b: &'a [u8]) -> Result<Request<'a>, WireError> {
         let mut i = In { b, n: 0 };
         let r = match i.u8()? {
-            OP_LOGIN => {
-                let ul = i.u8()? as usize;
-                if ul > MAX_USER {
-                    return Err(WireError::TooLong);
-                }
-                let user = core::str::from_utf8(i.take(ul)?).map_err(|_| WireError::BadString)?;
-                text_ok(user, MAX_USER)?;
+            op @ (OP_LOGIN | OP_ADD_USER | OP_CONFIRM | OP_SET_PASSWORD) => {
+                let user = i.user()?;
                 let pl = i.u8()? as usize;
                 if pl > MAX_PASSWORD {
                     return Err(WireError::TooLong);
                 }
-                Request::Login {
-                    user,
-                    password: i.take(pl)?,
+                let password = i.take(pl)?;
+                match op {
+                    OP_LOGIN => Request::Login { user, password },
+                    OP_CONFIRM => Request::Confirm { user, password },
+                    OP_SET_PASSWORD => Request::SetPassword { user, password },
+                    _ => Request::AddUser { user, password },
                 }
             }
+            OP_DELETE_USER => Request::DeleteUser { user: i.user()? },
+            OP_ACCOUNT => Request::Account { index: i.u32()? },
             OP_LOGOUT => Request::Logout { session: i.u64()? },
             OP_SETUP => Request::Setup,
+            OP_WITHDRAW => Request::Withdraw,
             OP_SET_FIRST => {
                 let pl = i.u8()? as usize;
                 if pl > MAX_PASSWORD {
@@ -205,10 +283,45 @@ pub enum Status {
     SetupNeeded = 16,
     /// Some account has a password (also the answer to a [Request::SetFirst] that worked).
     SetupDone = 17,
-    /// A first password shorter than the system accepts.
+    /// A new password shorter than the system accepts.
     TooShort = 18,
-    /// A first password cannot be stored safely: the machine has no random number source.
+    /// A new password cannot be stored safely: the machine has no random number source.
     NoEntropy = 19,
+    /// The account was added or deleted; the reply's value is its uid.
+    AccountDone = 32,
+    NoSuchUser = 33,
+    /// There is a user or a group of this name.
+    NameTaken = 34,
+    /// Not a name an account can have.
+    BadName = 35,
+    /// There is something in the place of the new account's home directory.
+    HomeTaken = 36,
+    /// The account has an open session, or programs that still run.
+    SignedIn = 37,
+    /// root, or the account of a service.
+    SystemAccount = 38,
+    /// No id, or no room in the account files, is left.
+    Full = 39,
+    /// The account files are not what the login service last read or wrote.
+    Changed = 40,
+    /// One account (see [Reply::account]).
+    Account = 41,
+    /// As many accounts can sign in as there may be.
+    TooMany = 42,
+    /// A change made earlier and one made by hand to the account files are in each other's way. The
+    /// service says on the console what can be done.
+    Conflict = 43,
+    /// Like AccountDone, and the change counts, but it is not in all files yet and a new account may be
+    /// without its home directory. The service carries on with it at its next chance.
+    AccountUnfinished = 44,
+    /// The password is the one of the account the session belongs to.
+    Confirmed = 45,
+    /// It is not. (Not [Status::Denied]: whose account it is is no secret here.)
+    WrongPassword = 46,
+    /// The session has to say its own password before it changes it.
+    ConfirmFirst = 47,
+    /// The new password counts. ([Status::AccountUnfinished] if it is not in all files yet.)
+    PasswordSet = 48,
 }
 
 impl Status {
@@ -225,13 +338,31 @@ impl Status {
             17 => Status::SetupDone,
             18 => Status::TooShort,
             19 => Status::NoEntropy,
+            32 => Status::AccountDone,
+            33 => Status::NoSuchUser,
+            34 => Status::NameTaken,
+            35 => Status::BadName,
+            36 => Status::HomeTaken,
+            37 => Status::SignedIn,
+            38 => Status::SystemAccount,
+            39 => Status::Full,
+            40 => Status::Changed,
+            41 => Status::Account,
+            42 => Status::TooMany,
+            43 => Status::Conflict,
+            44 => Status::AccountUnfinished,
+            45 => Status::Confirmed,
+            46 => Status::WrongPassword,
+            47 => Status::ConfirmFirst,
+            48 => Status::PasswordSet,
             _ => return None,
         })
     }
 }
 
-/// A reply. [value] is the session id for Ok, the wait in milliseconds for Locked and zero for
-/// every other status; [home] is only present for Ok.
+/// A reply. [value] is the session id for Ok, the wait in milliseconds for Locked, the uid for
+/// AccountDone and AccountUnfinished, and zero for every other status but Account (see [Reply::account]); [home] is only
+/// present for Ok.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply<'a> {
     pub status: Status,
@@ -266,6 +397,24 @@ impl<'a> Reply<'a> {
         Ok(r)
     }
 
+    /// Tells about an account: its name, its primary group and whether it has a password.
+    pub fn account(name: &'a str, gid: u32, signs_in: bool) -> Result<Reply<'a>, WireError> {
+        Reply::new(
+            Status::Account,
+            u64::from(gid) << 1 | u64::from(signs_in),
+            name,
+        )
+    }
+
+    /// What [Reply::account] was made of.
+    pub fn as_account(&self) -> Option<(&'a str, u32, bool)> {
+        (self.status == Status::Account).then_some((
+            self.home,
+            (self.value >> 1) as u32,
+            self.value & 1 != 0,
+        ))
+    }
+
     fn check(&self) -> Result<(), WireError> {
         text_ok(self.home, MAX_HOME)?;
         // u32::MAX is "no id" everywhere; only an accepted login names an account
@@ -275,6 +424,12 @@ impl<'a> Reply<'a> {
         let ok = match self.status {
             Status::Ok => self.value != 0 && self.home.starts_with('/'),
             Status::Locked => self.value != 0 && self.home.is_empty(),
+            Status::AccountDone | Status::AccountUnfinished => {
+                self.value != 0 && self.value < u64::from(u32::MAX) && self.home.is_empty()
+            }
+            Status::Account => {
+                self.value >> 1 < u64::from(u32::MAX) && (1..=MAX_USER).contains(&self.home.len())
+            }
             _ => self.value == 0 && self.home.is_empty(),
         };
         if ok { Ok(()) } else { Err(WireError::BadReply) }
@@ -391,6 +546,77 @@ mod tests {
             let n = r.encode(&mut b).unwrap();
             assert_eq!(Reply::decode(&b[..n]).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn account_requests_and_replies_round_trip() {
+        let max_user = "u".repeat(MAX_USER);
+        for r in [
+            Request::AddUser {
+                user: &max_user,
+                password: &[b'p'; MAX_PASSWORD],
+            },
+            Request::DeleteUser { user: "carol" },
+            Request::Confirm {
+                user: "",
+                password: b"mine",
+            },
+            Request::Withdraw,
+            Request::SetPassword {
+                user: &max_user,
+                password: &[b'p'; MAX_PASSWORD],
+            },
+            Request::Account { index: u32::MAX },
+        ] {
+            assert_eq!(rt(r), r);
+        }
+        let long = "u".repeat(MAX_USER + 1);
+        let mut b = [0u8; MAX_MSG];
+        assert_eq!(
+            Request::DeleteUser { user: &long }.encode(&mut b),
+            Err(WireError::TooLong)
+        );
+        let replies = [
+            Reply::new(Status::AccountDone, 1002, "").unwrap(),
+            Reply::new(Status::AccountUnfinished, 1002, "").unwrap(),
+            Reply::account("carol", 1002, true).unwrap(),
+            Reply::account(&max_user, 0, false).unwrap(),
+        ];
+        for r in replies {
+            let n = r.encode(&mut b).unwrap();
+            assert_eq!(Reply::decode(&b[..n]).unwrap(), r);
+        }
+        assert_eq!(replies[2].as_account(), Some(("carol", 1002, true)));
+        assert_eq!(replies[3].as_account(), Some((&*max_user, 0, false)));
+        assert_eq!(replies[0].as_account(), None);
+        assert!(Reply::account("", 1, true).is_err());
+        assert!(Reply::account("x", u32::MAX, true).is_err());
+        assert!(Reply::new(Status::AccountDone, 0, "").is_err());
+        assert!(Reply::new(Status::AccountUnfinished, 0, "").is_err());
+        for s in 32..=48 {
+            assert_eq!(Status::from_u8(s).unwrap() as u8, s);
+        }
+    }
+
+    #[test]
+    fn only_account_changes_are_for_sessions() {
+        let password = b"";
+        let user = "root";
+        for r in [
+            Request::Login { user, password },
+            Request::Logout { session: 1 },
+            Request::Setup,
+            Request::SetFirst { password },
+            Request::Share { session: 1 },
+            Request::Account { index: 0 },
+        ] {
+            assert!(!r.from_session(), "{r:?}");
+        }
+        assert!(Request::AddUser { user, password }.from_session());
+        assert!(Request::DeleteUser { user }.from_session());
+        assert!(Request::Confirm { user, password }.from_session());
+        assert!(Request::Withdraw.from_session());
+        assert!(Request::SetPassword { user, password }.from_session());
     }
 
     #[test]
