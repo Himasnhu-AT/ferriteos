@@ -569,10 +569,85 @@ fn a_signal_gets_through_however_much_was_typed_before() {
     // in the middle of a line that has a gap, too
     keys.typed(b"gap");
     keys.lost();
-    keys.typed(b"rest \x03 dropped\rnew\r");
+    // a new line starts behind it
+    keys.typed(b"rest \x03first\rsecond\r");
     assert_eq!(pass_on(&mut keys, &mut t), 1 << SIGINT);
     assert!(keys.is_empty());
-    assert_eq!(read(&mut t).unwrap(), b"new\n");
+    assert_eq!(read(&mut t).unwrap(), b"first\n");
+    assert_eq!(read(&mut t).unwrap(), b"second\n");
+    assert!(read(&mut t).is_none());
+    // nor is a signal lost that waits here when there is no room any more
+    let mut keys = Keys::default();
+    keys.typed(b"\x1a\x03\x03");
+    for _ in 0..2 * KEYS {
+        keys.typed(b"x");
+    }
+    keys.typed(b"\x1c");
+    keys.offer(|k| {
+        assert_eq!(k, b"\x1a\x03\x15\x1c");
+        4
+    });
+    for b in [0x03, 0x1a, 0x1c].into_iter().cycle().take(3 * KEYS) {
+        keys.typed(&[b]);
+    }
+    keys.offer(|k| {
+        assert!(!k.contains(&b'x') && [0x03, 0x1a, 0x1c].iter().all(|b| k.contains(b)));
+        0
+    });
+}
+
+/// From the serial line to the signal, with a login that comes late: nothing is read before all was sent.
+#[test]
+fn a_signal_behind_a_paste_gets_through_when_nobody_was_quick_enough() {
+    let mut line = conin::RxRing::new();
+    let (mut keys, mut t) = (Keys::default(), tty());
+    for b in [&[b'0'; 7000][..], b"\n\x03echo next\n"].concat() {
+        line.push(b);
+    }
+    let mut signals = 0;
+    while !line.is_empty() {
+        if line.take_lost() {
+            keys.lost();
+        }
+        let mut b = [0; 1024];
+        let n = line.read(&mut b);
+        keys.typed(&b[..n]);
+        signals |= pass_on(&mut keys, &mut t);
+    }
+    assert_eq!(signals, 1 << SIGINT);
+    // what followed the ^C was lost, and what is typed now is a line of its own
+    for b in *b"rest\nwhole\n" {
+        assert!(line.push(b));
+    }
+    let mut b = [0; 1024];
+    let n = line.read(&mut b);
+    keys.typed(&b[..n]);
+    pass_on(&mut keys, &mut t);
+    assert_eq!(read(&mut t).unwrap(), b"whole\n");
+}
+
+#[test]
+fn a_whole_line_before_a_gap_is_passed_on() {
+    let mut line = conin::RxRing::new();
+    let (mut keys, mut t) = (Keys::default(), tty());
+    for b in *b"echo one\nrm -rf /tmp" {
+        line.push(b);
+    }
+    line.note_lost();
+    for b in *b"/x\necho two\n" {
+        line.push(b);
+    }
+    while !line.is_empty() {
+        if line.take_lost() {
+            keys.lost();
+        }
+        let mut b = [0; 1024];
+        let n = line.read(&mut b);
+        keys.typed(&b[..n]);
+        pass_on(&mut keys, &mut t);
+    }
+    assert_eq!(read(&mut t).unwrap(), b"echo one\n");
+    assert_eq!(read(&mut t).unwrap(), b"echo two\n");
     assert!(read(&mut t).is_none());
 }
 

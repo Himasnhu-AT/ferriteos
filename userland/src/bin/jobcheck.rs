@@ -769,7 +769,7 @@ fn late_answer() -> ! {
         exit(OK)
     });
     let t0 = uptime_ms();
-    while state_of(late) != 'S' {
+    while state_of(late) != 'B' {
         check(uptime_ms() < t0 + SOON, "the answer does not wait");
         sleep_ms(5);
     }
@@ -783,7 +783,7 @@ extern "C" fn asks_twice(_: usize) -> ! {
     let (ep, reply) = (EPS[0].load(SeqCst), EPS[1].load(SeqCst));
     let r = call(ep, b"question", NO_CAP, reply, &mut b, 200).0;
     check(r == ETIMEDOUT, "an answer from nobody");
-    check(word(0).load(SeqCst) == 1, "the request was not taken");
+    passes(word(0), 0, "the request was not taken");
     let r = call(ep, b"question", NO_CAP, reply, &mut b, 20).0;
     check(r == ETIMEDOUT, "somebody took the second request");
     word(2).store(1, SeqCst);

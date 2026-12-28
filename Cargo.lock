@@ -261,6 +261,7 @@ dependencies = [
 name = "tty"
 version = "0.1.0"
 dependencies = [
+ "conin",
  "jobctl",
  "termios",
 ]

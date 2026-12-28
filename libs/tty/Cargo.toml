@@ -10,3 +10,6 @@ workspace = true
 [dependencies]
 jobctl = { path = "../jobctl", version = "0.1.0" }
 termios = { path = "../termios", version = "0.1.0" }
+
+[dev-dependencies]
+conin = { path = "../conin", version = "0.1.0" }
