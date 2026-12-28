@@ -1,7 +1,7 @@
 //! Test harness for the TCP engine: two engines joined by simulated links with delay, loss,
 //! duplication and reordering, driven in 1 ms steps of virtual time.
 #![allow(dead_code)]
-use net::tcp::{Config, MAX_SOCKETS, SockId, Storage, Tcp};
+use net::tcp::{Config, Sock, SockId, Storage, Tcp};
 use net::tcp_wire::{self, Header};
 use net::{Error, Ipv4};
 
@@ -38,21 +38,25 @@ pub fn seed(b: u8) -> [u8; 32] {
     s
 }
 
-pub fn storage(rx: usize, tx: usize) -> Storage {
+/// Sockets in the tables of these tests, unless they ask for another size.
+pub const TABLE: usize = 8;
+
+pub fn storage_of(sockets: usize, rx: usize, tx: usize) -> Storage {
+    let socks: Vec<Sock> = (0..sockets)
+        .map(|_| Sock::new(leak(rx), leak(tx)))
+        .collect();
     Storage {
-        rx: std::array::from_fn(|_| leak(rx)),
-        tx: std::array::from_fn(|_| leak(tx)),
+        socks: Box::leak(socks.into_boxed_slice()),
         lo: leak(net::tcp::LO_STORAGE),
     }
 }
 
+pub fn storage(rx: usize, tx: usize) -> Storage {
+    storage_of(TABLE, rx, tx)
+}
+
 pub fn new_tcp(cfg: Config, rx: usize, tx: usize, sd: u8) -> Tcp {
-    let st = Storage {
-        rx: std::array::from_fn(|_| leak(rx)),
-        tx: std::array::from_fn(|_| leak(tx)),
-        lo: leak(net::tcp::LO_STORAGE),
-    };
-    Tcp::new(cfg, st, seed(sd)).unwrap()
+    Tcp::new(cfg, storage(rx, tx), seed(sd)).unwrap()
 }
 
 #[derive(Clone)]
@@ -189,8 +193,10 @@ impl Duo {
     }
 
     pub fn with_buffers(cfg: Config, a: (usize, usize), b: (usize, usize)) -> Duo {
-        let mut ta = new_tcp(cfg, a.0, a.1, 1);
-        let mut tb = new_tcp(cfg, b.0, b.1, 2);
+        Duo::of(new_tcp(cfg, a.0, a.1, 1), new_tcp(cfg, b.0, b.1, 2))
+    }
+
+    pub fn of(mut ta: Tcp, mut tb: Tcp) -> Duo {
         ta.set_local_ip(A_IP);
         tb.set_local_ip(B_IP);
         Duo {
@@ -325,5 +331,3 @@ pub fn pattern(n: usize, salt: u8) -> Vec<u8> {
 pub fn count_flag(p: &Pipe, f: u8) -> usize {
     p.trace.iter().filter(|s| s.h.flags & f != 0).count()
 }
-
-pub const _ASSERT: usize = MAX_SOCKETS;

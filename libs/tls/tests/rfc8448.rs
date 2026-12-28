@@ -149,9 +149,14 @@ fn parsers_on_the_rfc_messages() {
         CipherSuite::Chacha20Poly1305Sha256,
         CipherSuite::Aes256GcmSha384,
     ];
-    let parsed = handshake::parse_server_hello(body, &[], &all_suites).unwrap();
-    assert_eq!(parsed.suite, S);
-    assert_eq!(parsed.x25519_public.to_vec(), h(d::SERVER_PUB));
+    let want = handshake::ServerHello {
+        suite: S,
+        share: handshake::KeyShare::X25519(h(d::SERVER_PUB).try_into().unwrap()),
+    };
+    assert_eq!(
+        handshake::parse_server_hello(body, &[], &all_suites),
+        Ok(handshake::ServerReply::Hello(want))
+    );
     // Our client sends a 32-byte session id: the same message must be refused.
     assert_eq!(
         handshake::parse_server_hello(body, &[7; 32], &all_suites),

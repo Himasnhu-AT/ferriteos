@@ -2,6 +2,7 @@
 #![allow(clippy::type_complexity)]
 //! Test helpers: hex decoding and the generated vector tables.
 
+pub mod nist;
 pub mod oracle;
 pub mod py;
 pub mod sc;

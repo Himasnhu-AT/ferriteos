@@ -25,6 +25,7 @@
 //! | [`Aead`] | trait shared by both AEADs (12-byte nonce, 16-byte tag, in place) |
 //! | [`x25519::x25519`], [`x25519::x25519_base`] | RFC 7748; the shared secret is refused when it is all zero |
 //! | [`ed25519::public_key`], [`ed25519::sign`], [`ed25519::verify`] | RFC 8032 pure Ed25519; verification is strict |
+//! | [`p256::public_key`], [`p256::ecdh`], [`p256::secret_from_random`] | ECDH on NIST P-256; points are uncompressed and must be on the curve |
 //! | [`ct::eq`] | constant-time slice comparison |
 //!
 //! AEAD calling convention: `seal(&self, nonce, aad, buf) -> Result<[u8; 16], Error>` encrypts
@@ -44,9 +45,12 @@ mod fe25519;
 mod ghash;
 pub mod hkdf;
 pub mod hmac;
+mod mont;
+pub mod p256;
 pub mod poly1305;
 pub mod sha2;
 mod sha2_consts;
+mod weierstrass;
 pub mod x25519;
 
 /// Everything that can go wrong. Flat, so tests and logs name the exact reason.
@@ -70,6 +74,8 @@ pub enum Error {
     NonCanonicalScalar,
     /// The signature does not verify.
     BadSignature,
+    /// A secret scalar is zero or not below the group order.
+    InvalidScalar,
 }
 
 /// A streaming hash function. `Clone` forks the running state, which TLS needs to read the

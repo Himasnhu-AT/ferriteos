@@ -416,6 +416,8 @@ pub mod errno {
     pub const EAGAIN: i64 = -11;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
+    pub const EMFILE: i64 = -24;
+    pub const EMSGSIZE: i64 = -90;
     pub const ENOTSUP: i64 = -95;
     pub const ECONNRESET: i64 = -104;
     pub const ENOBUFS: i64 = -105;
@@ -437,12 +439,67 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i64> {
 
 /// Creates a TCP socket; returns its capability handle (rights send, recv, grant, connect), or
 /// -EPERM when this process gave up network access, -ENOTSUP when the kernel has no entropy source
-/// (TCP is then off), -ENOBUFS when the socket table is full.
+/// (TCP is then off), -EMFILE when this process or its job has as many sockets as it may, -ENOBUFS
+/// when the socket table is full.
 pub fn net_socket() -> i64 {
     syscall(SYS_SOCKET, 0, 0, 0)
 }
 
-/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit).
+/// Creates a UDP socket, with the same rights and errors. It is bound with sock_bind, or by its
+/// first send to a random port; sock_connect gives it a peer.
+pub fn net_udp() -> i64 {
+    syscall(SYS_SOCKET, 1, 0, 0)
+}
+
+/// Sends one datagram from a UDP socket to ip:port (with sock_send: to its peer). Needs what
+/// sock_connect needs: the connect right, network access and SYS_CONNECT in the syscall filter. Returns its length; -EMSGSIZE: longer than fits in one packet.
+pub fn sock_send_to(h: u64, ip: [u8; 4], port: u16, data: &[u8], timeout_ms: u64) -> i64 {
+    let to = u64::from(u32::from_be_bytes(ip)) << 16 | u64::from(port);
+    syscall5(
+        SYS_SOCK_SEND,
+        [h, data.as_ptr() as u64, data.len() as u64, timeout_ms, to],
+    )
+    .0
+}
+
+/// What sock_recv_from received.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Datagram {
+    /// Bytes in the buffer.
+    pub copied: usize,
+    /// Length of the datagram: more than `copied` if the buffer was too small for it.
+    pub len: usize,
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+/// Receives one datagram, or a negative error.
+pub fn sock_recv_from(h: u64, buf: &mut [u8], timeout_ms: u64) -> Result<Datagram, i64> {
+    let mut b = [0u8; 12];
+    let r = syscall5(
+        SYS_SOCK_RECV,
+        [
+            h,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            timeout_ms,
+            b.as_mut_ptr() as u64,
+        ],
+    )
+    .0;
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(Datagram {
+        copied: r as usize,
+        len: u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize,
+        ip: [b[0], b[1], b[2], b[3]],
+        port: u16::from_le_bytes([b[4], b[5]]),
+    })
+}
+
+/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit). A UDP
+/// socket notes its peer at once, and what others sent it before is dropped.
 pub fn sock_connect(h: u64, ip: [u8; 4], port: u16, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_CONNECT,
@@ -470,7 +527,9 @@ pub fn sock_listen(h: u64, backlog: u64) -> i64 {
     syscall(SYS_LISTEN, h, backlog, 0)
 }
 
-/// Waits for a connection: (new socket handle or negative error, peer address, peer port).
+/// Waits for a connection: (new socket handle or negative error, peer address, peer port). The new
+/// socket counts for the calling process: -EMFILE when it or its job has as many as it may, -ENOBUFS
+/// when only sockets reserved for system processes are left. The connection then goes on waiting.
 pub fn sock_accept(h: u64, timeout_ms: u64) -> (i64, [u8; 4], u16) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates every argument and writes only registers.

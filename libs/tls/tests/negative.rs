@@ -361,17 +361,6 @@ fn server_selects_tls12() {
 }
 
 #[test]
-fn hello_retry_request_is_rejected_by_name() {
-    assert_eq!(
-        run(Faults {
-            hello_retry: true,
-            ..Default::default()
-        }),
-        Err(Error::HelloRetryRequest)
-    );
-}
-
-#[test]
 fn session_id_not_echoed() {
     assert_eq!(
         run(Faults {

@@ -346,7 +346,12 @@ pub struct Faults {
     pub bad_cv: bool,
     /// ServerHello.random ends with "DOWNGRD\x01".
     pub downgrade: bool,
-    pub hello_retry: bool,
+    /// ServerHello has a key share of this group instead of the one the client sent a share for.
+    pub share_group: Option<u16>,
+    /// The P-256 key share is off the curve.
+    pub bad_point: bool,
+    /// Keep the first ClientHello itself in the transcript instead of its message_hash.
+    pub raw_hello_in_transcript: bool,
     /// Send Certificate before EncryptedExtensions.
     pub cert_before_ee: bool,
     pub cert_request: bool,
@@ -375,12 +380,96 @@ pub struct Faults {
     pub trailing: bool,
 }
 
+/// What the server's HelloRetryRequest says.
+#[derive(Clone, Default)]
+pub struct Retry {
+    pub group: Option<u16>,
+    pub cookie: Option<Vec<u8>>,
+    /// Suite of the request, when not the server's own.
+    pub suite: Option<u16>,
+    /// Bytes put after the request in the same record.
+    pub trailing: Vec<u8>,
+    /// Split the request into records of at most this many bytes (default: one record). Trailing bytes
+    /// go into the last one.
+    pub split: Option<usize>,
+}
+
+pub const X25519: u16 = 0x001d;
+pub const P256: u16 = 0x0017;
+
+/// The fields of a ClientHello, parsed without the client's code.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Hello {
+    pub random: Vec<u8>,
+    pub session_id: Vec<u8>,
+    pub suites: Vec<u16>,
+    pub groups: Vec<u16>,
+    pub shares: Vec<(u16, Vec<u8>)>,
+    pub cookie: Option<Vec<u8>>,
+    /// Every extension except key_share and cookie: (type, data).
+    pub other: Vec<(u16, Vec<u8>)>,
+}
+
+pub fn parse_hello(ch: &[u8]) -> Hello {
+    let mut h = Hello::default();
+    assert_eq!(ch[0], 1);
+    assert_eq!(u16_at(ch, 2) + ((ch[1] as usize) << 16), ch.len() - 4);
+    h.random = ch[6..38].to_vec();
+    let mut p = 38;
+    let sid_len = ch[p] as usize;
+    h.session_id = ch[p + 1..p + 1 + sid_len].to_vec();
+    p += 1 + sid_len;
+    let cs_len = u16_at(ch, p);
+    let list = |d: &[u8]| -> Vec<u16> { d.chunks(2).map(|c| u16_at(c, 0) as u16).collect() };
+    h.suites = list(&ch[p + 2..p + 2 + cs_len]);
+    p += 2 + cs_len;
+    p += 1 + ch[p] as usize;
+    assert_eq!(p + 2 + u16_at(ch, p), ch.len());
+    p += 2;
+    while p < ch.len() {
+        let ty = u16_at(ch, p) as u16;
+        let l = u16_at(ch, p + 2);
+        let d = &ch[p + 4..p + 4 + l];
+        match ty {
+            44 => {
+                assert_eq!(u16_at(d, 0), d.len() - 2);
+                h.cookie = Some(d[2..].to_vec());
+            }
+            51 => {
+                assert_eq!(u16_at(d, 0), d.len() - 2);
+                let mut q = 2;
+                while q < d.len() {
+                    let n = u16_at(d, q + 2);
+                    let key = d[q + 4..q + 4 + n].to_vec();
+                    h.shares.push((u16_at(d, q) as u16, key));
+                    q += 4 + n;
+                }
+            }
+            _ => {
+                if ty == 10 {
+                    h.groups = list(&d[2..]);
+                }
+                h.other.push((ty, d.to_vec()));
+            }
+        }
+        p += 4 + l;
+    }
+    assert_eq!(p, ch.len());
+    h
+}
+
 pub struct Server {
     pub suite: Suite,
     pub chain: Vec<Vec<u8>>,
     pub cert_seed: [u8; 32],
     pub faults: Faults,
+    /// Answer the first ClientHellos with these instead of a ServerHello, one each.
+    pub retry: Vec<Retry>,
+    retries: usize,
+    /// Every ClientHello received.
+    pub hellos: Vec<Hello>,
     pub x_secret: [u8; 32],
+    pub p256_secret: [u8; 32],
     transcript: Vec<u8>,
     pub sni: Option<String>,
     pub sig_algs: Vec<u16>,
@@ -406,7 +495,11 @@ impl Server {
             chain,
             cert_seed,
             faults: Faults::default(),
+            retry: vec![],
+            retries: 0,
+            hellos: vec![],
             x_secret: [0x77; 32],
+            p256_secret: [0x55; 32],
             transcript: vec![],
             sni: None,
             sig_algs: vec![],
@@ -422,97 +515,155 @@ impl Server {
         }
     }
 
-    /// Consumes the client's first flight and returns the server's whole flight.
-    pub fn on_client_hello(&mut self, rec: &[u8]) -> Vec<u8> {
-        assert_eq!(rec[0], 22);
-        let ch = &rec[5..];
-        self.transcript.extend(ch);
-        let mut p = 4 + 2 + 32;
-        let sid_len = ch[p] as usize;
-        let sid = ch[p + 1..p + 1 + sid_len].to_vec();
-        p += 1 + sid_len;
-        let cs_len = u16_at(ch, p);
-        for i in 0..cs_len / 2 {
-            self.offered_suites.push(u16_at(ch, p + 2 + 2 * i) as u16);
+    /// Consumes a flight with a ClientHello. Returns the server's whole flight, or while
+    /// [`Server::expects_hello`] says so a HelloRetryRequest.
+    pub fn on_client_hello(&mut self, flight: &[u8]) -> Vec<u8> {
+        let mut recs = split_records(flight);
+        if self.retries > 0 {
+            // Middlebox compatibility: the client's change_cipher_spec opens its second flight.
+            assert_eq!(recs.remove(0), vec![20, 3, 3, 0, 1, 1]);
+            self.got_client_ccs = true;
         }
-        p += 2 + cs_len;
-        p += 1 + ch[p] as usize;
-        let ext_len = u16_at(ch, p);
-        p += 2;
-        let end = p + ext_len;
-        let mut client_share = [0u8; 32];
-        let mut versions_ok = false;
-        while p < end {
-            let ty = u16_at(ch, p);
-            let l = u16_at(ch, p + 2);
-            let d = &ch[p + 4..p + 4 + l];
+        let mut ch = vec![];
+        for r in &recs {
+            assert_eq!(r[0], 22);
+            ch.extend(&r[5..]);
+        }
+        let hello = parse_hello(&ch);
+        if let Some(first) = self.hellos.first() {
+            let retry = &self.retry[self.retries - 1];
+            // RFC 8446 section 4.1.2: the same hello but for the key share and the cookie.
+            let mut want = first.clone();
+            want.cookie = retry.cookie.clone();
+            want.shares = hello.shares.clone();
+            assert_eq!(hello, want);
+            let group = retry.group.unwrap_or(X25519);
+            assert_eq!(hello.shares.len(), 1);
+            assert_eq!(hello.shares[0].0, group);
+            if group == X25519 {
+                assert_eq!(hello.shares, first.shares);
+            }
+        } else {
+            assert_eq!(hello.cookie, None);
+            assert_eq!(hello.groups, [X25519, P256]);
+            assert_eq!(hello.shares.len(), 1);
+            assert_eq!(hello.shares[0].0, X25519);
+        }
+        self.transcript.extend(&ch);
+        self.offered_suites = hello.suites.clone();
+        for (ty, d) in &hello.other {
             match ty {
                 0 => self.sni = Some(String::from_utf8(d[5..].to_vec()).unwrap()),
-                13 => {
-                    for i in 0..u16_at(d, 0) / 2 {
-                        self.sig_algs.push(u16_at(d, 2 + 2 * i) as u16);
-                    }
-                }
-                43 => versions_ok = d == [2, 3, 4],
-                51 => {
-                    assert_eq!(u16_at(d, 0), d.len() - 2);
-                    assert_eq!(&d[2..4], &[0, 0x1d]);
-                    assert_eq!(u16_at(d, 4), 32);
-                    client_share.copy_from_slice(&d[6..38]);
-                }
+                13 => self.sig_algs = d[2..].chunks(2).map(|c| u16_at(c, 0) as u16).collect(),
+                43 => assert_eq!(d[..], [2, 3, 4], "client must offer exactly TLS 1.3"),
                 _ => {}
             }
-            p += 4 + l;
         }
-        assert!(versions_ok, "client must offer exactly TLS 1.3");
-        assert_eq!(p, end);
+        self.hellos.push(hello);
+        if self.expects_hello() {
+            return self.hello_retry_request();
+        }
+        self.server_flight()
+    }
 
+    /// True while the server still has a HelloRetryRequest to send.
+    pub fn expects_hello(&self) -> bool {
+        self.retries < self.retry.len()
+    }
+
+    fn hello_retry_request(&mut self) -> Vec<u8> {
+        let retry = self.retry[self.retries].clone();
+        if self.retries == 0 && !self.faults.raw_hello_in_transcript {
+            let hash = hash(self.suite, &self.transcript);
+            self.transcript = hs_msg(254, &hash);
+        }
+        self.retries += 1;
+        let mut exts = vec![0, 43, 0, 2, 3, 4];
+        if let Some(c) = &retry.cookie {
+            exts.extend([0, 44]);
+            exts.extend((c.len() as u16 + 2).to_be_bytes());
+            exts.extend((c.len() as u16).to_be_bytes());
+            exts.extend(c);
+        }
+        if let Some(g) = retry.group {
+            exts.extend([0, 51, 0, 2]);
+            exts.extend(g.to_be_bytes());
+        }
+        let random = crypto::sha2::Sha256::digest(b"HelloRetryRequest");
+        let suite = retry.suite.unwrap_or(self.suite.id());
+        let msg = self.hello_message(&random, suite, &exts);
+        self.transcript.extend(&msg);
+        let mut parts: Vec<Vec<u8>> = match retry.split {
+            Some(n) => msg.chunks(n).map(<[u8]>::to_vec).collect(),
+            None => vec![msg],
+        };
+        parts.last_mut().unwrap().extend(retry.trailing);
+        let mut out: Vec<u8> = parts.iter().flat_map(|p| plain_record(22, p)).collect();
+        if !self.faults.no_ccs {
+            out.extend(plain_record(20, &[1]));
+        }
+        out
+    }
+
+    /// A ServerHello message (or HelloRetryRequest, which has the same form).
+    fn hello_message(&self, random: &[u8], suite: u16, exts: &[u8]) -> Vec<u8> {
+        let mut sh = vec![3, 3];
+        sh.extend(random);
+        sh.push(32);
+        let mut echoed = self.hellos[0].session_id.clone();
+        if self.faults.wrong_session_id {
+            echoed[0] ^= 1;
+        }
+        sh.extend(&echoed);
+        sh.extend(suite.to_be_bytes());
+        sh.push(0);
+        sh.extend((exts.len() as u16).to_be_bytes());
+        sh.extend(exts);
+        hs_msg(2, &sh)
+    }
+
+    fn server_flight(&mut self) -> Vec<u8> {
         let suite_id = self.faults.select_suite.unwrap_or(self.suite.id());
         let mut random = [0x5au8; 32];
         if self.faults.downgrade {
             random[24..].copy_from_slice(b"DOWNGRD\x01");
         }
-        if self.faults.hello_retry {
-            random = [
-                0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
-                0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
-                0xc8, 0xa8, 0x33, 0x9c,
-            ];
-        }
-        let mut sh = vec![3, 3];
-        sh.extend(random);
-        sh.push(32);
-        let mut echoed = sid.clone();
-        if self.faults.wrong_session_id {
-            echoed[0] ^= 1;
-        }
-        sh.extend(&echoed);
-        sh.extend((suite_id).to_be_bytes());
-        sh.push(0);
         let mut exts = vec![0, 43, 0, 2];
         exts.extend(if self.faults.tls12 { [3u8, 3] } else { [3, 4] });
-        let server_pub = crypto::x25519::x25519_base(&self.x_secret);
-        let mut ks = vec![0, 51, 0, 36, 0, 0x1d, 0, 32];
-        ks.extend(server_pub);
+        let (client_group, client_share) = self.hellos.last().unwrap().shares[0].clone();
+        let group = self.faults.share_group.unwrap_or(client_group);
+        let public = if group == P256 {
+            let mut p = crypto::p256::public_key(&self.p256_secret)
+                .unwrap()
+                .to_vec();
+            p[64] ^= self.faults.bad_point as u8;
+            p
+        } else {
+            crypto::x25519::x25519_base(&self.x_secret).to_vec()
+        };
+        let mut ks = vec![0, 51, 0, public.len() as u8 + 4];
+        ks.extend(group.to_be_bytes());
+        ks.extend([0, public.len() as u8]);
+        ks.extend(public);
         exts.extend(&ks);
         if self.faults.dup_ext {
             exts.extend(&ks);
         }
-        sh.extend((exts.len() as u16).to_be_bytes());
-        sh.extend(exts);
-        let sh_msg = hs_msg(2, &sh);
+        let sh_msg = self.hello_message(&random, suite_id, &exts);
         self.transcript.extend(&sh_msg);
         let mut out = plain_record(22, &sh_msg);
-        if self.faults.hello_retry {
-            return out;
-        }
         if !self.faults.no_ccs {
             out.extend(plain_record(20, &[1]));
         }
 
         // Key schedule (independent implementation over the crypto crate).
         let s = self.suite;
-        let shared = crypto::x25519::x25519(&self.x_secret, &client_share).unwrap();
+        let shared = if client_group == P256 {
+            crypto::p256::ecdh(&self.p256_secret, client_share[..].try_into().unwrap())
+        } else {
+            crypto::x25519::x25519(&self.x_secret, client_share[..].try_into().unwrap())
+        }
+        .unwrap();
         let zeros = vec![0u8; s.hash_len()];
         let early = extract(s, &[], &zeros);
         let derived = expand_label(s, &early, "derived", &hash(s, b""), s.hash_len());
@@ -628,6 +779,7 @@ impl Server {
         if recs.first().map(|r| r[0]) == Some(20) {
             let r = recs.remove(0);
             assert_eq!(r, vec![20, 3, 3, 0, 1, 1]);
+            assert!(!self.got_client_ccs, "change_cipher_spec sent twice");
             self.got_client_ccs = true;
         }
         assert_eq!(recs.len(), 1, "exactly one record after the CCS");
@@ -705,6 +857,7 @@ pub fn seed() -> Seed {
         random: [1; 32],
         session_id: [2; 32],
         x25519_secret: [3; 32],
+        p256_random: [4; 48],
     }
 }
 
@@ -776,7 +929,10 @@ pub fn pump(c: &mut Client, mut data: &[u8]) -> Result<Pumped, Error> {
 pub fn handshake(c: &mut Client, s: &mut Server) -> Result<(), Error> {
     let hello = pump(c, &[])?.sent;
     let flight = s.on_client_hello(&hello);
-    let p = pump(c, &flight)?;
+    let mut p = pump(c, &flight)?;
+    while s.hellos.len() <= s.retry.len() {
+        p = pump(c, &s.on_client_hello(&p.sent))?;
+    }
     assert!(c.is_connected() || p.sent.is_empty());
     s.on_client_finished(&p.sent)
         .map_err(|_| Error::BadFinished)?;
