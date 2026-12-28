@@ -696,6 +696,14 @@ fn keys_wait_in_order_and_only_as_many_as_there_is_room_for() {
 }
 
 #[test]
+fn the_reset_undoes_what_would_harm_the_next_user() {
+    // the terminal's own echo shows a password, a locked keyboard types nothing
+    for part in ["\x1b[12h", "\x1b[2l"] {
+        assert!(RESET.contains(part), "{part:?}");
+    }
+}
+
+#[test]
 fn the_reset_is_whole_sequences_and_ends_on_a_new_line() {
     // CAN ends what was begun; behind it every ESC starts a sequence that has its final byte
     let rest = RESET.strip_prefix("\x18\x1b\\").unwrap();

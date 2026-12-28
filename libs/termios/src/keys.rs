@@ -110,9 +110,10 @@ impl Drop for Keys {
 
 /// Undoes what the programs of a session may have done to a serial terminal, whose next user is
 /// somebody else, and goes to its last line: ends an unfinished sequence; the first screen, the whole of
-/// it scrolling, no origin mode; no colours, the plain character set, a visible cursor, lines that wrap,
-/// no insert mode; keys that send what they always send, and no reports of the mouse, of the focus or
-/// around pasted text.
+/// it scrolling, no origin mode and no margins at the sides; no colours, the plain character set, a visible
+/// cursor, lines that wrap, no insert mode; a keyboard that is not locked, and no echo of the terminal's own,
+/// which would show the next password; keys that send what they always send, and no reports of the mouse, of
+/// the focus or around pasted text.
 ///
 /// The text stays, and the title of a window: nothing can put that back.
-pub const RESET: &str = "\x18\x1b\\\x1b[?1047l\x1b[?6l\x1b[r\x1b[m\x1b(B\x0f\x1b[?25h\x1b[?7h\x1b[4l\x1b[?1l\x1b>\x1b[?1000;1002;1003;1004;1006;2004l\x1b[999;1H\r\n";
+pub const RESET: &str = "\x18\x1b\\\x1b[?1047l\x1b[?6l\x1b[?69l\x1b[r\x1b[m\x1b(B\x0f\x1b[?25h\x1b[?5l\x1b[?7h\x1b[2l\x1b[4l\x1b[12h\x1b[20l\x1b[?1l\x1b>\x1b[?9l\x1b[?1000;1002;1003;1004;1006;2004l\x1b[999;1H\r\n";
