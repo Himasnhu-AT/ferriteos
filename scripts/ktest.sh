@@ -376,13 +376,13 @@ sh_re '^\[[0-9]+\] spin$'
 # 'r' = ready, 'R' = running on another CPU (with more than one CPU the background job is running, not queued)
 sh_re '^ +[0-9]+ [rR] +[0-9]+ spin$'
 # commands that must have been refused ran nothing
-! printf '%s\n' "$clean" | grep -qxF -- "and-skipped"
-! printf '%s\n' "$clean" | grep -qF -- "the shell failed"
+! printf '%s\n' "$clean" | grep -qxF -- "and-skipped" || { echo "boot test FAILED: the shell ran what follows a failed command and &&"; exit 1; }
+! printf '%s\n' "$clean" | grep -qF -- "the shell failed" || { echo "boot test FAILED: the shell failed"; exit 1; }
 # the session ran in order
 a=$(printf '%s\n' "$clean" | grep -nxF "sh: session start" | head -1 | cut -d: -f1)
 b=$(printf '%s\n' "$clean" | grep -nxF "killed-status=137" | head -1 | cut -d: -f1)
 c=$(printf '%s\n' "$clean" | grep -nxF "sh: session end" | head -1 | cut -d: -f1)
-[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]
+[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] || { echo "boot test FAILED: the shell session ran out of order"; exit 1; }
 # text login (scripted over the serial console by the feeder above): failures, lockout, then a session
 # (the prompts have no newline, so other output can share their line: match text, not whole lines)
 login_text() { printf '%s\n' "$clean" | grep -qF -- "$1" || { echo "boot test FAILED: missing login output: $1"; exit 1; }; }
@@ -494,13 +494,16 @@ else
   echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
   echo "$out" | grep -q "^vfsd: formatted a blank disk ($((disk_mb * 256)) blocks of 4096 bytes)"
-  ! echo "$out" | grep -q "^vfsd: mounted the disk"
+  # once, and before anything mounted it; the restarts of the service later in this boot find it formatted
+  first=$(printf '%s\n' "$clean" | grep -E "^vfsd: (formatted|mounted)" | sed -n 1p)
+  case $first in "vfsd: formatted a blank disk"*) ;; *) echo "boot test FAILED: the first use of the blank disk was: $first"; exit 1 ;; esac
+  [ "$(printf '%s\n' "$clean" | grep -c "^vfsd: formatted")" -eq 1 ] || { echo "boot test FAILED: the disk was formatted more than once"; exit 1; }
   echo "$out" | grep -q "^virtio-blk: flushed at shutdown"
   [ "$(cksum <"$disk")" != "$(head -c $((disk_mb * 1048576)) /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
 fi
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"
-  ! echo "$out" | grep -q "selftest: net DHCP OK"
+  ! echo "$out" | grep -q "selftest: net DHCP OK" || { echo "boot test FAILED: DHCP worked without a network device"; exit 1; }
 else
   # QEMU user networking is deterministic: fixed lease, gateway, DNS server and MAC
   echo "$out" | grep -q "^net: virtio-net up, mac 52:54:00:12:34:56"
@@ -520,7 +523,7 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^net: TCP disabled: no entropy source"
   echo "$out" | grep -q "^net: DNS disabled: no entropy source"
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
-  ! echo "$out" | grep -q "selftest: tcp OK"
+  ! echo "$out" | grep -q "selftest: tcp OK" || { echo "boot test FAILED: TCP worked without an entropy source"; exit 1; }
 else
   echo "$out" | grep -q "^net: TCP on (8 sockets, 16 KiB buffers each way, seed from virtio-rng)"
   echo "$out" | grep -q "nc: connection from 127.0.0.1:"
