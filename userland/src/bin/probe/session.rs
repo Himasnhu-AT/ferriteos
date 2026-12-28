@@ -3,6 +3,8 @@
 use userland::tty::{self, Termios, When, lflag};
 use userland::*;
 
+use super::authority::HELD;
+
 const EPERM: i64 = -1;
 const ENOTTY: i64 = -25;
 /// What puts a byte into the input of a terminal on Linux.
@@ -96,7 +98,8 @@ pub fn terminal() -> ! {
             s.rows
         );
     }
-    exit(0)
+    // not 0: the boot test of the login waits for a number of programs that end with it
+    exit(HELD)
 }
 
 /// A program that a shell started can do with its own children what the shell does with it.
