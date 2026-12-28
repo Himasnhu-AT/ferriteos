@@ -46,6 +46,7 @@ pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
 pub const SYS_SERVICE: u64 = 104;
 pub const SYS_AUDIT: u64 = 105;
+pub const SYS_LEND: u64 = 106;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
@@ -1306,6 +1307,21 @@ pub fn cap_derive(h: u64, mask: u64) -> i64 {
 /// message came through.
 pub fn cap_derive_badged(h: u64, mask: u64, badge: u64) -> i64 {
     syscall(SYS_CAP_DERIVE, h, mask, badge)
+}
+
+/// Lends a capability: a copy with the rights `mask` to give away, and the handle to take it back with
+/// ([loan_end]).
+pub fn cap_lend(h: u64, mask: u64) -> Result<(u64, u64), i64> {
+    match syscall_ret3(SYS_LEND, [0, h, mask, NO_CAP]) {
+        (copy, end, _) if copy >= 0 => Ok((copy as u64, end)),
+        (e, ..) => Err(e),
+    }
+}
+
+/// Takes back what was lent, and everything made from it, wherever it is now. Closing `loan` instead
+/// leaves it to whoever has it.
+pub fn loan_end(loan: u64) -> i64 {
+    syscall(SYS_LEND, 1, loan, 0)
 }
 
 /// Starts a program from the kernel's built-in set, giving it capability 'cap' (rights masked) as

@@ -100,3 +100,52 @@ fn a_flood_leaves_every_other_process_of_the_job_its_share() {
     let share = PROCESS_SEND_BURST + PROCESS_SENDS_PER_SEC;
     assert!((share - 1..=share).contains(&got), "{got}");
 }
+
+#[test]
+fn objects_count_against_who_made_them_and_the_job_until_they_are_gone() {
+    use std::sync::Arc;
+    let job = Arc::new(Meter::of(Class::Session));
+    let process = || Arc::new(process_objects(Class::Session));
+    let make = |p: &Arc<Count>| ObjectCharge::new(p.clone(), job.clone());
+    let first = process();
+    let mut held: Vec<_> = (0..PROCESS_OBJECTS)
+        .map(|_| make(&first).unwrap())
+        .collect();
+    assert_eq!(make(&first).err(), Some(Refused::ProcessObjects));
+    // others of the job still can, until the job has all it may
+    let mut others = Vec::new();
+    while job.objects() < JOB_OBJECTS {
+        let p = process();
+        others.extend((0..PROCESS_OBJECTS).map_while(|_| make(&p).ok()));
+    }
+    let late = process();
+    assert_eq!(make(&late).err(), Some(Refused::JobObjects));
+    assert_eq!(
+        late.used(),
+        0,
+        "a refusal by the job costs the process nothing"
+    );
+    // one object goes: there is room for one, whoever makes it
+    held.pop();
+    assert_eq!(
+        (first.used(), job.objects()),
+        (PROCESS_OBJECTS - 1, JOB_OBJECTS - 1)
+    );
+    let one = make(&late).unwrap();
+    assert_eq!(make(&late).err(), Some(Refused::JobObjects));
+    // another job is not concerned
+    let other = Arc::new(Meter::of(Class::Session));
+    assert!(ObjectCharge::new(process(), other).is_ok());
+    // what a process made outlives it: its count goes with the last of them
+    drop(first);
+    drop((held, others, one));
+    assert_eq!(job.objects(), 0);
+}
+
+#[test]
+fn a_process_cannot_take_all_the_objects_of_its_job() {
+    for class in [Class::Session, Class::App, Class::Helper] {
+        let (process, job) = object_limits(class);
+        assert!(process * 2 <= job, "{class:?}");
+    }
+}

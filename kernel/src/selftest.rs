@@ -589,15 +589,11 @@ fn primitives_selftest() {
 /// Runs the test program `program` in its mode `confined` to its end and returns the letter it answers with.
 /// No utility starts programs, so it is started under a utility's name; it answers through a pipe.
 fn confined_verdict(program: &str) -> u8 {
-    let (read, write) = pipe::create().expect("pipe");
+    let (read, write) = pipe::create(sched::charge_object().expect("a charge")).expect("pipe");
     let image = proc::find_program(program).expect("embedded test program");
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(&["confined"], &mut blob).expect("test arguments");
-    let cap = ipc::Cap {
-        obj: ipc::Obj::Pipe(write),
-        rights: ipc::R_SEND,
-        badge: 0,
-    };
+    let cap = ipc::Cap::new(ipc::Obj::Pipe(write), ipc::R_SEND);
     let id = proc::spawn_elf(
         "true",
         image,
@@ -692,7 +688,11 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
 fn mm_selftest() {
     let slots = stacks_at_rest();
     run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
-    run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
+    run_probe(
+        "forkcheck",
+        15,
+        "fork, copy-on-write, exec, the limits of a job, a user and the kernel",
+    );
     run_probe(
         "threadcheck",
         4,

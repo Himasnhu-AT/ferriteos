@@ -30,19 +30,14 @@ pub fn spawn(disk: bool) -> Result<Link, String> {
     let args: &[&str] = if disk { &["--disk"] } else { &[] };
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES]; // too large for a kernel stack
     let n = spawnargs::encode(args, &mut blob).map_err(|_| "cannot encode deskd's arguments")?;
-    let (cmd_r, cmd_w) = pipe::create().ok_or("no memory for the command pipe")?;
-    let (ev_r, ev_w) = pipe::create().ok_or("no memory for the event pipe")?;
+    let charge = || {
+        crate::sched::charge_object().map_err(|e| alloc::format!("too many kernel objects: {e:?}"))
+    };
+    let (cmd_r, cmd_w) = pipe::create(charge()?).ok_or("no memory for the command pipe")?;
+    let (ev_r, ev_w) = pipe::create(charge()?).ok_or("no memory for the event pipe")?;
     let caps = alloc::vec![
-        Cap {
-            obj: Obj::Pipe(cmd_r),
-            rights: ipc::R_RECV,
-            badge: 0,
-        },
-        Cap {
-            obj: Obj::Pipe(ev_w),
-            rights: ipc::R_SEND,
-            badge: 0,
-        },
+        Cap::new(Obj::Pipe(cmd_r), ipc::R_RECV),
+        Cap::new(Obj::Pipe(ev_w), ipc::R_SEND),
         crate::service::root_cap(),
     ];
     let image = crate::proc::find_program("deskd").ok_or("the deskd program is not embedded")?;

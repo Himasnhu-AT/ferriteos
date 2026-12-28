@@ -984,9 +984,11 @@ impl From<Failed> for FsError {
     }
 }
 
-/// Sends the request `m` and waits for its answer, for [CALL_TIMEOUT_MS] each but not beyond `until`.
+/// Sends the request `m` and waits for its answer, for [CALL_TIMEOUT_MS] each but not beyond `until`. Signals
+/// do not lengthen that: a call that one has ended is made again only within the time for the first.
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64, until: u64) -> Result<(Reply, i64), Failed> {
     let mut b = [0u8; 256];
+    let until = until.min(uptime_ms().saturating_add(2 * CALL_TIMEOUT_MS));
     let (n, cap) = loop {
         // [call] can take this long to send and then again to receive
         let patience = CALL_TIMEOUT_MS.min(until.saturating_sub(uptime_ms()) / 2);

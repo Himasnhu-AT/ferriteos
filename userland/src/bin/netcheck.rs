@@ -15,6 +15,12 @@ use userland::*;
 ///   crowd         256 sockets at once: programs that fill the socket table up to the system reserve
 ///   crowd-member PORT COUNT quota|table
 ///                 opens COUNT sockets, most of them connected pairs, and holds them (run by "crowd")
+///   neighbours    one user's programs hold as many sockets as a user may, TCP and then UDP, and another
+///                 user still gets one
+///   udp-member COUNT
+///                 opens COUNT UDP sockets, gets no other one, and holds them (run by "neighbours")
+///   one-socket tcp|udp refused|granted
+///                 asks for one socket (run by "neighbours")
 ///   udp-echo PORT sends datagrams to a server on the host (the gateway address) that answers each with
 ///                 its bytes in reverse
 ///   lookups       more name lookups in one job than it may have at once, and one of another job, all of
@@ -178,6 +184,133 @@ fn transfer() {
     expect("close twice", cap_close(c), EBADF);
 }
 
+/// A connection accepted through a listener that was lent goes back with it: its other end sees the end
+/// of the stream, and the listener itself goes on.
+fn lent_listener() {
+    let ln = net_socket() as u64;
+    expect("bind", sock_bind(ln, [0; 4], 7005), 0);
+    expect("listen", sock_listen(ln, 2), 0);
+    let Ok((lent, end)) = cap_lend(ln, R_SEND | R_RECV) else {
+        check(false, "a listener cannot be lent");
+        exit(1)
+    };
+    let c = net_socket() as u64;
+    expect("connect", sock_connect(c, LO, 7005, 5000), 0);
+    let s = sock_accept(lent, 2000).0 as u64;
+    let mut b = [0u8; 16];
+    expect(
+        "send through a lent listener's connection",
+        sock_send(s, b"x", 1000),
+        1,
+    );
+    expect("receive", sock_recv(c, &mut b, 2000), 1);
+    expect("take a listener back", loan_end(end), 0);
+    expect("accept after that", sock_accept(lent, 10).0, EBADF);
+    expect("send after that", sock_send(s, b"x", 10), EBADF);
+    expect("the other end", sock_recv(c, &mut b, 2000), 0);
+    expect("the listener itself", sock_accept(ln, 10).0, ETIMEDOUT);
+    for h in [ln, end, c] {
+        cap_close(h);
+    }
+}
+
+/// The exit status of a child for which everything went well. Not 0: the kernel's test counts those.
+const HELD: u64 = 77;
+
+/// Lends `over` to a child that waits with it in `call`, takes it back, and does `at_once` before the child
+/// can have looked again. Its call must end with EBADF.
+fn taken_from(what: &str, over: u64, rights: u64, call: fn(u64) -> i64, at_once: impl FnOnce()) {
+    let ready = endpoint();
+    let Ok((h, end)) = cap_lend(over, rights) else {
+        check(false, "a socket cannot be lent");
+        exit(1)
+    };
+    let pid = fork();
+    check(pid >= 0, "fork");
+    if pid == 0 {
+        expect("tell the parent", send(ready, b"r", NO_CAP), 0);
+        expect(what, call(h), EBADF);
+        exit(HELD)
+    }
+    expect("a child", recv_timeout(ready, &mut [0u8; 256], 10_000).0, 1);
+    // a wait for the network is short sleeps, and from here on the child makes no others
+    let t0 = uptime_ms();
+    loop {
+        let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+        let n = ps(&mut buf).max(0) as usize;
+        let mut all = buf
+            .chunks_exact(psinfo::RECORD_SIZE)
+            .take(n)
+            .filter_map(|r| psinfo::PsEntry::decode(r).ok());
+        if all.any(|e| e.pid == pid as u64 && e.state_char() == 'S') {
+            break;
+        }
+        check(uptime_ms() < t0 + 10_000, "the child does not wait");
+        yield_now(); // asleep, this process would wake together with the child and never see it sleep
+    }
+    expect("take a socket back", loan_end(end), 0);
+    at_once();
+    check(wait() == (pid, HELD as i64), what);
+    for h in [ready, h, end] {
+        cap_close(h);
+    }
+}
+
+/// Whoever waits with a socket that is taken back takes nothing from it after that and adds nothing,
+/// however soon there is something to take or room.
+fn taken_back_while_waiting() {
+    const LONG_MS: u64 = 30_000;
+    let (ln, c, s) = pair(7011);
+    let mut b = [0u8; 2048];
+    taken_from(
+        "receive with a socket that was taken back",
+        s,
+        R_RECV,
+        |h| sock_recv(h, &mut [0u8; 16], LONG_MS),
+        || expect("send", sock_send(c, b"mine", 0), 4),
+    );
+    expect("what came is still there", sock_recv(s, &mut b, 2000), 4);
+    check(&b[..4] == b"mine", "something else came");
+    // full only when the other end has no room either
+    let mut full = 0;
+    loop {
+        match sock_send(s, &[b'x'; 2048], 200) {
+            ETIMEDOUT => break,
+            n => full += n,
+        }
+        check(full > 0, "send until there is no room");
+    }
+    let mut got = 0;
+    taken_from(
+        "send with a socket that was taken back",
+        s,
+        R_SEND,
+        |h| sock_send(h, b"theirs", LONG_MS),
+        || {
+            while let n @ 1.. = sock_recv(c, &mut b, 0) {
+                got += n;
+            }
+        },
+    );
+    while let n @ 1.. = sock_recv(c, &mut b, 500) {
+        got += n;
+    }
+    expect("bytes that arrived", got, full);
+    let c2 = net_socket() as u64;
+    taken_from(
+        "accept with a listener that was taken back",
+        ln,
+        R_SEND | R_RECV,
+        |h| sock_accept(h, LONG_MS).0,
+        || expect("connect", sock_connect(c2, LO, 7011, 5000), 0),
+    );
+    let s2 = sock_accept(ln, 2000).0;
+    check(s2 >= 0, "the connection went to who may not accept it");
+    for h in [ln, c, s, c2, s2 as u64] {
+        cap_close(h);
+    }
+}
+
 fn errors() {
     let x = net_socket();
     check(x >= 0, "socket");
@@ -206,6 +339,8 @@ fn errors() {
         ETIMEDOUT,
     );
     expect("recv timeout", sock_recv(c, &mut b, 30), ETIMEDOUT);
+    lent_listener();
+    taken_back_while_waiting();
     // not a socket, not a handle
     expect("send on an unknown handle", sock_send(60, b"x", 10), EBADF);
     let ep = ep_create();
@@ -308,35 +443,87 @@ const PROCESS_SOCKETS: usize = 48;
 const OPEN_TO_ALL: usize = 256;
 /// Sockets the processes of a job may have together, and the processes "crew" shares them among.
 const JOB_SOCKETS: usize = 128;
+/// The kernel's USER_SOCKETS and USER_UDP_SOCKETS.
+const USER_SOCKETS: usize = 192;
+const USER_UDP_SOCKETS: usize = 42;
 const CREW: usize = 4;
 
 /// Programs take their full quota until the table has only the reserve left, and all of it is held
 /// at the same time; this process, a system process, can still open a socket. Each program is its own
 /// job, since a system process starts it.
 fn crowd() {
+    let members = gather(Members::Tcp(7100), OPEN_TO_ALL, None, || {
+        let s = net_socket();
+        check(s >= 0, "no socket from the reserve for a system process");
+        cap_close(s as u64);
+    });
+    uprintln!("netcheck: {OPEN_TO_ALL} sockets at once in {members} programs");
+}
+
+/// The same as one user, in as many jobs as it takes: with all the sockets a user may have it gets no
+/// other one in any job, and somebody else does.
+fn neighbours() {
+    const USER: u32 = 1000;
+    let one_more = |uid: u32, kind: &str, want: &str| {
+        let pid = spawn_user("netcheck", &["one-socket", kind, want], NO_CAP, 0, uid);
+        check(pid >= 0 && wait() == (pid, 0), want);
+    };
+    let members = gather(Members::Tcp(7200), USER_SOCKETS, Some(USER), || {
+        one_more(USER, "tcp", "refused");
+        one_more(USER + 1, "tcp", "granted");
+    });
+    uprintln!(
+        "netcheck: {USER_SOCKETS} sockets per user in {members} jobs, and another user has some"
+    );
+    let members = gather(Members::Udp, USER_UDP_SOCKETS, Some(USER), || {
+        one_more(USER, "udp", "refused");
+        one_more(USER + 1, "udp", "granted");
+    });
+    uprintln!(
+        "netcheck: {USER_UDP_SOCKETS} UDP sockets per user in {members} jobs, and another user has some"
+    );
+}
+
+/// The programs that [gather] starts.
+#[derive(Clone, Copy)]
+enum Members {
+    /// "crowd-member", the first one on this port and each other one on the next.
+    Tcp(u16),
+    /// "udp-member".
+    Udp,
+}
+
+/// Starts programs that take `total` sockets between them, as many each as a process may, calls
+/// `meanwhile` while they all have theirs, and waits for them to end. Returns how many it took.
+fn gather(who: Members, total: usize, uid: Option<u32>, meanwhile: impl FnOnce()) -> usize {
+    let each = match who {
+        Members::Tcp(_) => PROCESS_SOCKETS,
+        Members::Udp => PROCESS_UDP_SOCKETS,
+    };
     let ep = ep_create();
     check(ep >= 0, "endpoint");
     let ep = ep as u64;
     let mut buf = [0u8; 256];
     let mut go = [0u64; OPEN_TO_ALL.div_ceil(PROCESS_SOCKETS)];
-    let (mut left, mut members) = (OPEN_TO_ALL, 0);
+    let (mut left, mut members) = (total, 0);
     while left > 0 {
-        let count = left.min(PROCESS_SOCKETS);
+        let count = left.min(each);
         let (mut p, mut c) = (NumStr::new(), NumStr::new());
-        let args = [
-            "crowd-member",
-            p.of(7100 + members),
-            c.of(count),
-            if count == PROCESS_SOCKETS {
-                "quota"
-            } else {
-                "table"
-            },
-        ];
-        check(
-            spawn_args("netcheck", &args, ep, R_SEND) >= 0,
-            "spawn a crowd member",
-        );
+        let count_arg = c.of(count);
+        let args: &[&str] = match who {
+            Members::Tcp(port) => &[
+                "crowd-member",
+                p.of(usize::from(port) + members),
+                count_arg,
+                if count == each { "quota" } else { "table" },
+            ],
+            Members::Udp => &["udp-member", count_arg],
+        };
+        let pid = match uid {
+            None => spawn_args("netcheck", args, ep, R_SEND),
+            Some(uid) => spawn_user("netcheck", args, ep, R_SEND, uid),
+        };
+        check(pid >= 0, "spawn a crowd member");
         // it answers when it holds its sockets, with the capability to let it go on
         let (n, h) = recv_timeout(ep, &mut buf, 20_000);
         expect("a message from a crowd member", n, 1);
@@ -345,9 +532,7 @@ fn crowd() {
         left -= count;
         members += 1;
     }
-    let s = net_socket();
-    check(s >= 0, "no socket from the reserve for a system process");
-    cap_close(s as u64);
+    meanwhile();
     // everybody has what they asked for; now they use it and go
     for &h in &go[..members] {
         expect("let a member go on", send_timeout(h, b"g", NO_CAP, 5000), 0);
@@ -357,7 +542,8 @@ fn crowd() {
         check(pid >= 0, "wait for a crowd member");
         expect("a crowd member's exit status", code, 0);
     }
-    uprintln!("netcheck: {OPEN_TO_ALL} sockets at once in {members} programs");
+    cap_close(ep);
+    members
 }
 
 fn crowd_member(port: u16, count: usize, refused: i64) -> ! {
@@ -952,6 +1138,21 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             crowd();
             exit(0)
         }
+        "neighbours" => {
+            neighbours();
+            exit(0)
+        }
+        "one-socket" => {
+            let s = match a.get(1) {
+                Some("udp") => net_udp(),
+                _ => net_socket(),
+            };
+            let as_wanted = match a.get(2) {
+                Some("refused") => s == EMFILE,
+                _ => s >= 0,
+            };
+            exit(u64::from(!as_wanted))
+        }
         "shares" => {
             shares();
             exit(0)
@@ -970,6 +1171,18 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 _ => exit(2),
             }
         }
+        "udp-member" => match a.get(1).and_then(parse_port).map(usize::from) {
+            Some(count @ 1..=PROCESS_UDP_SOCKETS) => {
+                for _ in 0..count {
+                    udp_socket();
+                }
+                // the last one has fewer than a process may: it is the user who has them all
+                expect("one UDP socket too many", net_udp(), EMFILE);
+                report_and_wait();
+                exit(0)
+            }
+            _ => exit(2),
+        },
         "lookups" => {
             lookups();
             exit(0)

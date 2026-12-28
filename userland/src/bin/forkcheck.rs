@@ -26,7 +26,8 @@ static mut WORD: u64 = 0xa0a0_a0a0;
 // - `holder N`: like `bomb`, but keeps its children alive until the parent says so, and reports how
 //   many it got. The parent starts five of them at once: together they would hold more than the
 //   kernel allows unprivileged processes in all (sched::MAX_UNPRIVILEGED), though each is within its
-//   own job's limit.
+//   own job's limit. Then again as one user, who may have fewer (sandbox::MAX_USER_PROCS).
+// - `guest`: another user's program, started meanwhile.
 entry_with_fp!(run);
 
 extern "C" fn run(ptr: usize, len: usize, fp: u64) -> ! {
@@ -34,6 +35,7 @@ extern "C" fn run(ptr: usize, len: usize, fp: u64) -> ! {
     match a.get(0) {
         Some("execd") => execd(&a, fp),
         Some("bomb") => bomb(),
+        Some("guest") => exit(0),
         Some("holder") => holder(a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0)),
         _ => parent(),
     }
@@ -66,7 +68,7 @@ fn flag(a: u64) -> &'static AtomicU8 {
 fn wait_for(a: u64, value: u8, code: u64, what: &str) {
     let t0 = uptime_ms();
     while flag(a).load(Ordering::Acquire) != value {
-        check(uptime_ms() < t0 + 20_000, code, what);
+        check(uptime_ms() < t0 + PATIENCE_MS, code, what);
         yield_now();
     }
 }
@@ -210,7 +212,8 @@ fn parent() -> ! {
         16,
         "the fork bomb was not stopped by the job limit",
     );
-    fleet();
+    fleet(0, LIMIT_UNPRIVILEGED);
+    fleet(USER, sandbox::MAX_USER_PROCS as u32);
     munmap(s, PAGE_SIZE);
     cap_close(shm as u64);
     munmap(anon, 2 * PAGE_SIZE);
@@ -300,8 +303,9 @@ fn bomb() -> ! {
     let err = loop {
         let pid = fork();
         if pid == 0 {
-            sleep_ms(30_000);
-            exit(0);
+            loop {
+                sleep_ms(30_000);
+            }
         }
         if pid < 0 {
             break pid;
@@ -327,13 +331,39 @@ fn bomb() -> ! {
         let (pid, _) = wait();
         check(pid > 0, 43, "wait failed");
     }
+    fork_again(44, n);
     exit(0)
 }
 
+/// Can start a child, for a process whose job or user was at a limit until it waited for its `waited`
+/// children.
+fn fork_again(code: u64, waited: usize) {
+    let pid = fork();
+    if pid == 0 {
+        exit(1) // the boot test counts the processes that end with 0
+    }
+    if pid < 0 {
+        uprintln!(
+            "forkcheck: pid {} waited for {waited} children, and fork says {pid}",
+            getpid()
+        );
+    }
+    check(
+        pid > 0,
+        code,
+        "a child that was waited for still counts against a limit",
+    );
+    check(wait() == (pid, 1), code, "the last child failed");
+}
+
 /// What the holders and the parent share: a count and an error for each holder, how many have
-/// reported and whether they may let go.
+/// reported, whether they may begin and whether they may let go.
 const HOLDERS: usize = 5;
 const LIMIT_UNPRIVILEGED: u32 = 128;
+/// How long something that has to happen is waited for. Only a failing check waits this long.
+const PATIENCE_MS: u64 = 60_000;
+/// Whom the second fleet runs as: a user is stopped before the kernel has no room for others.
+const USER: u32 = 1000;
 
 fn shared_word(base: u64, index: usize) -> &'static core::sync::atomic::AtomicU32 {
     // SAFETY: base is a page of shared memory this process mapped; atomics are the only way it is used.
@@ -344,14 +374,26 @@ fn holder(i: usize) -> ! {
     let base = mmap(0, PAGE_SIZE, PROT_READ | PROT_WRITE | MAP_SHARED, 0, 0);
     check(base > 0, 50, "a holder cannot map the shared page");
     let base = base as u64;
+    // not before all holders are there: the first ones could take every process there is for this user, and
+    // the parent would be refused the next holder
+    let t0 = uptime_ms();
+    while shared_word(base, 2).load(Ordering::Acquire) == 0 {
+        check(
+            uptime_ms() < t0 + PATIENCE_MS,
+            55,
+            "the holder was never told to begin",
+        );
+        sleep_ms(10);
+    }
     let mut children = [0i64; 64];
     let mut n = 0;
     let err = loop {
         let pid = fork();
         if pid == 0 {
-            // killed by the holder; the sleep is only as long as the call allows
-            sleep_ms(30_000);
-            exit(0);
+            // killed by the holder
+            loop {
+                sleep_ms(30_000);
+            }
         }
         if pid < 0 {
             break pid;
@@ -369,7 +411,7 @@ fn holder(i: usize) -> ! {
     let t0 = uptime_ms();
     while shared_word(base, 1).load(Ordering::Acquire) == 0 {
         check(
-            uptime_ms() < t0 + 120_000,
+            uptime_ms() < t0 + PATIENCE_MS,
             52,
             "the holder was never released",
         );
@@ -381,12 +423,18 @@ fn holder(i: usize) -> ! {
     for _ in 0..n {
         check(wait().0 > 0, 54, "a holder's wait failed");
     }
+    // the limits do not count them any more, from the moment the parent knows that they have ended. One
+    // that was late and found every place taken has nothing to give back: the others may still have it all
+    if n > 0 {
+        fork_again(56, n);
+    }
     exit(0)
 }
 
-/// Five holders at once: each is within its job's limit of 32, together they are over what the
-/// kernel lets unprivileged processes be in all, and the last forks must be refused.
-fn fleet() {
+/// Five holders at once: each is within its job's limit of 32, together they are over `limit`: what the
+/// kernel lets unprivileged processes be in all, or those of one user. The last forks must be refused,
+/// and while a user has all it may, another one can still start a program.
+fn fleet(uid: u32, limit: u32) {
     let shm = shm_create(1);
     check(shm >= 0, 60, "shm_create failed");
     let base = mmap(
@@ -401,13 +449,19 @@ fn fleet() {
     let mut pids = [0i64; HOLDERS];
     for (i, pid) in pids.iter_mut().enumerate() {
         let arg = ["0", "1", "2", "3", "4"][i];
-        *pid = spawn_args("forkcheck", &["holder", arg], shm as u64, R_MAP | R_WRITE);
+        let args = ["holder", arg];
+        *pid = if uid == 0 {
+            spawn_args("forkcheck", &args, shm as u64, R_MAP | R_WRITE)
+        } else {
+            spawn_user("forkcheck", &args, shm as u64, R_MAP | R_WRITE, uid)
+        };
         check(*pid > 0, 62, "cannot start a holder");
     }
+    shared_word(base, 2).store(1, Ordering::Release);
     let t0 = uptime_ms();
     while shared_word(base, 0).load(Ordering::Acquire) < HOLDERS as u32 {
         check(
-            uptime_ms() < t0 + 120_000,
+            uptime_ms() < t0 + PATIENCE_MS,
             63,
             "the holders did not all report",
         );
@@ -418,6 +472,19 @@ fn fleet() {
     let errs: [u32; HOLDERS] =
         core::array::from_fn(|i| shared_word(base, 16 + i).load(Ordering::Acquire));
     let total: u32 = counts.iter().sum::<u32>() + HOLDERS as u32;
+    if uid != 0 {
+        check(
+            spawn_user("forkcheck", &["guest"], NO_CAP, 0, uid) == -11,
+            69,
+            "a user at the limit was let in once more",
+        );
+        let guest = spawn_user("forkcheck", &["guest"], NO_CAP, 0, uid + 1);
+        check(
+            guest > 0 && wait() == (guest, 0),
+            70,
+            "one user kept another from starting a program",
+        );
+    }
     shared_word(base, 1).store(1, Ordering::Release);
     for _ in 0..HOLDERS {
         let (p, code) = wait();
@@ -428,12 +495,12 @@ fn fleet() {
         );
     }
     check(
-        total <= LIMIT_UNPRIVILEGED,
+        total <= limit,
         65,
-        "unprivileged processes went over the kernel's limit",
+        "unprivileged processes went over the limit",
     );
     check(
-        total >= LIMIT_UNPRIVILEGED - 16,
+        total >= limit - 16,
         66,
         "the holders got far fewer processes than the limit allows",
     );

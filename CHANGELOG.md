@@ -61,6 +61,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - `libs/widget` and `libs/session`, which nothing used, and the in-kernel shell in `libs/fsh`; `libs/fsh` is now only the parser that the userspace shell uses.
 
 ### Fixed
+- A program that gets signals all the time no longer waits for ever for a file service that does not answer: a request ends with `ETIMEDOUT` after about 4 seconds, however many signals are handled meanwhile.
 - Data loss: a normal boot no longer writes test patterns to the disk; a failed `cp` keeps the existing destination; an Editor whose open failed no longer saves over the file; a first format or an installation interrupted by a power cut is finished on the next boot.
 - A slow virtio-blk request no longer marks the disk broken until reboot (the driver sleeps, times out after 10 s and waits for the outstanding request before the next one).
 - Kernel: a kill that raced with the victim going to sleep was lost; senders to a server that had exited waited forever; an interrupt during entry to a new thread could replace its user entry point; TPIDR_EL0 was not switched between threads.
@@ -68,6 +69,9 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
+- A user other than root can have at most 192 TCP and 42 UDP sockets in all jobs together, so somebody signed in twice cannot take every socket there is.
+- What a program is given can be taken back: `SYS_LEND` (106) lends a capability, and ending the loan closes every copy of it, wherever it was passed on, and ends calls that wait with one. Shared memory cannot be lent.
+- A process can have made at most 128 endpoints, pipes and loans that still exist, and a job 512; a user other than root can have at most 96 processes, 640 threads and 48 of the 64 terminals.
 - Audit log: what the kernel refuses a program (system calls, programs it may not start, memory and message limits, processes it may not end) and every fault that ends one is a line in `/var/log/audit/log`, which only root can read. A program that is refused things in a loop is cut short in the log, counted, and holds nothing up; the first refusal of each call always has its line. The log has a size it cannot grow beyond: when it is half full it becomes `log.1` and a new one begins, and a machine whose disk has no room for one says so and works without. New system call `SYS_AUDIT` (105), for the log's own service only.
 - The attack table of `docs/SANDBOXING.md` (9.1) runs in the boot test, every row: a sandboxed application tries to leave its directory, guess handles, flood services, exhaust memory and processes, and run data, and login and `init` work meanwhile.
 - A closed handle never names another capability later: handles are no longer small consecutive numbers. `SYS_CAP_DERIVE` with a right the capability does not have is `EPERM` (the right was left out silently).

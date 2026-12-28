@@ -144,6 +144,7 @@ pub const APP: u128 = UTILITY
         57,  // SIGPROCMASK
         58,  // SIGALTSTACK
         104, // SERVICE, which needs a capability for the registry
+        106, // LEND
     ]);
 
 /// The filter the utility program `name` is started with.

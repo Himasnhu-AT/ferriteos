@@ -17,7 +17,7 @@ use net::udp_sock::{self, UdpId};
 use net::{Error, Ipv4, Owner, Stack, eth, stack::Completion};
 use sandbox::quota::{
     JOB_SOCKETS, JOB_UDP_SOCKETS, PROCESS_SOCKETS, PROCESS_UDP_SOCKETS, SOCKET_RESERVE,
-    UDP_SOCKET_RESERVE,
+    UDP_SOCKET_RESERVE, USER_SOCKETS, USER_UDP_SOCKETS,
 };
 use spin::Mutex;
 
@@ -290,6 +290,7 @@ fn start(nic: Option<Nic>) {
                 msl_ms: 2000,
                 per_process: PROCESS_SOCKETS,
                 per_job: JOB_SOCKETS,
+                per_user: USER_SOCKETS,
                 system_reserve: SOCKET_RESERVE,
                 ..tcp::Config::default()
             };
@@ -336,6 +337,7 @@ fn enable_udp(stack: &mut Stack) {
     let cfg = udp_sock::Config {
         per_process: PROCESS_UDP_SOCKETS,
         per_job: JOB_UDP_SOCKETS,
+        per_user: USER_UDP_SOCKETS,
         system_reserve: UDP_SOCKET_RESERVE,
     };
     match stack.enable_udp(cfg, Box::leak(socks.into_boxed_slice()), s) {
@@ -453,9 +455,18 @@ pub fn ping(ip: Ipv4, timeout_ms: u64) -> Result<u64, i64> {
 
 // ---- sockets ----
 
+/// EINTR if the caller's socket was taken back, which the program sees as EBADF. Asked under the network
+/// lock, before anything is done with the socket.
+fn still_held() -> Result<(), i64> {
+    if sched::taken_back() {
+        return Err(EINTR);
+    }
+    Ok(())
+}
+
 /// Runs `f` against the network state (after a pump) until it produces a result, the caller is
-/// killed (EINTR) or the deadline passes (ETIMEDOUT). `f` is always tried at least once, so a
-/// zero timeout is a poll. Nothing blocks while the network lock is held.
+/// killed or its socket taken back (EINTR), or the deadline passes (ETIMEDOUT). `f` is always tried at
+/// least once, so a zero timeout is a poll. Nothing blocks while the network lock is held.
 fn wait_net<T>(
     deadline: Option<u64>,
     mut f: impl FnMut(&mut Net) -> Result<Option<T>, i64>,
@@ -464,6 +475,7 @@ fn wait_net<T>(
     loop {
         let r = with_net(|g| {
             let n = g.as_mut().ok_or(ENODEV)?;
+            still_held()?;
             n.pump();
             let r = f(n);
             // an answer means that something was taken or queued, which may have to be sent
@@ -497,6 +509,7 @@ fn wait_net<T>(
 fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result<T, i64> {
     with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
+        still_held()?;
         n.dirty = true;
         let t = n.stack.tcp().map_err(errno)?;
         f(t, uptime_ms()).map_err(errno)
@@ -506,6 +519,7 @@ fn with_tcp<T>(f: impl FnOnce(&mut tcp::Tcp, u64) -> Result<T, Error>) -> Result
 fn with_udp<T>(f: impl FnOnce(&mut udp_sock::Udp) -> Result<T, Error>) -> Result<T, i64> {
     with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
+        still_held()?;
         f(n.stack.udp().map_err(errno)?).map_err(errno)
     })
 }
@@ -515,6 +529,8 @@ fn owner() -> Owner {
     sched::with_process(|t| Owner {
         process: t.id,
         job: t.job,
+        // like the limit on processes: root and the services are not held to it
+        user: (t.ident.class != sandbox::Class::System && t.ident.uid != 0).then_some(t.ident.uid),
         system: t.ident.class == sandbox::Class::System,
     })
 }
@@ -588,6 +604,7 @@ pub fn sock_connect(h: &SockHandle, remote: (Ipv4, u16), deadline: Option<u64>) 
     };
     with_net(|g| {
         let n = g.as_mut().ok_or(ENODEV)?;
+        still_held()?;
         n.dirty = true;
         n.stack.tcp_connect(id, uptime_ms(), remote).map_err(errno)
     })?;

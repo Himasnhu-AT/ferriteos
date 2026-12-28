@@ -5,6 +5,7 @@ const LOAD: Load = Load {
     total: 10,
     max_total: 128,
     job_live: 1,
+    user_live: 1,
 };
 
 fn session(depth: u8) -> Identity {
@@ -75,6 +76,7 @@ fn system_programs_are_denied_before_limits() {
         total: 128,
         max_total: 128,
         job_live: 99,
+        user_live: 99,
     };
     let deep = Identity {
         class: Class::Session,
@@ -149,11 +151,69 @@ fn job_limit_boundaries() {
 }
 
 #[test]
+fn user_limit_boundaries() {
+    let at = |n| Load {
+        user_live: n,
+        ..LOAD
+    };
+    assert!(spawn_check(&session(1), "hello", &at(MAX_USER_PROCS - 1)).is_ok());
+    for n in [MAX_USER_PROCS, usize::MAX] {
+        assert_eq!(
+            spawn_check(&session(1), "hello", &at(n)),
+            Err(Deny::UserFull)
+        );
+        // whoever starts it: a user at the limit gets no further session either
+        assert_eq!(
+            spawn_check_as(&SYS, "sh", &at(n), 1000),
+            Err(Deny::UserFull)
+        );
+        // neither root nor a service is held to it
+        assert!(spawn_check_as(&SYS, "sh", &at(n), 0).is_ok());
+        assert!(spawn_check(&SYS, "login", &at(n)).is_ok());
+    }
+}
+
+// One user leaves room for another: the kernel has room for 128 unprivileged processes and 1024 threads in
+// all. Checked when this is compiled.
+const _: () = {
+    assert!(MAX_USER_PROCS + MAX_JOB_PROCS <= 128);
+    assert!(MAX_USER_THREADS >= MAX_JOB_THREADS);
+    assert!(MAX_USER_THREADS + 256 <= 1024 - SYSTEM_RESERVE);
+};
+
+#[test]
+fn a_job_a_user_and_all_have_so_many_terminals() {
+    let of = |uid: u32, n: usize| {
+        // as many jobs as it takes
+        (0..n).map(move |i| (uid * 100 + (i / MAX_JOB_TERMINALS) as u32, uid))
+    };
+    let held: Vec<_> = of(1000, MAX_JOB_TERMINALS - 1).collect();
+    assert_eq!(terminal_check(&held, 100_000, 1000), Ok(()));
+    let held: Vec<_> = of(1000, MAX_JOB_TERMINALS).collect();
+    assert_eq!(
+        terminal_check(&held, 100_000, 1000),
+        Err(NoTerminal::JobFull)
+    );
+    assert_eq!(terminal_check(&held, 100_001, 1000), Ok(()));
+    // one user leaves room for another, with a full job
+    let held: Vec<_> = of(1000, MAX_USER_TERMINALS).collect();
+    assert_eq!(terminal_check(&held, 7, 1000), Err(NoTerminal::NoneLeft));
+    assert_eq!(terminal_check(&held, 7, 1001), Ok(()));
+    const { assert!(MAX_USER_TERMINALS + MAX_JOB_TERMINALS <= MAX_TERMINALS) };
+    // root is held to what there is
+    let held: Vec<_> = of(0, MAX_TERMINALS - 1).collect();
+    assert_eq!(terminal_check(&held, 7, 0), Ok(()));
+    let held: Vec<_> = of(0, MAX_TERMINALS).collect();
+    assert_eq!(terminal_check(&held, 7, 0), Err(NoTerminal::NoneLeft));
+}
+
+#[test]
 fn reserve_boundaries() {
     let at = |n| Load {
         total: n,
         max_total: 128,
         job_live: 1,
+        user_live: 1,
     };
     assert!(spawn_check(&session(1), "hello", &at(128 - SYSTEM_RESERVE - 1)).is_ok());
     assert_eq!(
@@ -168,6 +228,7 @@ fn reserve_boundaries() {
         total: 0,
         max_total: 3,
         job_live: 0,
+        user_live: 1,
     };
     assert_eq!(spawn_check(&SYS, "hello", &tiny), Err(Deny::Reserve));
 }

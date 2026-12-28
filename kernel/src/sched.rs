@@ -18,12 +18,12 @@
 //! - A thread that blocked itself and is woken before it has switched away is still its CPU's
 //!   current thread; that CPU's next `schedule()` sees it ready and keeps running it.
 use crate::cpu::{self, MAX_CPUS};
-use crate::ipc::{Cap, CapTable, Console, Obj};
+use crate::ipc::{Cap, CapTable, Console, Loan, Obj, ObjectCharge};
 use crate::mm::{kstack::KStack, mmu, uspace::AddrSpace};
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use sandbox::quota::{Charge, Meter, Refused, page_limit};
+use sandbox::quota::{Charge, Count, Meter, Refused};
 use smp::policy::{self, Candidate, Class};
 use spin::Mutex;
 
@@ -297,6 +297,14 @@ pub struct Thread {
     pub meter: Arc<Meter>,
     /// This process's own share of the messages its job may send (see [may_send]).
     sends: sandbox::rate::Bucket,
+    /// The endpoints, pipes and loans the process has made that still exist; its threads share the count.
+    objects: Arc<Count>,
+    /// The loans of the capabilities the thread's system call works with ([held]): when one is taken
+    /// back, a wait with it ends. A call waits with three at most: both endpoints of a [SYS_CALL] and what
+    /// it hands over.
+    ///
+    /// [SYS_CALL]: crate::syscall::SYS_CALL
+    using: [Option<Arc<Loan>>; 3],
     /// This process's image and stack, charged to the meter until the thread is reaped.
     pub _image: Option<Charge<Arc<Meter>>>,
 }
@@ -361,6 +369,8 @@ impl Thread {
             net_ok: false,
             meter,
             sends: sandbox::quota::process_sends(),
+            objects: Arc::new(sandbox::quota::process_objects(ident.class)),
+            using: [const { None }; 3],
             _image: None,
             on_cpu: AtomicBool::new(false),
             cpu: 0,
@@ -509,7 +519,7 @@ pub fn init() {
             State::Running,
             sandbox::Identity::KERNEL,
             0,
-            Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+            Arc::new(Meter::of(sandbox::Class::System)),
         );
         t.on_cpu = AtomicBool::new(true);
         s.threads.push(Box::new(t));
@@ -703,6 +713,19 @@ fn unprivileged_live(s: &Sched) -> usize {
         .count()
 }
 
+/// How many live unprivileged processes run as `uid`, or with `threads` how many threads and processes.
+fn live_of_user(s: &Sched, uid: u32, threads: bool) -> usize {
+    s.threads
+        .iter()
+        .filter(|t| {
+            t.ident.uid == uid
+                && t.ident.class != sandbox::Class::System
+                && (threads || !t.is_thread)
+                && t.state != State::Dead
+        })
+        .count()
+}
+
 /// Whether the calling process may have a child `name` as things are: the thread table has room,
 /// the process has not been killed and the sandbox policy agrees. Returns the child's identity.
 fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, SpawnFail> {
@@ -725,6 +748,10 @@ fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, Spa
             .iter()
             .filter(|t| t.job == p.job && !t.is_thread && t.state != State::Dead)
             .count(),
+        user_live: match origin {
+            Origin::ProcessAs(uid) => live_of_user(s, uid, false),
+            _ => live_of_user(s, p.ident.uid, false),
+        },
     };
     match origin {
         Origin::ProcessAs(uid) => sandbox::spawn_check_as(&p.ident, name, &load, uid),
@@ -846,7 +873,7 @@ fn spawn_inner(
                 id,
                 None,
                 if space.is_some() {
-                    Arc::new(Meter::new(page_limit(sandbox::Class::System)))
+                    Arc::new(Meter::of(sandbox::Class::System))
                 } else {
                     s.kernel_meter()
                 },
@@ -873,6 +900,12 @@ fn spawn_inner(
                 if !system && job_live >= sandbox::MAX_JOB_THREADS {
                     return Err((SpawnFail::Denied(sandbox::Deny::JobFull), caps));
                 }
+                if !system
+                    && p.ident.uid != 0
+                    && live_of_user(&s, p.ident.uid, true) >= sandbox::MAX_USER_THREADS
+                {
+                    return Err((SpawnFail::Denied(sandbox::Deny::UserFull), caps));
+                }
                 (
                     p.ident,
                     p.job,
@@ -895,7 +928,7 @@ fn spawn_inner(
                 let meter = if ident.class == sandbox::Class::System
                     || p.ident.class == sandbox::Class::System
                 {
-                    Arc::new(Meter::new(page_limit(ident.class)))
+                    Arc::new(Meter::of(ident.class))
                 } else {
                     p.meter.clone()
                 };
@@ -990,10 +1023,12 @@ fn spawn_inner(
             c.set_console_output(stdout);
             for cap in caps {
                 // the callers check that they fit (at most 8, the table holds 64)
-                assert!(c.insert(cap).is_ok(), "spawn: capability table too small");
+                assert!(c.give(cap).is_ok(), "spawn: capability table too small");
             }
             c
         });
+        // whatever was taken back on its way here: its handle is the child's, but dead
+        let dead: Vec<Cap> = core::iter::from_fn(|| t.caps.take_dead()).collect();
         // confinement is inherited: what a confined process starts is confined too
         t.confined = confined || parent_confined;
         t.acts_for_parent = confined && !parent_confined && parent.is_some();
@@ -1011,18 +1046,23 @@ fn spawn_inner(
             t.sig_blocked = s.threads[s.current()].sig_blocked;
         }
         if origin == Origin::Thread {
+            t.objects = s.threads[leader_of(&s, s.current())].objects.clone();
             t.tgid = s.threads[s.current()].tgid;
             t.is_thread = true;
         }
         s.threads.push(Box::new(t));
-        Ok(id)
+        Ok((id, dead))
     })
     // an Err holds the capabilities: dropped here, outside the scheduler lock
     .map_err(|(why, caps)| {
         drop(caps);
         why
     })
-    .inspect(|_| kick_idle())
+    .map(|(id, dead)| {
+        drop(dead);
+        kick_idle();
+        id
+    })
 }
 
 /// Asks one idle CPU to run the scheduler: something just became ready. A CPU that is not idle
@@ -1510,6 +1550,100 @@ pub fn may_send() -> bool {
         || with_process(|t| t.meter.may_send(&t.sends, crate::desktop::uptime_ms()))
 }
 
+/// The charge for an endpoint, pipe or loan the calling process is about to make.
+pub fn charge_object() -> Result<ObjectCharge, Refused> {
+    let (own, job) = with_process(|t| (t.objects.clone(), t.meter.clone()));
+    ObjectCharge::new(own, job)
+}
+
+/// The capability that `find` picks from the calling process's table, for the system call the thread is
+/// in. If it was lent, the call's waits end when it is taken back (see [interrupted]), and
+/// [done_with_caps] says so afterwards.
+pub fn held(find: impl FnOnce(&CapTable) -> Option<&Cap>) -> Option<Cap> {
+    without_irq(|| {
+        let mut s = SCHED.lock();
+        let c = s.current();
+        let l = leader_of(&s, c);
+        let cap = find(&s.threads[l].caps)?.clone();
+        if let Some(loan) = &cap.loan {
+            let using = &mut s.threads[c].using;
+            let known = using.iter().flatten().any(|u| Arc::ptr_eq(u, loan));
+            // a call that looks at more than three (a spawn) does not wait with them
+            if !known && let Some(free) = using.iter_mut().find(|u| u.is_none()) {
+                *free = Some(loan.clone());
+            }
+        }
+        Some(cap)
+    })
+}
+
+/// The calling thread's system call is over. True if a capability it worked with was taken back
+/// meanwhile.
+pub fn done_with_caps() -> bool {
+    let used = with_current(|t| {
+        t.using
+            .iter()
+            .any(Option::is_some)
+            .then(|| core::mem::take(&mut t.using))
+    });
+    used.is_some_and(|u| u.iter().flatten().any(|l| l.is_over()))
+}
+
+/// Capabilities taken out of the tables at a time in [end_loan].
+const TAKEN_AT_ONCE: usize = 64;
+
+/// Ends `loan`: nothing that is on it works from here on, what waits with it stops waiting, and every
+/// copy is taken out of the table it is in and dropped, so that what it kept open is closed when this
+/// returns. A copy that is under way (in a message, in a spawn) is not stored where it arrives.
+pub fn end_loan(loan: &Arc<Loan>) {
+    loan.end();
+    // The caller's own table first, with a look at who else knows of the loan: a program that lends to
+    // itself in a loop must not make everybody wait for the search below. Both under the lock, because a
+    // table only changes under it.
+    let mut taken = Vec::with_capacity(TAKEN_AT_ONCE);
+    let alone = with_process(|t| {
+        while taken.len() < TAKEN_AT_ONCE
+            && let Some(c) = t.caps.take_lent(loan)
+        {
+            taken.push(c);
+        }
+        // the caller's reference, and those counted here
+        !loan.has_others_under()
+            && Arc::strong_count(loan) <= 1 + taken.len() + t.caps.handles_to_end(loan)
+    });
+    drop(taken);
+    if alone {
+        return;
+    }
+    loop {
+        let mut taken = Vec::with_capacity(TAKEN_AT_ONCE);
+        let woke = without_irq(|| {
+            let mut s = SCHED.lock();
+            let mut woke = false;
+            for t in s.threads.iter_mut() {
+                while taken.len() < TAKEN_AT_ONCE
+                    && let Some(c) = t.caps.take_lent(loan)
+                {
+                    taken.push(c);
+                }
+                if t.state == State::Blocked && t.using.iter().flatten().any(|l| l.ends_with(loan))
+                {
+                    t.wake_up(crate::irq::ticks());
+                    woke = true;
+                }
+            }
+            woke
+        });
+        if woke {
+            kick_idle();
+        }
+        // dropped outside the lock, see [crate::pipe]
+        if taken.is_empty() {
+            return;
+        }
+    }
+}
+
 /// The id of the calling thread's process.
 pub fn current_pid() -> u32 {
     with_current(|t| t.tgid)
@@ -1543,17 +1677,33 @@ pub fn owed_an_answer(yes: bool) {
     with_current(|t| t.owed = yes);
 }
 
-/// The same for the calling thread.
-pub fn signal_pending() -> bool {
-    without_irq(|| {
-        let s = SCHED.lock();
-        signal_waiting(&s, s.current())
-    })
+/// Must the thread in slot `i` not start to wait: a signal is waiting for it, or a capability its system
+/// call works with was taken back?
+fn wait_is_over(s: &Sched, i: usize) -> bool {
+    signal_waiting(s, i) || uses_what_is_over(&s.threads[i])
 }
 
-/// Should a wait of the calling thread end early: it was killed, or a signal is waiting for it?
+fn uses_what_is_over(t: &Thread) -> bool {
+    t.using.iter().flatten().any(|l| l.is_over())
+}
+
+/// Was a capability that the calling thread's system call works with taken back? A call asks this under the
+/// lock of the object, each time before it moves something: a thread that was woken because the loan ended,
+/// or that has only just looked the capability up, may find something to do by then, and it is for others.
+/// It gives up as if a signal had come; [done_with_caps] makes a closed handle of that.
+pub fn taken_back() -> bool {
+    with_current(|t| uses_what_is_over(t))
+}
+
+/// Should a wait of the calling thread end early: it was killed, a signal is waiting for it, or a
+/// capability it waits with was taken back? (The last is not EINTR to the program: see
+/// [done_with_caps].)
 pub fn interrupted() -> bool {
-    killed_user() || signal_pending()
+    killed_user()
+        || without_irq(|| {
+            let s = SCHED.lock();
+            wait_is_over(&s, s.current())
+        })
 }
 
 /// Takes the lowest signal that is waiting for the calling thread, with its space.
@@ -2495,14 +2645,14 @@ pub fn wait_child(
 /// A killed user thread is left running instead: [block] then returns at once and the caller's loop
 /// sees the kill. The check is under the lock [kill] takes, so a kill cannot fall between them.
 ///
-/// A thread with a signal waiting is left running too, and false is returned: a wait that a signal is to
-/// cut short must not start after the signal arrived (it would wait through it). Every caller's loop
-/// checks [interrupted].
+/// A thread with a signal waiting, or whose capability was taken back, is left running too, and false is
+/// returned: a wait that either is to cut short must not start after it happened (it would wait through
+/// it). Every caller's loop checks [interrupted].
 pub fn set_blocked(deadline: Option<u64>) -> bool {
     without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current();
-        if signal_waiting(&s, c) {
+        if wait_is_over(&s, c) {
             return false;
         }
         let t = &mut s.threads[c];
