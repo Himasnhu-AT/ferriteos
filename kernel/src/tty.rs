@@ -20,7 +20,7 @@ use crate::ipc::{R_CONTROL, R_RECV, R_SEND};
 use crate::sched::{self, irq_restore, irq_save, without_irq};
 use crate::signal;
 use crate::syscall::{
-    EFAULT, EINTR, EINVAL, EIO, EMFILE, ENOMEM, ENOTTY, EPERM, ETIMEDOUT, id_of, user_read,
+    EFAULT, EINTR, EINVAL, EIO, EMFILE, ENOMEM, ENOTTY, EPERM, ETIMEDOUT, EUSERS, id_of, user_read,
     user_write,
 };
 use alloc::sync::{Arc, Weak};
