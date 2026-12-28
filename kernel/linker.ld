@@ -43,8 +43,8 @@ SECTIONS
     __image_size = __kernel_end - __kernel_start;
 
     /* the image and its slack must fit the 4 KiB-page window the page tables map at the RAM base
-       (kvm::IMAGE_WINDOW = 12 MiB) */
-    ASSERT(__kernel_end - KBASE <= 0x40000000 + 0xC00000, "kernel image does not fit the 12 MiB image window")
+       (kvm::IMAGE_WINDOW = 16 MiB) */
+    ASSERT(__kernel_end - KBASE <= 0x40000000 + 0x1000000, "kernel image does not fit the 16 MiB image window")
 
     /DISCARD/ : { *(.comment) *(.eh_frame*) }
 }

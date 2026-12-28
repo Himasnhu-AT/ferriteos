@@ -305,6 +305,8 @@ fn deliver(f: &mut Frame, restart: Option<u64>) -> Delivered {
                 make_again(f, a0);
             }
             if !enter_handler(f, sig, act, &space) {
+                crate::syscall::audit_page(&space, 0);
+                crate::audit::record(audit::Kind::Fault, 0, 0);
                 drop(space);
                 crate::syscall::report(format_args!(
                     "user fault in pid {}: no room on the stack for a signal frame - process killed",

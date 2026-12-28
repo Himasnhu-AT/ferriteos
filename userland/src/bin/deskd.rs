@@ -210,6 +210,7 @@ struct Daemon {
     /// first password to set on it.
     fallback: bool,
     authd_pid: i64,
+    auditd: Auditd,
     /// (name, primary group) of the accounts, for telling the desktop who signed in.
     groups: Vec<(String, u32)>,
     /// What the login screen starts with.
@@ -389,10 +390,12 @@ impl UserFs for UserSession<'_> {
 impl Daemon {
     /// `pid` is a child that has been collected. Without one of its services the daemon ends: the
     /// desktop's supervisor kills what is left and starts over with a new daemon.
-    fn collected(&self, pid: i64) {
+    fn collected(&mut self, pid: i64) {
         if pid == self.vfsd {
             die("the file service stopped")
         }
+        // this one is started again without ending the session
+        self.auditd.ended("deskd", pid);
         if pid == self.authd_pid {
             die("the login service stopped")
         }
@@ -443,6 +446,8 @@ impl Daemon {
         {
             die("cannot bind the login service")
         }
+        let auditd = Auditd::new();
+        auditd.start("deskd", &control, ep);
         let auth_ep = ep_create();
         if auth_ep < 0 {
             die("no endpoint for the login service")
@@ -473,6 +478,7 @@ impl Daemon {
             persistent,
             fallback: disk && !persistent,
             authd_pid,
+            auditd,
             groups: db.users().iter().map(|u| (u.name.clone(), u.gid)).collect(),
             setup: authd::firstboot::password_needed(&db) && !(disk && !persistent),
             users,
@@ -797,7 +803,7 @@ impl Daemon {
             return false;
         } else if p >= 0 {
             self.collected(p);
-            uprintln!("deskd: unexpected child {p} exited");
+            uprintln!("deskd: child {p} exited");
         }
         drained == Drained::More
     }
@@ -843,6 +849,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             // the desktop is gone: stop everything
             d.end();
             kill(d.authd_pid);
+            d.auditd.stop();
             kill(d.vfsd);
             exit(0)
         } else if n != ETIMEDOUT {

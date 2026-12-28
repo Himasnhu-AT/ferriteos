@@ -67,6 +67,18 @@ pub const EAGAIN: i32 = -11;
 /// ReplaceFromIf: the target is not the file the client named by its [Request::Ident].
 pub const ESTALE: i32 = -116;
 
+/// How long an append session can make a file on a volume of so many bytes, or on one that is kept in memory
+/// (None): what fills a log must not fill the volume with it.
+pub const fn append_limit(volume: Option<u64>) -> u64 {
+    const LEAST: u64 = 256 * 1024;
+    const MOST: u64 = 4 * 1024 * 1024;
+    match volume {
+        Some(bytes) if bytes / 64 > MOST => MOST,
+        Some(bytes) if bytes / 64 > LEAST => bytes / 64,
+        _ => LEAST,
+    }
+}
+
 /// What [Request::StatFs] answers with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsStat {
@@ -329,6 +341,18 @@ pub enum Request<'a> {
         ngroups: u8,
         root: &'a str,
     },
+    /// Root control channel only: like [Request::BindConfined], but all the session can do is open files
+    /// that exist with exactly O_WRITE | O_APPEND and write to their end. Everything else is EPERM: it
+    /// cannot read, shorten, replace, remove or rename anything, or delegate, and a write that would make
+    /// a file longer than [append_limit] is ENOSPC and adds nothing. A file directly in `root` that is over
+    /// half as long when it is opened is renamed by the service to its name and `.1`, in place of an
+    /// earlier one, and the session gets a new empty one. For the audit log.
+    BindAppend {
+        badge: u64,
+        uid: u32,
+        gid: u32,
+        root: &'a str,
+    },
     /// Control channel only: forget the binding of a badge and end its session. The applications'
     /// channel can only name badges that were bound over it.
     Unbind {
@@ -387,6 +411,7 @@ impl Request<'_> {
             | Request::Owner { .. }
             | Request::Bind { .. }
             | Request::BindConfined { .. }
+            | Request::BindAppend { .. }
             | Request::Unbind { .. }
             | Request::Delegate
             | Request::Revoke { .. } => false,
@@ -431,6 +456,7 @@ const OP_LSTAT: u8 = 33;
 const OP_TOUCH: u8 = 34;
 const OP_LOCK: u8 = 35;
 const OP_UNLOCK: u8 = 36;
+const OP_BIND_APPEND: u8 = 37;
 // the largest request: two inline paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
@@ -803,6 +829,18 @@ impl<'a> Request<'a> {
                 put_identity(o, badge, uid, gid, &groups, ngroups)?;
                 o.str(root)?;
             }
+            Request::BindAppend {
+                badge,
+                uid,
+                gid,
+                root,
+            } => {
+                o.put(&[OP_BIND_APPEND])?;
+                o.put(&badge.to_le_bytes())?;
+                o.put(&uid.to_le_bytes())?;
+                o.put(&gid.to_le_bytes())?;
+                o.str(root)?;
+            }
             Request::Unbind { badge } => {
                 o.put(&[OP_UNBIND])?;
                 o.put(&badge.to_le_bytes())?;
@@ -981,6 +1019,12 @@ impl<'a> Request<'a> {
                     root: i.str()?,
                 }
             }
+            OP_BIND_APPEND => Request::BindAppend {
+                badge: i.u64()?,
+                uid: i.u32()?,
+                gid: i.u32()?,
+                root: i.str()?,
+            },
             OP_UNBIND => Request::Unbind { badge: i.u64()? },
             OP_DELEGATE => Request::Delegate,
             OP_REVOKE => Request::Revoke { badge: i.u64()? },
@@ -1147,7 +1191,18 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 44] {
+    #[test]
+    fn a_log_and_its_predecessor_leave_most_of_a_volume_free() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(append_limit(None), MIB / 4);
+        assert_eq!(append_limit(Some(u64::MAX)), 4 * MIB);
+        for mib in 8..2048 {
+            let limit = append_limit(Some(mib * MIB));
+            assert!(limit >= MIB / 4 && 2 * limit <= mib * MIB / 16);
+        }
+    }
+
+    fn all() -> [Request<'static>; 45] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -1254,6 +1309,12 @@ mod tests {
             Request::Revoke { badge: 1 << 40 },
             Request::Revoke { badge: u64::MAX },
             Request::Chmod { path: "/", mode: 0 },
+            Request::BindAppend {
+                badge: 7,
+                uid: 51,
+                gid: 51,
+                root: "/var/log/audit",
+            },
             Request::BindConfined {
                 badge: 1 << 50,
                 uid: 10_001,

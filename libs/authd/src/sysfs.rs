@@ -34,6 +34,32 @@ fn state_dir<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
         .map_err(|e| InstallError::Fs(STATE_DIR, e))
 }
 
+/// Makes the audit log: an empty file that only `auditd` (and root) can open, in a directory where
+/// only root can remove or rename it. One that has used up half of what it may become (see
+/// [wire::append_limit]) becomes the old log, whose own predecessor goes.
+fn audit_log<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
+    let err = |p: &'static str| move |e| InstallError::Fs(p, e);
+    for dir in ["/var", "/var/log", audit::DIR] {
+        if fs.size(dir).map_err(err(dir))?.is_none() {
+            fs.mkdir(dir).map_err(err(dir))?;
+        }
+    }
+    let (log, old) = (audit::LOG, audit::OLD_LOG);
+    let mut size = fs.size(log).map_err(err(log))?;
+    let volume = fs.volume().map_err(err(log))?;
+    if size.is_some_and(|n| n > wire::append_limit(volume) / 2) {
+        if fs.size(old).map_err(err(old))?.is_some() {
+            fs.unlink(old).map_err(err(old))?;
+        }
+        fs.rename(log, old).map_err(err(old))?;
+        size = None;
+    }
+    match size {
+        Some(_) => Ok(()),
+        None => put(fs, log, "", 0o600, Some((audit::UID, audit::GID))).map_err(err(log)),
+    }
+}
+
 /// Replaces the text of /etc/shadow. The strict parser reads this file at every boot, so there is
 /// no moment at which it may hold anything but the whole old text or the whole new one. (A
 /// temporary file and a rename is not open to the login service: /etc is root's.)
@@ -187,7 +213,7 @@ pub fn install<F: SystemFs>(
             size(fs, p)?.ok_or(InstallError::Missing(p))?;
         }
         // a disk from before there was such a directory; one that cannot take it still signs people in
-        return match state_dir(fs) {
+        return match state_dir(fs).and_then(|()| audit_log(fs)) {
             Ok(()) | Err(InstallError::Fs(_, wire::EROFS | wire::ENOSPC)) => Ok(false),
             Err(e) => Err(e),
         };
@@ -226,6 +252,7 @@ pub fn install<F: SystemFs>(
         put(fs, SHADOW, &files.shadow, 0o600, authd).map_err(|e| InstallError::Fs(SHADOW, e))?;
     }
     state_dir(fs)?;
+    audit_log(fs)?;
     put(fs, MARKER, "installed\n", 0o644, None).map_err(|e| InstallError::Fs(MARKER, e))?;
     Ok(true)
 }
@@ -343,6 +370,9 @@ mod tests {
             unreachable!()
         }
         fn unlink(&mut self, _: &str) -> Result<(), Errno> {
+            unreachable!()
+        }
+        fn volume(&mut self) -> Result<Option<u64>, Errno> {
             unreachable!()
         }
     }
