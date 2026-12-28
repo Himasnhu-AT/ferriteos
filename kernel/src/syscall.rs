@@ -208,8 +208,9 @@ pub const SYS_TTY_OPEN: u64 = 123;
 /// numbers and structures of Linux on aarch64: TCGETS, TCSETS, TCSETSW, TCSETSF, TCFLSH, TIOCGWINSZ,
 /// TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID. Every handle can look,
 /// changing something takes the right to control, and TIOCSCTTY that to send and to receive as well; a
-/// system process cannot make it. ENOTTY: no terminal, not that of the caller's session, or
-/// another request.
+/// system process cannot make it. ENOTTY: no terminal, another request, or, for TIOCGPGRP, TIOCGSID and
+/// TIOCNOTTY, not the terminal of the caller's session. EIO: changing something while another session has
+/// the terminal, or from the background by a process that cannot be stopped for it.
 pub const SYS_TTY_CONTROL: u64 = 124;
 
 // the numbers the filter rules are written in
@@ -484,9 +485,6 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     }
 }
 
-/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
-/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
-/// memory can be shared with a process that changes it on another CPU.
 /// The capabilities of a list of `count` pairs of (handle, rights mask) at `ptr`, as a child gets them.
 fn granted(ptr: u64, count: u64) -> Result<alloc::vec::Vec<Cap>, u64> {
     if count > MAX_SPAWN_CAPS {
@@ -509,6 +507,9 @@ fn granted(ptr: u64, count: u64) -> Result<alloc::vec::Vec<Cap>, u64> {
         .collect()
 }
 
+/// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
+/// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
+/// memory can be shared with a process that changes it on another CPU.
 fn spawn_image(f: &Frame) -> u64 {
     let (ptr, len, args_ptr, args_len, handle, a5) =
         (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
