@@ -18,6 +18,10 @@
 //!   power goes out). They come from a session's own programs, not from the login program: over a
 //!   capability whose badge is the session's id, so who asks is not something the request says. Only a
 //!   live session of root's may.
+//! - Confirm / SetPassword: change a password, as such a change too. Whoever is signed in can change their
+//!   own after saying the old one, which is checked and counted like a sign-in: a terminal that was left
+//!   alone gives nobody free guesses. That is good for one attempt to change it, and Withdraw gives it back.
+//!   Root can give anybody else a new one.
 //! - Account: the accounts one by one, for the desktop's login screen.
 //! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
@@ -39,12 +43,13 @@ use alloc::{string::String, vec, vec::Vec};
 use authd::accounts::{self, Accounts, Change, State, Trouble, Unfinished};
 use authd::argon2::{Block, Params, ZERO_BLOCK};
 use authd::auth::{AuthError, Authenticator};
+use authd::confirm::Confirmation;
 use authd::defaults::{Files, PARAMS, POLICY};
 use authd::firstboot::{self, Refused};
 use authd::patience::Patience;
 use authd::phc::{NEW_SALT_LEN, PasswordHash};
 use authd::sysfs::{LOCKOUT, SHADOW, Stored, settled, swap_shadow};
-use authd::userdb::{AddError, DeleteError, UserDb};
+use authd::userdb::{AddError, DeleteError, PasswordError, UserDb};
 use authproto::{
     AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
 };
@@ -198,7 +203,11 @@ struct Live {
     /// The login session this one was shared from; None for a login session itself.
     owner: Option<u64>,
     cred: perm::Cred,
+    /// The name it signed in with.
+    user: String,
     home: String,
+    /// Whether the session has just said its own password.
+    confirmed: Confirmation,
 }
 
 struct Service {
@@ -372,11 +381,18 @@ impl Service {
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         }
-        self.grant(ep, *cred, home, None);
+        self.grant(ep, *cred, user, home, None);
     }
 
     /// Binds a new badge to `cred` and replies with the capability for it.
-    fn grant(&mut self, ep: &Client, cred: perm::Cred, home: String, owner: Option<u64>) {
+    fn grant(
+        &mut self,
+        ep: &Client,
+        cred: perm::Cred,
+        user: &str,
+        home: String,
+        owner: Option<u64>,
+    ) {
         if self.live.len() >= MAX_LIVE {
             print("authd: cannot start a session (too many sessions)\n");
             reply(ep, Status::Failed, 0, "", NO_CAP);
@@ -413,7 +429,9 @@ impl Service {
                 patience: Patience::default(),
                 owner,
                 cred,
+                user: user.into(),
                 home,
+                confirmed: Confirmation::default(),
             });
         } else {
             // the client went away: do not leave a usable identity behind
@@ -430,8 +448,8 @@ impl Service {
             reply(ep, Status::BadRequest, 0, "", NO_CAP);
             return;
         };
-        let (cred, home) = (l.cred, l.home.clone());
-        self.grant(ep, cred, home, Some(session));
+        let (cred, user, home) = (l.cred, l.user.clone(), l.home.clone());
+        self.grant(ep, cred, &user, home, Some(session));
     }
 
     fn logout(&mut self, ep: &Client, session: u64) {
@@ -562,6 +580,119 @@ impl Service {
             }
         }
         self.stop_if_lost();
+    }
+
+    /// The login session that asks over a capability with this badge.
+    fn session(&mut self, asker: u64) -> Option<&mut Live> {
+        self.live
+            .iter_mut()
+            .find(|l| l.badge == asker && l.owner.is_none())
+    }
+
+    fn confirm(&mut self, ep: &Client, asker: u64, user: &str, password: &[u8]) {
+        let own = match self.session(asker) {
+            Some(l) if user.is_empty() || user == l.user => {
+                l.confirmed.withdraw(); // a wrong password now, and an earlier right one is no use
+                l.user.clone()
+            }
+            _ => {
+                reply(ep, Status::Denied, 0, "", NO_CAP);
+                return;
+            }
+        };
+        let now = self.clock.now();
+        let result = self
+            .auth
+            .authenticate(&own, password, now, &mut self.scratch);
+        // before the answer, as for a sign-in
+        self.store_lockout(now);
+        let (status, value) = match result {
+            Ok(_) => {
+                if let Some(l) = self.session(asker) {
+                    l.confirmed.give(uptime_ms());
+                }
+                (Status::Confirmed, 0)
+            }
+            Err(AuthError::Denied | AuthError::PasswordTooLong) => (Status::WrongPassword, 0),
+            Err(AuthError::Locked { retry_after_ms }) => (Status::Locked, retry_after_ms.max(1)),
+            Err(AuthError::Busy) => (Status::Busy, 0),
+            Err(e) => {
+                print(&alloc::format!(
+                    "authd: checking a password failed: {e:?}\n"
+                ));
+                (Status::Failed, 0)
+            }
+        };
+        // who does not hear that the password is right does not set a new one next, nor gives it back
+        if !reply(ep, status, value, "", NO_CAP)
+            && let Some(l) = self.session(asker)
+        {
+            l.confirmed.withdraw();
+        }
+    }
+
+    /// The session does not change its password after all.
+    fn withdraw(&mut self, ep: &Client, asker: u64) {
+        let status = match self.session(asker) {
+            Some(l) => {
+                l.confirmed.withdraw();
+                Status::ConfirmFirst
+            }
+            None => Status::Denied,
+        };
+        reply(ep, status, 0, "", NO_CAP);
+    }
+
+    fn set_password(&mut self, ep: &Client, asker: u64, user: &str, password: &[u8]) {
+        let status = match self.new_password(asker, user, password) {
+            Ok(name) => {
+                print(&alloc::format!("authd: {name} has a new password\n"));
+                match &self.accounts {
+                    Ok(s) if s.pending.is_some() => Status::AccountUnfinished,
+                    _ => Status::PasswordSet,
+                }
+            }
+            Err(status) => status,
+        };
+        reply(ep, status, 0, "", NO_CAP);
+        self.stop_if_lost();
+    }
+
+    /// Returns whose password it is.
+    fn new_password(&mut self, asker: u64, user: &str, password: &[u8]) -> Result<String, Status> {
+        let l = self.session(asker).ok_or(Status::Denied)?;
+        let own = user.is_empty() || user == l.user;
+        if !own && l.cred.uid() != 0 {
+            return Err(Status::Denied);
+        }
+        // used up by the attempt, whatever comes of it
+        if own && !l.confirmed.take(uptime_ms()) {
+            return Err(Status::ConfirmFirst);
+        }
+        let name = if own { l.user.clone() } else { user.into() };
+        if password.len() < firstboot::MIN_PASSWORD {
+            return Err(Status::TooShort);
+        }
+        let last_id = self.ready_to_change()?;
+        let salt = new_salt()?;
+        let hash = PasswordHash::create(PARAMS, password, &salt, &mut self.scratch)
+            .map_err(|_| Status::Failed)?;
+        let (db, _) = self
+            .auth
+            .db()
+            .with_password(&name, hash)
+            .map_err(|e| match e {
+                PasswordError::NoSuchUser => Status::NoSuchUser,
+                PasswordError::System => Status::SystemAccount,
+                PasswordError::TooMany => Status::TooMany,
+            })?;
+        self.store_accounts(db, last_id, None)?;
+        // who has said the old password somewhere else has not said this one
+        for l in self.live.iter_mut().filter(|l| l.user == name) {
+            l.confirmed.withdraw();
+        }
+        self.forget_failures(&name);
+        Ok(name)
     }
 
     fn add_user(&mut self, name: &str, password: &[u8]) -> Result<u32, Status> {
@@ -904,6 +1035,11 @@ pub extern "C" fn _start() -> ! {
                 svc.change(ep, badge, "added", user, Some(password))
             }
             Ok(Request::DeleteUser { user }) => svc.change(ep, badge, "deleted", user, None),
+            Ok(Request::Confirm { user, password }) => svc.confirm(ep, badge, user, password),
+            Ok(Request::Withdraw) => svc.withdraw(ep, badge),
+            Ok(Request::SetPassword { user, password }) => {
+                svc.set_password(ep, badge, user, password)
+            }
             Ok(Request::Account { index }) => svc.account(ep, index),
             Ok(Request::Login { user, password }) => svc.login(ep, user, password),
             Ok(Request::Logout { session }) => svc.logout(ep, session),

@@ -37,6 +37,11 @@ asks and does this only for a live session of root's; for any other request that
 service's account. The files of a deleted account stay, and its name can be used again once its home directory is gone. At most 16 accounts can sign in, which is
 what the login screen has places for.
 
+`passwd` changes the password of whoever is signed in. It asks for the old one first, which `authd` checks and counts like a sign-in: wrong ones lock the name,
+also for signing in. The old one is good for one attempt within 5 minutes; it is given back when no new one follows, and lost when somebody else changes the
+password or when nobody takes the answer that it is right. `passwd NAME` is for root and needs no old password, unless the name is root's own. A new password from root ends a lock. Sessions that are open stay
+open. A service's account cannot get a password. The change goes the way described next, like every change of an account.
+
 An account is spread over three files that are only valid together. `authd` therefore writes a change whole to `/var/lib/authd/accounts` first (`libs/authd/src/accounts.rs`).
 From then on it counts, and whoever reads the accounts looks there first. Then it is carried through to `/etc/passwd`, `/etc/group` and `/etc/shadow`; the installer
 finishes that at the next boot if the power went off. If one of the three files was edited by hand since `authd` read it, a change is refused until the next start.

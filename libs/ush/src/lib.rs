@@ -35,8 +35,8 @@
 //!   `cd / | cat` stays where it is. It cannot run in the background, and in a script that is run this
 //!   way `run`, `bg` and `&` are refused as in a `$(...)`.
 //! - The built-ins that change the shell itself are `cd exit wait jobs help id sh run bg`, and
-//!   `useradd userdel` are built in because only the shell can reach the login service: they work at the
-//!   terminal only, not in a pipeline, a `$(...)`, the background or with a redirect. Everything
+//!   `useradd userdel passwd` are built in because only the shell can reach the login service: they work
+//!   at the terminal only, not in a pipeline, a `$(...)`, the background or with a redirect. Everything
 //!   else is a program from [utilspec::UTILITIES] or an error. `run NAME [ARG...]` starts any other
 //!   program of the kernel's built-in set (it talks to the console directly), and
 //!   `run PATH [ARG...]` (a name with a `/`) starts an executable file.

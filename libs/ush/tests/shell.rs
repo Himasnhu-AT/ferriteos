@@ -78,6 +78,8 @@ struct TestSys {
     typed: VecDeque<Res<Option<String>>>,
     /// what the login service answers, and what it was asked
     login: Option<(authproto::Status, u64)>,
+    /// what it answers before that, one after the other
+    answers: VecDeque<(authproto::Status, u64)>,
     asked: Vec<String>,
     /// processes that printed more than a pipe holds, and the pipe: they end when it has been read
     blocked: Vec<(u64, Weak<RefCell<Vec<u8>>>)>,
@@ -117,6 +119,7 @@ impl TestSys {
             refuse: None,
             typed: Default::default(),
             login: None,
+            answers: Default::default(),
             asked: Vec::new(),
             blocked: Vec::new(),
             fail_read_pipe: None,
@@ -328,7 +331,7 @@ impl Procs for TestSys {
     }
     fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
         self.asked.push(format!("{req:?}"));
-        self.login.ok_or(ENOSYS)
+        self.answers.pop_front().or(self.login).ok_or(ENOSYS)
     }
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
         let pid = self.next_pid;
@@ -2756,6 +2759,134 @@ fn useradd_asks_twice_and_puts_it_to_the_login_service() {
 }
 
 #[test]
+fn passwd_asks_for_the_old_password_and_root_only_for_its_own() {
+    use authproto::{Request, Status};
+    let mut t = T::new();
+    let typed = |t: &mut T, lines: &[&str]| {
+        t.sys.typed = lines.iter().map(|l| Ok(Some(l.to_string()))).collect();
+    };
+    let confirm = |user, password| format!("{:?}", Request::Confirm { user, password });
+    let set = |user, password| format!("{:?}", Request::SetPassword { user, password });
+    let all = ["the old one", "correct horse", "correct horse"];
+    let changed = "passwd: the password is changed\n";
+    // one's own, with and without the name
+    for (line, user) in [("passwd", ""), ("passwd bob", "bob")] {
+        t.sys.ident = Some((1001, 100));
+        t.sys.asked.clear();
+        t.sys.answers = [(Status::Confirmed, 0), (Status::PasswordSet, 0)].into();
+        typed(&mut t, &all);
+        let out = t.out(line);
+        assert!(out.ends_with(changed) && !out.contains("horse"), "{out}");
+        assert_eq!(
+            t.sys.asked,
+            [confirm(user, b"the old one"), set(user, b"correct horse")]
+        );
+    }
+    // the old one has to be right before a new one is asked for
+    for (answer, words) in [
+        ((Status::WrongPassword, 0), "that is not the password"),
+        ((Status::Locked, 29_500), "try again in 30 seconds"),
+        ((Status::Busy, 0), "try again later"),
+        ((Status::Denied, 0), "somebody else's password"),
+        ((Status::Failed, 0), "could not do it"),
+    ] {
+        t.sys.answers = [answer].into();
+        typed(&mut t, &["a guess"]);
+        t.fails("passwd alice", 1, words);
+        assert!(t.sys.typed.is_empty());
+    }
+    // root: somebody else's at once, its own with the old one
+    t.sys.ident = Some((0, 0));
+    t.sys.asked.clear();
+    t.sys.answers = [(Status::PasswordSet, 0)].into();
+    typed(&mut t, &["correct horse", "correct horse"]);
+    assert!(t.out("passwd bob").ends_with(changed));
+    assert_eq!(t.sys.asked, [set("bob", b"correct horse")]);
+    let new = set("root", b"correct horse");
+    let old = confirm("root", b"the old one");
+    t.sys.asked.clear();
+    t.sys.answers = [(Status::Confirmed, 0), (Status::PasswordSet, 0)].into();
+    typed(&mut t, &all);
+    assert!(t.out("passwd root").ends_with(changed));
+    assert_eq!(t.sys.asked, [old.clone(), new.clone()]);
+    // too long over the new one: the old one is asked for again
+    t.sys.asked.clear();
+    t.sys.answers = [
+        (Status::Confirmed, 0),
+        (Status::ConfirmFirst, 0),
+        (Status::Confirmed, 0),
+        (Status::PasswordSet, 0),
+    ]
+    .into();
+    typed(
+        &mut t,
+        &[
+            "the old one",
+            "correct horse",
+            "correct horse",
+            "the old one",
+        ],
+    );
+    assert!(t.out("passwd root").ends_with(changed));
+    assert_eq!(t.sys.asked, [old.clone(), new.clone(), old, new]);
+    // no new one after all, by ^C, a mismatch or one that is too long: what the old one allowed is given
+    // back, and whoever types here next has to say it
+    let given_up: [(&[Option<&str>], &str); 4] = [
+        (&[None], "nothing was changed"),
+        (&[Some("correct horse"), None], "nothing was changed"),
+        (
+            &[Some("correct horse"), Some("correct house")],
+            "do not match",
+        ),
+        (&[Some(&"x".repeat(200))], "a password has at most"),
+    ];
+    for uid in [0, 1001] {
+        t.sys.ident = Some((uid, 100));
+        let (line, user) = [("passwd", ""), ("passwd root", "root")][usize::from(uid == 0)];
+        for (lines, words) in given_up {
+            t.sys.asked.clear();
+            t.sys.answers = [(Status::Confirmed, 0), (Status::ConfirmFirst, 0)].into();
+            t.sys.typed = [Some("the old one")]
+                .iter()
+                .chain(lines)
+                .map(|l| Ok(l.map(String::from)))
+                .collect();
+            t.fails(line, 1, words);
+            assert_eq!(
+                t.sys.asked,
+                [
+                    confirm(user, b"the old one"),
+                    format!("{:?}", Request::Withdraw)
+                ]
+            );
+        }
+    }
+    t.sys.ident = Some((0, 0));
+    for (status, words) in [
+        (Status::TooShort, "at least 8"),
+        (Status::NoSuchUser, "no such account"),
+        (Status::SystemAccount, "of the system"),
+        (Status::Changed, "changed by hand"),
+    ] {
+        t.sys.answers = [(status, 0)].into();
+        typed(&mut t, &["correct horse", "correct horse"]);
+        t.fails("passwd bob", 1, words);
+    }
+    // it counts, and not all files have it
+    t.sys.answers = [(Status::AccountUnfinished, 0)].into();
+    typed(&mut t, &["correct horse", "correct horse"]);
+    let r = t.out("passwd bob");
+    assert!(r.contains("the new password counts, but") && r.contains("not in all files yet"));
+    t.sys.asked.clear();
+    typed(&mut t, &["correct horse", "correct house"]);
+    t.fails("passwd bob", 1, "passwd: the passwords do not match");
+    t.sys.typed = [Ok(None)].into();
+    t.fails("passwd", 1, "nothing was changed");
+    t.fails("passwd bob new", 2, "usage: passwd [NAME]");
+    assert_eq!(t.sys.asked, [""; 0]);
+}
+
+#[test]
 fn userdel_leaves_the_decision_to_the_login_service() {
     use authproto::Status;
     let mut t = T::new();
@@ -2788,7 +2919,7 @@ fn accounts_are_changed_at_the_terminal_only() {
     t.sys.login = Some((authproto::Status::AccountDone, 1002));
     t.out("echo 'useradd carol' > /add.sh");
     t.out("echo carol > /names");
-    for name in ["useradd", "userdel"] {
+    for name in ["useradd", "userdel", "passwd"] {
         let bg = "cannot run in the background";
         let apart = "cannot be redirected or part of a pipeline (it changes the accounts";
         let errors = "cannot have its error messages redirected";
