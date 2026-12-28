@@ -309,9 +309,10 @@ fn sleeper() -> ! {
     let pid = job(|| {
         let t0 = uptime_ms();
         word(0).store(1, SeqCst);
-        let r = syscall(SYS_SLEEP, 600, 0, 0);
+        // long enough for the stop to come in time on a slow machine
+        let r = syscall(SYS_SLEEP, 3000, 0, 0);
         check(r == 0, "the stop interrupted a sleep");
-        check(uptime_ms() >= t0 + 600, "the sleep was cut short");
+        check(uptime_ms() >= t0 + 3000, "the sleep was cut short");
         exit(OK)
     });
     passes(word(0), 0, "the child does not run");
@@ -358,7 +359,9 @@ fn sleeper() -> ! {
             Ok((_, e)) if e == ended => {}
             Ok((_, ChildEvent::Stopped(SIGSTOP))) => {
                 sleep_ms(20);
-                send_to(pid, SIGCONT);
+                // it can have ended all the same: the stop came when it was in its last system call,
+                // after which nothing is left to stop. One that is there and is not continued does not end
+                kill_signal(pid, SIGCONT);
                 expect(pid, 0, ended, "the sleeper");
             }
             r => {
