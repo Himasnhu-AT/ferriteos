@@ -30,6 +30,8 @@ pub struct Fs {
     number: Cell<u64>,
     /// Counts the sessions the service had for this client: a file is open in one of them.
     session: Cell<u16>,
+    /// The time ([uptime_ms]) after which no answer is waited for any more, see [Fs::hurry].
+    until: Cell<u64>,
 }
 
 fn wire(e: WireError) -> FsError {
@@ -61,6 +63,7 @@ impl Fs {
             owed: Cell::new(false),
             number: Cell::new(0),
             session: Cell::new(0),
+            until: Cell::new(u64::MAX),
         };
         match fs.attach() {
             Ok(()) => Ok(fs),
@@ -147,9 +150,23 @@ impl Fs {
         let r = Request::AttachReply
             .encode(&mut m)
             .map_err(wire)
-            .and_then(|n| Ok(exchange(self.ep, reply, &m[..n], tx as u64)?));
+            .and_then(|n| {
+                Ok(exchange(
+                    self.ep,
+                    reply,
+                    &m[..n],
+                    tx as u64,
+                    self.until.get(),
+                )?)
+            });
         cap_close(tx as u64);
         r.map(|(r, _)| r.a)
+    }
+
+    /// For a program that is about to end: all requests from now on have `ms` together, instead of
+    /// [CALL_TIMEOUT_MS] each. Later ones fail with ETIMEDOUT unless they are answered at once.
+    pub fn hurry(&self, ms: u64) {
+        self.until.set(uptime_ms().saturating_add(ms));
     }
 
     /// Makes sure that the service is done with the last request, before the buffer is used for the
@@ -205,7 +222,8 @@ impl Fs {
             }
             self.fill_buffer(&spill[..spilled]);
         }
-        exchange(self.ep, self.reply.get(), &m[..n], xfer).map_err(|f| {
+        let until = self.until.get();
+        exchange(self.ep, self.reply.get(), &m[..n], xfer, until).map_err(|f| {
             if matches!(f, Failed::Unanswered(_)) {
                 self.owed.set(true);
             }
@@ -944,7 +962,7 @@ fn rpc(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<Reply> {
 fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
     let mut m = [0u8; MAX_MSG];
     let n = req.encode(&mut m).map_err(wire)?;
-    Ok(exchange(ep, reply, &m[..n], xfer)?)
+    Ok(exchange(ep, reply, &m[..n], xfer, u64::MAX)?)
 }
 
 /// Why a request came to nothing.
@@ -966,8 +984,10 @@ impl From<Failed> for FsError {
     }
 }
 
-fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Failed> {
-    let s = match send_timeout(ep, m, xfer, CALL_TIMEOUT_MS) {
+/// Sends the request `m` and waits for its answer, for [CALL_TIMEOUT_MS] each but not beyond `until`.
+fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64, until: u64) -> Result<(Reply, i64), Failed> {
+    let patience = || CALL_TIMEOUT_MS.min(until.saturating_sub(uptime_ms()));
+    let s = match send_timeout(ep, m, xfer, patience()) {
         // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
         errno::EAGAIN => ETIMEDOUT,
         s => s,
@@ -976,7 +996,7 @@ fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Fa
         return Err(Failed::Unsent(FsError(s as i32)));
     }
     let mut b = [0u8; 256];
-    let (n, cap) = recv_reply(reply, &mut b, CALL_TIMEOUT_MS);
+    let (n, cap) = recv_reply(reply, &mut b, patience());
     if n < 0 {
         return Err(Failed::Unanswered(FsError(n as i32)));
     }
