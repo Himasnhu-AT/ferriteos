@@ -4,8 +4,8 @@
 //! malformed, duplicated, unoffered or left over.
 
 use crate::client_hello::{
-    EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS, GROUP_X25519,
-    VERSION_TLS12, VERSION_TLS13,
+    EXT_COOKIE, EXT_KEY_SHARE, EXT_SERVER_NAME, EXT_SUPPORTED_GROUPS, EXT_SUPPORTED_VERSIONS,
+    GROUP_SECP256R1, GROUP_X25519, GROUPS, VERSION_TLS12, VERSION_TLS13,
 };
 use crate::reader::Reader;
 use crate::{CipherSuite, Error};
@@ -48,11 +48,60 @@ pub fn split_message(buf: &[u8], max_body: usize) -> Result<Option<Split<'_>>, E
     Ok(Some((buf[0], &buf[4..4 + len], 4 + len)))
 }
 
+/// The server's key share. Only the length is checked here: whether a P-256 point is on the curve is
+/// for the key exchange to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyShare {
+    X25519([u8; 32]),
+    Secp256r1([u8; 65]),
+}
+
+impl KeyShare {
+    pub fn group(&self) -> u16 {
+        match self {
+            KeyShare::X25519(_) => GROUP_X25519,
+            KeyShare::Secp256r1(_) => GROUP_SECP256R1,
+        }
+    }
+
+    /// Parses a KeyShareEntry of a group we offered.
+    fn parse(data: &mut Reader) -> Result<KeyShare, Error> {
+        let group = data.u16()?;
+        if !GROUPS.contains(&group) {
+            return Err(Error::UnsupportedGroup);
+        }
+        let key = data.vec16()?.rest();
+        if group == GROUP_X25519 {
+            key.try_into().map(KeyShare::X25519)
+        } else {
+            key.try_into().map(KeyShare::Secp256r1)
+        }
+        .map_err(|_| Error::IllegalParameter)
+    }
+}
+
 /// Result of parsing a ServerHello.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerHello {
     pub suite: CipherSuite,
-    pub x25519_public: [u8; 32],
+    pub share: KeyShare,
+}
+
+/// Result of parsing a HelloRetryRequest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelloRetryRequest<'a> {
+    pub suite: CipherSuite,
+    /// The group the server wants a key share for: one of [`GROUPS`].
+    pub group: Option<u16>,
+    /// To be sent back in the second ClientHello; never empty.
+    pub cookie: Option<&'a [u8]>,
+}
+
+/// The two messages that share the ServerHello type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerReply<'a> {
+    Hello(ServerHello),
+    Retry(HelloRetryRequest<'a>),
 }
 
 /// Iterates the extensions of an extension block, rejecting truncation and duplicate types.
@@ -82,14 +131,16 @@ fn for_each_extension<'a>(
     Ok(())
 }
 
-/// Parses a ServerHello body. `session_id` is the legacy id we sent; `offered` the suites we
-/// offered. A HelloRetryRequest, a downgrade sentinel, a version other than 1.3, an unoffered
-/// suite or group, and any extension other than supported_versions and key_share are errors.
-pub fn parse_server_hello(
-    body: &[u8],
+/// Parses the body of a ServerHello or of a HelloRetryRequest, which is a ServerHello with a fixed
+/// random value. `session_id` is the legacy id we sent; `offered` the suites we offered. A downgrade
+/// sentinel, a version other than 1.3, an unoffered suite or group, and any extension other than
+/// supported_versions, key_share and (HelloRetryRequest only) cookie are errors. Whether the message
+/// fits the state of the handshake is for the caller to check.
+pub fn parse_server_hello<'a>(
+    body: &'a [u8],
     session_id: &[u8],
     offered: &[CipherSuite],
-) -> Result<ServerHello, Error> {
+) -> Result<ServerReply<'a>, Error> {
     let mut r = Reader::new(body);
     if r.u16()? != VERSION_TLS12 {
         return Err(Error::IllegalParameter);
@@ -103,35 +154,40 @@ pub fn parse_server_hello(
     let exts = r.vec16()?;
     r.finish()?;
 
-    if random == HRR_RANDOM.as_slice() {
-        return Err(Error::HelloRetryRequest);
-    }
+    let retry = random == HRR_RANDOM.as_slice();
     if random[24..31] == DOWNGRADE_PREFIX && (random[31] == 0 || random[31] == 1) {
         return Err(Error::DowngradeDetected);
     }
     let mut version = None;
     let mut share = None;
+    let mut group = None;
+    let mut cookie = None;
     for_each_extension(exts, |ty, mut data| {
         match ty {
             EXT_SUPPORTED_VERSIONS => {
                 version = Some(data.u16()?);
                 data.finish()
             }
-            EXT_KEY_SHARE => {
-                let group = data.u16()?;
-                if group != GROUP_X25519 {
-                    // A HelloRetryRequest-style selected_group is two bytes only; either way we
-                    // offered x25519 and nothing else.
+            EXT_KEY_SHARE if retry => {
+                // only the group the server wants
+                let g = data.u16()?;
+                if !GROUPS.contains(&g) {
                     return Err(Error::UnsupportedGroup);
                 }
-                let mut key = data.vec16()?;
-                data.finish()?;
-                let k = key.take(32).map_err(|_| Error::IllegalParameter)?;
-                key.finish().map_err(|_| Error::IllegalParameter)?;
-                let mut a = [0u8; 32];
-                a.copy_from_slice(k);
-                share = Some(a);
-                Ok(())
+                group = Some(g);
+                data.finish()
+            }
+            EXT_KEY_SHARE => {
+                share = Some(KeyShare::parse(&mut data)?);
+                data.finish()
+            }
+            EXT_COOKIE if retry => {
+                let c = data.vec16()?.rest();
+                if c.is_empty() {
+                    return Err(Error::BadLength);
+                }
+                cookie = Some(c);
+                data.finish()
             }
             _ => Err(Error::UnsupportedExtension),
         }
@@ -147,11 +203,15 @@ pub fn parse_server_hello(
     let suite = CipherSuite::from_id(suite_id)
         .filter(|s| offered.contains(s))
         .ok_or(Error::UnsupportedCipherSuite)?;
-    let x25519_public = share.ok_or(Error::MissingExtension)?;
-    Ok(ServerHello {
-        suite,
-        x25519_public,
-    })
+    if retry {
+        return Ok(ServerReply::Retry(HelloRetryRequest {
+            suite,
+            group,
+            cookie,
+        }));
+    }
+    let share = share.ok_or(Error::MissingExtension)?;
+    Ok(ServerReply::Hello(ServerHello { suite, share }))
 }
 
 /// What EncryptedExtensions told us.

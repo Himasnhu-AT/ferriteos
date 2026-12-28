@@ -5,23 +5,36 @@ use userland::errno::*;
 use userland::*;
 
 /// netcheck: exercises the socket API from EL0 over loopback. Modes (first argument):
-///   all           data transfer, errors, rights, resource limits, then the net_ok ratchet (spawns two children)
+///   all           data transfer, errors, rights, resource limits, then the net_ok ratchet (spawns four children)
 ///   child-denied  every network entry point must refuse with EPERM (run by "all")
+///   child-peer    has a connected UDP socket with every right but may not choose a destination, as it has
+///                 no network access (run by "all")
+///   child-filter  the same with network access, but without SYS_CONNECT in its syscall filter (run by
+///                 "all")
 ///   block-accept  listens and blocks in accept until it is killed (the kernel test checks cleanup)
 ///   crowd         256 sockets at once: programs that fill the socket table up to the system reserve
 ///   crowd-member PORT COUNT quota|table
 ///                 opens COUNT sockets, most of them connected pairs, and holds them (run by "crowd")
+///   udp-echo PORT sends datagrams to a server on the host (the gateway address) that answers each with
+///                 its bytes in reverse
+///   lookups       more name lookups in one job than it may have at once, and one of another job, all of
+///                 which must succeed (needs the DNS server of scripts/ktest.sh)
+///   lookup-job    starts the processes that look the names up, all at the same time (run by "lookups")
+///   lookup-member N
+///                 looks up the name number N when it is told to (run by "lookup-job")
 ///   shares        runs the next two, each in a job of its own
 ///   crew          a program and its forks hold as many sockets as a job may, each far below its own
 ///                 quota (run by "shares")
 ///   heir          a fork accepts a connection on the listener it inherited, and it counts for the
 ///                 fork, not for the listener's owner (run by "shares")
-///   disabled      TCP is off in the kernel (no entropy): socket() must fail with ENOTSUP
+///   disabled      sockets are off in the kernel (no entropy): socket() must fail with ENOTSUP
 /// Exits 0 only if everything behaved as specified.
 const LO: [u8; 4] = [127, 0, 0, 1];
 const BAD_PTR: u64 = 0xFFFF_0000_0000_0000;
 /// The kernel's answer to a call the socket's state does not allow.
 const EBADFD: i64 = -77;
+const EADDRINUSE: i64 = -98;
+const ENOTCONN: i64 = -107;
 
 fn expect(what: &str, got: i64, want: i64) {
     if got != want {
@@ -66,6 +79,7 @@ fn pair_accepting(port: u16, mask: u64) -> (u64, u64, u64) {
 
 fn denied() -> ! {
     expect("socket without network access", net_socket(), EPERM);
+    expect("UDP socket without network access", net_udp(), EPERM);
     check(
         net_resolve("example.com", 100) == Err(EPERM),
         "resolve without network access",
@@ -81,6 +95,29 @@ fn denied() -> ! {
         net_ping([10, 0, 2, 2], 100),
         EPERM,
     );
+    exit(0)
+}
+
+/// Handle 0 is a UDP socket with a peer: datagrams go there, and to no other address, not even to the
+/// peer's if it is named.
+fn peer_only() -> ! {
+    const S: u64 = 0;
+    expect(
+        "send elsewhere without network access",
+        sock_send_to(S, LO, 7203, b"no", 1000),
+        EPERM,
+    );
+    expect(
+        "name the peer without network access",
+        sock_send_to(S, LO, 7201, b"no", 1000),
+        EPERM,
+    );
+    expect(
+        "connect without network access",
+        sock_connect(S, LO, 7203, 1000),
+        EPERM,
+    );
+    expect("send to the peer", sock_send(S, b"child", 1000), 5);
     exit(0)
 }
 
@@ -403,14 +440,8 @@ fn crowd_member(port: u16, count: usize, refused: i64) -> ! {
         check(net_socket() >= 0, "the last socket");
     }
     expect("one socket too many", net_socket(), refused);
-    let go = ep_create();
-    check(go >= 0, "endpoint");
-    let tell = cap_derive(go as u64, R_SEND | R_GRANT);
-    check(tell >= 0, "derive");
-    expect("report", send(0, b"o", tell as u64), 0);
-    // the answer comes when all the others hold theirs as well
-    let mut msg = [0u8; 256];
-    expect("wait for the others", recv(go as u64, &mut msg).0, 1);
+    // until all the others hold theirs as well
+    report_and_wait();
     let mut got = [0u8; 4];
     for (i, (c, s)) in pairs.iter().enumerate() {
         let (there, back) = (i as u8, !(i as u8));
@@ -436,7 +467,7 @@ fn shares() {
         expect(who, code, 0);
     }
     uprintln!(
-        "netcheck: {JOB_SOCKETS} sockets per job, and an accepted one counts for who accepts"
+        "netcheck: {JOB_SOCKETS} TCP and {JOB_UDP_SOCKETS} UDP sockets per job, and an accepted one counts for who accepts"
     );
 }
 
@@ -487,6 +518,8 @@ fn release(go: u64) {
 fn crew() -> ! {
     const EACH: usize = JOB_SOCKETS / CREW;
     const { assert!(EACH < PROCESS_SOCKETS && EACH * CREW == JOB_SOCKETS) };
+    const EACH_UDP: usize = JOB_UDP_SOCKETS / CREW;
+    const { assert!(EACH_UDP < PROCESS_UDP_SOCKETS && EACH_UDP * CREW == JOB_UDP_SOCKETS) };
     let ready = endpoint();
     let mut go = [0u64; CREW - 1];
     // every process opens its sockets after the forks, so none has a capability for another's
@@ -498,6 +531,9 @@ fn crew() -> ! {
             for _ in 0..EACH {
                 open_socket("a fork's socket within the job's quota");
             }
+            for _ in 0..EACH_UDP {
+                udp_socket();
+            }
             hold(ready, *g);
         }
         holding(ready);
@@ -506,6 +542,10 @@ fn crew() -> ! {
         open_socket("a socket within the job's quota");
     }
     expect("a socket over the job's quota", net_socket(), EMFILE);
+    for _ in 0..EACH_UDP {
+        udp_socket();
+    }
+    expect("a UDP socket over the job's quota", net_udp(), EMFILE);
     for g in go {
         release(g);
     }
@@ -551,6 +591,87 @@ fn heir() -> ! {
     exit(0)
 }
 
+/// Name lookups that "lookup-job" makes at the same time. A job may have 16 (net::dns::JOB_QUERIES):
+/// the others have to wait for a place.
+const LOOKUPS: usize = 20;
+/// Longer than all of them take: the DNS server answers the first ones half a second after it has them.
+const LOOKUP_MS: u64 = 10_000;
+
+fn resolves_to(name: &str, want: [u8; 4]) {
+    match net_resolve(name, LOOKUP_MS) {
+        Ok(ip) => check(ip == want, "a name has the address of another one"),
+        Err(e) => {
+            uprintln!("netcheck: FAILED: lookup of {name}: {e}");
+            exit(1)
+        }
+    }
+}
+
+/// The DNS server answers only when it has as many questions of the job as that may have at once and
+/// this process's: a lookup that is charged to anyone but the job of its process gets no answer.
+fn lookups() {
+    let ep = endpoint();
+    check(
+        spawn_args("netcheck", &["lookup-job"], ep, R_SEND) >= 0,
+        "spawn the job",
+    );
+    let mut buf = [0u8; 256];
+    let (n, _) = recv_timeout(ep, &mut buf, 20_000);
+    expect("the job's message that it is asking", n, 1);
+    resolves_to("other.ferrite.test", [10, 99, 2, 0]);
+    let (pid, code) = wait();
+    check(pid >= 0, "wait for the job");
+    expect("the job's exit status", code, 0);
+    uprintln!("netcheck: {LOOKUPS} lookups of one job and one of another at the same time");
+}
+
+fn lookup_job() -> ! {
+    let ep = endpoint();
+    let mut buf = [0u8; 256];
+    let mut go = [0u64; LOOKUPS];
+    for (i, h) in go.iter_mut().enumerate() {
+        let mut n = NumStr::new();
+        check(
+            spawn_args("netcheck", &["lookup-member", n.of(i)], ep, R_SEND) >= 0,
+            "spawn a process that looks a name up",
+        );
+        let (n, cap) = recv_timeout(ep, &mut buf, 20_000);
+        expect("a message from it", n, 1);
+        check(cap >= 0, "it sent no capability");
+        *h = cap as u64;
+    }
+    for h in go {
+        expect("let it go on", send_timeout(h, b"g", NO_CAP, 5000), 0);
+    }
+    expect("report", send(0, b"o", NO_CAP), 0);
+    for _ in 0..LOOKUPS {
+        let (pid, code) = wait();
+        check(pid >= 0, "wait for a lookup");
+        expect("exit status of a lookup", code, 0);
+    }
+    exit(0)
+}
+
+fn lookup_member(i: u8) -> ! {
+    report_and_wait();
+    let mut name = *b"q00.ferrite.test";
+    name[1] += i / 10;
+    name[2] += i % 10;
+    resolves_to(core::str::from_utf8(&name).unwrap_or(""), [10, 99, 1, i]);
+    exit(0)
+}
+
+/// Tells the parent (the capability 0) that this process is ready, with a capability through which it
+/// says when all the others are too, and waits for that.
+fn report_and_wait() {
+    let go = endpoint();
+    let tell = cap_derive(go, R_SEND | R_GRANT);
+    check(tell >= 0, "derive");
+    expect("report", send(0, b"o", tell as u64), 0);
+    let mut msg = [0u8; 256];
+    expect("wait for the others", recv(go, &mut msg).0, 1);
+}
+
 /// A small number as text.
 struct NumStr([u8; 5]);
 
@@ -573,6 +694,179 @@ impl NumStr {
     }
 }
 
+fn udp_socket() -> u64 {
+    let s = net_udp();
+    check(s >= 0, "UDP socket");
+    s as u64
+}
+
+/// Receives a datagram that must be `want`; returns who sent it.
+fn expect_datagram(what: &str, s: u64, want: &[u8]) -> ([u8; 4], u16) {
+    let mut b = [0u8; 2048];
+    match sock_recv_from(s, &mut b, 5000) {
+        Ok(d) if d.len == want.len() && b[..d.copied] == *want => (d.ip, d.port),
+        Ok(d) => {
+            uprintln!(
+                "netcheck: FAILED: {what}: another datagram, of {} bytes",
+                d.len
+            );
+            exit(1)
+        }
+        Err(e) => {
+            uprintln!("netcheck: FAILED: {what}: error {e}");
+            exit(1)
+        }
+    }
+}
+
+/// UDP sockets over loopback: datagrams, their errors, rights and the quota.
+fn udp() {
+    const PORT: u16 = 7200;
+    let (a, b) = (udp_socket(), udp_socket());
+    let mut buf = [0u8; 16];
+    expect("recv before bind", sock_recv(a, &mut buf, 0), EBADFD);
+    expect("bind", sock_bind(a, [0; 4], PORT), 0);
+    let c = udp_socket();
+    expect("bind to a port in use", sock_bind(c, LO, PORT), EADDRINUSE);
+    cap_close(c);
+    expect(
+        "recv with nothing there",
+        sock_recv(a, &mut buf, 0),
+        ETIMEDOUT,
+    );
+    expect("recv with a timeout", sock_recv(a, &mut buf, 30), ETIMEDOUT);
+
+    // a question, an empty datagram and a long one, in that order, and an answer to the first
+    let long = [0x5a; 1472];
+    expect("send to", sock_send_to(b, LO, PORT, b"ask", 1000), 3);
+    expect("send nothing", sock_send_to(b, LO, PORT, b"", 1000), 0);
+    expect("send much", sock_send_to(b, LO, PORT, &long, 1000), 1472);
+    let (ip, port) = expect_datagram("the question", a, b"ask");
+    check(ip == LO && port >= 49152, "address of the sender");
+    check(
+        expect_datagram("the empty datagram", a, b"") == (ip, port),
+        "address of the sender of an empty datagram",
+    );
+    // a buffer that is too small gets the start, and learns how much there was
+    match sock_recv_from(a, &mut buf, 1000) {
+        Ok(d) => check(
+            (d.copied, d.len) == (16, 1472) && buf == [0x5a; 16],
+            "a cut datagram",
+        ),
+        Err(e) => expect("recv of a long datagram", e, 0),
+    }
+    expect("answer", sock_send_to(a, ip, port, b"tell", 1000), 4);
+    check(
+        expect_datagram("the answer", b, b"tell") == (LO, PORT),
+        "address of the answer",
+    );
+
+    // errors
+    let much = [0u8; 1473];
+    expect(
+        "send too much",
+        sock_send_to(b, LO, PORT, &much, 1000),
+        EMSGSIZE,
+    );
+    expect("send without a peer", sock_send(b, b"x", 1000), ENOTCONN);
+    expect("port 0", sock_send_to(b, LO, 0, b"x", 1000), EINVAL);
+    expect(
+        "broadcast",
+        sock_send_to(b, [255; 4], PORT, b"x", 1000),
+        EINVAL,
+    );
+    expect("listen on UDP", sock_listen(a, 1), ENOTSUP);
+    expect("accept on UDP", sock_accept(a, 0).0, ENOTSUP);
+    expect("shutdown on UDP", sock_shutdown(a), ENOTSUP);
+    expect(
+        "a third kind of socket",
+        syscall(SYS_SOCKET, 2, 0, 0),
+        EINVAL,
+    );
+    // a bad place for the sender's address costs no datagram
+    expect("send to", sock_send_to(b, LO, PORT, b"kept", 1000), 4);
+    let p = buf.as_mut_ptr() as u64;
+    expect(
+        "recv with a bad pointer for the sender",
+        syscall5(SYS_SOCK_RECV, [a, p, 16, 1000, BAD_PTR]).0,
+        EFAULT,
+    );
+    expect_datagram("the datagram a failed call left", a, b"kept");
+
+    // a connected socket hears only its peer
+    expect("connect", sock_connect(b, LO, PORT, 1000), 0);
+    let other = udp_socket();
+    expect("stranger", sock_send_to(other, LO, port, b"spam", 1000), 4);
+    expect("the peer", sock_send_to(a, LO, port, b"mail", 1000), 4);
+    expect_datagram("a stranger's datagram got through", b, b"mail");
+    // without the connect right a capability can send to the peer, and to nobody else
+    let d = cap_derive(b, R_SEND | R_RECV);
+    check(d >= 0, "derive");
+    expect("send to the peer", sock_send(d as u64, b"ok", 1000), 2);
+    expect_datagram("a datagram to the peer", a, b"ok");
+    expect(
+        "send elsewhere without the right",
+        sock_send_to(d as u64, LO, PORT, b"no", 1000),
+        EPERM,
+    );
+    for h in [a, d as u64, b, other] {
+        expect("close", cap_close(h), 0);
+    }
+
+    let mut held = [0u64; PROCESS_UDP_SOCKETS];
+    for h in &mut held {
+        *h = udp_socket();
+    }
+    expect("one UDP socket too many", net_udp(), EMFILE);
+    for h in held {
+        cap_close(h);
+    }
+    // the port is free again
+    let a = udp_socket();
+    expect("bind again", sock_bind(a, LO, PORT), 0);
+    cap_close(a);
+}
+
+/// The kernel's limit of UDP sockets for a process (sandbox::quota).
+const PROCESS_UDP_SOCKETS: usize = 16;
+/// And for the processes of a job together.
+const JOB_UDP_SOCKETS: usize = 32;
+
+/// A server on the other side of the network card answers each datagram with its bytes reversed.
+fn udp_echo(port: u16) {
+    let mut info = [0u8; NET_INFO_LEN];
+    expect("net_info", net_info(&mut info), 0);
+    let host = [info[8], info[9], info[10], info[11]];
+    let s = udp_socket();
+    for len in [1usize, 700, 1472] {
+        let mut data = [0u8; 1472];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = pat(i + len);
+        }
+        let data = &mut data[..len];
+        // the network may lose a datagram: ask again, and take only the answer to this one
+        let mut tries = 0;
+        let mut back = [0u8; 2048];
+        let sent = sock_send_to(s, host, port, data, 5000);
+        expect("send to the host", sent, len as i64);
+        data.reverse();
+        loop {
+            match sock_recv_from(s, &mut back, 1000) {
+                Ok(d) if (d.ip, d.port) == (host, port) && back[..d.len] == *data => break,
+                Ok(_) => {}
+                Err(ETIMEDOUT) if tries < 5 => {
+                    tries += 1;
+                    data.reverse();
+                    sock_send_to(s, host, port, data, 5000);
+                    data.reverse();
+                }
+                Err(e) => expect("an answer from the host", e, 0),
+            }
+        }
+    }
+    uprintln!("netcheck: datagrams of up to 1472 bytes went to the host and came back");
+}
+
 struct Saved(core::cell::Cell<(u64, u64, u64)>);
 // SAFETY: a user process here is single-threaded; the cell is only used from _start.
 unsafe impl Sync for Saved {}
@@ -584,6 +878,23 @@ impl Saved {
 }
 
 fn ratchet() {
+    let (u, peer) = (udp_socket(), udp_socket());
+    expect("bind", sock_bind(peer, LO, 7201), 0);
+    expect("connect", sock_connect(u, LO, 7201, 1000), 0);
+    // a child that may not reach out, by access or by filter, sends to the peer and nowhere else
+    for (mode, flags) in [("child-peer", SPAWN_NO_NET), ("child-filter", 0)] {
+        let p = spawn_args("netcheck", &[mode], u, R_SEND | R_RECV | R_CONNECT | flags);
+        check(p >= 0, "spawn child");
+        let (pid, code) = wait();
+        check(pid == p, "wait returned another child");
+        expect(mode, code, 0);
+        expect_datagram("the child's datagram", peer, b"child");
+        expect(
+            "a datagram that was refused arrived",
+            sock_recv(peer, &mut [0; 8], 0),
+            ETIMEDOUT,
+        );
+    }
     // a child spawned with the no-network flag cannot use the network
     let p = spawn_args("netcheck", &["child-denied"], NO_CAP, SPAWN_NO_NET);
     check(p >= 0, "spawn child");
@@ -599,6 +910,19 @@ fn ratchet() {
     expect("listen after drop", sock_listen(ln, 1), EPERM);
     // sockets already held keep working: access is by capability
     expect("send after drop", sock_send(c, b"x", 1000), 1);
+    // a UDP socket keeps its peer, and can turn to nobody else
+    expect("UDP socket after drop", net_udp(), EPERM);
+    expect(
+        "send to the peer after drop",
+        sock_send(u, b"kept", 1000),
+        4,
+    );
+    expect_datagram("the peer after the drop", peer, b"kept");
+    expect(
+        "send elsewhere after drop",
+        sock_send_to(u, LO, 7202, b"x", 1000),
+        EPERM,
+    );
     let mut b = [0u8; 4];
     expect("recv after drop", sock_recv(s, &mut b, 1000), 1);
     // and a child spawned after the drop inherits the loss
@@ -652,6 +976,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     match a.get(0).unwrap_or("all") {
         "disabled" => {
             expect("socket with TCP off", net_socket(), ENOTSUP);
+            expect("UDP socket without entropy", net_udp(), ENOTSUP);
             // no entropy source: SYS_GETRANDOM must say so, not fall back to anything
             let mut b = [0u8; 16];
             expect(
@@ -666,6 +991,24 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(0)
         }
         "child-denied" => denied(),
+        "child-peer" => peer_only(),
+        "child-filter" => {
+            expect(
+                "narrow the filter",
+                filter(!(1 << SYS_CONNECT), FILTER_SELF).0,
+                0,
+            );
+            // sockets can be made, so what is refused is refused by the filter
+            cap_close(udp_socket());
+            peer_only()
+        }
+        "udp-echo" => {
+            match a.get(1).and_then(parse_port) {
+                Some(p) => udp_echo(p),
+                None => exit(2),
+            }
+            exit(0)
+        }
         "crowd" => {
             crowd();
             exit(0)
@@ -700,6 +1043,15 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 _ => exit(2),
             }
         }
+        "lookups" => {
+            lookups();
+            exit(0)
+        }
+        "lookup-job" => lookup_job(),
+        "lookup-member" => match a.get(1).and_then(|n| n.parse::<u8>().ok()) {
+            Some(i) if usize::from(i) < LOOKUPS => lookup_member(i),
+            _ => exit(2),
+        },
         "block-accept" => {
             let s = net_socket();
             check(s >= 0, "socket");
@@ -713,6 +1065,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             entropy();
             transfer();
             errors();
+            udp();
             ratchet();
             uprintln!("netcheck: all socket checks passed");
             exit(0)

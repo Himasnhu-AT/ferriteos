@@ -4,6 +4,7 @@ use crypto::hkdf;
 use crypto::hmac::Hmac;
 use crypto::sha2::{Sha256, Sha384};
 
+use crate::handshake::HS_MESSAGE_HASH;
 use crate::{CipherSuite, Error, IV_LEN, MAX_HASH};
 
 /// A hash-sized secret or digest (up to 48 bytes).
@@ -78,6 +79,18 @@ impl Transcript {
     /// Fixes the hash once the ServerHello chose the suite.
     pub fn select(&mut self, suite: CipherSuite) {
         self.suite = Some(suite);
+    }
+
+    /// Replaces everything absorbed so far, which must be exactly the first ClientHello, by the
+    /// message_hash message that stands for it after a HelloRetryRequest (RFC 8446 section 4.4.1).
+    pub fn replace_with_message_hash(&mut self) -> Result<(), Error> {
+        let suite = self.suite.ok_or(Error::WrongState)?;
+        let hello = self.hash()?;
+        *self = Transcript::new();
+        self.select(suite);
+        self.update(&[HS_MESSAGE_HASH, 0, 0, suite.hash_len() as u8]);
+        self.update(hello.as_slice());
+        Ok(())
     }
 
     /// Hash of everything absorbed so far (the state is not consumed).
