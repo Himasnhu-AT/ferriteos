@@ -661,34 +661,43 @@ fn reads_without_echo() -> ! {
     exit(OK)
 }
 
-/// Every shell runs one more as its job, up to the 16 groups that a terminal is lent through. The last one
-/// cannot give it to a job and keeps it, and every one gets it back.
+/// Every job lends the terminal to the next one, up to the 16 groups that it is lent through. The last one
+/// cannot, and keeps it, until the shell takes it back from all of them.
 fn shells_in_shells() -> ! {
+    const JOBS: usize = 16;
     terminal();
-    shell_in_a_shell()
-}
-
-fn shell_in_a_shell() -> ! {
-    until_foreground();
-    let me = getpgid(0);
-    let groups = word(1).fetch_add(1, SeqCst) + 1;
-    if groups == 16 {
-        let pid = job(naps);
-        check(
-            tty::set_foreground(slave(), pid) == EUSERS,
-            "lent through 17 groups",
-        );
-        check(tty::foreground(slave()) == me, "the terminal is gone");
-        send_to(pid, SIGKILL);
-        exit(OK)
+    for i in 0..JOBS {
+        let pid = job(|| {
+            passes(word(1), 0, "the others do not start");
+            let me = getpgid(0);
+            let i = (0..JOBS).find(|i| word(10 + i).load(SeqCst) as i64 == me);
+            let Some(next) = i.map(|i| i + 1).filter(|&next| next < JOBS) else {
+                naps() // the one too many
+            };
+            until_foreground();
+            let r = tty::set_foreground(slave(), pid_in(10 + next));
+            // with the shell and the next one it would be this many groups
+            let want = if next + 2 <= 16 { 0 } else { EUSERS };
+            check(r == want, "the 17th group, or not the 16th, is refused");
+            if want != 0 {
+                check(tty::foreground(slave()) == me, "the terminal is gone");
+                word(2).store(1, SeqCst);
+            }
+            naps()
+        });
+        word(10 + i).store(pid as u64, SeqCst);
     }
-    let pid = foreground_job(shell_in_a_shell);
-    expect(pid, 0, ChildEvent::Ended(OK as i64), "the shell inside");
-    check(sigaction(SIGTTOU, SIG_IGN, 0) >= 0, "sigaction failed");
+    let first = pid_in(10);
     check(
-        tty::set_foreground(slave(), me) == 0,
-        "cannot take the terminal back",
+        tty::set_foreground(slave(), first) == 0,
+        "cannot set the foreground",
     );
+    word(1).store(1, SeqCst);
+    passes(word(2), 0, "the terminal does not come to the last one");
+    back_to_the_shell();
+    for i in 0..JOBS {
+        send_to(pid_in(10 + i), SIGKILL);
+    }
     exit(OK)
 }
 
