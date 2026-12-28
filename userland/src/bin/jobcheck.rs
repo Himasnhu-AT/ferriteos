@@ -112,7 +112,10 @@ fn names() -> ! {
     let d = job(|| {
         passes(word(1), 0, "the parent does not go on");
         let c = child(|| exit(OK));
-        check(setpgid(0, getsid(0)) == 0, "cannot leave the group");
+        // out of its group: to a brother, but not to the first process of the session
+        check(setpgid(0, getsid(0)) == EPERM, "joined the shell");
+        let brother = pid_in(2);
+        check(setpgid(0, brother) == 0, "cannot leave the group");
         let t0 = uptime_ms();
         while state_of(c) != '?' {
             check(uptime_ms() < t0 + SOON, "the child does not end");
@@ -123,6 +126,8 @@ fn names() -> ! {
         check(setsid() == getpid() as i64, "the group is still there");
         exit(OK)
     });
+    let brother = job(naps);
+    word(2).store(brother as u64, SeqCst);
     word(1).store(1, SeqCst);
     expect(d, 0, ChildEvent::Ended(OK as i64), "a new session");
     exit(OK)
@@ -521,14 +526,8 @@ fn spawned() -> ! {
 }
 
 extern "C" fn execs(_: usize) -> ! {
-    let mut line = [0u8; 20];
-    let (mut v, mut i) = (getpgid(0) as u64, line.len());
-    while v > 0 {
-        i -= 1;
-        line[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    let group = core::str::from_utf8(&line[i..]).unwrap_or("");
+    let mut line = [0; 20];
+    let group = decimal(getpgid(0) as u64, &mut line);
     exec_embedded("jobcheck", &["after-exec", group]);
     exit(1)
 }

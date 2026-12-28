@@ -6,7 +6,7 @@
 //! - Bytes are moved with SYS_STREAM_READ and SYS_STREAM_WRITE, everything else is SYS_TTY_CONTROL.
 //! - Work under the lock of a terminal (interrupts are off then) is done in pieces of [PIECE] bytes, and
 //!   between two of them interrupts are let in; a read by a program copies at most the 4 KiB that can wait
-//!   there. Signals are sent, and waiting threads woken, when the lock is free again.
+//!   there. Waiting threads are woken and signals sent, when the lock is free again.
 //! - The order of the locks: [SESSIONS], then a terminal, then the scheduler's or that of an address
 //!   space.
 //! - A wait can be ended by a signal, by a kill, and by the other side closing. A process that was
@@ -76,6 +76,7 @@ pub fn dead_session_selftest() {
         group: gone,
         session: gone,
         system: false,
+        parents: None,
     };
     assert_eq!(slave.become_controlling(late), Err(EPERM));
     without_irq(|| assert!(SESSIONS.lock().iter().all(|(s, _)| *s != gone)));
@@ -150,16 +151,17 @@ fn tick_of_ms(ms: u64) -> u64 {
 }
 
 fn me() -> Caller {
-    let p = sched::own_place();
+    let (p, parents) = sched::own_place_and_parents();
     Caller {
         id: p.id,
         group: p.group,
         session: p.session,
+        parents,
         system: sched::with_current(|t| t.ident.class == sandbox::Class::System),
     }
 }
 
-/// Sends `sig` to every process of `group` that is in `session`. No lock may be held.
+/// Sends `sig` to every process of `group` that is in `session`. No lock but that of a terminal may be held.
 fn signal_group(session: u32, group: u32, sig: u64) {
     for id in sched::members(session, group) {
         signal::raise(id, sig);
@@ -259,6 +261,18 @@ pub fn session_ended(session: u32) {
     }
 }
 
+/// A program of `session` put itself from the group `old` in one of its own, `new` ([Owner::founded]). No lock
+/// may be held.
+pub fn group_founded(session: u32, old: u32, new: u32) {
+    let shared = without_irq(|| {
+        let all = SESSIONS.lock();
+        all.iter().find(|(s, _)| *s == session)?.1.upgrade()
+    });
+    if let Some(shared) = shared {
+        without_irq(|| shared.state.lock().owner.founded(old, new));
+    }
+}
+
 /// Takes the threads that wait on either side.
 fn everybody(s: &mut State) -> Vec<u32> {
     let mut all = s.slaves.take_all();
@@ -292,15 +306,18 @@ impl End {
             // a stopped process takes nothing from the one that runs in its place
             let looked = if !self.master && sched::stopping() {
                 Err(Error::Interrupted)
-            } else if let Some(sig) = self.background(&s, what) {
-                drop(s);
-                irq_restore(d);
-                let sig = sig?;
-                let p = sched::own_place();
-                signal_group(p.session, p.group, sig);
-                return Err(Error::Interrupted);
             } else {
-                step(&mut s)
+                match self.background(&s, what) {
+                    None => step(&mut s),
+                    Some(Ok(sig)) => {
+                        // under the lock: whoever brings the group to the foreground now continues it after
+                        // this, and it would otherwise stop with nobody to know
+                        let p = sched::own_place();
+                        signal_group(p.session, p.group, sig);
+                        Err(Error::Interrupted)
+                    }
+                    Some(Err(e)) => Err(e),
+                }
             };
             let until = match looked {
                 Ok(Step::Done(t)) => {

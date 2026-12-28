@@ -126,6 +126,20 @@ pub fn send_to(pid: i64, sig: u64) {
     check(kill_signal(pid, sig) == 0, "cannot signal a child");
 }
 
+/// `v` as an argument for a program.
+pub fn decimal(mut v: u64, line: &mut [u8; 20]) -> &str {
+    let mut i = line.len();
+    loop {
+        i -= 1;
+        line[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    core::str::from_utf8(&line[i..]).unwrap_or("")
+}
+
 pub fn counts() -> ! {
     loop {
         word(0).fetch_add(1, SeqCst);

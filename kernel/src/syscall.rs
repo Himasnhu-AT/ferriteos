@@ -185,6 +185,10 @@ pub const SYS_PEER_DEAD: u64 = 52;
 /// or the group to join, which a spawn looks for again (EPERM: it is gone). Children that fork makes
 /// start in the caller's.
 ///
+/// The only groups to join are those that have a child of the caller, alive or not waited for, and never
+/// that of the session's first process. A process that runs a program of its own (it was spawned, or called
+/// exec) can start a group and join none; a forked one can join its brothers.
+///
 /// ESRCH: no such process, or not one the caller may name; EACCES: the child runs a program of its
 /// own already; EPERM: another session's process or group, or the first process of a session.
 pub const SYS_PROCESS_GROUP: u64 = 120;
