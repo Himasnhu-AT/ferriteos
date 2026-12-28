@@ -1483,8 +1483,9 @@ mod tests {
 
     #[test]
     fn the_rest_of_a_damaged_line_is_never_shown() {
-        // what comes behind the gap, and how long the reader waits for each piece of it and for more
-        let cases: [(&[Result<&[u8], IoError>], &[u64]); 6] = [
+        /// What comes behind the gap, and how long the reader waits for each piece of it and for more.
+        type Case<'a> = (&'a [Result<&'a [u8], IoError>], &'a [u64]);
+        let cases: [Case; 6] = [
             (&[Ok(b"word\n")], &[3000, 200]),
             (&[Ok(b"wo"), Ok(b"rd"), Ok(b"\r")], &[3000, 3000, 3000, 200]),
             (&[Ok(b"wo\x03")], &[3000, 200]),
