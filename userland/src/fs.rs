@@ -164,7 +164,7 @@ impl Fs {
     }
 
     /// For a program that is about to end: all requests from now on have `ms` together, instead of
-    /// [CALL_TIMEOUT_MS] each. Later ones fail with ETIMEDOUT unless they are answered at once.
+    /// [CALL_TIMEOUT_MS] each. When the time is up they are not sent any more, and fail with ETIMEDOUT.
     pub fn hurry(&self, ms: u64) {
         self.until.set(uptime_ms().saturating_add(ms));
     }
@@ -953,8 +953,8 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
 enum Failed {
     /// It was not sent: the service knows nothing of it.
     Unsent(FsError),
-    /// It was sent, and the wait for its answer failed, whatever the reason (too late, a signal, no
-    /// room for a capability): the service does it all the same, and still owes the answer.
+    /// There is no answer, whatever the reason (too late, no room for a capability). The service may have
+    /// the request all the same: then it does it, and still owes the answer.
     Unanswered(FsError),
     /// What the service answered, or EPROTO if that is not an answer.
     Answered(FsError),
@@ -970,17 +970,22 @@ impl From<Failed> for FsError {
 
 /// Sends the request `m` and waits for its answer, for [CALL_TIMEOUT_MS] each but not beyond `until`.
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64, until: u64) -> Result<(Reply, i64), Failed> {
-    let patience = || CALL_TIMEOUT_MS.min(until.saturating_sub(uptime_ms()));
-    let s = match send_timeout(ep, m, xfer, patience()) {
-        // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
-        errno::EAGAIN => ETIMEDOUT,
-        s => s,
-    };
-    if s < 0 {
-        return Err(Failed::Unsent(FsError(s as i32)));
-    }
     let mut b = [0u8; 256];
-    let (n, cap) = recv_reply(reply, &mut b, patience());
+    let (n, cap) = loop {
+        // [call] can take this long to send and then again to receive
+        let patience = CALL_TIMEOUT_MS.min(until.saturating_sub(uptime_ms()) / 2);
+        if patience == 0 {
+            return Err(Failed::Unsent(FsError(ETIMEDOUT as i32)));
+        }
+        match call(ep, m, xfer, reply, &mut b, patience) {
+            // a signal that this program handles can only end the call before the service has the request
+            (errno::EINTR, _) => {}
+            // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
+            (errno::EAGAIN, _) => return Err(Failed::Unsent(FsError(ETIMEDOUT as i32))),
+            r => break r,
+        }
+    };
+    // ETIMEDOUT does not tell whether the service has taken the request
     if n < 0 {
         return Err(Failed::Unanswered(FsError(n as i32)));
     }

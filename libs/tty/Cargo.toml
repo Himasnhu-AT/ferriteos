@@ -1,0 +1,12 @@
+[package]
+name = "tty"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+jobctl = { path = "../jobctl", version = "0.1.0" }
+termios = { path = "../termios", version = "0.1.0" }

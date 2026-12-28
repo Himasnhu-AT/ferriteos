@@ -976,7 +976,7 @@ fn a_history_waits_for_a_file_service_that_is_away() {
         quiet(h.add(&mut t.sys, &format!("l{i}")));
     }
     t.sys.lose = None;
-    assert!(said(h.finish(&mut t.sys)).contains(" 5 line(s) could not be written"));
+    assert!(said(h.finish(&mut t.sys)).contains(" 5 line(s) may be missing"));
     let want: String = (5..RECALL + 5).map(|i| format!("l{i}\n")).collect();
     assert_eq!(t.file(FILE), format!("old\n{want}").as_bytes());
 
@@ -985,7 +985,7 @@ fn a_history_waits_for_a_file_service_that_is_away() {
     quiet(h.add(&mut t.sys, "l0"));
     quiet(h.add(&mut t.sys, "l1"));
     let asked = t.sys.requests;
-    assert!(said(h.finish(&mut t.sys)).contains(" 2 line(s) could not be written"));
+    assert!(said(h.finish(&mut t.sys)).contains(" 2 line(s) may be missing"));
     assert_eq!(t.sys.requests, asked + 1);
     assert_eq!(
         {

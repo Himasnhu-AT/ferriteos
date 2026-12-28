@@ -352,6 +352,9 @@ echo "$out" | grep -q "threadcheck: 5[0-9][0-9] threads ran at once in one proce
 echo "$out" | grep -q "sigcheck: signals OK"
 echo "$out" | grep -q "mtcheck: threads, mmap, fork and signals OK"
 echo "$out" | grep -q "proccheck: threads act for their process, signals interrupt and reach them OK"
+# process groups and sessions, stopping and continuing, on every CPU count the boot tests run with
+echo "$out" | grep -q "jobcheck: groups, sessions, stop, continue and wait OK"
+echo "$out" | grep -q "ttycheck: terminals, their keys, jobs, waits, ends, rights and limits OK"
 echo "$out" | grep -q "selftest: mmap OK "
 # FP/SIMD at EL0: two programs at once, each with its own registers (a wrong result exits non-zero and the boot test panics)
 echo "$out" | grep -q "fpcheck: two programs did floating-point math at once, each got its own result and registers"
@@ -506,8 +509,8 @@ fi
 sh_re "^/home/alice/persist-token: file, [0-9]+ bytes, mode 644, 1 links, modified ($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 # the `date` program prints the real-time clock's date and time (either day, over midnight)
 sh_re "^($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
-sh_re '^ +[0-9]+ [rRSB] +[0-9]+ sh$'
-! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSB] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
+sh_re '^ +[0-9]+ [rRSBT] +[0-9]+ sh$'
+! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSBT] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
 login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"
@@ -602,6 +605,8 @@ echo "$out" | grep -q "sandbox-probe: user process confined (no uid change, memo
 echo "$out" | grep -q "selftest: sandbox OK"
 echo "$out" | grep -q "selftest: kill race OK"
 echo "$out" | grep -q "sandbox-probe: kernel primitives OK"
+echo "$out" | grep -q "sandbox-probe: a client of the file service was stopped 60 times in "
+echo "$out" | grep -q "sandbox-probe: a client that took no answer was over after "
 echo "$out" | grep -q "sandbox-probe: late answers of the file service OK"
 # syscall filter, console and process-list checks are part of that probe; the fuzzer reports itself
 ! echo "$out" | grep -q "sandbox-probe: FAILED" || { echo "boot test FAILED: the sandbox probe reported a failed check"; exit 1; }
