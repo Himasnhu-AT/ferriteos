@@ -33,6 +33,7 @@ pub const CLOCK: u64 = 51;
 pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
+pub const CONNECT: u64 = 41;
 pub const PROCESS_GROUP: u64 = 120;
 pub const KILL_GROUP: u64 = 121;
 pub const CALL: u64 = 122;
@@ -264,7 +265,8 @@ mod tests {
     #[test]
     fn no_utility_starts_programs_opens_sockets_or_touches_the_console() {
         // write, spawn, console read, net info and ping, pipe, console capability, spawn with
-        // capabilities, spawn as a user, job kill, spawn from memory, sockets, block device
+        // capabilities, spawn as a user, job kill, spawn from memory, sockets (also sending, which can
+        // name a destination), name lookup, block device
         let denied = [
             1,
             13,
@@ -279,9 +281,10 @@ mod tests {
             31,
             SPAWN_IMAGE,
             40,
-            41,
+            CONNECT,
             42,
             43,
+            45,
             48,
             60,
         ];

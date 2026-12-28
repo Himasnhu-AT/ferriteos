@@ -51,6 +51,10 @@ fn replays_handshake_corpus() {
     for (name, d) in corpus("tls_handshake") {
         let ok = match name.as_str() {
             "ok-server-hello" => handshake::parse_server_hello(&d, &[2; 32], &offered).is_ok(),
+            "ok-hello-retry-request" => matches!(
+                handshake::parse_server_hello(&d, &[2; 32], &offered),
+                Ok(handshake::ServerReply::Retry(_))
+            ),
             "ok-encrypted-extensions" => handshake::parse_encrypted_extensions(&d).is_ok(),
             "ok-certificate" => handshake::parse_certificate(&d).is_ok(),
             "ok-certificate-verify" => handshake::parse_certificate_verify(&d).is_ok(),

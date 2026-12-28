@@ -2,6 +2,7 @@
 mod common;
 use common::world::World;
 use common::*;
+use net::stack::Completion;
 use net::{Error, Event, Stack, dhcp, eth, ipv4};
 
 fn bound() -> World {
@@ -346,17 +347,12 @@ fn lease_renewal_and_expiry_reconfigure_the_stack() {
 #[test]
 fn dns_resolution_end_to_end() {
     let mut w = bound();
-    w.stack.resolve(w.now, "example.com").unwrap();
-    assert_eq!(
-        w.stack.resolve(w.now, "other.com").unwrap_err(),
-        Error::Busy
-    );
+    let ticket = w.stack.resolve(w.now, "example.com").unwrap();
     w.run(200);
-    let a = w.events.iter().find_map(|e| match e {
-        Event::Dns(r) => Some(*r),
-        _ => None,
-    });
-    assert_eq!(a.unwrap().unwrap().addr, [93, 184, 216, 34]);
+    let Completion::Done(Ok(a)) = w.stack.take_dns(ticket) else {
+        panic!("no answer");
+    };
+    assert_eq!(a.addr, [93, 184, 216, 34]);
     // the query went out only after the DNS server's MAC was known, exactly once
     let queries = w
         .sent
@@ -370,13 +366,12 @@ fn dns_resolution_end_to_end() {
 fn dns_timeout_after_retries() {
     let mut w = bound();
     w.dns_answer = None;
-    w.stack.resolve(w.now, "example.com").unwrap();
+    let ticket = w.stack.resolve(w.now, "example.com").unwrap();
     w.run(8000);
-    let r = w.events.iter().find_map(|e| match e {
-        Event::Dns(r) => Some(*r),
-        _ => None,
-    });
-    assert_eq!(r, Some(Err(Error::Timeout)));
+    assert_eq!(
+        w.stack.take_dns(ticket),
+        Completion::Done(Err(Error::Timeout))
+    );
     let queries = w
         .sent
         .iter()
@@ -389,7 +384,7 @@ fn dns_timeout_after_retries() {
 fn dns_response_from_the_wrong_place_is_ignored() {
     let mut w = bound();
     w.dns_answer = None;
-    w.stack.resolve(w.now, "example.com").unwrap();
+    let ticket = w.stack.resolve(w.now, "example.com").unwrap();
     w.run(100);
     let q = w
         .sent
@@ -409,16 +404,13 @@ fn dns_response_from_the_wrong_place_is_ignored() {
     ] {
         w.deliver(&udp_frame(US, GW_MAC, src, IP, sp, dp, &evil));
     }
-    w.drain_events();
-    assert!(!w.events.iter().any(|e| matches!(e, Event::Dns(_))));
+    assert_eq!(w.stack.take_dns(ticket), Completion::Pending);
     // the real server's answer is accepted
     w.deliver(&udp_frame(US, GW_MAC, DNS, IP, 53, sport, &evil));
-    w.drain_events();
-    assert!(
-        w.events
-            .iter()
-            .any(|e| matches!(e, Event::Dns(Ok(a)) if a.addr == [6, 6, 6, 6]))
-    );
+    assert!(matches!(
+        w.stack.take_dns(ticket),
+        Completion::Done(Ok(a)) if a.addr == [6, 6, 6, 6]
+    ));
 }
 
 #[test]
