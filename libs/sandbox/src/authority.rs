@@ -130,7 +130,8 @@ pub const TABLE: &[Rule] = &[
         "SANDBOX_INFO",
         Open,
         &[Relation(
-            "a child of the caller, for the query about a filter",
+            "a child of the caller, for the query about a filter; a system process, for the machine's \
+             counters (test kernels only)",
         )],
     ),
     rule(22, "PIPE", Open, &[]),
@@ -213,7 +214,16 @@ pub const TABLE: &[Rule] = &[
             "listening socket, receive; the new socket has no more rights",
         )],
     ),
-    rule(45, "SOCK_SEND", Open, &[Held("socket, send")]),
+    // connect and network: only for a datagram with a destination of its own
+    rule(
+        45,
+        "SOCK_SEND",
+        Open,
+        &[
+            Held("socket, send; connect to name a destination"),
+            Check::Network,
+        ],
+    ),
     rule(46, "SOCK_RECV", Open, &[Held("socket, receive")]),
     rule(47, "SHUTDOWN", Open, &[Held("socket, send")]),
     rule(48, "RESOLVE", Gate::Network, &[]),

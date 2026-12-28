@@ -4,13 +4,45 @@ use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
 use std::{
-    cell::RefCell,
+    alloc::{GlobalAlloc, Layout, System},
+    cell::{Cell, RefCell},
     collections::VecDeque,
     rc::{Rc, Weak},
 };
 use ush::{ECHILD, ESRCH, Procs, Res, Shell, Streams, Sys};
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
+
+/// Counts what each thread has on the heap; a test runs in a thread of its own.
+struct Counting;
+thread_local! {
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(n: isize) {
+    LIVE.set(LIVE.get() + n);
+    PEAK.set(PEAK.get().max(LIVE.get()));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters need no memory and no
+// destructor.
+unsafe impl GlobalAlloc for Counting {
+    // SAFETY: the contract is the system allocator's, which the call is passed on to.
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        // SAFETY: the caller's layout, passed on.
+        unsafe { System.alloc(l) }
+    }
+    // SAFETY: as for `alloc`.
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        // SAFETY: `p` came from `alloc` above with this layout.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 type Buf = Rc<RefCell<Vec<u8>>>;
 
@@ -165,6 +197,11 @@ impl Sys for TestSys {
             done += n;
         }
         Ok(done)
+    }
+    fn rewrite(&mut self, f: &u32, data: &[u8]) -> Res<()> {
+        self.buf[..data.len()].copy_from_slice(data);
+        let len = data.len() as u32;
+        self.call(Request::Replace { handle: *f, len }).map(|_| ())
     }
     fn close(&mut self, f: u32) -> Res<()> {
         self.call(Request::Close { handle: f }).map(|_| ())
@@ -408,6 +445,28 @@ impl T {
     }
 }
 
+/// The shell has a heap of 2 MiB. Every level of a nested `$(...)` runs while the ones around it wait, so
+/// none may hold a copy of the commands inside it.
+#[test]
+fn nested_assignments_do_not_copy_the_line() {
+    let line = format!(
+        "{}: {}{}{}\n",
+        "x=$(".repeat(7),
+        "$(a) ".repeat(730),
+        "b".repeat(55_000),
+        ")".repeat(7)
+    );
+    assert!(line.len() < 64 << 10);
+    let mut t = T::new();
+    t.put("/deep.sh", line.as_bytes());
+    let before = LIVE.get();
+    PEAK.set(before);
+    let (_, o) = t.run("sh /deep.sh");
+    let peak = PEAK.get() - before;
+    assert!(o.contains("a: command not found"), "{o:.200}");
+    assert!(peak < 1536 << 10, "{peak} bytes");
+}
+
 #[test]
 fn echo_cat_redirects() {
     let mut t = T::new();
@@ -558,6 +617,148 @@ fn file_name_completion() {
     assert!(c("/d", "a$").is_empty());
     assert!(ush::complete::files(&mut t.sys, "/", "d/sub/inner/x").is_err());
     assert!(ush::complete::files(&mut t.sys, "/", "nodir/a").is_err());
+}
+
+#[test]
+fn history_is_kept_across_sessions() {
+    use ush::history::{History, MAX, RECALL, TAIL};
+    const FILE: &str = "/home/.sh_history";
+    let mut t = T::new();
+    t.out("mkdir /home");
+    let open = |t: &mut T| History::open(&mut t.sys, "/home", 0).unwrap();
+    // none yet: it is made, for its owner only
+    let (mut h, lines) = open(&mut t);
+    assert!(lines.is_empty());
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    // each line is there as soon as it is added, a repeated one once
+    for line in ["ls", "echo a", "echo a", "", "ls"] {
+        h.add(&mut t.sys, line).unwrap();
+    }
+    assert_eq!(t.file(FILE), b"ls\necho a\nls\n");
+    // a later session adds to it, and so does one at the same time
+    let (mut h2, lines) = open(&mut t);
+    assert_eq!(lines, ["ls", "echo a", "ls"]);
+    h2.add(&mut t.sys, "ls").unwrap();
+    h2.add(&mut t.sys, "pwd").unwrap();
+    h.add(&mut t.sys, "id").unwrap();
+    assert_eq!(open(&mut t).1, ["ls", "echo a", "ls", "pwd", "id"]);
+    // removed under a running shell: it goes on with a new file, as private as the first
+    t.out("rm /home/.sh_history");
+    h.add(&mut t.sys, "df").unwrap();
+    assert_eq!(t.file(FILE), b"df\n");
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    // a line that begins with a space stays out of it
+    h.add(&mut t.sys, " wget --pin 0123").unwrap();
+    assert_eq!(t.file(FILE), b"df\n");
+    // others may not read it, whatever it was before
+    t.sys.chmod(FILE, 0o644).unwrap();
+    h.add(&mut t.sys, "ps").unwrap();
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    t.sys.chmod(FILE, 0o644).unwrap();
+    open(&mut t);
+    assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
+    // a last line without a newline does not swallow the next, and bytes that are not text do no harm
+    t.put(FILE, b"one\n\n\xff\ntwo");
+    let (mut h, lines) = open(&mut t);
+    assert_eq!(lines, ["one", "\u{fffd}", "two"]);
+    h.add(&mut t.sys, "three").unwrap();
+    assert_eq!(t.file(FILE), b"one\n\n\xff\ntwo\nthree\n");
+
+    // of a long file the end is read, in whole lines; a very long one is cut down to that
+    for (size, cut) in [
+        (TAIL, false),
+        (TAIL + 1, false),
+        (MAX, false),
+        (MAX + 1, true),
+    ] {
+        let mut text = "\n".repeat(size as usize % 16);
+        for i in 0..size / 16 {
+            text += &format!("line {i:010}\n");
+        }
+        assert_eq!(text.len() as u64, size);
+        t.put(FILE, text.as_bytes());
+        let (_, lines) = open(&mut t);
+        assert_eq!(lines.last().unwrap(), text.lines().last().unwrap());
+        assert!(
+            lines.iter().all(|l| l.len() == 15),
+            "{size}: {:?}",
+            lines[0]
+        );
+        // where the part that is read starts, a line is dropped: it can be the end of one
+        let read = if size == TAIL { size } else { TAIL - 16 };
+        assert_eq!(lines.len(), RECALL, "{size}");
+        let left = t.file(FILE).len() as u64;
+        assert_eq!(left, if cut { read } else { size }, "{size}");
+        assert_eq!(open(&mut t).1.last(), lines.last());
+    }
+    // one without the end of a line in the part that is read has nothing to offer, but the next line
+    // stands by itself and is there the next time
+    for (size, cut) in [(TAIL + 1, false), (MAX - 1, false), (MAX + 1, true)] {
+        let text = "z".repeat(size as usize);
+        t.put(FILE, text.as_bytes());
+        let (mut h, lines) = open(&mut t);
+        assert!(lines.is_empty(), "{size}");
+        h.add(&mut t.sys, "after").unwrap();
+        let want = if cut {
+            "after\n".into()
+        } else {
+            text + "\nafter\n"
+        };
+        assert!(t.file(FILE) == want.as_bytes(), "{size}");
+        assert_eq!(open(&mut t).1, ["after"], "{size}");
+    }
+    // also while a shell runs
+    let (mut h, _) = open(&mut t);
+    t.put(FILE, "0123456\n".repeat(MAX as usize / 8 + 1).as_bytes());
+    h.add(&mut t.sys, "newest").unwrap();
+    let left = t.file(FILE);
+    assert!(left.len() as u64 <= TAIL && left.ends_with(b"\n0123456\nnewest\n"));
+    assert_eq!(t.out("ls -a /home"), ".sh_history\n");
+
+    // what goes wrong is an error, and the file is as it was
+    t.put(FILE, b"kept\n");
+    let (mut h, _) = open(&mut t);
+    t.sys.fail_write_after = Some(0);
+    assert_eq!(h.add(&mut t.sys, "lost"), Err(ENOSPC));
+    t.sys.fail_write_after = None;
+    h.add(&mut t.sys, "lost").unwrap();
+    assert_eq!(t.file(FILE), b"kept\nlost\n");
+    t.sys.fail_read_after = Some(0);
+    assert!(History::open(&mut t.sys, "/home", 0).is_err());
+    t.sys.fail_read_after = None;
+    assert_eq!(History::open(&mut t.sys, "/none", 0).err(), Some(ENOENT));
+    t.out("mkdir /other /other/.sh_history");
+    assert_eq!(History::open(&mut t.sys, "/other", 0).err(), Some(EISDIR));
+    // a link is not followed, neither at the start nor later, whether it leads somewhere or not
+    t.out("mkdir /linked; echo mine > /victim");
+    for to in ["/victim", "/nowhere"] {
+        t.sys.symlink(to, "/linked/.sh_history").unwrap();
+        assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(ELOOP));
+        t.out("rm /linked/.sh_history");
+        let (mut h, _) = History::open(&mut t.sys, "/linked", 0).unwrap();
+        t.out("rm /linked/.sh_history");
+        t.sys.symlink(to, "/linked/.sh_history").unwrap();
+        assert_eq!(h.add(&mut t.sys, "lost"), Err(ELOOP));
+        t.out("rm /linked/.sh_history");
+    }
+    assert_eq!(t.file("/victim"), b"mine\n");
+    assert!(t.sys.stat("/nowhere").is_err());
+    // nor is a file that has a second name, or that belongs to somebody else
+    t.out("ln /victim /linked/.sh_history");
+    assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(EPERM));
+    t.out("rm /linked/.sh_history");
+    let (mut h, _) = History::open(&mut t.sys, "/linked", 0).unwrap();
+    t.out("ln /linked/.sh_history /second");
+    assert_eq!(h.add(&mut t.sys, "lost"), Err(EPERM));
+    t.out("rm /second");
+    h.add(&mut t.sys, "kept").unwrap();
+    t.chown("/linked/.sh_history", 1000, 100);
+    assert_eq!(h.add(&mut t.sys, "lost"), Err(EPERM));
+    assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(EPERM));
+    assert!(History::open(&mut t.sys, "/linked", 1000).is_ok());
+    assert_eq!(t.file("/linked/.sh_history"), b"kept\n");
+    assert_eq!(t.sys.stat("/victim").unwrap().mode, 0o644);
+    assert_eq!(t.file("/victim"), b"mine\n");
 }
 
 #[test]
@@ -1215,6 +1416,12 @@ fn ls_variants() {
     assert_eq!(t.out("ls -l b"), "-rw-r--r--        6 b\n");
     assert_eq!(t.out("ls sub"), "");
     assert_eq!(t.out("ls /d/sub /d/b"), "/d/sub:\n/d/b\n");
+    // hidden names only when asked for, or named
+    t.out("touch /d/.dot; cd /d");
+    assert_eq!(t.out("ls"), "a\nb\nsub\n");
+    assert_eq!(t.out("ls -a"), ".dot\na\nb\nsub\n");
+    assert_eq!(t.out("ls -la").lines().count(), 4);
+    assert_eq!(t.out("ls .dot"), ".dot\n");
     t.fails("ls /nope", 1, "ls: /nope: no such file or directory");
     t.fails("ls -z", 2, "invalid option -- 'z'");
     t.fails("ls /d /nope", 1, "no such file");
@@ -1760,6 +1967,30 @@ fn scripts() {
     // too big
     t.put("/long.sh", "echo x\n".repeat(10_000).as_bytes());
     t.fails("sh /long.sh", 1, "larger than the 65536-byte limit");
+}
+
+#[test]
+fn a_line_with_too_many_words_is_not_run() {
+    let mut t = T::new();
+    let many = ["echo first\n", &"a;".repeat(32_750), "\necho last\n"].concat();
+    t.put("/many.sh", many.as_bytes());
+    let (s, o) = t.run("sh /many.sh");
+    let why = "sh: /many.sh:2: syntax error: more than 1500 words and operators";
+    assert!(o.starts_with(&format!("first\n{why}")), "{o}");
+    assert!(o.ends_with("\nlast\n"), "{o}");
+    assert_eq!((s, o.lines().count()), (0, 3), "{o}");
+    // the lines that wait for a script to end count too, and no longer
+    let long = ["false && echo", &" a".repeat(1200), "\n"].concat();
+    t.put("/inner.sh", long.as_bytes());
+    t.put("/outer.sh", ["sh /inner.sh; ", &long].concat().as_bytes());
+    for _ in 0..2 {
+        assert_eq!(t.run("sh /inner.sh"), (1, String::new()));
+        let o = t.run("sh /outer.sh").1;
+        assert!(
+            o.starts_with("sh: /inner.sh:1: syntax error: more than"),
+            "{o}"
+        );
+    }
 }
 
 #[test]

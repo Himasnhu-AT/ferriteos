@@ -272,14 +272,19 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
 
 /// Raw syscall with all six arguments, returning x0.
 pub fn syscall6(n: u64, a: [u64; 6]) -> i64 {
-    let r: u64;
+    syscall6_ret2(n, a).0
+}
+
+/// Raw syscall with all six arguments, returning x0 and x1.
+pub fn syscall6_ret2(n: u64, a: [u64; 6]) -> (i64, u64) {
+    let (r, r1): (u64, u64);
     // SAFETY: svc traps into the kernel, which validates every argument. The registers a call may
     // set besides x0 (x1 and x2) are declared as outputs.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => _,
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => r1,
              inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
     }
-    r as i64
+    (r as i64, r1)
 }
 
 pub const FOREVER: u64 = u64::MAX;
@@ -297,8 +302,28 @@ pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
     send_timeout(ep, msg, xfer, FOREVER)
 }
 
-/// Like send, but gives up with ETIMEDOUT after timeout_ms.
+/// Like send, but gives up with ETIMEDOUT after timeout_ms; with 0 it does not wait at all, and only a
+/// receiver that is waiting already gets the message. A job that is over its rate waits for its
+/// turn within that time, and gets EAGAIN if the time is over first.
 pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
+    let mut left = timeout_ms;
+    loop {
+        let t0 = uptime_ms();
+        let r = send_now(ep, msg, xfer, left);
+        if r != errno::EAGAIN || left == 0 {
+            return r;
+        }
+        // a process whose filter has no SYS_SLEEP asks again at once: the kernel refuses cheaply
+        sleep_ms(1);
+        yield_now();
+        if left != FOREVER {
+            left = left.saturating_sub((uptime_ms() - t0).max(1));
+        }
+    }
+}
+
+/// The bare call behind [send_timeout]: a job that is over its rate gets EAGAIN at once.
+pub fn send_now(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_SEND,
         [ep, msg.as_ptr() as u64, msg.len() as u64, xfer, timeout_ms],
@@ -312,6 +337,8 @@ pub fn recv(ep: u64, buf: &mut [u8]) -> (i64, i64) {
     recv_timeout(ep, buf, FOREVER)
 }
 
+/// Like recv, but gives up with ETIMEDOUT after timeout_ms. With 0 that is at the next clock tick, or when
+/// somebody whom a send of the caller with a timeout of 0 has missed comes to receive.
 pub fn recv_timeout(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
     let (n, h, _) = recv_full(ep, buf, timeout_ms);
     (n, h)
@@ -379,14 +406,18 @@ pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
     syscall(SYS_NET_PING, u32::from_be_bytes(ip) as u64, timeout_ms, 0)
 }
 
-/// Error numbers of the socket calls (negative results). A module of its own: the file-system
+/// Error numbers of the socket calls and of a refused send (negative results). A module of its own: the file-system
 /// protocol has same-named constants of another type.
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
     pub const EBADF: i64 = -9;
+    /// The job has sent more messages lately than it may (sandbox::rate): the message was not sent.
+    pub const EAGAIN: i64 = -11;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
+    pub const EMFILE: i64 = -24;
+    pub const EMSGSIZE: i64 = -90;
     pub const ENOTSUP: i64 = -95;
     pub const ECONNRESET: i64 = -104;
     pub const ENOBUFS: i64 = -105;
@@ -408,12 +439,67 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i64> {
 
 /// Creates a TCP socket; returns its capability handle (rights send, recv, grant, connect), or
 /// -EPERM when this process gave up network access, -ENOTSUP when the kernel has no entropy source
-/// (TCP is then off), -ENOBUFS when the socket table is full.
+/// (TCP is then off), -EMFILE when this process or its job has as many sockets as it may, -ENOBUFS
+/// when the socket table is full.
 pub fn net_socket() -> i64 {
     syscall(SYS_SOCKET, 0, 0, 0)
 }
 
-/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit).
+/// Creates a UDP socket, with the same rights and errors. It is bound with sock_bind, or by its
+/// first send to a random port; sock_connect gives it a peer.
+pub fn net_udp() -> i64 {
+    syscall(SYS_SOCKET, 1, 0, 0)
+}
+
+/// Sends one datagram from a UDP socket to ip:port (with sock_send: to its peer). Needs what
+/// sock_connect needs: the connect right, network access and SYS_CONNECT in the syscall filter. Returns its length; -EMSGSIZE: longer than fits in one packet.
+pub fn sock_send_to(h: u64, ip: [u8; 4], port: u16, data: &[u8], timeout_ms: u64) -> i64 {
+    let to = u64::from(u32::from_be_bytes(ip)) << 16 | u64::from(port);
+    syscall5(
+        SYS_SOCK_SEND,
+        [h, data.as_ptr() as u64, data.len() as u64, timeout_ms, to],
+    )
+    .0
+}
+
+/// What sock_recv_from received.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Datagram {
+    /// Bytes in the buffer.
+    pub copied: usize,
+    /// Length of the datagram: more than `copied` if the buffer was too small for it.
+    pub len: usize,
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+/// Receives one datagram, or a negative error.
+pub fn sock_recv_from(h: u64, buf: &mut [u8], timeout_ms: u64) -> Result<Datagram, i64> {
+    let mut b = [0u8; 12];
+    let r = syscall5(
+        SYS_SOCK_RECV,
+        [
+            h,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            timeout_ms,
+            b.as_mut_ptr() as u64,
+        ],
+    )
+    .0;
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(Datagram {
+        copied: r as usize,
+        len: u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize,
+        ip: [b[0], b[1], b[2], b[3]],
+        port: u16::from_le_bytes([b[4], b[5]]),
+    })
+}
+
+/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit). A UDP
+/// socket notes its peer at once, and what others sent it before is dropped.
 pub fn sock_connect(h: u64, ip: [u8; 4], port: u16, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_CONNECT,
@@ -441,7 +527,9 @@ pub fn sock_listen(h: u64, backlog: u64) -> i64 {
     syscall(SYS_LISTEN, h, backlog, 0)
 }
 
-/// Waits for a connection: (new socket handle or negative error, peer address, peer port).
+/// Waits for a connection: (new socket handle or negative error, peer address, peer port). The new
+/// socket counts for the calling process: -EMFILE when it or its job has as many as it may, -ENOBUFS
+/// when only sockets reserved for system processes are left. The connection then goes on waiting.
 pub fn sock_accept(h: u64, timeout_ms: u64) -> (i64, [u8; 4], u16) {
     let (r0, r1, r2): (u64, u64, u64);
     // SAFETY: as in syscall(); the kernel validates every argument and writes only registers.
@@ -982,6 +1070,7 @@ fn spawn_caps_call(n_sys: u64, name: &str, args: &[&str], caps: &[(u64, u64)], h
     r as i64
 }
 
+/// A copy of a capability with only the rights in `mask`; EPERM if it does not have all of them.
 pub fn cap_derive(h: u64, mask: u64) -> i64 {
     syscall(SYS_CAP_DERIVE, h, mask, NO_CAP)
 }

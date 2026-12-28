@@ -6,6 +6,9 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 ## [Unreleased]
 
 ### Added
+- Network: 256 TCP sockets at once for programs (it was 8 for the whole system), and 32 more that only system processes can take. A process may have 48 (`SYS_SOCKET` and `SYS_ACCEPT` then return EMFILE) and a job 128; a connection counts until it is finished, not only until it is closed. A listener's backlog can be 16 ([#86](https://github.com/Himasnhu-AT/ferriteos/issues/86)).
+- Network: UDP sockets for programs. `SYS_SOCKET` with argument 1 makes one, and the calls for TCP sockets work on it: `SYS_SOCK_SEND` takes a destination in its fifth argument, `SYS_SOCK_RECV` a place for the sender's address (`net_udp`, `sock_send_to` and `sock_recv_from` in the userland library). 64 in the system, 16 per process.
+- Network: names are looked up at the same time, 32 in the system and 16 per job (it was one; a second lookup failed with EBUSY). One more waits for a place until its timeout; some places are kept for system processes and for jobs that have no lookup.
 - TLS client: servers that answer with a HelloRetryRequest can be reached. The client offers NIST P-256 next to x25519 and switches to it when asked; `libs/crypto` has a constant-time P-256 key exchange for that.
 - Kernel: memory and processes ([#82](https://github.com/Himasnhu-AT/ferriteos/issues/82)).
   - **mmap, munmap, mprotect** (`SYS_MMAP` 34, `SYS_MUNMAP` 36, `SYS_MPROTECT` 37): anonymous memory and shared-memory objects (private or shared views), mapped lazily (demand paging) anywhere from 1 MiB to 4 GiB and above; a program can use more than 1 GiB. A page-table change in a shared space is broadcast to every CPU.
@@ -19,6 +22,9 @@ version may change the syscall ABI, the on-disk format and the manifest format.
   - Tests: `mmapcheck`, `forkcheck`, `threadcheck`, `sigcheck`, `fpcheck`, `proccheck`, `killrules` (a process cannot kill what it did not start) and `mtcheck` (threads, mmap, fork and signals together) run in the boot test on 1, 2 and 4 CPUs; the boot-test disk is 64 MiB and holds a 3 MiB and a 20 MiB program that run from it.
 - A new filesystem (`ffs` version 2): copy-on-write, every block checksummed, files stored individually behind a page cache and limited by the size of the disk. **Disks formatted by earlier builds are refused** (and left untouched); delete `target/disk.img` to get a new one. A disk attached with `readonly=on` is served read-only.
 - The shell has command substitution, `echo "today: $(uptime)"`, and `${NAME}` ([#85](https://github.com/Himasnhu-AT/ferriteos/issues/85)). The output is one word, at most 24 KiB; `run`, `bg` and `&` cannot be used inside `$(...)`. The words of a line can have 96 KiB in all, and a pipeline 32 commands.
+- The shell keeps its history across sessions, in `~/.sh_history`, except lines that begin with a space. `ls` hides names that begin with a dot; `ls -a` shows them.
+- A program that the file service answered too late, or whose wait for the answer a signal ended, can go on: only that request fails (`ETIMEDOUT`, `EINTR`), and a file it opened is closed again. Before, the service ended the session at the next one.
+- The shell refuses a line with more than 1500 words and operators and goes on with the next one. A script with 64 KiB of `a;` in a line used up its memory and ended it.
 - Tab completes command names in the shell where a command starts, also after `|` and `$(`.
 - Shell built-ins work in pipelines and with `>` and `>>`: `jobs | grep spin`, `help > file`. Not `run` and `bg`, whose programs print to the console, also not in a script that is run this way.
 - The shell accepts command lines of up to 1000 characters (it was 200). A disk of 128 MiB or more can hold about 60 000 files (it was half of that): names are kept in the file service's memory. A commit whose superblock write the disk dropped is reported.
@@ -54,10 +60,18 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Data loss: a normal boot no longer writes test patterns to the disk; a failed `cp` keeps the existing destination; an Editor whose open failed no longer saves over the file; a first format or an installation interrupted by a power cut is finished on the next boot.
 - A slow virtio-blk request no longer marks the disk broken until reboot (the driver sleeps, times out after 10 s and waits for the outstanding request before the next one).
 - Kernel: a kill that raced with the victim going to sleep was lost; senders to a server that had exited waited forever; an interrupt during entry to a new thread could replace its user entry point; TPIDR_EL0 was not switched between threads.
-- Network: a 1518-byte VLAN frame panicked the kernel; a DNS or ping answer could be delivered to another process; a DHCP client that had given up never tried again.
+- Network: a 1518-byte VLAN frame panicked the kernel; a DNS or ping answer could be delivered to another process; a DHCP client that had given up never tried again; a new connection from the same address and port could take the place of a socket in TIME-WAIT that a program had shut down but not closed.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
+- The attack table of `docs/SANDBOXING.md` (9.1) runs in the boot test, every row: a sandboxed application tries to leave its directory, guess handles, flood services, exhaust memory and processes, and run data, and login and `init` work meanwhile.
+- A closed handle never names another capability later: handles are no longer small consecutive numbers. `SYS_CAP_DERIVE` with a right the capability does not have is `EPERM` (the right was left out silently).
+- A job that is not the system's may send 10 000 messages per second, and each of its processes 100 besides; over that `SYS_SEND` is `EAGAIN`.
+- Shared memory (`MAP_SHARED`) cannot be mapped or made executable: `SYS_MMAP` and `SYS_MPROTECT` answer `EINVAL`. A private view of a shared-memory object that may be run has its own copy of the pages.
+- `SYS_SEND` with a timeout of 0 does not wait at all (it waited until the next clock tick), and `SYS_RECV` with a timeout of 0 ends early when a client that such a send has missed comes to receive. A client that takes the file service's answers late, or never, cannot hold up the others.
+- A file session that starts in the place of one that ended with its parent finds nothing of it there: its buffer and its reply endpoint are let go.
+- The file service has a control channel that can only start confined application sessions, each in a directory that the application owns, and limits how many sessions an application can hold.
+- A process with a syscall filter gets `EPERM` for a call number that does not exist (it was `ENOSYS`).
 - Service registry (`SYS_SERVICE`, 104): providing a service under a name and finding one need a capability, and the names of system services can be registered only by a system process. When a provider ends, its clients are told instead of waiting.
 - A name that a program chose is printed by the kernel as one escaped word of at most 64 characters, and what the kernel prints about refusals and faults is limited per job (16 lines at once, then one per second), so a program without console output cannot have the kernel print a login prompt for it.
 - Console output is a capability: a program that is started as a user, such as a desktop session's shell or a sandboxed application, can write to the console only if it was handed it. Programs that print with `SYS_WRITE` in a desktop session now get `EPERM` (nothing they printed there was shown in the Terminal).

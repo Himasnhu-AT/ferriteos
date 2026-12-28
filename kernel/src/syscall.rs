@@ -97,7 +97,8 @@ pub const SYS_SPAWN_IMAGE: u64 = 35;
 /// a0 = the address (when bit 8 of a2 asks for exactly it; else 0), a1 = length in bytes, a2 =
 /// protection (bit 0 read, 1 write, 2 execute) | [MAP_FIXED] | [MAP_SHARED], a3 = a shared-memory
 /// capability to map pages of (NONE: zeroed memory), a4 = offset into the object in bytes. The pages
-/// get frames when they are first touched. Returns the address, or the negative error.
+/// get frames when they are first touched. Returns the address, or the negative error. Memory that can be
+/// written and run, and shared memory (with [MAP_SHARED]) that can be run, are EINVAL.
 pub const SYS_MMAP: u64 = 34;
 /// a0 = address, a1 = length (both multiples of the page size): unmaps what `mmap` mapped there.
 /// What is not mapped is skipped.
@@ -140,12 +141,23 @@ pub const MAP_FIXED: u64 = 1 << 8;
 /// SYS_MMAP flag: with a shared-memory capability, writes reach the object (else the mapping is
 /// private and copy-on-write).
 pub const MAP_SHARED: u64 = 1 << 9;
+/// a0 = 0 for a TCP socket, 1 for a UDP socket; returns its handle. A UDP socket is used with the
+/// same calls: SYS_BIND, SYS_CONNECT (notes the peer, and drops what others sent before),
+/// SYS_SOCK_SEND, SYS_SOCK_RECV; the others (listen, accept, shutdown) are -ENOTSUP.
 pub const SYS_SOCKET: u64 = 40;
 pub const SYS_CONNECT: u64 = 41;
 pub const SYS_BIND: u64 = 42;
 pub const SYS_LISTEN: u64 = 43;
 pub const SYS_ACCEPT: u64 = 44;
+/// a0 = socket, a1/a2 = data, a3 = timeout. TCP: returns how many bytes were taken, at least 1. UDP:
+/// one datagram, which may be empty and is sent whole (-EMSGSIZE if it is too long); a4 = where to
+/// (IPv4 address << 16 | port), or 0 for the peer. Naming a destination takes what SYS_CONNECT takes:
+/// the connect right, network access and a syscall filter that allows SYS_CONNECT.
 pub const SYS_SOCK_SEND: u64 = 45;
+/// a0 = socket, a1/a2 = buffer, a3 = timeout; returns the bytes received. TCP: 0 is the end of the
+/// stream. UDP: one datagram; a4 = where to put 12 bytes about it, or 0: the sender's IPv4 address
+/// (4 bytes), its port (u16), 2 zero bytes and the length of the datagram (u32), of which the part
+/// that does not fit in the buffer is lost.
 pub const SYS_SOCK_RECV: u64 = 46;
 pub const SYS_SHUTDOWN: u64 = 47;
 pub const SYS_RESOLVE: u64 = 48;
@@ -178,6 +190,7 @@ const _: () = {
     assert!(f::SANDBOX_INFO == SYS_SANDBOX_INFO && f::FILTER == SYS_FILTER);
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK);
+    assert!(f::CONNECT == SYS_CONNECT);
 };
 
 // every call is declared in the authority table, under its name: an undeclared number is never
@@ -319,6 +332,7 @@ const ENODEV: u64 = (-19i64) as u64;
 const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
 const EMFILE: u64 = (-24i64) as u64;
+const EMSGSIZE: u64 = (-90i64) as u64;
 /// Writing to a pipe nobody reads.
 const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.
@@ -640,7 +654,7 @@ fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap 
 fn add_cap(c: Cap) -> u64 {
     // a full table hands the capability back; it is dropped here, outside the scheduler lock
     match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(i) => i as u64,
+        Ok(h) => h,
         Err(c) => {
             drop(c);
             ENOMEM
@@ -651,7 +665,7 @@ fn add_cap(c: Cap) -> u64 {
 /// Like [add_cap], but a full table is EMFILE.
 fn add_cap_emfile(c: Cap) -> u64 {
     match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(i) => i as u64,
+        Ok(h) => h,
         Err(c) => {
             drop(c);
             EMFILE
@@ -889,6 +903,11 @@ fn dispatch(f: &mut Frame) {
             if a2 as usize > ipc::MAX_MSG {
                 return f.x[0] = E2BIG;
             }
+            // over the job's rate the send is refused at once, whatever the timeout: it never waits
+            // for its turn, and the receiver is not bothered
+            if !sched::may_send() {
+                return f.x[0] = EAGAIN;
+            }
             let Some(data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;
             };
@@ -901,9 +920,13 @@ fn dispatch(f: &mut Frame) {
                     None => return f.x[0] = EBADF,
                 }
             };
-            let deadline = match deadline_arg(f.x[4]) {
-                Ok(d) => d,
-                Err(e) => return f.x[0] = e,
+            let deadline = match f.x[4] {
+                // not even until the next tick: a service answers a client that may never receive
+                0 => Some(0),
+                ms => match deadline_arg(ms) {
+                    Ok(d) => d,
+                    Err(e) => return f.x[0] = e,
+                },
             };
             let msg = ipc::Msg {
                 data,
@@ -949,14 +972,14 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => return f.x[0] = e,
             };
             let reply = f.x[8] == SYS_RECV_REPLY;
-            let ipc::Msg { data, cap, badge } = match ipc::recv(&ep, current_id(), deadline, reply)
-            {
-                Ok(m) => m,
-                Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
-                Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
-                Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
-                Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
-            };
+            let ipc::Msg { data, cap, badge } =
+                match ipc::recv(&ep, current_id(), deadline, reply, a3 == 0) {
+                    Ok(m) => m,
+                    Err(ipc::IpcError::Killed) => return f.x[0] = EINTR,
+                    Err(ipc::IpcError::Timeout) => return f.x[0] = ETIMEDOUT,
+                    Err(ipc::IpcError::PeerDead) => return f.x[0] = EPIPE, // only with SYS_RECV_REPLY
+                    Err(ipc::IpcError::TooMany) => return f.x[0] = ENOMEM,
+                };
             if !user_write(a1, &data) {
                 return f.x[0] = EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
             }
@@ -1081,10 +1104,15 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_CAP_DERIVE => {
-            // a0 = capability, a1 = rights mask, a2 = badge to stamp (NONE = keep the current badge)
+            // a0 = capability, a1 = the rights of the copy, a2 = badge to stamp (NONE = keep the
+            // current badge). Asking for a right the capability does not have is EPERM, not a copy
+            // with fewer rights than asked for.
             let Some(c) = cap_of(a0) else {
                 return f.x[0] = EBADF;
             };
+            if a1 & !u64::from(c.rights) != 0 {
+                return f.x[0] = EPERM;
+            }
             let badge = if a2 == NONE { None } else { Some(a2) };
             match c.derive(a1 as u8, badge) {
                 Ok(d) => add_cap(d),
@@ -1574,6 +1602,14 @@ fn dispatch(f: &mut Frame) {
                     None => ESRCH,
                 }
             }
+            // for the boot test, which compares them around what it runs: x0 = free frames, x1 = live
+            // endpoints, x2 = live shared-memory objects
+            #[cfg(feature = "selftest")]
+            3 if sched::with_current(|t| t.ident.class == sandbox::Class::System) => {
+                let (endpoints, shm) = ipc::live_objects();
+                (f.x[1], f.x[2]) = (endpoints as u64, shm as u64);
+                crate::mm::frame::free_count() as u64
+            }
             _ => EINVAL,
         },
         // x0 = size in blocks, x1 = 1 for a read-only device
@@ -1640,7 +1676,12 @@ fn dispatch(f: &mut Frame) {
             if !sched::with_process(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
-            match crate::netdev::sock_open() {
+            let new = match a0 {
+                0 => crate::netdev::sock_open(),
+                1 => crate::netdev::sock_open_udp(),
+                _ => return f.x[0] = EINVAL,
+            };
+            match new {
                 Ok(s) => add_cap(socket_cap(s, u8::MAX)),
                 Err(e) => e as u64,
             }
@@ -1712,13 +1753,30 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_SOCK_SEND => {
-            // a0 = socket, a1/a2 = data, a3 = timeout; returns how many bytes were taken (at least 1)
             let s = match sock_cap(a0, ipc::R_SEND) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
-            if a2 == 0 || a2 > SOCK_IO_MAX {
+            if (a2 == 0 && !s.is_udp()) || a2 > SOCK_IO_MAX {
                 return f.x[0] = EINVAL;
+            }
+            // a datagram is not sent in parts
+            if s.is_udp() && a2 > net::udp_sock::MAX_DATA as u64 {
+                return f.x[0] = EMSGSIZE;
+            }
+            let to = match f.x[4] {
+                0 => None,
+                v if v >> 48 == 0 => Some((((v >> 16) as u32).to_be_bytes(), v as u16)),
+                _ => return f.x[0] = EINVAL,
+            };
+            // to choose where a datagram goes is to reach out, as SYS_CONNECT is: who may not make
+            // that call may not do it this way either
+            let may_connect =
+                || sched::with_process(|t| sandbox::filter::allows(t.filter, SYS_CONNECT));
+            if to.is_some()
+                && (sock_cap(a0, ipc::R_CONNECT).is_err() || !net_allowed() || !may_connect())
+            {
+                return f.x[0] = EPERM;
             }
             let (a2, _io) = crate::mm::heap::io_len(a2);
             let Some(data) = user_read(a1, a2) else {
@@ -1728,13 +1786,12 @@ fn dispatch(f: &mut Frame) {
                 Ok(d) => d,
                 Err(e) => return f.x[0] = e,
             };
-            match crate::netdev::sock_send(&s, &data, deadline) {
+            match crate::netdev::sock_send(&s, &data, to, deadline) {
                 Ok(n) => n as u64,
                 Err(e) => e as u64,
             }
         }
         SYS_SOCK_RECV => {
-            // a0 = socket, a1/a2 = buffer, a3 = timeout; returns the byte count, 0 at end of stream
             let s = match sock_cap(a0, ipc::R_RECV) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
@@ -1742,9 +1799,18 @@ fn dispatch(f: &mut Frame) {
             if a2 == 0 || a2 > SOCK_IO_MAX {
                 return f.x[0] = EINVAL;
             }
+            // no datagram is longer: the rest of the buffer stays as it is
+            let a2 = if s.is_udp() {
+                a2.min(net::udp_sock::MAX_DATA as u64)
+            } else {
+                a2
+            };
             let (a2, _io) = crate::mm::heap::io_len(a2);
-            // the buffer must be writable before anything is consumed from the stream
-            if !user_write(a1, &alloc::vec![0u8; a2 as usize]) {
+            // the buffers must be writable before anything is consumed
+            let about = f.x[4];
+            if !user_write(a1, &alloc::vec![0u8; a2 as usize])
+                || (about != 0 && !user_write(about, &[0; 12]))
+            {
                 return f.x[0] = EFAULT;
             }
             let deadline = match net_deadline(a3) {
@@ -1753,8 +1819,19 @@ fn dispatch(f: &mut Frame) {
             };
             let mut buf = alloc::vec![0u8; a2 as usize];
             match crate::netdev::sock_recv(&s, &mut buf, deadline) {
-                Ok(n) if user_write(a1, &buf[..n]) => n as u64,
-                Ok(_) => EFAULT, // unmapped while waiting (cannot happen yet)
+                Ok((n, r)) => {
+                    let mut b = [0u8; 12];
+                    if let Some(r) = r {
+                        b[..4].copy_from_slice(&r.from.0);
+                        b[4..6].copy_from_slice(&r.from.1.to_le_bytes());
+                        b[8..].copy_from_slice(&(r.len as u32).to_le_bytes());
+                    }
+                    if user_write(a1, &buf[..n]) && (about == 0 || user_write(about, &b)) {
+                        n as u64
+                    } else {
+                        EFAULT // another thread unmapped it meanwhile
+                    }
+                }
                 Err(e) => e as u64,
             }
         }

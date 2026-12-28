@@ -23,6 +23,7 @@ use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::{PipeConsole, SysConsole};
 use userland::fs::{File, Fs};
 use userland::*;
+use ush::history::History;
 use ush::{E, EFAULT, Procs, Res, Shell, Sys};
 use utilspec::{In, Out, Stage};
 
@@ -167,6 +168,9 @@ impl<'a> Sys for UserSys<'a> {
     }
     fn write(&mut self, f: &File<'a>, off: u64, data: &[u8]) -> Res<usize> {
         f.write(off, data).map_err(code)
+    }
+    fn rewrite(&mut self, f: &File<'a>, data: &[u8]) -> Res<()> {
+        f.replace(data).map_err(code)
     }
     fn close(&mut self, f: File<'a>) -> Res<()> {
         f.close().map_err(code)
@@ -389,6 +393,34 @@ impl Completer for ShellCompleter<'_, '_> {
     }
 }
 
+/// Takes over the lines typed in earlier sessions. None, with a message, if there is no file to keep
+/// them in.
+fn open_history(sys: &mut UserSys, home: &str, uid: u32, rd: &mut LineReader) -> Option<History> {
+    let (history, lines) = match History::open(sys, home, uid) {
+        Ok(h) => h,
+        Err(e) => {
+            history_lost(e);
+            return None;
+        }
+    };
+    let unusable = lines.iter().filter(|l| !rd.add_history(l)).count();
+    if unusable > 0 {
+        say(&alloc::format!(
+            "sh: {unusable} line(s) of {} cannot be used\n",
+            ush::history::FILE
+        ));
+    }
+    Some(history)
+}
+
+fn history_lost(e: E) {
+    say(&alloc::format!(
+        "sh: {}: {}; the history is not kept\n",
+        ush::history::FILE,
+        ush::errmsg(e)
+    ));
+}
+
 /// The interactive loop over any console; `term` is the terminal's stream handles, if any.
 fn interactive(fs: &Fs, home: &str, term: Option<(u64, u64)>) -> ! {
     match term {
@@ -413,15 +445,20 @@ fn interactive_on<C: lineedit::Console>(
     if let Err(why) = shell.set_var("HOME", home) {
         say(&alloc::format!("sh: HOME is not set: {why}\n"));
     }
-    let prompt = match fs.whoami() {
-        Ok((0, _)) => "# ",
-        Ok(_) => "$ ",
+    let uid = match fs.whoami() {
+        Ok((uid, _)) => uid,
         Err(_) => {
             say("sh: cannot ask the file service who this is\n");
             exit(1)
         }
     };
+    let prompt = if uid == 0 { "# " } else { "$ " };
     let mut rd = LineReader::with_history(MAX_LINE);
+    // "/" is what a shell without a home directory is given
+    let mut history = match home {
+        "/" => None,
+        _ => open_history(&mut sys, home, uid, &mut rd),
+    };
     loop {
         say(prompt);
         let mut completer = ShellCompleter {
@@ -431,6 +468,12 @@ fn interactive_on<C: lineedit::Console>(
         match rd.read_line_with(con, true, FOREVER, prompt.as_bytes(), &mut completer) {
             Ok(Done::Line) => {
                 let line = String::from(rd.line());
+                if let Some(h) = &mut history
+                    && let Err(e) = h.add(&mut sys, &line)
+                {
+                    history_lost(e);
+                    history = None;
+                }
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {
                     exit(code as u64)

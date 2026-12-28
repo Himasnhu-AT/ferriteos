@@ -27,6 +27,40 @@ pub const MAX_HANDLES: usize = 16;
 pub const MAX_BINDINGS: usize = 32;
 /// Delegated badges start here, far above any badge a login or service hands out by hand.
 pub const DELEGATE_BASE: u64 = 1 << 48;
+/// Sessions one application can have besides its own (each is one it delegated, for a child).
+pub const MAX_APP_DELEGATES: usize = 3;
+/// Bindings the applications' channel can have at once, its delegates included. The others are for the
+/// people who sign in and the services, whatever the holder of that channel does.
+pub const MAX_APP_BINDINGS: usize = MAX_BINDINGS / 2;
+/// Session slots that no confined session takes, however many applications run: the sessions of the
+/// system and of the people who use it need them.
+pub const SLOTS_KEPT_FROM_APPS: usize = 4;
+
+/// The control channels of the service, told apart by the badge a request arrives with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Channel {
+    /// The unbadged capability, which the creator of the service has and the login authority gets.
+    Root,
+    /// [CONTROL_APPS], for whoever starts applications.
+    Apps,
+}
+
+impl Channel {
+    pub fn of(badge: u64) -> Option<Channel> {
+        match badge {
+            0 => Some(Channel::Root),
+            CONTROL_APPS => Some(Channel::Apps),
+            _ => None,
+        }
+    }
+
+    fn policy(self) -> &'static BindPolicy {
+        match self {
+            Channel::Root => &BindPolicy::UNRESTRICTED,
+            Channel::Apps => &BindPolicy::APP,
+        }
+    }
+}
 
 const _: () = assert!(MAX_GROUPS == perm::MAX_GROUPS);
 
@@ -107,10 +141,16 @@ struct Binding {
     cred: Cred,
     /// The directory the badge is confined beneath (held with [Vfs::pin] while bound), if any.
     root: Option<Ino>,
+    /// The channel it was bound over; a delegate has its parent's.
+    by: Channel,
+    /// The number of the session opened last with the badge, or where they start.
+    last_number: u64,
 }
 
 struct Session {
     badge: u64,
+    /// See [Server::session_number].
+    number: u64,
     /// Fixed for the life of the session: requests cannot change who the session acts as.
     cred: Cred,
     /// Fixed too: a confined session resolves every path beneath this directory (see
@@ -133,6 +173,8 @@ struct Listing {
 pub struct Server {
     vfs: Vfs,
     sessions: [Option<Session>; MAX_SESSIONS],
+    /// Where the numbers of the sessions of the next badge that is bound start.
+    session_base: u64,
     /// Slots that can never hold a session again (see [Server::retire_slot]).
     retired: [bool; MAX_SESSIONS],
     /// Who each badge acts as, set over the control channel by the login authority.
@@ -199,6 +241,7 @@ impl Server {
         Server {
             vfs,
             sessions: [const { None }; MAX_SESSIONS],
+            session_base: 0,
             retired: [false; MAX_SESSIONS],
             bindings: [const { None }; MAX_BINDINGS],
             delegated: alloc::vec::Vec::new(),
@@ -249,17 +292,47 @@ impl Server {
                 Err(EPERM)
             };
         }
+        if root.is_some() && self.free_slots() <= SLOTS_KEPT_FROM_APPS {
+            return Err(EMFILE);
+        }
         let i = (0..MAX_SESSIONS)
             .find(|&i| self.sessions[i].is_none() && !self.retired[i])
             .ok_or(EMFILE)?;
+        // counted for each badge: from a count of all sessions a confined one could tell when others
+        // are opened
+        let mut number = 0;
+        if let Some(b) = self
+            .bindings
+            .iter_mut()
+            .flatten()
+            .find(|b| b.badge == badge)
+        {
+            b.last_number = b.last_number.wrapping_add(1);
+            number = b.last_number;
+        }
         self.sessions[i] = Some(Session {
             badge,
+            number,
             cred,
             root,
             handles: [None; MAX_HANDLES],
             listing: None,
         });
         Ok(i)
+    }
+
+    /// The number of the session in `slot`, if there is one: another one each time a session is
+    /// opened with the same badge, also when the badge was unbound and bound again in between, so
+    /// that a client can tell when its session was ended and opened again. 0 if the badge is not
+    /// bound.
+    pub fn session_number(&self, slot: usize) -> Option<u64> {
+        self.sessions.get(slot)?.as_ref().map(|s| s.number)
+    }
+
+    /// Where the numbers of sessions start: as with [Vfs::set_id_base], something else every time a
+    /// service starts that its clients can outlive.
+    pub fn set_session_base(&mut self, base: u64) {
+        self.session_base = base;
     }
 
     /// Makes a free slot unusable for new sessions. The server program calls this for a slot whose
@@ -287,7 +360,7 @@ impl Server {
     /// same credentials is a no-op; different credentials are refused (unbind first), so a bound
     /// identity is never changed silently under a running session.
     pub fn bind(&mut self, badge: u64, cred: Cred) -> Result<(), i32> {
-        self.bind_in(badge, cred, None)
+        self.bind_in(badge, cred, None, Channel::Root)
     }
 
     /// Like [Server::bind], but the badge's session is confined beneath the directory at the
@@ -298,6 +371,10 @@ impl Server {
     /// replaced) until the badge is unbound. A confined badge is never turned into an unconfined
     /// one or the other way round: that is EEXIST until it is unbound.
     pub fn bind_confined(&mut self, badge: u64, cred: Cred, root: &str) -> Result<(), i32> {
+        self.bind_beneath(badge, cred, root, Channel::Root)
+    }
+
+    fn bind_beneath(&mut self, badge: u64, cred: Cred, root: &str, by: Channel) -> Result<(), i32> {
         if !root.starts_with('/') || cred.uid() == 0 {
             return Err(EINVAL);
         }
@@ -305,14 +382,26 @@ impl Server {
         if ino == 0 {
             return Err(EINVAL);
         }
-        if !matches!(self.vfs.node(ino).map_err(status)?.kind, Kind::Dir { .. }) {
+        let node = self.vfs.node(ino).map_err(status)?;
+        if !matches!(node.kind, Kind::Dir { .. }) {
             return Err(ENOTDIR);
         }
-        self.bind_in(badge, cred, Some(ino))
+        // the path was followed without permission checks: an application gets its own directory and
+        // not one that only the directories above it protect
+        if by == Channel::Apps && node.uid != cred.uid() {
+            return Err(EPERM);
+        }
+        self.bind_in(badge, cred, Some(ino), by)
     }
 
-    fn bind_in(&mut self, badge: u64, cred: Cred, root: Option<Ino>) -> Result<(), i32> {
-        if badge == 0 {
+    fn bind_in(
+        &mut self,
+        badge: u64,
+        cred: Cred,
+        root: Option<Ino>,
+        by: Channel,
+    ) -> Result<(), i32> {
+        if Channel::of(badge).is_some() {
             return Err(EINVAL);
         }
         if let Some(b) = self.binding(badge) {
@@ -322,6 +411,9 @@ impl Server {
                 Err(EEXIST)
             };
         }
+        if by == Channel::Apps && self.bound_over(by).len() >= MAX_APP_BINDINGS {
+            return Err(EMFILE);
+        }
         let free = self
             .bindings
             .iter()
@@ -330,12 +422,25 @@ impl Server {
         if let Some(r) = root {
             self.vfs.pin(r).map_err(status)?;
         }
-        self.bindings[free] = Some(Binding { badge, cred, root });
+        self.bindings[free] = Some(Binding {
+            badge,
+            cred,
+            root,
+            by,
+            last_number: self.session_base,
+        });
+        self.session_base = self.session_base.wrapping_add(1 << 32);
         Ok(())
     }
 
     fn binding(&self, badge: u64) -> Option<&Binding> {
         self.bindings.iter().flatten().find(|b| b.badge == badge)
+    }
+
+    /// The badges that were bound over a channel, with what they delegated.
+    pub fn bound_over(&self, channel: Channel) -> alloc::vec::Vec<u64> {
+        let all = self.bindings.iter().flatten();
+        all.filter(|b| b.by == channel).map(|b| b.badge).collect()
     }
 
     /// Forgets a binding and ends the badge's session (if it had one). An unbound badge is ENOENT.
@@ -370,30 +475,45 @@ impl Server {
     /// Mints a badge for a new session that acts as the user of `parent`'s session. Refused (EPERM)
     /// for a delegate (no chains), for an unbound badge (EACCES), and (EMFILE) when no session slot
     /// or binding would be left for it: slots promised to delegates that have not attached yet
-    /// count as taken, so the failure is reported to the delegator and not to the child.
+    /// count as taken, so the failure is reported to the delegator and not to the child. A confined
+    /// session gets at most [MAX_APP_DELEGATES], and none of the slots kept from applications.
     pub fn delegate(&mut self, parent: u64) -> Result<u64, i32> {
         if self.delegated.iter().any(|(c, _)| *c == parent) {
             return Err(EPERM);
         }
-        let Binding { cred, root, .. } = *self.binding(parent).ok_or(EACCES)?;
+        let Binding { cred, root, by, .. } = *self.binding(parent).ok_or(EACCES)?;
+        if root.is_some() && self.delegates_of(parent).len() >= MAX_APP_DELEGATES {
+            return Err(EMFILE);
+        }
         let pending = self
             .delegated
             .iter()
             .filter(|(c, _)| self.slot(*c).is_none())
             .count();
-        if self.free_slots() <= pending {
+        let kept = if root.is_some() {
+            SLOTS_KEPT_FROM_APPS
+        } else {
+            0
+        };
+        if self.free_slots() <= pending + kept {
             return Err(EMFILE);
         }
-        // a badge that is not in use (the counter wraps only after 2^48 delegations)
-        let mut badge = self.next_delegate;
-        while self.bound(badge).is_some() {
-            badge = badge.wrapping_add(1).max(DELEGATE_BASE);
-        }
+        let badge = self.unused_badge();
         // same identity and the same root: a delegate is never wider than its parent
-        self.bind_in(badge, cred, root)?;
-        self.next_delegate = badge.wrapping_add(1).max(DELEGATE_BASE);
+        self.bind_in(badge, cred, root, by)?;
         self.delegated.push((badge, parent));
         Ok(badge)
+    }
+
+    /// A badge that the service chooses: not in use, and none it chose before (the counter wraps
+    /// only after 2^63 of them).
+    fn unused_badge(&mut self) -> u64 {
+        let mut badge = self.next_delegate;
+        while self.bound(badge).is_some() || Channel::of(badge).is_some() {
+            badge = badge.wrapping_add(1).max(DELEGATE_BASE);
+        }
+        self.next_delegate = badge.wrapping_add(1).max(DELEGATE_BASE);
+        badge
     }
 
     /// Ends a delegated session. Only the badge that delegated it may (EPERM); a badge that is not
@@ -425,7 +545,49 @@ impl Server {
         self.open_session(badge, cred)
     }
 
-    /// Executes a request that arrived on the control channel. Only Bind and Unbind are control
+    /// Executes a request that arrived on a control channel. The second value is the badge of a
+    /// session that the service named itself (BindConfined on the applications' channel): the
+    /// answer goes out with a send capability for it.
+    ///
+    /// On the applications' channel only BindConfined with badge 0 binds anything, for identities
+    /// [BindPolicy::APP] allows, to a directory that the uid owns (EPERM otherwise) and
+    /// [MAX_APP_BINDINGS] times at most (EMFILE), and Unbind is EPERM for a badge that was bound over another
+    /// channel. The holder can so neither become nor end a session of the system, whatever badge
+    /// numbers it guesses.
+    pub fn control_on(&mut self, channel: Channel, req: Request<'_>) -> (Reply, Option<u64>) {
+        if channel == Channel::Root {
+            return (self.control(req), None);
+        }
+        let r = match req {
+            Request::BindConfined {
+                badge: 0,
+                uid,
+                gid,
+                groups,
+                ngroups,
+                root,
+            } => self
+                .control_cred(channel.policy(), (uid, gid, &groups, ngroups), true)
+                .and_then(|cred| {
+                    let badge = self.unused_badge();
+                    self.bind_beneath(badge, cred, root, channel)?;
+                    Ok(Some(badge))
+                }),
+            Request::BindConfined { .. } => Err(EINVAL),
+            Request::Unbind { badge } => match self.binding(badge) {
+                None => Err(ENOENT),
+                Some(b) if b.by != channel => Err(EPERM),
+                Some(_) => self.unbind(badge).map(|()| None),
+            },
+            _ => Err(EPERM),
+        };
+        match r {
+            Ok(badge) => (Reply::new(OK, badge.unwrap_or(0), 0), badge),
+            Err(e) => (Reply::err(e), None),
+        }
+    }
+
+    /// Executes a request that arrived on the root control channel. Only Bind and Unbind are control
     /// requests; everything else is refused with EPERM, and Bind/Unbind are refused on a session.
     ///
     /// This is [Server::control_with] with [BindPolicy::UNRESTRICTED]: the channel of the login
@@ -479,20 +641,30 @@ impl Server {
         &mut self,
         policy: &BindPolicy,
         badge: u64,
-        (uid, gid, groups, ngroups): (u32, u32, &[u32; MAX_GROUPS], u8),
+        ids: (u32, u32, &[u32; MAX_GROUPS], u8),
         root: Option<&str>,
     ) -> Result<(), i32> {
+        let cred = self.control_cred(policy, ids, root.is_some())?;
+        match root {
+            None => self.bind(badge, cred),
+            Some(root) => self.bind_confined(badge, cred, root),
+        }
+    }
+
+    /// The identity a control request names, if the channel may bind it.
+    fn control_cred(
+        &self,
+        policy: &BindPolicy,
+        (uid, gid, groups, ngroups): (u32, u32, &[u32; MAX_GROUPS], u8),
+        confined: bool,
+    ) -> Result<Cred, i32> {
         let groups = groups.get(..ngroups as usize).ok_or(EINVAL)?;
         // u32::MAX is not an id (it means "unchanged" in Chown)
         if uid == NO_ID || gid == NO_ID || groups.contains(&NO_ID) {
             return Err(EINVAL);
         }
-        policy.check_bind(uid, gid, groups, root.is_some())?;
-        let cred = Cred::new(uid, gid, groups).map_err(|_| EINVAL)?;
-        match root {
-            None => self.bind(badge, cred),
-            Some(root) => self.bind_confined(badge, cred, root),
-        }
+        policy.check_bind(uid, gid, groups, confined)?;
+        Cred::new(uid, gid, groups).map_err(|_| EINVAL)
     }
 
     /// The badge of the session in `slot`, if there is one.
@@ -515,6 +687,21 @@ impl Server {
                 self.vfs.unpin(h.ino);
             }
         }
+    }
+
+    /// Closes one of a session's files. False if there is no such session or it has no such file.
+    pub fn close_handle(&mut self, slot: usize, handle: u32) -> bool {
+        let Some(h) = self
+            .sessions
+            .get_mut(slot)
+            .and_then(|s| s.as_mut())
+            .and_then(|s| s.handles.get_mut(handle as usize))
+            .and_then(|h| h.take())
+        else {
+            return false;
+        };
+        self.vfs.unpin(h.ino);
+        true
     }
 
     fn cred_of(&self, slot: usize) -> Result<Cred, Reply> {
@@ -728,12 +915,11 @@ impl Server {
             }
             Request::Open { flags, path } => self.open(slot, flags, self.path_arg(slot, path)?),
             Request::Close { handle } => {
-                let h = self.handle_of(slot, handle, 0)?;
-                if let Some(s) = self.sessions[slot].as_mut() {
-                    s.handles[handle as usize] = None;
+                if self.close_handle(slot, handle) {
+                    Ok(Reply::new(OK, 0, 0))
+                } else {
+                    Err(Reply::err(EBADF))
                 }
-                self.vfs.unpin(h.ino);
-                Ok(Reply::new(OK, 0, 0))
             }
             Request::Read {
                 handle,

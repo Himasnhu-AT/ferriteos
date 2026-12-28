@@ -1,10 +1,14 @@
 //! Answers that their clients have not taken yet.
 //!
 //! A reply is delivered by rendezvous: it goes out only while the client is waiting in receive. The
-//! file service serves everybody from one thread, so it must not wait for a client. It tries once,
-//! and an answer that is not taken is parked here; between requests [Outbox::turn] retries one
-//! parked answer at a time and gives up on it at its deadline. However many clients do not read
-//! their answers, a request from another client is held up by one attempt at most.
+//! file service serves everybody from one thread, so it waits for no client, not even a moment: one that
+//! comes late, or never, would cost everybody else that moment with every request it sends. It tries once
+//! ([Outbox::offer]), and an answer that is not taken is parked here; between requests [Outbox::turn]
+//! retries one parked answer at a time, also without waiting, and gives up on it at its deadline.
+//!
+//! An honest client is late too, by the moment between its request and its receive. The kernel ends the
+//! service's look for requests when a client it has missed comes to receive, so that client need not
+//! wait for the next clock tick.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -32,6 +36,8 @@ pub struct Outbox<T> {
     parked: Vec<Parked<T>>,
     /// Whose turn it is.
     next: usize,
+    /// The last answer was parked just now, after an attempt that failed.
+    fresh: bool,
 }
 
 impl<T> Outbox<T> {
@@ -39,11 +45,43 @@ impl<T> Outbox<T> {
         Outbox {
             parked: Vec::new(),
             next: 0,
+            fresh: false,
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.parked.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.parked.len()
+    }
+
+    /// How many answers to try before the next request, 0 or 1: the only one there is need not be tried
+    /// when that has just been done.
+    pub fn due(&mut self) -> usize {
+        let fresh = core::mem::take(&mut self.fresh);
+        usize::from(self.parked.len() > usize::from(fresh))
+    }
+
+    /// Hands `item` to the client of `key`, which must not have an answer parked. `try_send` is called once and
+    /// must not wait. Returns the answer if that settled it, and what the attempt came to; else it is parked
+    /// until `deadline`.
+    pub fn offer(
+        &mut self,
+        key: usize,
+        deadline: u64,
+        item: T,
+        try_send: impl FnOnce(&T) -> Sent,
+    ) -> Option<(T, Sent)> {
+        match try_send(&item) {
+            Sent::Waiting => {
+                self.park(key, deadline, item);
+                self.fresh = true;
+                None
+            }
+            sent => Some((item, sent)),
+        }
     }
 
     /// Keeps `item` for retrying until `deadline` (same clock as the `now` of [Outbox::turn]). The
@@ -114,6 +152,27 @@ mod tests {
             .is_none()
         );
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_taken_at_once_is_parked() {
+        let mut o = Outbox::new();
+        let got = o.offer(4, 100, 'x', |_| Sent::Taken);
+        assert_eq!(got, Some(('x', Sent::Taken)));
+        let got = o.offer(4, 100, 'x', |_| Sent::Gone);
+        assert_eq!(got, Some(('x', Sent::Gone)));
+        assert!(o.is_empty());
+        assert!(o.offer(4, 100, 'x', |_| Sent::Waiting).is_none());
+        assert_eq!(o.len(), 1);
+        // it has just been tried, so not again before the next request, but before the one after that
+        assert_eq!((o.due(), o.due()), (0, 1));
+        // with others waiting there is always one to try
+        assert!(o.offer(5, 100, 'y', |_| Sent::Waiting).is_none());
+        assert_eq!(o.due(), 1);
+        assert_eq!(o.take(5), Some('y'));
+        // the client comes a moment later
+        assert_eq!(o.turn(0, |_| Sent::Taken), Some((4, 'x', true)));
+        assert!(o.is_empty());
     }
 
     #[test]
