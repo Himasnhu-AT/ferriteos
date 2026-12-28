@@ -955,7 +955,8 @@ impl LineReader {
         core::hint::black_box(&self.ed.draft);
     }
 
-    fn discard(&mut self) {
+    /// Throws away the last line and what was typed ahead.
+    pub fn discard(&mut self) {
         self.ed.reset();
         self.pend.fill(0);
         self.pos = 0;

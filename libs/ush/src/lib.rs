@@ -205,11 +205,17 @@ pub trait Procs: Sys {
     /// The (uid, gid) the file service says this shell acts as.
     fn whoami(&mut self) -> Res<(u32, u32)>;
     /// Prints `prompt` and reads a line that is not shown while it is typed and not remembered. None
-    /// if it was given up (^C, ^D). ENOSYS where there is no terminal, EINVAL for a line with
-    /// characters that cannot be used.
+    /// if it was given up: with ^D, or with ^C, also one from before the question, and then
+    /// [Procs::interrupted] is true. ENOSYS where there is no terminal, EINVAL for a line with
+    /// characters that cannot be used. What is typed afterwards is not shown either, until
+    /// [Procs::asked].
     fn hidden_line(&mut self, _prompt: &str) -> Res<Option<String>> {
         Err(ENOSYS)
     }
+    /// The built-in that may have asked with [Procs::hidden_line] has ended. If it did not do its work,
+    /// what has been typed since is thrown away: it can be the answer to a question that did not come, a
+    /// new password, and must not become a command that is shown and remembered.
+    fn asked(&mut self, _worked: bool) {}
     /// Puts a session's request to the login service and returns the status and value of its reply.
     /// ENOSYS in a shell that was given no way to it.
     fn change_account(&mut self, _request: &authproto::Request) -> Res<(authproto::Status, u64)> {

@@ -128,6 +128,8 @@ struct Terminal {
     /// What a command finds, and what the shell needs to read a line.
     for_commands: Termios,
     for_editing: Termios,
+    /// While a built-in works on the answer to a hidden question: as for commands, but nothing is shown.
+    for_answers: Termios,
     /// The shell's own group.
     group: i64,
     /// The job that is being started: is it for the foreground, and its group once there is one.
@@ -159,8 +161,11 @@ impl Terminal {
         let mut for_commands = tty::settings(TERM)?;
         // the shell cannot continue a stopped job yet, so no key stops one
         for_commands.keys[tty::cc::VSUSP] = 0;
+        let mut for_answers = for_commands;
+        for_answers.local &= !(tty::lflag::ECHO | tty::lflag::ECHONL);
         Ok(Terminal {
             for_commands,
+            for_answers,
             for_editing: for_commands.for_line_editor(),
             group: getpgid(0),
             starting: None,
@@ -398,9 +403,28 @@ impl<'a> Procs for UserSys<'a> {
         if quiet < 0 {
             return Err(quiet as E);
         }
-        let line = k.borrow_mut().hidden_line(prompt);
-        t.set(&t.for_commands);
+        // a ^C before this was a signal, from here on it is a key that the editor reads
+        let line = if INTERRUPTED.load(core::sync::atomic::Ordering::Relaxed) {
+            Ok(None)
+        } else {
+            k.borrow_mut().hidden_line(prompt)
+        };
+        t.set(&t.for_answers);
+        if line == Err(ush::EINTR) {
+            INTERRUPTED.store(true, core::sync::atomic::Ordering::Relaxed);
+            return Ok(None);
+        }
         line
+    }
+    fn asked(&mut self, worked: bool) {
+        let (Some(t), Some(k)) = (&self.term, self.keyboard) else {
+            return;
+        };
+        if !worked {
+            k.borrow_mut().rd.discard();
+            let _ = tty::flush(TERM, 0); // the terminal can be gone: the next read says so
+        }
+        t.set(&t.for_commands);
     }
     fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
         // only the shell of a session has a way to the login service, and only that has a terminal

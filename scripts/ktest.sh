@@ -1088,10 +1088,21 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     sign_out
     # her own she changes herself, and only with the old one
     sign_in carol 'from root' '$ '
+    # what is typed while the old one is checked would be the new one: it is not shown, nor does it become a
+    # command when the old one was wrong
     feed 'passwd\n'
-    await "Current password: " && feed 'battery staple\n'
+    await "Current password: " && feed 'battery staple\ntyped too early\n'
     await "passwd: that is not the password" 90
     await '$ '
+    feed 'cat .sh_history\n' && await '$ '
+    # ^C at a question, or while the answer is checked, is for the whole command line
+    feed 'passwd; echo went-on\n'
+    await "Current password: " && feed '\003'
+    await '$ ' && feed 'echo at-the-question=$?\n' && await '$ '
+    feed 'passwd; echo went-on\n'
+    await "Current password: " && feed 'from root\n\003'
+    await "passwd: nothing was changed" 90
+    await '$ ' && feed 'echo while-checked=$?\n' && await '$ '
     feed 'passwd\n'
     await "Current password: " && feed 'from root\n'
     new_password 'battery staple'
@@ -1106,6 +1117,10 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p11() { printf '%s\n' "$clean11" | grep -qxF -- "$1" || { echo "eleventh boot FAILED: missing: $1"; exit 1; }; }
   p11 "uid=1000 gid=1000"
   p11 "/home/carol"
+  p11 "passwd" # in the history
+  p11 "at-the-question=130"
+  p11 "while-checked=130"
+  ! printf '%s\n' "$clean11" | grep -qxF "went-on" || { echo "eleventh boot FAILED: a command ran after ^C at a password"; exit 1; }
   p11 "userdel: root: only root can change the accounts"
   echo "eleventh boot passed: root made an account and its owner signed in"
   feeder12() {
@@ -1154,7 +1169,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p12() { printf '%s\n' "$clean12" | grep -qxF -- "$1" || { echo "twelfth boot FAILED: missing: $1"; exit 1; }; }
   [ "$(printf '%s\n' "$clean12" | grep -cxF "mine")" -eq 1 ] || { echo "twelfth boot FAILED: the new account's file did not survive, or somebody else read it"; exit 1; }
   p12 "cat: /home/carol/note: permission denied"
-  for pw in 'battery staple' 'other password' 'from root' 'better horse'; do
+  for pw in 'battery staple' 'other password' 'from root' 'better horse' 'typed too early'; do
     ! printf '%s\n' "$clean11$clean12" | grep -qF -- "$pw" || { echo "twelfth boot FAILED: a password appeared in the console output"; exit 1; }
   done
   echo "twelfth boot passed: an account and its changed password outlived the power going off, a deleted one cannot sign in, and root changed its own password"

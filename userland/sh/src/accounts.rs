@@ -6,7 +6,7 @@ use fsproto::wire::{EINVAL, EIO, ENOSYS, EPROTO};
 use lineedit::{Console, Done, LineReader};
 use userland::console::PipeConsole;
 use userland::*;
-use ush::{E, Res};
+use ush::{E, EINTR, Res};
 
 /// The capability for requests to the login service, badged with this session's id. The shell has it
 /// from whoever signed the user in, keeps it to itself and gives it to nothing it starts.
@@ -22,13 +22,15 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
-    /// The terminal must have the settings for the line editor: it shows what is typed otherwise.
+    /// The terminal must have the settings for the line editor: it shows what is typed otherwise. None after
+    /// ^D, EINTR after ^C.
     pub fn hidden_line(&mut self, prompt: &str) -> Res<Option<String>> {
         self.con.write(prompt.as_bytes());
         // the editor ends the line on the screen itself, and keeps none in its history without echo
         let line = match self.rd.read_line(&mut self.con, false, FOREVER) {
             Ok(Done::Line) => Ok(Some(String::from(self.rd.line()))),
-            Ok(Done::Interrupted | Done::Eof) => Ok(None),
+            Ok(Done::Interrupted) => Err(EINTR),
+            Ok(Done::Eof) => Ok(None),
             Ok(Done::Rejected(_)) => Err(EINVAL),
             Err(_) => Err(EIO),
         };
@@ -41,11 +43,13 @@ impl Keyboard {
 /// is made then, and the user is told so.
 pub fn change(req: &Request) -> Res<(Status, u64)> {
     let status = |r: i64| if r < 0 { Err(r as E) } else { Ok(r as u64) };
-    let mut m = [0u8; MAX_MSG];
-    let n = req.encode(&mut m).map_err(|_| EINVAL)?;
     let reply = status(ep_create())?;
+    // from here to the wipe there is no way out: the request can be a password
+    let mut m = [0u8; MAX_MSG];
     let mut b = [0u8; MAX_MSG];
-    let got = status(cap_derive(reply, R_SEND | R_GRANT)).and_then(|tx| {
+    let encoded = req.encode(&mut m).map_err(|_| EINVAL);
+    let got = encoded.and_then(|n| {
+        let tx = status(cap_derive(reply, R_SEND | R_GRANT))?;
         let (n, cap) = call(LOGIN_SERVICE, &m[..n], tx, reply, &mut b, ANSWER_MS);
         cap_close(tx);
         if cap >= 0 {

@@ -84,6 +84,10 @@ struct TestSys {
     /// what it answers before that, one after the other
     answers: VecDeque<(authproto::Status, u64)>,
     asked: Vec<String>,
+    /// ^C is typed while the login service works on a request that begins with this
+    interrupt_request: Option<&'static str>,
+    /// for each built-in that may ask hidden questions, whether it did its work
+    asked_and_worked: Vec<bool>,
     /// processes that printed more than a pipe holds, and the pipe: they end when it has been read
     blocked: Vec<(u64, Weak<RefCell<Vec<u8>>>)>,
     /// error of the next read from a pipe
@@ -134,6 +138,8 @@ impl TestSys {
             login: None,
             answers: Default::default(),
             asked: Vec::new(),
+            interrupt_request: None,
+            asked_and_worked: Vec::new(),
             blocked: Vec::new(),
             fail_read_pipe: None,
             starting: None,
@@ -351,12 +357,27 @@ impl Procs for TestSys {
         self.ident.ok_or(EACCES_)
     }
     fn hidden_line(&mut self, prompt: &str) -> Res<Option<String>> {
+        if self.typed_interrupt {
+            return Ok(None);
+        }
         self.console(prompt.as_bytes());
         self.console(b"\n");
-        self.typed.pop_front().expect("nothing more was typed")
+        let line = self.typed.pop_front().expect("nothing more was typed");
+        if line == Err(EINTR) {
+            self.typed_interrupt = true;
+            return Ok(None);
+        }
+        line
+    }
+    fn asked(&mut self, worked: bool) {
+        self.asked_and_worked.push(worked);
     }
     fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
         self.asked.push(format!("{req:?}"));
+        let asked = self.asked.last().unwrap();
+        if self.interrupt_request.is_some_and(|r| asked.starts_with(r)) {
+            self.typed_interrupt = true;
+        }
         self.answers.pop_front().or(self.login).ok_or(ENOSYS)
     }
     fn start_program(
@@ -3061,6 +3082,103 @@ fn passwd_asks_for_the_old_password_and_root_only_for_its_own() {
     t.fails("passwd", 1, "nothing was changed");
     t.fails("passwd bob new", 2, "usage: passwd [NAME]");
     assert_eq!(t.sys.asked, [""; 0]);
+}
+
+/// What was asked of the login service, without what was in it.
+fn requests(t: &mut T) -> Vec<String> {
+    let name = |r: String| r.split(' ').next().unwrap().to_string();
+    t.sys.asked.drain(..).map(name).collect()
+}
+
+#[test]
+fn an_interrupt_at_a_hidden_question_ends_the_whole_command_line() {
+    use authproto::Status;
+    let mut t = T::new();
+    let one = || Ok(Some(String::from("correct horse")));
+    let cases: [(u32, &str, usize, &[&str]); 5] = [
+        (0, "useradd eve", 0, &[]),
+        (0, "useradd eve", 1, &[]),
+        (1001, "passwd", 0, &[]),
+        (1001, "passwd", 1, &["Confirm", "Withdraw"]),
+        (1001, "passwd", 2, &["Confirm", "Withdraw"]),
+    ];
+    for (uid, line, answers, asked) in cases {
+        for (key, status) in [(Err(EINTR), INTERRUPTED), (Ok(None), 0)] {
+            t.sys.ident = Some((uid, 100));
+            t.sys.answers = [(Status::Confirmed, 0), (Status::Failed, 0)].into();
+            t.sys.typed = (0..answers).map(|_| one()).chain([key]).collect();
+            let (got, out) = t.run(&format!("{line}; echo went on"));
+            assert_eq!(got, status, "{line}, {answers} answers: {out}");
+            assert!(out.contains("nothing was changed"), "{out}");
+            // ^D only ends the question
+            assert_eq!(out.contains("went on"), status == 0, "{out}");
+            assert!(t.sys.typed.is_empty());
+            assert_eq!(requests(&mut t), asked);
+        }
+    }
+    assert_eq!(t.out("echo next"), "next\n");
+}
+
+#[test]
+fn an_interrupt_while_a_password_is_checked_comes_before_the_next_question() {
+    use authproto::Status::{ConfirmFirst, Confirmed, Failed, PasswordSet};
+    let mut t = T::new();
+    let line = "passwd; echo went on";
+    let answer = |n: usize| (0..n).map(|_| Ok(Some("correct horse".into()))).collect();
+    t.sys.interrupt_request = Some("Confirm");
+    t.sys.answers = [(Confirmed, 0), (Failed, 0)].into();
+    t.sys.typed = answer(1);
+    let (status, out) = t.run(line);
+    assert_eq!(status, INTERRUPTED, "{out}");
+    assert!(
+        !out.contains("New password") && !out.contains("went on"),
+        "{out}"
+    );
+    assert!(out.contains("nothing was changed"), "{out}");
+    assert_eq!(requests(&mut t), ["Confirm", "Withdraw"]);
+    // the login service wants to hear the old one again
+    t.sys.ident = Some((0, 0));
+    t.sys.answers = [(ConfirmFirst, 0), (Confirmed, 0), (Failed, 0)].into();
+    t.sys.typed = answer(3);
+    let (status, out) = t.run("passwd bob; echo went on");
+    assert_eq!(status, INTERRUPTED, "{out}");
+    assert!(
+        out.contains("nothing was changed") && !out.contains("went on"),
+        "{out}"
+    );
+    assert_eq!(requests(&mut t), ["SetPassword", "Confirm", "Withdraw"]);
+    // a change that has been asked for is made, and that is said
+    t.sys.ident = Some((1001, 100));
+    t.sys.interrupt_request = Some("SetPassword");
+    t.sys.answers = [(Confirmed, 0), (PasswordSet, 0)].into();
+    t.sys.typed = answer(3);
+    let (status, out) = t.run(line);
+    assert_eq!(status, INTERRUPTED, "{out}");
+    assert!(out.ends_with("passwd: the password is changed\n"), "{out}");
+}
+
+#[test]
+fn what_was_typed_ahead_of_a_question_that_did_not_come_is_thrown_away() {
+    use authproto::Status;
+    let mut t = T::new();
+    let answers = |n: usize| (0..n).map(|_| Ok(Some("correct horse".into()))).collect();
+    for refused in [
+        Status::WrongPassword,
+        Status::Locked,
+        Status::Busy,
+        Status::Denied,
+    ] {
+        t.sys.answers = [(refused, 0)].into();
+        t.sys.typed = answers(1);
+        t.run("passwd");
+    }
+    t.sys.typed = answers(1); // and no answer from the login service
+    t.run("passwd");
+    assert_eq!(std::mem::take(&mut t.sys.asked_and_worked), [false; 5]);
+    t.sys.answers = [(Status::Confirmed, 0), (Status::PasswordSet, 0)].into();
+    t.sys.typed = answers(3);
+    t.out("passwd; echo more");
+    assert_eq!(t.sys.asked_and_worked, [true]);
 }
 
 #[test]

@@ -644,8 +644,8 @@ impl Daemon {
         let shell = spawn_caps_user(
             "sh",
             &["-t", &home],
-            // the shell passes its stream capabilities on to the programs it starts, so it needs the
-            // right to grant them (as the shell of a console session has for the console, from login)
+            // the shell passes its terminal on to the programs it starts, so it needs the right to
+            // grant it, as the shell of a console session does
             &[
                 (theirs, R_SEND),
                 (slave, R_SEND | R_RECV | R_GRANT | R_CONTROL),
