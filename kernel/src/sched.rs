@@ -1677,14 +1677,6 @@ pub fn owed_an_answer(yes: bool) {
     with_current(|t| t.owed = yes);
 }
 
-/// The same for the calling thread.
-pub fn signal_pending() -> bool {
-    without_irq(|| {
-        let s = SCHED.lock();
-        signal_waiting(&s, s.current())
-    })
-}
-
 /// Must the thread in slot `i` not start to wait: a signal is waiting for it, or a capability its system
 /// call works with was taken back?
 fn wait_is_over(s: &Sched, i: usize) -> bool {

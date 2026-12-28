@@ -168,7 +168,7 @@ fn signal_group(session: u32, group: u32, sig: u64) {
 
 /// SYS_TTY_OPEN: a new terminal of the given size as (master, slave).
 pub fn create(columns: u16, rows: u16) -> Result<(Arc<End>, Arc<End>), u64> {
-    let place = without_irq(|| {
+    let place = without_irq(|| -> Result<Place, u64> {
         let (job, ident) = sched::with_current(|t| (t.job, t.ident));
         if ident.class == sandbox::Class::System {
             return Ok(Place(None));
