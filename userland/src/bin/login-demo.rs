@@ -908,6 +908,21 @@ fn passwords_test(
         "giving it back",
     );
     must_say_old(alices, "after giving it back");
+    // the answer cannot be sent, as when nobody comes for it, but the login service sees that at once
+    let deaf = ep_create();
+    let tx = cap_derive(deaf as u64, R_GRANT);
+    check(deaf >= 0 && tx >= 0, "no endpoint for the login service");
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = confirm("", OLD)
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    check(
+        send_timeout(alices, &m[..n], tx as u64, PATIENCE_MS) == 0,
+        "the login service does not take a request",
+    );
+    cap_close(tx as u64);
+    cap_close(deaf as u64);
+    must_say_old(alices, "after an answer that did not arrive");
     says_old(alices);
     expect(
         alices,
