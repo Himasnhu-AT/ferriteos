@@ -7,8 +7,9 @@
 //! inconsistent, carries an extension we did not offer, or uses a feature this client does not
 //! implement is rejected with a specific [`Error`], never guessed at.
 //!
-//! Scope: TLS 1.3 only (no 1.2 fallback), x25519 key exchange only, no client certificates, no PSK
-//! or 0-RTT (NewSessionTicket is parsed and ignored), no HelloRetryRequest (rejected by name).
+//! Scope: TLS 1.3 only (no 1.2 fallback), key exchange over x25519 or, when the server asks for it with
+//! a HelloRetryRequest, NIST P-256; no client certificates, no PSK or 0-RTT (NewSessionTicket is parsed
+//! and ignored).
 //! Certificate signatures are verified for Ed25519 only: ECDSA and RSA verification is not
 //! implemented, see [`config::VerifyPolicy`] for what that means for servers with such
 //! certificates.
@@ -60,15 +61,20 @@ pub enum Error {
     HandshakeTooLarge,
     /// A field holds a value the standard forbids or that we did not offer.
     IllegalParameter,
-    /// The server answered with a HelloRetryRequest; this client does not implement it.
-    HelloRetryRequest,
+    /// The server sent a second HelloRetryRequest in one handshake.
+    SecondHelloRetry,
+    /// A HelloRetryRequest we have no use for: it names the group we already sent a key share for, or
+    /// it has neither a group nor a cookie.
+    UselessHelloRetry,
+    /// The ServerHello after a HelloRetryRequest selected another cipher suite than the request did.
+    RetrySuiteChanged,
     /// The ServerHello random carries the TLS 1.2 or 1.1 downgrade sentinel (RFC 8446 section 4.1.3).
     DowngradeDetected,
     /// The server did not select TLS 1.3.
     VersionNotTls13,
     /// The server selected a cipher suite we did not offer.
     UnsupportedCipherSuite,
-    /// The server selected a key exchange group we did not offer.
+    /// The server selected a key exchange group we did not offer, or one we sent no key share for.
     UnsupportedGroup,
     /// The server echoed a legacy session id different from ours.
     SessionIdMismatch,
@@ -82,6 +88,8 @@ pub enum Error {
     ClientCertificateRequested,
     /// The x25519 shared secret is all zero (small-order peer key).
     LowOrderKeyShare,
+    /// The server's P-256 key share is not a point on the curve.
+    InvalidKeyShare,
     /// The server's Finished message does not verify.
     BadFinished,
     /// The CertificateVerify signature does not verify.

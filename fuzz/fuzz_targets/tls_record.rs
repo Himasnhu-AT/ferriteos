@@ -26,7 +26,7 @@ fuzz_target!(|data: &[u8]| {
         _ => VerifyPolicy::Verify { anchors: &anchors, time: TimeSource::Unix(1_800_000_000) },
     };
     let cfg = Config { server_name: "example.test", suites: &suites, policy };
-    let seed = Seed { random: [1; 32], session_id: [2; 32], x25519_secret: [3; 32] };
+    let seed = Seed { random: [1; 32], session_id: [2; 32], x25519_secret: [3; 32], p256_random: [4; 48] };
     let mut rx = [0u8; 2048];
     let mut hs = [0u8; 4096];
     let Ok(mut c) = Client::new(cfg, seed, Buffers { rx: &mut rx, hs: &mut hs }) else { return };
