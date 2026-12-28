@@ -6,7 +6,8 @@
 //! - Bytes are moved with SYS_STREAM_READ and SYS_STREAM_WRITE, everything else is SYS_TTY_CONTROL.
 //! - Work under the lock of a terminal (interrupts are off then) is done in pieces of [PIECE] bytes, and
 //!   between two of them interrupts are let in; a read by a program copies at most the 4 KiB that can wait
-//!   there. Waiting threads are woken and signals sent, when the lock is free again.
+//!   there. Waiting threads are woken and signals sent when the lock is free again, except for SIGTTIN and
+//!   SIGTTOU, which are sent under it.
 //! - The order of the locks: [SESSIONS], then a terminal, then the scheduler's or that of an address
 //!   space.
 //! - A wait can be ended by a signal, by a kill, and by the other side closing. A process that was

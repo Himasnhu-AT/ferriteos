@@ -503,7 +503,7 @@ pub fn getsid(pid: i64) -> i64 {
 }
 
 /// Puts `pid` (0 = the caller), or a child that fork made and that has not called exec, into `group`
-/// (0 = one of its own).
+/// (0 = one of its own). EPERM: not a group to join, see SYS_PROCESS_GROUP in the kernel.
 pub fn setpgid(pid: i64, group: i64) -> i64 {
     syscall(SYS_PROCESS_GROUP, 2, pid as u64, group as u64)
 }
@@ -518,8 +518,8 @@ pub const GROUP_OWN: i64 = 0;
 pub const GROUP_NEW: i64 = 1;
 
 /// Chooses the group of the children this process spawns from now on: its own ([GROUP_OWN]), a new one
-/// for each ([GROUP_NEW]), or an existing one. A spawned child runs its program at once, so its group
-/// is set before it starts.
+/// for each ([GROUP_NEW]), or one that has a child of it already. A spawned child runs its program at
+/// once, so its group is set before it starts.
 pub fn spawn_into(group: i64) -> i64 {
     syscall(SYS_PROCESS_GROUP, 4, group as u64, 0)
 }
