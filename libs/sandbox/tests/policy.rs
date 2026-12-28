@@ -182,6 +182,32 @@ const _: () = {
 };
 
 #[test]
+fn a_job_a_user_and_all_have_so_many_terminals() {
+    let of = |uid: u32, n: usize| {
+        // as many jobs as it takes
+        (0..n).map(move |i| (uid * 100 + (i / MAX_JOB_TERMINALS) as u32, uid))
+    };
+    let held: Vec<_> = of(1000, MAX_JOB_TERMINALS - 1).collect();
+    assert_eq!(terminal_check(&held, 100_000, 1000), Ok(()));
+    let held: Vec<_> = of(1000, MAX_JOB_TERMINALS).collect();
+    assert_eq!(
+        terminal_check(&held, 100_000, 1000),
+        Err(NoTerminal::JobFull)
+    );
+    assert_eq!(terminal_check(&held, 100_001, 1000), Ok(()));
+    // one user leaves room for another, with a full job
+    let held: Vec<_> = of(1000, MAX_USER_TERMINALS).collect();
+    assert_eq!(terminal_check(&held, 7, 1000), Err(NoTerminal::NoneLeft));
+    assert_eq!(terminal_check(&held, 7, 1001), Ok(()));
+    const { assert!(MAX_USER_TERMINALS + MAX_JOB_TERMINALS <= MAX_TERMINALS) };
+    // root is held to what there is
+    let held: Vec<_> = of(0, MAX_TERMINALS - 1).collect();
+    assert_eq!(terminal_check(&held, 7, 0), Ok(()));
+    let held: Vec<_> = of(0, MAX_TERMINALS).collect();
+    assert_eq!(terminal_check(&held, 7, 0), Err(NoTerminal::NoneLeft));
+}
+
+#[test]
 fn reserve_boundaries() {
     let at = |n| Load {
         total: n,

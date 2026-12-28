@@ -178,6 +178,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "termios"
+version = "0.1.0"
+
+[[package]]
 name = "tls"
 version = "0.1.0"
 dependencies = [
@@ -200,6 +204,7 @@ dependencies = [
  "psinfo",
  "sandbox",
  "spawnargs",
+ "termios",
  "tls",
 ]
 

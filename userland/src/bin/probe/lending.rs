@@ -155,11 +155,19 @@ fn waits_end() {
     let Ok((r, w)) = pipe() else {
         fail(339, "no pipe")
     };
+    let (master, slave, _) = syscall_ret3(SYS_TTY_OPEN, [80, 24, 0, 0]);
+    if master < 0 {
+        fail(387, "no terminal")
+    }
+    let master = master as u64;
     for (what, over, rights) in [
         ("send", ep, R_SEND),
+        ("ask", ep, R_SEND),
         ("recv", ep, R_RECV),
         ("read", r, R_RECV),
         ("write", w, R_SEND),
+        ("read", master, R_RECV),
+        ("read", slave, R_RECV),
         ("print", console_cap(true) as u64, R_SEND),
     ] {
         let (h, end) = lend(over, rights | R_GRANT);
@@ -186,14 +194,29 @@ fn waits_end() {
             "a message with something that was taken back went on waiting",
         );
     }
-    for h in [end, ep, nobody, r, w] {
+    cap_close(end);
+    // the endpoint for the answer to a request that has been taken
+    let (service, answers) = (endpoint(), endpoint());
+    let (h, end) = lend(answers, R_RECV | R_GRANT);
+    let caps = [(service, R_SEND), (h, R_RECV)];
+    let pid = spawn_caps_user("sandbox-probe", &["borrower", "answer"], &caps, UID);
+    let asked = (0..2).all(|_| recv_timeout(service, &mut [0u8; 256], 10_000).0 == 1);
+    sleep_ms(50);
+    if pid < 0 || !asked || loan_end(end) != 0 || reap() != HELD as i64 {
+        fail(
+            388,
+            "the wait for an answer did not end when its endpoint was taken back",
+        );
+    }
+    for h in [end, ep, nobody, r, w, master, slave, service, answers] {
         cap_close(h);
     }
 }
 
 /// Mode `borrower`: handle 0 was lent and is taken back while this waits with it.
 pub fn borrower(what: &str) -> ! {
-    if loan_end(0) != EBADF {
+    let answers = ep_create();
+    if loan_end(0) != EBADF || answers < 0 {
         exit(1)
     }
     let child = fork();
@@ -209,8 +232,10 @@ pub fn borrower(what: &str) -> ! {
                 break n;
             }
         },
+        "ask" => call(0, b"x", NO_CAP, answers as u64, &mut buf, LONG_MS).0,
         // handle 0 is an endpoint that stays, handle 1 is what was lent
         "hand-over" => send_timeout(0, b"x", 1, LONG_MS),
+        "answer" => call(0, b"x", NO_CAP, 1, &mut buf, LONG_MS).0,
         "print" => {
             let t0 = uptime_ms();
             while write(1, b"") == 0 && uptime_ms() - t0 < LONG_MS {
@@ -221,7 +246,7 @@ pub fn borrower(what: &str) -> ! {
         }
         _ => 0,
     };
-    let lent = if what == "hand-over" { 1 } else { 0 };
+    let lent = u64::from(matches!(what, "hand-over" | "answer"));
     let gone = dead(lent) && (lent == 1 || dead(copy as u64));
     if got != EBADF || !gone || child < 0 {
         exit(2)

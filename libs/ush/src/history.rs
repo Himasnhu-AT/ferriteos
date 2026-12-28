@@ -135,7 +135,7 @@ impl History {
         let mut news = self.attempt(sys);
         let lost = self.waiting.len() + self.dropped;
         if lost > 0 && !self.ended {
-            news.say = Some(format!("{FILE}: {lost} line(s) could not be written"));
+            news.say = Some(format!("{FILE}: {lost} line(s) may be missing"));
         }
         news
     }

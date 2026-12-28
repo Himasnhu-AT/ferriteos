@@ -17,6 +17,8 @@ pub const STATE_READY: u8 = 0;
 pub const STATE_RUNNING: u8 = 1;
 pub const STATE_SLEEPING: u8 = 2;
 pub const STATE_BLOCKED: u8 = 3;
+/// Stopped by a signal until it is continued.
+pub const STATE_STOPPED: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PsError {
@@ -69,6 +71,7 @@ impl PsEntry {
             STATE_RUNNING => 'R',
             STATE_READY => 'r',
             STATE_SLEEPING => 'S',
+            STATE_STOPPED => 'T',
             _ => 'B',
         }
     }
@@ -90,7 +93,7 @@ impl PsEntry {
         let state = b[8];
         let flags = b[9];
         let name_len = b[10] as usize;
-        if state > STATE_BLOCKED || flags & !FLAG_NAME_CUT != 0 || b[11] != 0 || name_len > NAME_MAX
+        if state > STATE_STOPPED || flags & !FLAG_NAME_CUT != 0 || b[11] != 0 || name_len > NAME_MAX
         {
             return Err(PsError::Malformed);
         }
@@ -125,6 +128,23 @@ mod tests {
             (d.pid, d.name(), d.ticks, d.flags, d.state_char()),
             (503, "vfsd", 77, 0, 'S')
         );
+    }
+
+    #[test]
+    fn every_state_has_its_letter() {
+        let states = [
+            STATE_READY,
+            STATE_RUNNING,
+            STATE_SLEEPING,
+            STATE_BLOCKED,
+            STATE_STOPPED,
+        ];
+        let letters = states.map(|s| {
+            let mut b = [0u8; RECORD_SIZE];
+            PsEntry::new(1, s, 0, "x").encode(&mut b).unwrap();
+            PsEntry::decode(&b).unwrap().state_char()
+        });
+        assert_eq!(letters, ['r', 'R', 'S', 'B', 'T']);
     }
 
     #[test]
@@ -172,7 +192,7 @@ mod tests {
             b[i] = v;
             PsEntry::decode(&b)
         };
-        assert_eq!(patch(8, 4), Err(PsError::Malformed)); // unknown state
+        assert_eq!(patch(8, STATE_STOPPED + 1), Err(PsError::Malformed)); // unknown state
         assert_eq!(patch(9, 2), Err(PsError::Malformed)); // unknown flag bit
         assert_eq!(patch(10, 17), Err(PsError::Malformed)); // name length > NAME_MAX
         assert_eq!(patch(11, 1), Err(PsError::Malformed)); // padding

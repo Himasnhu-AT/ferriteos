@@ -1009,12 +1009,10 @@ impl Server {
                 } else {
                     usize::try_from(offset).map_err(|_| Reply::err(EINVAL))?
                 };
-                if self.badge_of(slot).is_some_and(|b| self.appends(b)) {
-                    let volume = self.vfs.fs_stats();
-                    let volume = volume.map(|s| s.block_size.saturating_mul(s.total_blocks));
-                    if (off as u64).saturating_add(len as u64) > append_limit(volume) {
-                        return Err(Reply::err(ENOSPC));
-                    }
+                if self.badge_of(slot).is_some_and(|b| self.appends(b))
+                    && (off as u64).saturating_add(len as u64) > append_limit(self.volume())
+                {
+                    return Err(Reply::err(ENOSPC));
                 }
                 let n = self.vfs.write_at(h.ino, off, &tmp).map_err(fail)?;
                 Ok(Reply::new(OK, n as u64, 0))
@@ -1403,6 +1401,7 @@ impl Server {
         if flags & O_TRUNC != 0 {
             self.vfs.set_len(ino, 0).map_err(fail)?;
         }
+        let ino = self.turn_over(slot, ino, path)?;
         self.vfs.pin(ino).map_err(fail)?;
         if let Some(s) = self.sessions[slot].as_mut() {
             s.handles[free] = Some(Handle {
@@ -1412,6 +1411,43 @@ impl Server {
             });
         }
         Ok(Reply::new(OK, free as u64, 0))
+    }
+
+    /// A log that an append session opens at `path` and that has used up half of what it may become (see
+    /// [append_limit]) is renamed to `path` and `.1`, in place of an earlier one, and an empty file with
+    /// its owner and mode takes its place. Returns the file to write to. The session itself could do
+    /// neither. A power cut leaves the one state or the other: nothing is stored between the two steps.
+    fn turn_over(&mut self, slot: usize, log: Ino, path: &str) -> Result<Ino, Reply> {
+        let badge = self.badge_of(slot).unwrap_or(0);
+        let Some(Binding {
+            append: true,
+            root: Some(root),
+            ..
+        }) = self.binding(badge).copied()
+        else {
+            return Ok(log);
+        };
+        let st = self.vfs.stat_ino(log).map_err(fail)?;
+        // only the name itself, not what a link leads to; and a log has one predecessor, not many
+        let named = self.vfs.entry_ino(root, path) == Ok(Some(log)) && !path.ends_with(".1");
+        if !named || st.size as u64 <= append_limit(self.volume()) / 2 {
+            return Ok(log);
+        }
+        let old = alloc::format!("{path}.1");
+        let turned = self.vfs.confined(root, Cred::ROOT, |v| {
+            if v.rename("/", path, &old).is_err() {
+                return Ok(log); // it can still grow to its limit
+            }
+            v.create_file_owned("/", path, st.mode, st.uid, st.gid)
+                .or_else(|_| v.rename("/", &old, path).map(|()| log))
+        });
+        turned.and_then(|r| r).map_err(fail)
+    }
+
+    /// The size of the volume in bytes, or None for one that is kept in memory.
+    fn volume(&self) -> Option<u64> {
+        let stats = self.vfs.fs_stats()?;
+        Some(stats.block_size.saturating_mul(stats.total_blocks))
     }
 
     fn stat_reply(&self, ino: Ino) -> Result<Reply, Reply> {

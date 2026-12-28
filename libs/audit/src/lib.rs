@@ -2,8 +2,8 @@
 //! refusal, the ring they wait in, and the line `auditd` writes for one.
 //!
 //! Whoever records never waits and never allocates. Two things keep a program that provokes refusals
-//! in a loop from drowning the others: each job has a [Gate], which lets a burst through and then a
-//! trickle and counts the rest, and the ring drops its oldest record when it is full and counts that.
+//! in a loop from drowning the others: each job has a [Gate], which lets a burst through and then
+//! less and less and counts the rest, and the ring drops its oldest record when it is full and counts that.
 //! Both counts end up in the log, so it shows that something is missing. A job cannot hide what it does
 //! behind a burst of its own: the first refusal of each call always gets a record, and what is still only
 //! counted when its last process ends gets one then ([Kind::Rest]).
@@ -205,25 +205,32 @@ impl fmt::Display for Line<'_> {
     }
 }
 
-/// How many records one job may leave.
+/// How many records one job may leave: [Gate::BURST] at once, then more and more slowly, down to one in
+/// [Gate::LONGEST_MS]. One of them is forgotten in each such time, whatever the job does meanwhile. So
+/// nothing it does or leaves undone gets it more in the long run, a pause just long enough included.
 #[derive(Debug, Default)]
 pub struct Gate {
-    /// When the job may leave a full burst again, in milliseconds.
-    full_at: AtomicU64,
+    /// The low [Gate::TIME] bits: when the last record was left, in milliseconds. The others: in how many
+    /// seconds from then on all records are forgotten.
+    left: AtomicU64,
     skipped: AtomicU32,
     /// A bit for each call that has been refused before, and one for all numbers from 128 on.
     seen: [AtomicU64; 3],
 }
 
 impl Gate {
-    /// Records a job may leave at once after being quiet.
+    /// Records a job may leave at once.
     pub const BURST: u64 = 32;
-    /// After that, one in this many milliseconds.
-    pub const EVERY_MS: u64 = 5_000;
+    /// How long the next one has to wait. The pause doubles each time.
+    pub const PAUSE_MS: u64 = 5_000;
+    /// The longest pause, and the time after which one record is forgotten.
+    pub const LONGEST_MS: u64 = 3_600_000;
+    /// Enough for 34 years.
+    const TIME: u32 = 40;
 
     pub const fn new() -> Gate {
         Gate {
-            full_at: AtomicU64::new(0),
+            left: AtomicU64::new(0),
             skipped: AtomicU32::new(0),
             seen: [const { AtomicU64::new(0) }; 3],
         }
@@ -236,10 +243,9 @@ impl Gate {
         let bit = 1 << (i % 64);
         let first = self.seen[i / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0;
         let took = self
-            .full_at
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |full_at| {
-                let next = full_at.max(now_ms).checked_add(Gate::EVERY_MS)?;
-                (next - now_ms <= Gate::BURST * Gate::EVERY_MS).then_some(next)
+            .left
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Gate::next(left, now_ms)
             });
         if took.is_ok() || first {
             return Some(self.take_skipped());
@@ -249,6 +255,26 @@ impl Gate {
             .skipped
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, more);
         None
+    }
+
+    /// What becomes of [Gate::left] with a record at `now_ms`; None if it is too early for one.
+    fn next(left: u64, now_ms: u64) -> Option<u64> {
+        const FORGET_S: u64 = Gate::LONGEST_MS / 1000;
+        let (last, rest_s) = (left & ((1 << Gate::TIME) - 1), left >> Gate::TIME);
+        // another CPU can have been here with a later time
+        let now = now_ms.max(last);
+        if now >> Gate::TIME != 0 {
+            return None;
+        }
+        let rest_s = rest_s.saturating_sub((now - last) / 1000);
+        let records = rest_s.div_ceil(FORGET_S);
+        if let Some(n) = records.checked_sub(Gate::BURST) {
+            let pause = Gate::LONGEST_MS.min(Gate::PAUSE_MS << n.min(16));
+            if now - last < pause {
+                return None;
+            }
+        }
+        Some((rest_s + FORGET_S) << Gate::TIME | now)
     }
 
     /// How many refusals have not been recorded and are in no record's count.
@@ -468,26 +494,80 @@ mod tests {
         );
     }
 
+    const HOUR: u64 = 3_600_000;
+
     #[test]
-    fn a_job_that_floods_leaves_a_burst_then_a_trickle_and_a_count() {
+    fn a_job_that_floods_leaves_a_burst_then_less_and_less_and_a_count() {
         let g = Gate::new();
         let left = (0..100_000).filter(|_| g.admit(0, 25).is_some()).count();
         assert_eq!(left as u64, Gate::BURST);
-        assert_eq!(g.admit(Gate::EVERY_MS - 1, 25), None);
+        assert_eq!(g.admit(4_999, 25), None);
         // everything that was not recorded is counted, once
-        assert_eq!(
-            g.admit(Gate::EVERY_MS, 25),
-            Some(100_000 - Gate::BURST as u32 + 1)
-        );
-        assert_eq!(g.admit(Gate::EVERY_MS, 25), None);
-        let hour = 3_600_000;
-        assert_eq!(g.admit(hour, 25), Some(1));
-        // a million a second for an hour
-        let kept = (hour..2 * hour)
-            .filter(|ms| g.admit(*ms, 25).is_some())
-            .count() as u64;
-        assert_eq!(kept, Gate::BURST - 1 + hour / Gate::EVERY_MS - 1);
+        assert_eq!(g.admit(5_000, 25), Some(100_000 - 32 + 1));
+        assert_eq!(g.admit(5_000, 25), None);
+        // ten a second
+        let times = |from: u64, to: u64| {
+            (from..to)
+                .step_by(100)
+                .filter(|ms| g.admit(*ms, 25).is_some())
+                .map(|ms| ms / 1000)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(5_010, HOUR), [15, 35, 75, 155, 315, 635, 1275, 2555]);
+        // from here on one an hour is as many as are forgotten
+        let later = times(HOUR, 48 * HOUR);
+        assert!((46..=48).contains(&later.len()), "{later:?}");
+        // after two days of quiet everything is as in the beginning
+        assert_eq!(times(96 * HOUR, 96 * HOUR + 5_000).len(), 32);
         assert_eq!(g.admit(u64::MAX, 25), None);
+    }
+
+    /// The most a job can leave in `days` days, whatever it does: a burst, the pauses up to the longest
+    /// one, and one for each hour.
+    #[test]
+    fn no_way_of_pausing_gets_a_job_more_records() {
+        let most = |days: u64| Gate::BURST + 11 + 24 * days;
+        // quiet for so long after each record, for all of them
+        for pause in [
+            100,
+            999,
+            1_000,
+            5_000,
+            5_001,
+            10_001,
+            60_000,
+            HOUR / 2,
+            HOUR,
+        ] {
+            let g = Gate::new();
+            let mut now = 0;
+            let mut left = 0;
+            while now < 7 * 24 * HOUR {
+                left += u64::from(g.admit(now, 25).is_some());
+                now += pause;
+            }
+            assert!(left <= most(7), "{pause}: {left}");
+        }
+        // quiet for so many hours after each burst
+        for quiet in 1..=48 {
+            let g = Gate::new();
+            let mut left = 0;
+            for start in (0..7 * 24 * HOUR).step_by((quiet * HOUR) as usize) {
+                for ms in (start..start + HOUR / 2).step_by(10_000) {
+                    left += (0..34).filter(|_| g.admit(ms, 25).is_some()).count() as u64;
+                }
+            }
+            assert!(left <= most(7), "{quiet}: {left}");
+        }
+    }
+
+    #[test]
+    fn a_clock_that_another_cpu_has_seen_later_takes_nothing_back() {
+        let g = Gate::new();
+        while g.admit(10_000, 25).is_some() {}
+        assert_eq!(g.admit(0, 25), None);
+        assert_eq!(g.admit(14_999, 25), None);
+        assert!(g.admit(15_000, 25).is_some());
     }
 
     /// A program that is refused harmless things first, and then what it is after, and ends.

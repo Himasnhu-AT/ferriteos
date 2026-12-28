@@ -875,6 +875,91 @@ fn an_append_session_only_adds_to_the_end() {
     assert_eq!(t.call(ROOT, write).status, 0);
 }
 
+/// A log that is half full when it is opened makes room for a new one, and so on. Only the last one is
+/// kept, so that logs do not fill the volume, whatever the session opens.
+#[test]
+fn a_long_log_is_turned_over_when_it_is_opened() {
+    const LOG: u64 = 7;
+    const PIECE: u32 = 4096;
+    let mut t = T {
+        s: disk::server(1 << 20),
+        buf: vec![0; BUF_SIZE],
+    };
+    let v = t.s.vfs_mut();
+    v.mkdir_p("/", "/log", 0o755).unwrap();
+    v.create_file_owned("/", "/log/a", 0o600, 51, 51).unwrap();
+    v.commit().unwrap();
+    let bind = Request::BindAppend {
+        badge: LOG,
+        uid: 51,
+        gid: 51,
+        root: "/log",
+    };
+    assert_eq!(t.ctl(bind), 0);
+    let volume = t.s.vfs().fs_stats().map(|s| s.block_size * s.total_blocks);
+    let half = append_limit(volume) / 2;
+    // opens `path`, adds pieces of `text` until the file is `until` long, and closes it
+    let add = |t: &mut T, path: &'static str, text: u8, until: u64| {
+        t.buf[..PIECE as usize].fill(text);
+        let flags = O_WRITE | O_APPEND;
+        let opened = t.call(LOG, Request::Open { flags, path });
+        assert_eq!(opened.status, 0);
+        let handle = opened.a as u32;
+        let mut len = t.s.vfs().stat("/log", path, true).unwrap().size as u64;
+        while len < until {
+            let write = Request::Write {
+                handle,
+                offset: 0,
+                len: PIECE.min((until - len) as u32),
+            };
+            len += t.call(LOG, write).a;
+        }
+        assert_eq!(t.call(LOG, Request::Close { handle }).status, 0);
+    };
+    let file = |t: &T, path: &str| {
+        let v = t.s.vfs();
+        let st = v.stat("/log", path, false).unwrap();
+        let first = v.read_file("/log", path).unwrap().first().copied();
+        (st.size as u64, first, (st.mode, st.uid, st.gid))
+    };
+    let own = (0o600, 51, 51);
+
+    add(&mut t, "a", b'1', half);
+    add(&mut t, "a", b'1', half + 1);
+    assert_eq!(file(&t, "a"), (half + 1, Some(b'1'), own));
+    assert!(!t.s.vfs().exists("/log", "a.1"));
+    add(&mut t, "a", b'2', 10);
+    assert_eq!(file(&t, "a"), (10, Some(b'2'), own));
+    assert_eq!(file(&t, "a.1"), (half + 1, Some(b'1'), own));
+    add(&mut t, "a", b'2', half + 2);
+    add(&mut t, "a", b'3', 20);
+    assert_eq!(file(&t, "a"), (20, Some(b'3'), own));
+    assert_eq!(file(&t, "a.1"), (half + 2, Some(b'2'), own));
+    // the old one has no older one, and is no way around the limit
+    add(&mut t, "a.1", b'2', 2 * half);
+    let flags = O_WRITE | O_APPEND;
+    assert_eq!(t.open(LOG, "a.1", flags), 0);
+    let names = |t: &T| {
+        let v = t.s.vfs();
+        let dir = v.resolve("/", "/log", true).unwrap();
+        v.readdir(dir).unwrap().len()
+    };
+    assert_eq!(names(&t), 2);
+    // a log whose old one is in the way goes on to its limit, and nobody else's files are turned over
+    let v = t.s.vfs_mut();
+    v.unlink("/log", "a.1").unwrap();
+    v.mkdir_p("/log", "a.1/full", 0o755).unwrap();
+    v.symlink("a", "/log", "b").unwrap();
+    add(&mut t, "a", b'3', half + 1);
+    add(&mut t, "a", b'3', half + 3);
+    add(&mut t, "b", b'3', half + 4);
+    assert_eq!(file(&t, "a"), (half + 4, Some(b'3'), own));
+    let v = t.s.vfs_mut();
+    v.chown("/log", "a", Some(0), Some(0)).unwrap();
+    assert_eq!(t.open(LOG, "a", flags), EACCES);
+    assert_eq!(names(&t), 3);
+}
+
 fn app_directory(t: &mut T, path: &str, uid: u32) {
     let v = t.s.vfs_mut();
     let d = v.mkdir_p("/", path, 0o700).unwrap();
