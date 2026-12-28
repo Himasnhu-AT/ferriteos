@@ -341,6 +341,49 @@ impl Manager {
         }
     }
 
+    /// It was not started and will not be, whatever is tried: it stays down until somebody starts it.
+    pub fn refused(&mut self, i: usize) {
+        if matches!(self.list[i].state, State::Starting(_) | State::Up) {
+            self.not_begun(i, State::Failed(Failure::Once(None)));
+        }
+    }
+
+    /// It could not be started now, through no fault of its own: the next try is at `until`, and this one
+    /// does not count.
+    pub fn postpone(&mut self, i: usize, until: u64) {
+        if matches!(self.list[i].state, State::Starting(_) | State::Up) {
+            self.not_begun(i, State::Pausing(until));
+        }
+    }
+
+    fn not_begun(&mut self, i: usize, state: State) {
+        // its partner is not started for a run that is over
+        if let Some(b) = self.list[i].partner {
+            self.list[b].due = false;
+        }
+        self.list[i].state = state;
+    }
+
+    /// Goes on from where `old` was, for every unit that is the same in both: what runs goes on, and what was
+    /// stopped stays stopped. Whatever else `old` had must not run any more.
+    pub fn go_on_from(&mut self, old: Manager) {
+        for o in old.list {
+            let same = |e: &&mut Entry| e.name == o.name && e.unit == o.unit;
+            if let Some(e) = self.list.iter_mut().find(same) {
+                e.state = o.state;
+                e.wanted = o.wanted;
+                e.again = o.again;
+                e.due = o.due;
+                e.restarts = o.restarts;
+            }
+        }
+    }
+
+    /// Whether it is to run, now or as soon as it can.
+    pub fn wanted(&self, i: usize) -> bool {
+        self.list[i].wanted
+    }
+
     fn failed(&mut self, i: usize, status: Option<u64>, now: u64) {
         // its partner is not started for a run that is over
         if let Some(b) = self.list[i].partner {

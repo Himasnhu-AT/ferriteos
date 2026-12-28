@@ -94,6 +94,43 @@ pub enum WireError {
     NoSpace,
 }
 
+/// What the process of a unit tells the service manager, over a capability that is this run's alone. It
+/// brings no capability and gets no answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Told<'a> {
+    /// It does its work from now on (`ready = told`).
+    Ready,
+    /// Its program could not be run.
+    NotRun { why: &'a str },
+}
+
+const TOLD_READY: u8 = 1;
+const TOLD_NOT_RUN: u8 = 2;
+
+impl<'a> Told<'a> {
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
+        let mut o = Out { b: out, n: 0 };
+        match *self {
+            Told::Ready => o.put(&[TOLD_READY])?,
+            Told::NotRun { why } => {
+                o.put(&[TOLD_NOT_RUN])?;
+                o.text(why)?;
+            }
+        }
+        Ok(o.n)
+    }
+
+    pub fn decode(b: &'a [u8]) -> Result<Told<'a>, WireError> {
+        let mut i = In { b };
+        let r = match i.u8()? {
+            TOLD_READY => Told::Ready,
+            TOLD_NOT_RUN => Told::NotRun { why: i.text()? },
+            _ => return Err(WireError::BadOp),
+        };
+        i.end(r)
+    }
+}
+
 const OP_UNIT: u8 = 1;
 const OP_START: u8 = 2;
 const OP_STOP: u8 = 3;

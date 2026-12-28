@@ -48,6 +48,7 @@ pub const SYS_SERVICE: u64 = 104;
 pub const SYS_AUDIT: u64 = 105;
 pub const SYS_LEND: u64 = 106;
 pub const SYS_JOB_LOWER: u64 = 107;
+pub const SYS_UNIT_RECORD: u64 = 108;
 pub const SYS_SPAWN_USER: u64 = 28;
 pub const SYS_SHM_MAP_EXACT: u64 = 29;
 pub const SYS_KILL_JOB: u64 = 30;
@@ -947,6 +948,17 @@ pub fn exec_embedded(name: &str, args: &[&str]) -> i64 {
     }
 }
 
+/// Replaces this process's program with the one whose file's bytes are `image`. `argv[0]` is the file's
+/// absolute path. Capabilities are kept. Returns only on an error (negative).
+pub fn exec_image(image: &[u8], argv: &[&str]) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    let Ok(n) = spawnargs::encode(argv, &mut blob) else {
+        return -22;
+    };
+    let (at, len) = (image.as_ptr() as u64, image.len() as u64);
+    syscall6(SYS_EXEC, [at, len, blob.as_ptr() as u64, n as u64, 0, 0])
+}
+
 /// Starts a thread of this process that runs `entry(arg)` on the stack that ends at `stack_top`
 /// (16-byte aligned, memory the caller mapped). `entry` must end the thread with [thread_exit].
 /// If `tid_word` is not null it is set to 0 and woken when the thread ends: [thread_join] waits on it.
@@ -1467,6 +1479,16 @@ pub fn job_pages() -> (u64, u64) {
 
 /// For [job_lower]: this limit stays as it is.
 pub const SAME: u64 = u64::MAX;
+
+/// Leaves a line in the audit log about a unit: it was started or has ended, as the process `pid` of the
+/// account `uid`. `session`: the login session that asked for that, None if nobody did. Only for the service
+/// manager.
+pub fn unit_record(started: bool, unit: &str, pid: i64, uid: u32, session: Option<u64>) -> i64 {
+    let (at, len) = (unit.as_ptr() as u64, unit.len() as u64);
+    let who = u64::from(uid) << 32 | pid as u64 & 0xffff_ffff;
+    let by = session.unwrap_or(u64::MAX);
+    syscall6(SYS_UNIT_RECORD, [u64::from(started), at, len, who, by, 0])
+}
 
 /// Lowers, for good, how many pages the caller's job may hold and how many live processes it may have.
 /// EPERM unless the caller heads its job.

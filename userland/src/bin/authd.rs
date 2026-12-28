@@ -544,6 +544,17 @@ impl Service {
         if let Some(old) = self.manager.replace(to as u64) {
             cap_close(old);
         }
+        // what the one before this had started has ended with it
+        let of_units: Vec<u64> = self
+            .live
+            .iter()
+            .filter(|l| l.unit.is_some())
+            .map(|l| l.badge)
+            .collect();
+        for badge in of_units {
+            let _ = self.control.unbind(badge);
+            self.live.retain(|l| l.badge != badge);
+        }
     }
 
     /// Lends the session `asker` the way to the service manager, if it is one of root's.
