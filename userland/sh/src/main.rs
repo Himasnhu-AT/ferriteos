@@ -29,7 +29,7 @@ use userland::fs::{File, Fs};
 use userland::tty::Termios;
 use userland::*;
 use ush::history::History;
-use ush::{E, EFAULT, Procs, Program, Res, Shell, Stdio, Stream, Sys};
+use ush::{E, EFAULT, INTERRUPTED as ST_INTERRUPTED, Procs, Program, Res, Shell, Stdio, Stream, Sys};
 use utilspec::{In, Out, Stage};
 
 /// Path of the script the shell runs.
@@ -582,7 +582,12 @@ fn interactive(fs: &Fs, home: &str) -> ! {
     let mut shell = Shell::new();
     // start in the home directory; if it cannot be entered say so and stay in /
     let quoted = alloc::format!("cd '{home}'");
-    if shell.run_line(&mut sys, &quoted) != 0 {
+    let mut entered = ST_INTERRUPTED;
+    while entered == ST_INTERRUPTED {
+        // a ^C that was typed already is for no command yet
+        entered = shell.run_line(&mut sys, &quoted);
+    }
+    if entered != 0 {
         say("sh: cannot enter the home directory; staying in /\n");
     }
     if let Err(why) = shell.set_var("HOME", home) {
@@ -614,14 +619,16 @@ fn interactive(fs: &Fs, home: &str) -> ! {
         match rd.read_line_with(&mut con, true, FOREVER, prompt.as_bytes(), &mut completer) {
             Ok(Done::Line) => {
                 let line = String::from(rd.line());
+                // from here on ^C ends what the line does. That includes the history, which waits for the disk
+                sys.interrupted();
+                if let Some(t) = &sys.term {
+                    t.set(&t.for_commands);
+                }
                 if let Some(h) = &mut history
                     && let Err(e) = h.add(&mut sys, &line)
                 {
                     history_lost(e);
                     history = None;
-                }
-                if let Some(t) = &sys.term {
-                    t.set(&t.for_commands);
                 }
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {

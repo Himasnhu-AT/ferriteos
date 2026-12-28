@@ -541,10 +541,14 @@ impl Shell {
         status
     }
 
-    /// Runs one command line and returns its status (also stored in `self.status`).
+    /// Runs one command line and returns its status (also stored in `self.status`). A ^C that was typed
+    /// since the last [Procs::interrupted] is for this line: nothing of it runs.
     pub fn run_line<P: Procs>(&mut self, sys: &mut P, line: &str) -> i32 {
-        self.stop = false;
-        sys.interrupted(); // what was typed before is not for this line
+        self.stop = sys.interrupted();
+        if self.stop {
+            self.status = INTERRUPTED;
+            return INTERRUPTED;
+        }
         self.run_line_at(sys, None, line)
     }
 
