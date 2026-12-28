@@ -65,7 +65,7 @@ version may change the syscall ABI, the on-disk format and the manifest format.
 - Desktop: background programs outlived their session; a late message from one session could act on the next user's session.
 
 ### Security
-- A user other than root can have at most 192 TCP sockets in all jobs together, so somebody signed in twice cannot take every socket there is.
+- A user other than root can have at most 192 TCP and 42 UDP sockets in all jobs together, so somebody signed in twice cannot take every socket there is.
 - What a program is given can be taken back: `SYS_LEND` (106) lends a capability, and ending the loan closes every copy of it, wherever it was passed on, and ends calls that wait with one. Shared memory cannot be lent.
 - A process can have made at most 128 endpoints, pipes and loans that still exist, and a job 512; a user other than root can have at most 96 processes and 640 threads.
 - Audit log: what the kernel refuses a program (system calls, programs it may not start, memory and message limits, processes it may not end) and every fault that ends one is a line in `/var/log/audit/log`, which only root can read. A program that is refused things in a loop is cut short in the log, counted, and holds nothing up; the first refusal of each call always has its line. The log has a size it cannot grow beyond, and a machine whose disk has no room for one says so and works without. New system call `SYS_AUDIT` (105), for the log's own service only.

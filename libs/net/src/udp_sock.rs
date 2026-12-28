@@ -28,6 +28,8 @@ pub struct Config {
     pub per_process: usize,
     /// Sockets the processes of one job may have at once.
     pub per_job: usize,
+    /// Sockets one user may have at once, over all jobs.
+    pub per_user: usize,
     /// Free sockets that only system processes may take.
     pub system_reserve: usize,
 }
@@ -37,6 +39,7 @@ impl Default for Config {
         Config {
             per_process: MAX_SOCKETS,
             per_job: MAX_SOCKETS,
+            per_user: MAX_SOCKETS,
             system_reserve: 0,
         }
     }
@@ -208,7 +211,11 @@ impl Udp {
         let used = self.socks.iter().filter(|s| s.used);
         let of_process = used.clone().filter(|s| s.owner.process == owner.process);
         let of_job = used.clone().filter(|s| s.owner.job == owner.job);
-        if of_process.count() >= self.cfg.per_process || of_job.count() >= self.cfg.per_job {
+        let of_user = used.clone().filter(|s| s.owner.user == owner.user);
+        if of_process.count() >= self.cfg.per_process
+            || of_job.count() >= self.cfg.per_job
+            || (owner.user.is_some() && of_user.count() >= self.cfg.per_user)
+        {
             return Err(Error::SocketQuota);
         }
         let reserve = if owner.system {

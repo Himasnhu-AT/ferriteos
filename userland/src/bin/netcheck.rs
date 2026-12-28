@@ -15,6 +15,12 @@ use userland::*;
 ///   crowd         256 sockets at once: programs that fill the socket table up to the system reserve
 ///   crowd-member PORT COUNT quota|table
 ///                 opens COUNT sockets, most of them connected pairs, and holds them (run by "crowd")
+///   neighbours    one user's programs hold as many sockets as a user may, TCP and then UDP, and another
+///                 user still gets one
+///   udp-member COUNT
+///                 opens COUNT UDP sockets, gets no other one, and holds them (run by "neighbours")
+///   one-socket tcp|udp refused|granted
+///                 asks for one socket (run by "neighbours")
 ///   udp-echo PORT sends datagrams to a server on the host (the gateway address) that answers each with
 ///                 its bytes in reverse
 ///   lookups       more name lookups in one job than it may have at once, and one of another job, all of
@@ -339,15 +345,16 @@ const PROCESS_SOCKETS: usize = 48;
 const OPEN_TO_ALL: usize = 256;
 /// Sockets the processes of a job may have together, and the processes "crew" shares them among.
 const JOB_SOCKETS: usize = 128;
-/// The kernel's USER_SOCKETS.
+/// The kernel's USER_SOCKETS and USER_UDP_SOCKETS.
 const USER_SOCKETS: usize = 192;
+const USER_UDP_SOCKETS: usize = 42;
 const CREW: usize = 4;
 
 /// Programs take their full quota until the table has only the reserve left, and all of it is held
 /// at the same time; this process, a system process, can still open a socket. Each program is its own
 /// job, since a system process starts it.
 fn crowd() {
-    let members = gather(OPEN_TO_ALL, 7100, None, || {
+    let members = gather(Members::Tcp(7100), OPEN_TO_ALL, None, || {
         let s = net_socket();
         check(s >= 0, "no socket from the reserve for a system process");
         cap_close(s as u64);
@@ -359,22 +366,42 @@ fn crowd() {
 /// other one in any job, and somebody else does.
 fn neighbours() {
     const USER: u32 = 1000;
-    let one_more = |uid: u32, want: &str| {
-        let pid = spawn_user("netcheck", &["one-socket", want], NO_CAP, 0, uid);
+    let one_more = |uid: u32, kind: &str, want: &str| {
+        let pid = spawn_user("netcheck", &["one-socket", kind, want], NO_CAP, 0, uid);
         check(pid >= 0 && wait() == (pid, 0), want);
     };
-    let members = gather(USER_SOCKETS, 7200, Some(USER), || {
-        one_more(USER, "refused");
-        one_more(USER + 1, "granted");
+    let members = gather(Members::Tcp(7200), USER_SOCKETS, Some(USER), || {
+        one_more(USER, "tcp", "refused");
+        one_more(USER + 1, "tcp", "granted");
     });
     uprintln!(
         "netcheck: {USER_SOCKETS} sockets per user in {members} jobs, and another user has some"
     );
+    let members = gather(Members::Udp, USER_UDP_SOCKETS, Some(USER), || {
+        one_more(USER, "udp", "refused");
+        one_more(USER + 1, "udp", "granted");
+    });
+    uprintln!(
+        "netcheck: {USER_UDP_SOCKETS} UDP sockets per user in {members} jobs, and another user has some"
+    );
+}
+
+/// The programs that [gather] starts.
+#[derive(Clone, Copy)]
+enum Members {
+    /// "crowd-member", the first one on this port and each other one on the next.
+    Tcp(u16),
+    /// "udp-member".
+    Udp,
 }
 
 /// Starts programs that take `total` sockets between them, as many each as a process may, calls
 /// `meanwhile` while they all have theirs, and waits for them to end. Returns how many it took.
-fn gather(total: usize, port: u16, uid: Option<u32>, meanwhile: impl FnOnce()) -> usize {
+fn gather(who: Members, total: usize, uid: Option<u32>, meanwhile: impl FnOnce()) -> usize {
+    let each = match who {
+        Members::Tcp(_) => PROCESS_SOCKETS,
+        Members::Udp => PROCESS_UDP_SOCKETS,
+    };
     let ep = ep_create();
     check(ep >= 0, "endpoint");
     let ep = ep as u64;
@@ -382,21 +409,21 @@ fn gather(total: usize, port: u16, uid: Option<u32>, meanwhile: impl FnOnce()) -
     let mut go = [0u64; OPEN_TO_ALL.div_ceil(PROCESS_SOCKETS)];
     let (mut left, mut members) = (total, 0);
     while left > 0 {
-        let count = left.min(PROCESS_SOCKETS);
+        let count = left.min(each);
         let (mut p, mut c) = (NumStr::new(), NumStr::new());
-        let args = [
-            "crowd-member",
-            p.of(usize::from(port) + members),
-            c.of(count),
-            if count == PROCESS_SOCKETS {
-                "quota"
-            } else {
-                "table"
-            },
-        ];
+        let count_arg = c.of(count);
+        let args: &[&str] = match who {
+            Members::Tcp(port) => &[
+                "crowd-member",
+                p.of(usize::from(port) + members),
+                count_arg,
+                if count == each { "quota" } else { "table" },
+            ],
+            Members::Udp => &["udp-member", count_arg],
+        };
         let pid = match uid {
-            None => spawn_args("netcheck", &args, ep, R_SEND),
-            Some(uid) => spawn_user("netcheck", &args, ep, R_SEND, uid),
+            None => spawn_args("netcheck", args, ep, R_SEND),
+            Some(uid) => spawn_user("netcheck", args, ep, R_SEND, uid),
         };
         check(pid >= 0, "spawn a crowd member");
         // it answers when it holds its sockets, with the capability to let it go on
@@ -1018,8 +1045,11 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
             exit(0)
         }
         "one-socket" => {
-            let s = net_socket();
-            let as_wanted = match a.get(1) {
+            let s = match a.get(1) {
+                Some("udp") => net_udp(),
+                _ => net_socket(),
+            };
+            let as_wanted = match a.get(2) {
                 Some("refused") => s == EMFILE,
                 _ => s >= 0,
             };
@@ -1043,6 +1073,18 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                 _ => exit(2),
             }
         }
+        "udp-member" => match a.get(1).and_then(parse_port).map(usize::from) {
+            Some(count @ 1..=PROCESS_UDP_SOCKETS) => {
+                for _ in 0..count {
+                    udp_socket();
+                }
+                // the last one has fewer than a process may: it is the user who has them all
+                expect("one UDP socket too many", net_udp(), EMFILE);
+                report_and_wait();
+                exit(0)
+            }
+            _ => exit(2),
+        },
         "lookups" => {
             lookups();
             exit(0)

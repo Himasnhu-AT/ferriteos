@@ -665,6 +665,7 @@ else
   echo "$out" | grep -q "^netcheck: 256 sockets at once in 6 programs"
   # one user's jobs stop at three quarters of those, and another user still gets one
   echo "$out" | grep -q "^netcheck: 192 sockets per user in 4 jobs, and another user has some"
+  echo "$out" | grep -q "^netcheck: 42 UDP sockets per user in 3 jobs, and another user has some"
   # four processes of one job share its quota; a fork that accepts on its parent's listener is charged
   echo "$out" | grep -q "^netcheck: 128 TCP and 32 UDP sockets per job, and an accepted one counts for who accepts"
   echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"

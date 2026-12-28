@@ -17,7 +17,7 @@ use net::udp_sock::{self, UdpId};
 use net::{Error, Ipv4, Owner, Stack, eth, stack::Completion};
 use sandbox::quota::{
     JOB_SOCKETS, JOB_UDP_SOCKETS, PROCESS_SOCKETS, PROCESS_UDP_SOCKETS, SOCKET_RESERVE,
-    UDP_SOCKET_RESERVE, USER_SOCKETS,
+    UDP_SOCKET_RESERVE, USER_SOCKETS, USER_UDP_SOCKETS,
 };
 use spin::Mutex;
 
@@ -337,6 +337,7 @@ fn enable_udp(stack: &mut Stack) {
     let cfg = udp_sock::Config {
         per_process: PROCESS_UDP_SOCKETS,
         per_job: JOB_UDP_SOCKETS,
+        per_user: USER_UDP_SOCKETS,
         system_reserve: UDP_SOCKET_RESERVE,
     };
     match stack.enable_udp(cfg, Box::leak(socks.into_boxed_slice()), s) {

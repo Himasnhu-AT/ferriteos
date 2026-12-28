@@ -306,6 +306,7 @@ fn a_table_has_limits_and_a_reserve() {
         per_process: 2,
         per_job: 3,
         system_reserve: 2,
+        ..Config::default()
     };
     let mut u = Udp::new(cfg, socks(6, QUEUE), [1; 32]).unwrap();
     let a = u.open(owner(1, 1, false)).unwrap();
@@ -326,6 +327,36 @@ fn a_table_has_limits_and_a_reserve() {
     assert_eq!(u.bind(a, [0; 4], 5), Err(Error::BadSocket));
     assert_eq!(u.recv(a, &mut []), Err(Error::BadSocket));
     assert_eq!(u.in_use(), 6);
+}
+
+#[test]
+fn a_user_is_limited_over_all_jobs() {
+    let cfg = Config {
+        per_job: 3,
+        per_user: 4,
+        ..Config::default()
+    };
+    let mut u = Udp::new(cfg, socks(12, QUEUE), [1; 32]).unwrap();
+    let of = |job: u32, user| Owner {
+        user,
+        ..owner(job, job, false)
+    };
+    let (alice, bob) = (Some(1000), Some(1001));
+    let first = u.open(of(7, alice)).unwrap();
+    for job in [7, 7, 8] {
+        u.open(of(job, alice)).unwrap();
+    }
+    assert_eq!(u.open(of(8, alice)), Err(Error::SocketQuota));
+    assert_eq!(u.open(of(9, alice)), Err(Error::SocketQuota));
+    // another user, and those without a limit, do not notice
+    u.open(of(10, bob)).unwrap();
+    for job in 20..25 {
+        u.open(of(job, None)).unwrap();
+    }
+    // one of its own goes, in whichever job, and there is room for one
+    u.close(first).unwrap();
+    u.open(of(9, alice)).unwrap();
+    assert_eq!(u.open(of(9, alice)), Err(Error::SocketQuota));
 }
 
 #[test]
