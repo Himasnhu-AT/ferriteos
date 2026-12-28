@@ -778,8 +778,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: " && feed 'alice\n'
     await "Password: " && feed 'wonderland\n'
     await "login: starting a session for alice" 90
-    # the third line from the end of the last session
-    await '$ ' && feed '\033[A\033[A\033[A\n'
+    # the fourth line from the end of the last session (exit, typed twice, is there once)
+    await '$ ' && feed '\033[A\033[A\033[A\033[A\n'
     # the same file read twice, with the page cache counters before, between and after (one line: each
     # line typed is written to the history file)
     await '$ ' && feed 'df; cksum persist-token; df; cksum persist-token; df\n'
