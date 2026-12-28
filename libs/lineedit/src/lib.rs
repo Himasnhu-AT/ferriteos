@@ -28,9 +28,9 @@
 //!   navigation is refused (bell) while the line carries a rejection mark (^U first). Without
 //!   history, Up and Down are consumed without effect and ^P and ^N are control rejects.
 //! - Tab completion is opt-in ([LineEditor::set_completion], [LineReader::read_line_with]): the
-//!   word before the cursor (it starts after a space or one of ; | & < >) goes to a [Completer]. A
-//!   word containing a quote, backslash, dollar, backtick or glob character is never completed
-//!   (bell). Candidates must start with the word, else the completer is faulty (bell, no change).
+//!   word before the cursor (it starts after a space or one of the characters ;|&<>( ) goes to a
+//!   [Completer], with the line in front of it. A word containing a quote, backslash, dollar,
+//!   backtick or glob character is never completed (bell). Candidates must start with the word, else the completer is faulty (bell, no change).
 //!   No candidate: bell. A common prefix longer than the word is inserted; a single candidate is
 //!   inserted plus a space unless it ends with '/'. Otherwise the candidates are listed and the
 //!   prompt and line redrawn. An insert that would exceed the limit is refused with a bell.
@@ -43,7 +43,7 @@ pub const CAP: usize = 1024;
 /// Number of lines the history keeps.
 pub const HISTORY_MAX: usize = 16;
 /// Most candidates a [Matches] holds.
-pub const MATCHES_MAX: usize = 32;
+pub const MATCHES_MAX: usize = 64;
 /// Longest candidate a [Matches] accepts, in bytes.
 pub const MATCH_LEN: usize = 64;
 
@@ -271,11 +271,11 @@ impl Matches {
 
 /// Supplies completions for the word before the cursor.
 pub trait Completer {
-    /// Pushes every candidate for word into out. Each candidate is a full replacement for the word
-    /// and must start with it. Err means the completer could not produce candidates (a bell, no
-    /// change).
+    /// Pushes every candidate for word into out; before is the line up to the word. Each candidate
+    /// is a full replacement for the word and must start with it. Err means the completer could not
+    /// produce candidates (a bell, no change).
     #[allow(clippy::result_unit_err)]
-    fn complete(&mut self, word: &str, out: &mut Matches) -> Result<(), ()>;
+    fn complete(&mut self, before: &str, word: &str, out: &mut Matches) -> Result<(), ()>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,7 +324,7 @@ impl History {
 struct Refused;
 
 fn is_word_sep(b: u8) -> bool {
-    matches!(b, b' ' | b';' | b'|' | b'&' | b'<' | b'>')
+    matches!(b, b' ' | b';' | b'|' | b'&' | b'<' | b'>' | b'(')
 }
 
 pub struct LineEditor {
@@ -645,14 +645,16 @@ impl LineEditor {
         }
         let wl = self.cur - start;
         let mut wbuf = [0u8; CAP];
-        wbuf[..wl].copy_from_slice(&self.buf[start..self.cur]);
-        let word = &wbuf[..wl];
+        wbuf[..self.cur].copy_from_slice(&self.buf[..self.cur]);
+        let (before, word) = wbuf[..self.cur].split_at(start);
         if word.iter().any(|b| b"'\"\\$\x60*?[".contains(b)) {
             return Err(Refused);
         }
+        let before = core::str::from_utf8(before).map_err(|_| Refused)?;
         let word_str = core::str::from_utf8(word).map_err(|_| Refused)?;
         let mut m = Matches::new();
-        completer.complete(word_str, &mut m).map_err(|()| Refused)?;
+        let asked = completer.complete(before, word_str, &mut m);
+        asked.map_err(|()| Refused)?;
         // a candidate that does not extend the word is a bug in the completer
         if m.iter_bytes().any(|c| !c.starts_with(word)) {
             return Err(Refused);
@@ -1549,7 +1551,7 @@ mod tests {
     struct Words(&'static [&'static str]);
 
     impl Completer for Words {
-        fn complete(&mut self, word: &str, out: &mut Matches) -> Result<(), ()> {
+        fn complete(&mut self, _: &str, word: &str, out: &mut Matches) -> Result<(), ()> {
             for w in self.0 {
                 if w.starts_with(word) {
                     out.push(w).map_err(|_| ())?;
@@ -1559,15 +1561,17 @@ mod tests {
         }
     }
 
-    /// Records the words it was asked about and returns fixed candidates.
+    /// Records what it was asked about and returns fixed candidates.
     struct Rec {
         words: Vec<String>,
+        before: Vec<String>,
         give: Result<Vec<&'static str>, ()>,
     }
 
     impl Completer for Rec {
-        fn complete(&mut self, word: &str, out: &mut Matches) -> Result<(), ()> {
+        fn complete(&mut self, before: &str, word: &str, out: &mut Matches) -> Result<(), ()> {
             self.words.push(String::from(word));
+            self.before.push(String::from(before));
             for c in self.give.clone()? {
                 out.push(c).map_err(|_| ())?;
             }
@@ -2198,6 +2202,7 @@ mod tests {
             (b"a<st\t", "st"),
             (b"a>st\t", "st"),
             (b"a&&st\t", "st"),
+            (b"a $(st\t", "st"),
             (b"\t", ""),
             (b"ls \t", ""),
             (b"ab cd\x1b[D\t", "c"),
@@ -2206,10 +2211,14 @@ mod tests {
             ed.set_completion(true);
             let mut rec = Rec {
                 words: Vec::new(),
+                before: Vec::new(),
                 give: Ok(Vec::new()),
             };
             drive(&mut ed, inp, &mut rec, b"");
             assert_eq!(rec.words, [word], "{inp:?}");
+            // up to the cursor, the line is what stands before the word and the word
+            let typed = [&rec.before[0][..], word].concat();
+            assert!(ed.line().starts_with(&typed), "{inp:?}: {typed:?}");
         }
     }
 
@@ -2220,6 +2229,7 @@ mod tests {
             ed.set_completion(true);
             let mut rec = Rec {
                 words: Vec::new(),
+                before: Vec::new(),
                 give: Ok(std::vec!["x"]),
             };
             let inp = [b'a', c, b'b', b'\t'];
@@ -2232,6 +2242,7 @@ mod tests {
         ed.set_completion(true);
         let mut rec = Rec {
             words: Vec::new(),
+            before: Vec::new(),
             give: Ok(Vec::new()),
         };
         drive(&mut ed, b"a'b c\t", &mut rec, b"");
@@ -2245,6 +2256,7 @@ mod tests {
             ed.set_completion(true);
             let mut rec = Rec {
                 words: Vec::new(),
+                before: Vec::new(),
                 give: Ok(give.clone()),
             };
             let (echo, _) = drive(&mut ed, b"ab\t", &mut rec, b"");
@@ -2256,6 +2268,7 @@ mod tests {
         ed.set_completion(true);
         let mut rec = Rec {
             words: Vec::new(),
+            before: Vec::new(),
             give: Err(()),
         };
         let (echo, _) = drive(&mut ed, b"ab\t", &mut rec, b"");
@@ -2293,6 +2306,7 @@ mod tests {
         ed.set_echo(false);
         let mut rec = Rec {
             words: Vec::new(),
+            before: Vec::new(),
             give: Ok(std::vec!["abc"]),
         };
         let (echo, out) = drive(&mut ed, b"ab\t\n", &mut rec, b"p");
@@ -2315,7 +2329,7 @@ mod tests {
         assert_eq!(m.push("one more"), Err(MatchesFull::Full));
         assert_eq!(m.len(), MATCHES_MAX);
         assert_eq!(m.iter().next(), Some("c0"));
-        assert_eq!(m.iter().last(), Some("c31"));
+        assert_eq!(m.iter().last(), Some("c63"));
         let mut m = Matches::new();
         let ok = "x".repeat(MATCH_LEN);
         assert_eq!(m.push(&ok), Ok(()));
@@ -2378,6 +2392,7 @@ mod tests {
         );
         let mut rec = Rec {
             words: Vec::new(),
+            before: Vec::new(),
             give: Ok(std::vec!["abc"]),
         };
         let mut con = Script::new(std::vec![Ok(b"a\tb\n".to_vec())]);

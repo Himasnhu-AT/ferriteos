@@ -540,7 +540,7 @@ fn ambiguous_standard_error_redirects_are_refused() {
 fn file_name_completion() {
     let mut t = T::new();
     t.out("mkdir /d /d/sub /d/.hid; touch /d/apple /d/avocado /d/banana /d/.dot '/d/a b' /d/sub/inner");
-    let mut c = |cwd: &str, w: &str| ush::complete::candidates(&mut t.sys, cwd, w).unwrap();
+    let mut c = |cwd: &str, w: &str| ush::complete::files(&mut t.sys, cwd, w).unwrap();
     assert_eq!(c("/", "d/a"), ["d/apple", "d/avocado"]);
     assert_eq!(c("/d", "a"), ["apple", "avocado"]);
     assert_eq!(c("/d", "ap"), ["apple"]);
@@ -556,8 +556,51 @@ fn file_name_completion() {
     assert!(c("/d", "zzz").is_empty());
     assert!(c("/d", "a'").is_empty());
     assert!(c("/d", "a$").is_empty());
-    assert!(ush::complete::candidates(&mut t.sys, "/", "d/sub/inner/x").is_err());
-    assert!(ush::complete::candidates(&mut t.sys, "/", "nodir/a").is_err());
+    assert!(ush::complete::files(&mut t.sys, "/", "d/sub/inner/x").is_err());
+    assert!(ush::complete::files(&mut t.sys, "/", "nodir/a").is_err());
+}
+
+#[test]
+fn command_name_completion() {
+    let mut t = T::new();
+    t.out("mkdir /d; touch /d/hello /d/upper");
+    let mut c = |before: &str, word: &str| {
+        ush::complete::candidates(&mut t.sys, "/d", before, word).unwrap()
+    };
+    // programs and built-ins, sorted, wherever a command starts
+    for before in [
+        "",
+        "  ",
+        "ls;",
+        "ls ; ",
+        "ls | ",
+        "ls && ",
+        "sleep 1 & ",
+        "a || ",
+        "echo $(",
+    ] {
+        assert_eq!(c(before, "upt"), ["uptime"], "{before:?}");
+        assert_eq!(c(before, "he"), ["head", "help"], "{before:?}");
+        assert!(c(before, "hello").is_empty(), "{before:?}");
+    }
+    // files everywhere else
+    for before in [
+        "cat ", "cat a ", "ls > ", "ls >", "cat < ", "ls 2>", "ls 2>& ",
+    ] {
+        assert_eq!(c(before, "up"), ["upper"], "{before:?}");
+        assert_eq!(c(before, "he"), ["hello"], "{before:?}");
+    }
+    // a word with a slash is a path, also in front
+    assert_eq!(c("", "/d/u"), ["/d/upper"]);
+    // the names are those that run, and the editor can hold all of them at once
+    let all = c("", "");
+    let known = utilspec::UTILITIES.len();
+    assert!(all.len() > known && all.is_sorted());
+    assert!(all.len() <= 64 && all.contains(&"cd".into()) && all.contains(&"cat".into()));
+    for name in all {
+        let (_, o) = t.run(&format!("{name} /none /none | cat"));
+        assert!(!o.contains("command not found"), "{name}: {o}");
+    }
 }
 
 #[test]

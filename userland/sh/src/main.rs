@@ -371,17 +371,18 @@ fn parse_args(ptr: usize, len: usize) -> Option<Mode> {
     }
 }
 
-/// Tab completion: file names, relative to the shell's working directory.
-struct FileCompleter<'a, 'b> {
+/// Tab completion: command names, and file names relative to the shell's working directory.
+struct ShellCompleter<'a, 'b> {
     sys: &'b mut UserSys<'a>,
     cwd: &'b str,
 }
 
-impl Completer for FileCompleter<'_, '_> {
-    fn complete(&mut self, word: &str, out: &mut Matches) -> Result<(), ()> {
+impl Completer for ShellCompleter<'_, '_> {
+    fn complete(&mut self, before: &str, word: &str, out: &mut Matches) -> Result<(), ()> {
         // a directory that cannot be read, more names than fit, or a name too long for the list:
         // the editor rings the bell and changes nothing
-        for name in ush::complete::candidates(self.sys, self.cwd, word).map_err(|_| ())? {
+        let names = ush::complete::candidates(self.sys, self.cwd, before, word);
+        for name in names.map_err(|_| ())? {
             out.push(&name).map_err(|_| ())?;
         }
         Ok(())
@@ -423,7 +424,7 @@ fn interactive_on<C: lineedit::Console>(
     let mut rd = LineReader::with_history(MAX_LINE);
     loop {
         say(prompt);
-        let mut completer = FileCompleter {
+        let mut completer = ShellCompleter {
             sys: &mut sys,
             cwd: &shell.cwd,
         };
