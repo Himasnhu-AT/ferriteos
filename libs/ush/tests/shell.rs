@@ -4,13 +4,45 @@ use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
 use std::{
-    cell::RefCell,
+    alloc::{GlobalAlloc, Layout, System},
+    cell::{Cell, RefCell},
     collections::VecDeque,
     rc::{Rc, Weak},
 };
 use ush::{ECHILD, ESRCH, Procs, Res, Shell, Streams, Sys};
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
+
+/// Counts what each thread has on the heap; a test runs in a thread of its own.
+struct Counting;
+thread_local! {
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(n: isize) {
+    LIVE.set(LIVE.get() + n);
+    PEAK.set(PEAK.get().max(LIVE.get()));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters need no memory and no
+// destructor.
+unsafe impl GlobalAlloc for Counting {
+    // SAFETY: the contract is the system allocator's, which the call is passed on to.
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        // SAFETY: the caller's layout, passed on.
+        unsafe { System.alloc(l) }
+    }
+    // SAFETY: as for `alloc`.
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        // SAFETY: `p` came from `alloc` above with this layout.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 type Buf = Rc<RefCell<Vec<u8>>>;
 
@@ -428,6 +460,28 @@ impl T {
         self.sys.write(&f, 0, data).unwrap();
         self.sys.close(f).unwrap();
     }
+}
+
+/// The shell has a heap of 2 MiB. Every level of a nested `$(...)` runs while the ones around it wait, so
+/// none may hold a copy of the commands inside it.
+#[test]
+fn nested_assignments_do_not_copy_the_line() {
+    let line = format!(
+        "{}: {}{}{}\n",
+        "x=$(".repeat(7),
+        "$(a) ".repeat(730),
+        "b".repeat(55_000),
+        ")".repeat(7)
+    );
+    assert!(line.len() < 64 << 10);
+    let mut t = T::new();
+    t.put("/deep.sh", line.as_bytes());
+    let before = LIVE.get();
+    PEAK.set(before);
+    let (_, o) = t.run("sh /deep.sh");
+    let peak = PEAK.get() - before;
+    assert!(o.contains("a: command not found"), "{o:.200}");
+    assert!(peak < 1536 << 10, "{peak} bytes");
 }
 
 #[test]
@@ -1930,6 +1984,30 @@ fn scripts() {
     // too big
     t.put("/long.sh", "echo x\n".repeat(10_000).as_bytes());
     t.fails("sh /long.sh", 1, "larger than the 65536-byte limit");
+}
+
+#[test]
+fn a_line_with_too_many_words_is_not_run() {
+    let mut t = T::new();
+    let many = ["echo first\n", &"a;".repeat(32_750), "\necho last\n"].concat();
+    t.put("/many.sh", many.as_bytes());
+    let (s, o) = t.run("sh /many.sh");
+    let why = "sh: /many.sh:2: syntax error: more than 1500 words and operators";
+    assert!(o.starts_with(&format!("first\n{why}")), "{o}");
+    assert!(o.ends_with("\nlast\n"), "{o}");
+    assert_eq!((s, o.lines().count()), (0, 3), "{o}");
+    // the lines that wait for a script to end count too, and no longer
+    let long = ["false && echo", &" a".repeat(1200), "\n"].concat();
+    t.put("/inner.sh", long.as_bytes());
+    t.put("/outer.sh", ["sh /inner.sh; ", &long].concat().as_bytes());
+    for _ in 0..2 {
+        assert_eq!(t.run("sh /inner.sh"), (1, String::new()));
+        let o = t.run("sh /outer.sh").1;
+        assert!(
+            o.starts_with("sh: /inner.sh:1: syntax error: more than"),
+            "{o}"
+        );
+    }
 }
 
 #[test]
