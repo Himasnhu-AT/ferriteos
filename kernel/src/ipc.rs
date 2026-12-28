@@ -35,6 +35,9 @@ pub const R_MAP: u8 = 8;
 pub const R_WRITE: u8 = 16;
 /// Socket capability: connect, bind and listen (a socket handed on without it can only move data).
 pub const R_CONNECT: u8 = 32;
+/// Terminal capability: change its settings, its size and its foreground group, throw away what waits, and
+/// take it for a session. A handle for output alone has it not.
+pub const R_CONTROL: u8 = 64;
 
 pub const MAX_MSG: usize = 256;
 const MAX_CAPS: usize = 64;
@@ -264,6 +267,8 @@ pub enum Obj {
     Shm(Arc<Shm>),
     /// One end of a byte pipe (see [crate::pipe]).
     Pipe(Arc<crate::pipe::End>),
+    /// One side of a terminal (see [crate::tty]).
+    Tty(Arc<crate::tty::End>),
     /// Standard input or output of the console, as a capability (see [Console]).
     Console(Console),
     /// The service registry, for the names in the scope: R_RECV to register, R_SEND to connect (see
@@ -504,6 +509,40 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
     }
 }
 
+/// Registers the thread `me` as a receiver, as a receive does. None if it receives on too many endpoints
+/// already: the receive would fail. True if it was not registered before.
+pub fn serve(ep: &EpRef, me: u32) -> Option<bool> {
+    let d = sched::irq_save();
+    let r = serve_locked(&ep.ep, &mut ep.ep.lock(), me);
+    sched::irq_restore(d);
+    r
+}
+
+fn serve_locked(ep: &Arc<Ep>, e: &mut Endpoint, me: u32) -> Option<bool> {
+    if e.servers.contains(&me) {
+        return Some(false);
+    }
+    if !sched::note_serving(ep) {
+        return None;
+    }
+    e.servers.push(me);
+    Some(true)
+}
+
+/// Takes back what [serve] has just done, for a thread that does not come to receive after all. Its end
+/// would otherwise count as the end of a server, and an answer to another thread at this endpoint would
+/// be refused.
+pub fn serves_no_more(ep: &EpRef, me: u32) {
+    let d = sched::irq_save();
+    let mut e = ep.ep.lock();
+    if !e.served {
+        e.servers.retain(|&s| s != me);
+        sched::forget_serving(&ep.ep);
+    }
+    drop(e);
+    sched::irq_restore(d);
+}
+
 /// Blocks until a message arrives. The caller must have checked that a capability slot is free. With
 /// `reply` the caller waits for an answer to a request of its own, and the wait also ends (PeerDead)
 /// once every capability that can send on the endpoint is in the caller's own table. A `glance` also ends
@@ -537,11 +576,8 @@ fn recv_masked(
     glance: bool,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
-    if !e.servers.contains(&me) {
-        if !sched::note_serving(ep) {
-            return Err(IpcError::TooMany);
-        }
-        e.servers.push(me);
+    if serve_locked(ep, &mut e, me).is_none() {
+        return Err(IpcError::TooMany);
     }
     e.last_looker = Some(me);
     if !e.lookers.contains(&me) {

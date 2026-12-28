@@ -1122,6 +1122,42 @@ fn prepare_scenario(ep: u64, interactive: bool) -> (Fs, Option<AppControl>) {
     (fs, apps)
 }
 
+/// A client of authd that never takes its answer, as one that is stopped, keeps the next one waiting for
+/// one answer's time (2 s) and no longer.
+#[cfg(feature = "selftest")]
+fn authd_serves_the_next(authd: u64) {
+    let reply_cap = || {
+        let ep = ep_create();
+        check(ep >= 0, "no reply endpoint");
+        let tx = cap_derive(ep as u64, R_SEND | R_GRANT);
+        check(tx >= 0, "cannot derive a reply capability");
+        (ep as u64, tx as u64)
+    };
+    let (silent, tx) = reply_cap();
+    check(
+        send_timeout(authd, b"no request", tx, 5000) == 0,
+        "authd did not take a request",
+    );
+    cap_close(tx);
+    let (mine, tx) = reply_cap();
+    let mut b = [0u8; authproto::MAX_MSG];
+    let t0 = uptime_ms();
+    let (n, _) = call(authd, b"no request", tx, mine, &mut b, 10_000);
+    let waited = uptime_ms() - t0;
+    cap_close(tx);
+    let answered = n > 0
+        && matches!(authproto::Reply::decode(&b[..n as usize]),
+            Ok(r) if r.status == authproto::Status::BadRequest);
+    check(answered, "authd serves nobody behind a silent client");
+    // twice the time would be 4 s
+    check(
+        waited < 3500,
+        "a silent client costs more than one answer's time",
+    );
+    cap_close(silent);
+    cap_close(mine);
+}
+
 /// Waits for the one session of the scenario to end and checks, as root, what it left behind.
 #[cfg(feature = "selftest")]
 fn check_scenario(
@@ -1193,6 +1229,7 @@ fn check_scenario(
     accounts_test(fs, auth_ep);
     big_program_test(fs);
     file_map_test(fs);
+    authd_serves_the_next(auth_ep);
     check(
         kill(authd) == 0 && kill(vfsd) == 0,
         "cannot stop the services",

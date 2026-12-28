@@ -51,6 +51,7 @@ dependencies = [
  "net",
  "persist",
  "tls",
+ "tty",
  "vfs",
 ]
 
@@ -78,6 +79,10 @@ dependencies = [
  "libc",
  "r-efi",
 ]
+
+[[package]]
+name = "jobctl"
+version = "0.1.0"
 
 [[package]]
 name = "jobserver"
@@ -138,10 +143,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "termios"
+version = "0.1.0"
+
+[[package]]
 name = "tls"
 version = "0.1.0"
 dependencies = [
  "crypto",
+]
+
+[[package]]
+name = "tty"
+version = "0.1.0"
+dependencies = [
+ "jobctl",
+ "termios",
 ]
 
 [[package]]
