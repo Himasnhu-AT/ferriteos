@@ -14,6 +14,11 @@ use units::wire::{MAX_WHY, Told};
 use userland::fs::{Fs, FsError};
 use userland::*;
 
+/// The library with the messages of the service manager can allocate, so there must be an allocator. What
+/// is used of it here does not, and this one has no memory to give.
+#[global_allocator]
+static NO_HEAP: linked_list_allocator::LockedHeap = linked_list_allocator::LockedHeap::empty();
+
 const FILES: u64 = 0;
 const MANAGER: u64 = 1;
 

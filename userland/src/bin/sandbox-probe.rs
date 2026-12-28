@@ -79,6 +79,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("impostor"), _) => authority::impostor(),
         (Some("borrower"), what) => lending::borrower(what.unwrap_or("")),
         (Some("passer"), _) => lending::passer(),
+        (Some("hander"), _) => lending::hander(),
+        (Some("finds-manager"), _) => lending::finds_manager(),
         (Some("hoarder"), _) => lending::hoarder(),
         (Some("hoarders"), _) => lending::hoarders(),
         (Some("gives-up"), _) => lending::gives_up(),

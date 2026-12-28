@@ -305,6 +305,7 @@ fn check_installed(m: &mut Machine, when: &str) {
         ("/var", 0o755, 0, 0, None),
         ("/var/lib", 0o755, 0, 0, None),
         (sysfs::STATE_DIR, 0o700, 50, 50, None),
+        (sysfs::UNITS_DIR, 0o755, 0, 0, None),
         ("/etc/installed", 0o644, 0, 0, Some("installed\n".into())),
     ];
     for (path, mode, uid, gid, text) in want {
@@ -332,7 +333,11 @@ fn check_installed(m: &mut Machine, when: &str) {
         .map(|(n, _)| n)
         .filter(|n| n != "." && n != "..")
         .collect();
-    assert_eq!(names, ["group", "installed", "passwd", "shadow"], "{when}");
+    assert_eq!(
+        names,
+        ["group", "installed", "passwd", "shadow", "units"],
+        "{when}"
+    );
 }
 
 #[test]
@@ -419,6 +424,7 @@ fn a_disk_from_before_the_login_service_had_a_directory_gets_one() {
         install(&mut m).unwrap();
         m.server.vfs_mut().rmdir("/", sysfs::STATE_DIR).unwrap();
         m.server.vfs_mut().rmdir("/", "/var/lib").unwrap();
+        m.server.vfs_mut().rmdir("/", sysfs::UNITS_DIR).unwrap();
         m.server.vfs_mut().commit().unwrap();
         m.requests = 0;
         m.budget = cut;

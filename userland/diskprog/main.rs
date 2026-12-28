@@ -6,11 +6,16 @@
 //! its first argument it prints nothing and reports through its exit status:
 //! bits 0..2 its class, bit 2 "the block device is refused", bit 3 "the network is refused",
 //! bit 4 "the console is refused", bit 5 "it is confined", bits 8.. its uid.
+//!
+//! As the program of a unit (libs/units): `serve` tells the service manager that it is ready and stays
+//! until it is ended, `crash` ends with status 3.
 #![no_std]
 #![no_main]
 
 const SYS_WRITE: u64 = 1;
 const SYS_EXIT: u64 = 2;
+const SYS_SEND: u64 = 7;
+const SYS_SLEEP: u64 = 15;
 const SYS_NET_INFO: u64 = 19;
 const SYS_SANDBOX_INFO: u64 = 21;
 const SYS_CONSOLE_CAP: u64 = 25;
@@ -18,10 +23,14 @@ const SYS_BLK_OPEN: u64 = 60;
 const EPERM: i64 = -1;
 
 fn syscall(n: u64, a0: u64, a1: u64, a2: u64) -> (i64, u64) {
+    syscall5(n, [a0, a1, a2, 0, 0])
+}
+
+fn syscall5(n: u64, [a0, a1, a2, a3, a4]: [u64; 5]) -> (i64, u64) {
     let (r0, r1);
     // SAFETY: a system call; the pointers among the arguments are valid for the lengths passed.
     unsafe {
-        core::arch::asm!("svc #0", inlateout("x0") a0 => r0, inlateout("x1") a1 => r1, in("x2") a2, in("x8") n);
+        core::arch::asm!("svc #0", inlateout("x0") a0 => r0, inlateout("x1") a1 => r1, in("x2") a2, in("x3") a3, in("x4") a4, in("x8") n);
     }
     (r0, r1)
 }
@@ -88,6 +97,22 @@ pub extern "C" fn _start(ptr: *const u8, len: usize) -> ! {
         let bits = [blk, net, console, confined];
         let refused = bits.iter().rev().fold(0, |n, b| n << 1 | u64::from(*b));
         exit(class as u64 | refused << 2 | uid << 8)
+    }
+    match args.split(|b| *b == 0).next() {
+        Some(b"serve") => {
+            // handle 1 is a unit's way to the service manager; the message is units::wire::Told::Ready
+            let ready = [1u8];
+            let message = ready.as_ptr() as u64;
+            let sent = syscall5(SYS_SEND, [1, message, 1, u64::MAX, 5000]).0;
+            if sent != 0 {
+                exit(4)
+            }
+            loop {
+                syscall(SYS_SLEEP, 1000, 0, 0);
+            }
+        }
+        Some(b"crash") => exit(3),
+        _ => {}
     }
     let mut line = Line {
         buf: [0; 512],

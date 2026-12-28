@@ -19,6 +19,7 @@ fsproto = { path = "../fsproto", version = "0.1.0" }
 [dev-dependencies]
 fsserver = { path = "../fsserver", version = "0.1.0" }
 ffs = { path = "../ffs", version = "0.1.0" }
+sandbox = { path = "../sandbox", version = "0.1.0" }
 persist = { path = "../persist", version = "0.1.0" }
 vfs = { path = "../vfs", version = "0.1.0" }
 

@@ -23,6 +23,7 @@ pub fn run() {
     waits_end();
     idle_copies_are_dropped();
     passed_on();
+    handed_over_once();
     objects_are_limited();
     jobs_are_held_to_what_they_kept();
 }
@@ -128,6 +129,11 @@ fn made_from_a_loan() {
     let client = service_connect(narrow, "probe-lent") as u64;
     if peer_dead(client) != 0 {
         fail(334, "no service through a lent registry");
+    }
+    let caps = [(REGISTRY, R_SEND)];
+    let pid = spawn_caps_user("sandbox-probe", &["finds-manager"], &caps, UID);
+    if pid < 0 || reap() != HELD as i64 {
+        fail(393, "a user's process looked for the service manager's way");
     }
     // with every right a provider needs, so that nothing but the loan speaks against it
     let (lent, end_lent) = lend(ep, R_SEND | R_RECV | R_GRANT);
@@ -308,6 +314,50 @@ fn passed_on() {
     for h in [ep, r, w, end] {
         cap_close(h);
     }
+}
+
+/// What may be handed over once arrives without the right to do that again.
+fn handed_over_once() {
+    let ep = endpoint();
+    let Ok((r, w)) = pipe() else {
+        fail(389, "no pipe")
+    };
+    let kept = cap_derive(w, R_SEND) as u64;
+    if cap_derive(kept, R_SEND | R_HAND) != EPERM {
+        fail(390, "a right to hand something over was made from nothing");
+    }
+    let caps = [(ep, R_SEND), (w, R_SEND | R_HAND)];
+    let pid = spawn_caps_user("sandbox-probe", &["hander"], &caps, UID);
+    let (n, got) = recv_timeout(ep, &mut [0u8; 256], 10_000);
+    if pid < 0 || n != 1 || got < 0 || reap() != HELD as i64 {
+        fail(391, "a capability could not be handed over in a message");
+    }
+    let got = got as u64;
+    if stream_write(got, b"x", 0) != 1
+        || cap_derive(got, R_SEND | R_HAND) != EPERM
+        || cap_derive(got, R_SEND | R_GRANT) != EPERM
+        || send_timeout(ep, b"x", got, 0) != EPERM
+    {
+        fail(392, "what was handed over once can be handed over again");
+    }
+    for h in [ep, r, w, kept, got] {
+        cap_close(h);
+    }
+}
+
+/// Mode `hander`: handle 1 may be handed over in a message, but to no program that this one starts.
+pub fn hander() -> ! {
+    if spawn_args("sandbox-probe", &["nap"], 1, R_SEND) != EPERM {
+        exit(1)
+    }
+    passer()
+}
+
+/// Mode `finds-manager`: the service manager's way to the login service is for no user's process,
+/// whatever that was handed.
+pub fn finds_manager() -> ! {
+    let found = service_connect(0, "svcd");
+    exit(if found == EPERM { HELD } else { 1 })
 }
 
 /// Mode `passer`: sends handle 1 to the endpoint at handle 0.

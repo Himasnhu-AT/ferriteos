@@ -22,6 +22,16 @@ use userland::*;
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+#[path = "demo/units.rs"]
+mod services;
+
+/// The library with the messages of the service manager can allocate, so there must be an allocator. What
+/// is used of it here does not, and this one has no memory to give.
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+#[global_allocator]
+static NO_HEAP: linked_list_allocator::LockedHeap = linked_list_allocator::LockedHeap::empty();
+
 /// Pids of the services started so far, so a failure can stop them (a process left behind would
 /// outlive the test).
 static SERVICES: [AtomicI64; 2] = [const { AtomicI64::new(-1) }; 2];
@@ -1205,6 +1215,7 @@ fn accounts_test(fs: &Fs, auth_ep: u64) {
     for c in [old, users_way, way] {
         cap_close(c);
     }
+    services::test(fs, auth_ep, &sign_in, &way_of);
     if added {
         uprintln!(
             "login-demo: accounts are added and deleted by root's session and by nobody else"

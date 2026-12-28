@@ -64,6 +64,12 @@ mod tests {
         }
     }
 
+    /// The kernel holds the service manager to the same ids.
+    #[test]
+    fn people_are_the_same_ids_for_the_kernel() {
+        assert_eq!(PEOPLE, sandbox::PEOPLE);
+    }
+
     #[test]
     fn only_what_nobody_but_root_can_change_is_roots_word() {
         assert!(only_roots(b'-', false, 0o644, 0));

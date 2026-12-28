@@ -730,11 +730,34 @@ fn work(authd: u64, stopped: &mut Vec<String>) -> bool {
     true
 }
 
+/// The kernel lets this program start units as people's accounts and nothing else, whatever it is told.
+#[cfg(feature = "selftest")]
+fn held_to_units() {
+    const EPERM: i64 = -1;
+    let as_user = |name, uid| spawn_user(name, &[], NO_CAP, 0, uid);
+    let refused = [
+        as_user("unitrun", 0),
+        as_user("unitrun", authproto::AUTHD_UID),
+        as_user("unitrun", 10_000),
+        as_user("sh", 1000),
+        spawn_args("unitrun", &[], NO_CAP, 0),
+        spawn_args("installer", &[], NO_CAP, 0),
+        fork(),
+        exec_embedded("sh", &[]),
+    ];
+    if refused.iter().any(|r| *r != EPERM) {
+        uprintln!("svcd: it can start more than units: {refused:?}");
+        exit(1)
+    }
+}
+
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
     // SAFETY: HEAP is a private static handed to the allocator exactly once, before any allocation.
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
+    #[cfg(feature = "selftest")]
+    held_to_units();
     // said once for each login service that cannot be worked with
     let mut said = false;
     let mut stopped = Vec::new();

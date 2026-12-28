@@ -9,6 +9,8 @@ pub const SHADOW: &str = "/etc/shadow";
 
 /// The login service's own directory (0700, owned by it), made by the installer.
 pub const STATE_DIR: &str = "/var/lib/authd";
+/// The files of the service manager's units.
+pub const UNITS_DIR: &str = "/etc/units";
 /// The failed-login state (see [crate::lockout::Table::save]).
 pub const LOCKOUT: &str = "/var/lib/authd/lockout";
 
@@ -32,6 +34,16 @@ fn state_dir<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
     }
     own(fs, STATE_DIR, 0o700, Some((AUTHD_UID, AUTHD_GID)))
         .map_err(|e| InstallError::Fs(STATE_DIR, e))
+}
+
+/// Makes the directory for the units of the service manager, root's like everything else in /etc. Root puts
+/// the files there.
+fn units_dir<F: SystemFs>(fs: &mut F) -> Result<(), InstallError> {
+    let err = |e| InstallError::Fs(UNITS_DIR, e);
+    match fs.size(UNITS_DIR).map_err(err)? {
+        Some(_) => Ok(()),
+        None => fs.mkdir(UNITS_DIR).map_err(err),
+    }
 }
 
 /// Makes the audit log: an empty file that only `auditd` (and root) can open, in a directory where
@@ -213,7 +225,10 @@ pub fn install<F: SystemFs>(
             size(fs, p)?.ok_or(InstallError::Missing(p))?;
         }
         // a disk from before there was such a directory; one that cannot take it still signs people in
-        return match state_dir(fs).and_then(|()| audit_log(fs)) {
+        let added = state_dir(fs)
+            .and_then(|()| audit_log(fs))
+            .and_then(|()| units_dir(fs));
+        return match added {
             Ok(()) | Err(InstallError::Fs(_, wire::EROFS | wire::ENOSPC)) => Ok(false),
             Err(e) => Err(e),
         };
@@ -253,6 +268,7 @@ pub fn install<F: SystemFs>(
     }
     state_dir(fs)?;
     audit_log(fs)?;
+    units_dir(fs)?;
     put(fs, MARKER, "installed\n", 0o644, None).map_err(|e| InstallError::Fs(MARKER, e))?;
     Ok(true)
 }
