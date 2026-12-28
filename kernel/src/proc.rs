@@ -172,6 +172,11 @@ pub extern "C" fn user_main(_arg: usize) {
             t.ctx.take(),
         )
     });
+    // a process may be stopped or killed before it has run at all
+    if !sched::hold_while_stopped() {
+        drop(ctx);
+        sched::exit_current(sched::EXIT_KILLED);
+    }
     if let Some(ctx) = ctx {
         // a forked process continues where its parent was; the registers are copied out of the heap
         // because this function never returns
@@ -201,6 +206,8 @@ pub enum SpawnError {
     Quota(sandbox::quota::Refused),
     /// The spawning process was killed during the call.
     Killed,
+    /// The group chosen for the child is gone.
+    NoGroup,
 }
 
 impl core::fmt::Display for SpawnError {
@@ -215,6 +222,7 @@ impl core::fmt::Display for SpawnError {
             SpawnError::Denied(d) => write!(f, "refused by the sandbox policy: {d}"),
             SpawnError::Quota(r) => write!(f, "refused by the job memory quota: {r:?}"),
             SpawnError::Killed => write!(f, "the spawning process was killed"),
+            SpawnError::NoGroup => write!(f, "the process group is gone"),
         }
     }
 }
@@ -255,6 +263,7 @@ fn spawn_fail(e: sched::SpawnFail) -> SpawnError {
         sched::SpawnFail::Denied(d) => SpawnError::Denied(d),
         sched::SpawnFail::Quota(r) => SpawnError::Quota(r),
         sched::SpawnFail::Killed => SpawnError::Killed,
+        sched::SpawnFail::NoGroup => SpawnError::NoGroup,
     }
 }
 
@@ -502,6 +511,7 @@ static TEST_PROGRAMS: &[(&str, &[u8])] = programs!(
     "sigcheck",
     "mtcheck",
     "proccheck",
+    "jobcheck",
     "ptrcheck",
     "init",
     "ipc-demo",

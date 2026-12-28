@@ -898,8 +898,8 @@ fn rpc_cap(ep: u64, reply: u64, req: Request, xfer: u64) -> Res<(Reply, i64)> {
 enum Failed {
     /// It was not sent: the service knows nothing of it.
     Unsent(FsError),
-    /// It was sent, and the wait for its answer failed, whatever the reason (too late, a signal, no
-    /// room for a capability): the service does it all the same, and still owes the answer.
+    /// There is no answer, whatever the reason (too late, no room for a capability). The service may have
+    /// the request all the same: then it does it, and still owes the answer.
     Unanswered(FsError),
     /// What the service answered, or EPROTO if that is not an answer.
     Answered(FsError),
@@ -914,16 +914,16 @@ impl From<Failed> for FsError {
 }
 
 fn exchange(ep: u64, reply: u64, m: &[u8], xfer: u64) -> Result<(Reply, i64), Failed> {
-    let s = match send_timeout(ep, m, xfer, CALL_TIMEOUT_MS) {
-        // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
-        errno::EAGAIN => ETIMEDOUT,
-        s => s,
-    };
-    if s < 0 {
-        return Err(Failed::Unsent(FsError(s as i32)));
-    }
     let mut b = [0u8; 256];
-    let (n, cap) = recv_reply(reply, &mut b, CALL_TIMEOUT_MS);
+    let (n, cap) = loop {
+        match call(ep, m, xfer, reply, &mut b, CALL_TIMEOUT_MS) {
+            // a signal that this program handles can only end the call before the service has the request
+            (errno::EINTR, _) => {}
+            // over the job's rate until the time was up; EAGAIN from a file call means a lock is held
+            (errno::EAGAIN, _) => return Err(Failed::Unsent(FsError(ETIMEDOUT as i32))),
+            r => break r,
+        }
+    };
     if n < 0 {
         return Err(Failed::Unanswered(FsError(n as i32)));
     }

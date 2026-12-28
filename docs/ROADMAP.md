@@ -203,6 +203,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Signals: handlers, mask, default actions, delivery from a system call and from the timer interrupt, EINTR, registers (general and FP) restored, a forged frame cannot raise privilege | T (sigcheck) |
 | Floating point and SIMD per thread | T (fpcheck: three programs do float math at once and all get the right answer; with the restore disabled it fails) |
 | A multithreaded program that uses mmap, fork and signals | T (mtcheck on 1, 2 and 4 CPUs in the boot test) |
+| Job control in the kernel: process groups and sessions, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU and SIGCONT with their default actions, handled and blocked, orphaned groups, wait for stopped and continued children, signals to a group; SIGCONT for the whole session; a client stopped, or sent a signal it handles, in the middle of a request takes its answer first | T (rules: `libs/jobctl`; boot: jobcheck on 1, 2 and 4 CPUs; `sandbox-probe` stops a client of the file service 60 times while it reads a file, and one that never takes its answer) |
 
 ### M5 IPC & capabilities — OSTEP ch. 26, 28, 30-32 (concurrency), seL4/L4
 | Edge case | Status |

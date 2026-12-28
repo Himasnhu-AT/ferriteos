@@ -504,6 +504,40 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
     }
 }
 
+/// Registers the thread `me` as a receiver, as a receive does. None if it receives on too many endpoints
+/// already: the receive would fail. True if it was not registered before.
+pub fn serve(ep: &EpRef, me: u32) -> Option<bool> {
+    let d = sched::irq_save();
+    let r = serve_locked(&ep.ep, &mut ep.ep.lock(), me);
+    sched::irq_restore(d);
+    r
+}
+
+fn serve_locked(ep: &Arc<Ep>, e: &mut Endpoint, me: u32) -> Option<bool> {
+    if e.servers.contains(&me) {
+        return Some(false);
+    }
+    if !sched::note_serving(ep) {
+        return None;
+    }
+    e.servers.push(me);
+    Some(true)
+}
+
+/// Takes back what [serve] has just done, for a thread that does not come to receive after all. Its end
+/// would otherwise count as the end of a server, and an answer to another thread at this endpoint would
+/// be refused.
+pub fn serves_no_more(ep: &EpRef, me: u32) {
+    let d = sched::irq_save();
+    let mut e = ep.ep.lock();
+    if !e.served {
+        e.servers.retain(|&s| s != me);
+        sched::forget_serving(&ep.ep);
+    }
+    drop(e);
+    sched::irq_restore(d);
+}
+
 /// Blocks until a message arrives. The caller must have checked that a capability slot is free. With
 /// `reply` the caller waits for an answer to a request of its own, and the wait also ends (PeerDead)
 /// once every capability that can send on the endpoint is in the caller's own table. A `glance` also ends
@@ -537,11 +571,8 @@ fn recv_masked(
     glance: bool,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
-    if !e.servers.contains(&me) {
-        if !sched::note_serving(ep) {
-            return Err(IpcError::TooMany);
-        }
-        e.servers.push(me);
+    if serve_locked(ep, &mut e, me).is_none() {
+        return Err(IpcError::TooMany);
     }
     e.last_looker = Some(me);
     if !e.lookers.contains(&me) {

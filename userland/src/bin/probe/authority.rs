@@ -227,6 +227,70 @@ fn fuzz_reset(held: &mut Held) {
 /// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
 /// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
 /// program's own data to write to.
+/// SYS_CALL with somebody at the other end, who answers with noise too: only then its second half runs.
+fn fuzz_answered_calls(rng: &mut Rng) {
+    let (ask, reply) = (ep_create() as u64, ep_create() as u64);
+    let pid = fork();
+    if pid < 0 {
+        exit(3);
+    }
+    if pid == 0 {
+        rng.next();
+        fuzz_answers(rng, ask, reply)
+    }
+    let end = SCRATCH + SCRATCH_PAGES * 4096;
+    let mut answers = 0;
+    for _ in 0..600 {
+        let len = [0, 1, 8, 255, 256, 257, 4096, u64::MAX];
+        let mut a = [
+            ask,
+            SCRATCH,
+            rng.pick(&len),
+            rng.pick(&[NO_CAP, NO_CAP, ask, reply, 63, 64, NO_CAP - 1]),
+            20,
+            reply,
+            rng.pick(&[SCRATCH, SCRATCH + 1, end - 257, end - 256, end - 255]),
+            rng.pick(&[0, 1, 20, 20, 20, 60_001]),
+        ];
+        if rng.below(8) == 0 {
+            a[rng.pick(&[1, 6]) as usize] = rng.bad_ptr();
+        }
+        // the kernel writes into the scratch mapping, which holds no Rust value, or nowhere
+        let (n, cap, _) = syscall8(SYS_CALL, a);
+        if n >= 0 {
+            answers += 1;
+            cap_close(cap);
+        }
+    }
+    if kill(pid) != 0 || wait().0 != pid || answers < 50 {
+        exit(4);
+    }
+    cap_close(ask);
+    cap_close(reply);
+}
+
+fn fuzz_answers(rng: &mut Rng, ask: u64, reply: u64) -> ! {
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, cap) = recv(ask, &mut buf);
+        if n < 0 {
+            exit(0);
+        }
+        cap_close(cap as u64);
+        let at = buf.as_ptr() as u64;
+        for _ in 0..rng.below(3) {
+            let ptr = rng.pick(&[at, at, 0, 0xffff_ff80_4008_0000]);
+            let len = rng.pick(&[0, 1, 256, 257, u64::MAX]);
+            let xfer = rng.pick(&[NO_CAP, ask, reply, 63, 64, NO_CAP - 1]);
+            syscall5(SYS_SEND, [reply, ptr, len, xfer, 0]);
+        }
+        if rng.below(16) != 0 {
+            let xfer = rng.pick(&[NO_CAP, NO_CAP, ask, reply]);
+            send_timeout(reply, &buf[..rng.below(257) as usize], xfer, 20);
+        }
+    }
+}
+
 pub fn fuzz() -> ! {
     let h = shm_create(SCRATCH_PAGES);
     if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
@@ -236,6 +300,7 @@ pub fn fuzz() -> ! {
         exit(2); // the console write calls below would not get as far as their buffer
     }
     let mut rng = Rng(0x00fe_4417_e5ee_d001);
+    fuzz_answered_calls(&mut rng);
     let mut held = Held(core::array::from_fn(|i| i as u64));
     let calls: &[u64] = &[
         SYS_WRITE,
@@ -256,6 +321,9 @@ pub fn fuzz() -> ! {
         SYS_SLEEP,
         SYS_KILL,
         SYS_KILL_JOB,
+        SYS_PROCESS_GROUP,
+        SYS_KILL_GROUP,
+        SYS_CALL,
         SYS_PS,
         SYS_CONSOLE_READ,
         SYS_CONSOLE_CAP,
@@ -325,10 +393,19 @@ pub fn fuzz() -> ! {
             rng.arg(&held),
             rng.arg(&held),
         ];
+        let mut last = [0; 2]; // the seventh and the eighth, for the one call that has them
         match n {
             // nothing readable, so nothing reaches the console
             SYS_WRITE => a[1] = rng.bad_ptr(),
             SYS_SEND => a[4] = rng.short_wait(),
+            SYS_CALL => {
+                // nothing that must be right for the request to go out is noise too often
+                a[4] = rng.pick(&[0, 0, 0, 1, 60_001]);
+                last = [SCRATCH, rng.pick(&[0, 0, 0, 1, 60_001])];
+                if rng.below(8) == 0 {
+                    last[0] = rng.bad_ptr();
+                }
+            }
             SYS_RECV | SYS_RECV_REPLY => a[3] = rng.short_wait(),
             SYS_WAIT => a[0] = rng.timeout(),
             SYS_SLEEP => a[0] = rng.short_wait(),
@@ -382,7 +459,8 @@ pub fn fuzz() -> ! {
         }
         // the pointers in `a` that the kernel may write through are invalid or inside the scratch
         // mapping, which holds no Rust value
-        let (r0, r1) = syscall6_ret2(n, a);
+        let args = [a[0], a[1], a[2], a[3], a[4], a[5], last[0], last[1]];
+        let (r0, r1, _) = syscall8(n, args);
         match n {
             SYS_EP_CREATE | SYS_SHM_CREATE | SYS_CAP_DERIVE | SYS_CONSOLE_CAP | SYS_SOCKET
             | SYS_ACCEPT | SYS_SERVICE => held.learn(r0 as u64),
@@ -390,7 +468,7 @@ pub fn fuzz() -> ! {
                 held.learn(r0 as u64);
                 held.learn(r1);
             }
-            SYS_RECV | SYS_RECV_REPLY if r0 >= 0 => held.learn(r1),
+            SYS_RECV | SYS_RECV_REPLY | SYS_CALL if r0 >= 0 => held.learn(r1),
             _ => {}
         }
     }
@@ -583,7 +661,7 @@ fn syscall_filters() {
     if status != 0
         || mask & needed != needed
         || denied.iter().any(|&n| mask & bit(n) != 0)
-        || sandbox::filter::halves(mask).1 != 0
+        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64)
     {
         fail(254, "a utility was not started with its syscall filter");
     }

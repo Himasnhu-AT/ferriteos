@@ -253,6 +253,29 @@ pub const TABLE: &[Rule] = &[
             Relation("a system process, to register a reserved name"),
         ],
     ),
+    rule(
+        120,
+        "PROCESS_GROUP",
+        Open,
+        &[
+            Visible("processes of the caller's uid, to look at a group"),
+            Relation(
+                "the caller or a child that has not called exec, in the caller's session, to set one",
+            ),
+        ],
+    ),
+    rule(
+        121,
+        "KILL_GROUP",
+        Open,
+        &[Relation("the processes of the group that KILL would reach")],
+    ),
+    rule(
+        122,
+        "CALL",
+        Open,
+        &[Held("endpoint, send; endpoint, receive"), Grant],
+    ),
 ];
 
 /// Position in [TABLE] plus one for every number a syscall filter covers; 0 = no entry.
