@@ -875,7 +875,8 @@ impl LineEditor {
 pub enum IoError {
     /// No byte arrived within the idle timeout.
     Timeout,
-    /// The system reported that input was lost (ring overflow or a damaged byte).
+    /// The system reported that input was lost (ring overflow or a damaged byte). [LineReader] has thrown the
+    /// rest of the line away.
     Lost,
     /// Any other failure (a negative system call result).
     Other(i64),
@@ -888,6 +889,11 @@ pub trait Console {
     fn read(&mut self, buf: &mut [u8], timeout_ms: u64) -> Result<usize, IoError>;
     fn write(&mut self, bytes: &[u8]);
 }
+
+/// How long nothing must come for a damaged line to be over that was not ended.
+const ABANDONED_MS: u64 = 3000;
+/// The same for what comes by itself behind the end of a damaged line: a paste.
+const PASTED_MS: u64 = 200;
 
 pub struct LineReader {
     ed: LineEditor,
@@ -956,9 +962,30 @@ impl LineReader {
         self.end = 0;
     }
 
+    /// Throws away what is left of a damaged line without showing it: it may be the end of a password, and
+    /// the next line that is read may be one with echo. The line is over at its end, at ^C or when nothing
+    /// more is typed. What was sent with it goes too, a password behind a user name perhaps.
+    fn skip_line<C: Console>(&mut self, con: &mut C) -> Result<(), IoError> {
+        let mut patience = ABANDONED_MS;
+        loop {
+            let got = con.read(&mut self.pend, patience);
+            let ends = |b: &u8| matches!(b, b'\r' | b'\n' | 0x03);
+            let ended = self.pend.iter().any(ends);
+            self.pend.fill(0);
+            match got {
+                Ok(_) if ended => patience = PASTED_MS,
+                Ok(_) => {}
+                Err(IoError::Lost) => patience = ABANDONED_MS, // in the next line, perhaps
+                Err(IoError::Timeout) => return Ok(()),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Reads one line. Bytes typed ahead are used first. Any error discards the partial line (and
-    /// everything buffered, which may be damaged), so a half-typed password never survives. Tab is
-    /// a control character here (the line is rejected).
+    /// everything buffered, which may be damaged), so a half-typed password never survives. After
+    /// [IoError::Lost] the rest of that line is gone too and was not shown. Tab is a control
+    /// character here (the line is rejected).
     pub fn read_line<C: Console>(
         &mut self,
         con: &mut C,
@@ -1023,6 +1050,9 @@ impl LineReader {
                 }
                 Err(e) => {
                     self.discard();
+                    if e == IoError::Lost {
+                        self.skip_line(con)?;
+                    }
                     return Err(e);
                 }
             }
@@ -1438,6 +1468,8 @@ mod tests {
         let mut con = Script::new(std::vec![
             Ok(b"abc\ndef".to_vec()),
             Err(IoError::Lost),
+            Ok(b"f\n".to_vec()),
+            Err(IoError::Timeout),
             Ok(b"ghi\n".to_vec()),
         ]);
         let mut r = LineReader::new(32);
@@ -1447,6 +1479,43 @@ mod tests {
         assert_eq!(r.buffered(), 0);
         assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "ghi");
+    }
+
+    #[test]
+    fn the_rest_of_a_damaged_line_is_never_shown() {
+        // what comes behind the gap, and how long the reader waits for each piece of it and for more
+        let cases: [(&[Result<&[u8], IoError>], &[u64]); 6] = [
+            (&[Ok(b"word\n")], &[3000, 200]),
+            (&[Ok(b"wo"), Ok(b"rd"), Ok(b"\r")], &[3000, 3000, 3000, 200]),
+            (&[Ok(b"wo\x03")], &[3000, 200]),
+            (&[Ok(b"wo")], &[3000, 3000]),
+            (&[Ok(b"ice\npass"), Ok(b"word\n")], &[3000, 200, 200]),
+            (
+                &[Ok(b"ice\npa"), Err(IoError::Lost), Ok(b"word\n")],
+                &[3000, 200, 3000, 200],
+            ),
+        ];
+        for (rest, waits) in cases {
+            for echo in [true, false] {
+                let mut script = std::vec![Ok(b"al".to_vec()), Err(IoError::Lost)];
+                script.extend(rest.iter().map(|r| r.map(<[u8]>::to_vec)));
+                script.push(Err(IoError::Timeout));
+                script.push(Ok(b"bob\n".to_vec()));
+                let mut con = Script::new(script);
+                let mut r = LineReader::new(32);
+                assert_eq!(r.read_line(&mut con, echo, 10), Err(IoError::Lost));
+                assert_eq!(con.out, if echo { &b"al"[..] } else { b"" }, "{rest:?}");
+                assert_eq!(con.asked, [&[10, 10], waits].concat(), "{rest:?}");
+                assert_eq!(r.buffered(), 0);
+                assert_eq!(r.pend, [0; 64], "a part of a password is left");
+                assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
+                assert_eq!(r.line(), "bob", "{rest:?}");
+            }
+        }
+        // a console that fails meanwhile says so
+        let mut con = Script::new(std::vec![Err(IoError::Lost), Err(IoError::Other(-5))]);
+        let mut r = LineReader::new(32);
+        assert_eq!(r.read_line(&mut con, true, 10), Err(IoError::Other(-5)));
     }
 
     #[test]
