@@ -13,7 +13,7 @@ use blkdev::{
     BLOCK_SIZE, BlkError, BlockDevice, Geometry, SECTOR_SIZE, T_FLUSH, T_IN, T_OUT, request_header,
     status_to_result,
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use virtq::Buf;
 
 const DEVICE_ID: u32 = 2;
@@ -52,6 +52,10 @@ pub enum InitError {
     ZeroCapacity,
 }
 
+/// The request that took longest since the start: milliseconds, and its type in the lower 32 bits. The file
+/// service answers nobody while it waits for the disk, so this says whether a slow answer was the disk's.
+static SLOWEST: AtomicU64 = AtomicU64::new(0);
+
 pub struct BlockDev {
     t: Transport,
     geo: Geometry,
@@ -59,9 +63,6 @@ pub struct BlockDev {
     /// request header at +0 (16 bytes), status byte at +16
     io: usize,
     bounce: usize,
-    /// The request that took longest since the start: milliseconds and type. The file service answers
-    /// nobody while it waits for the disk, so this says whether a slow answer was the disk's.
-    slowest: (u64, u32),
 }
 
 impl BlockDev {
@@ -93,7 +94,6 @@ impl BlockDev {
             q,
             io: mem,
             bounce: mem + 4096,
-            slowest: (0, T_IN),
         })
     }
 
@@ -119,7 +119,8 @@ impl BlockDev {
         self.start(ty, sector, data, device_writes)?;
         self.t.notify(0);
         let done = self.wait_done(TIMEOUT_MS);
-        self.slowest = self.slowest.max((crate::desktop::uptime_ms() - t0, ty));
+        let took = crate::desktop::uptime_ms() - t0;
+        SLOWEST.fetch_max(took << 32 | u64::from(ty), Ordering::Relaxed);
         done?;
         // SAFETY: status byte in the io frame, written by the device before the used entry.
         let s = unsafe { ((self.io + 16) as *const u8).read_volatile() };
@@ -495,14 +496,16 @@ pub fn shutdown_flush() {
         return;
     }
     let done = flush();
-    if let Ok((ms, ty)) = with_dev(|d| Ok(d.slowest)) {
-        let what = match ty {
-            T_FLUSH => "flush",
-            T_OUT => "write",
-            _ => "read",
-        };
-        crate::println!("virtio-blk: the slowest request took {ms} ms ({what})");
-    }
+    let slowest = SLOWEST.load(Ordering::Relaxed);
+    let what = match slowest as u32 {
+        T_FLUSH => "flush",
+        T_OUT => "write",
+        _ => "read",
+    };
+    crate::println!(
+        "virtio-blk: the slowest request took {} ms ({what})",
+        slowest >> 32
+    );
     match done {
         Ok(()) => crate::println!("virtio-blk: flushed at shutdown"),
         Err(e) => crate::println!("virtio-blk: FLUSH AT SHUTDOWN FAILED: {e:?}"),
