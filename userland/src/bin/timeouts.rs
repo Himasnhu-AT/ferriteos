@@ -136,7 +136,8 @@ fn late_service() -> ! {
 }
 
 /// A program that is about to end waits [TOGETHER_MS] for the file service and no longer, also when the
-/// service takes the request late and then does not answer.
+/// service takes the request late and then does not answer. The kernel counts a wait in clock ticks, which a
+/// machine can take longer over than 10 ms, so the limit is what a sleep of the same length takes here.
 fn hurried_client() {
     let (files, bell) = (ep_create(), ep_create());
     if files < 0 || bell < 0 {
@@ -152,8 +153,8 @@ fn hurried_client() {
         _ => {}
     }
     let late = Err(FsError(ETIMEDOUT as i32));
-    let mut best = u64::MAX;
-    // a busy machine can hold up one attempt, not all of them. Each wait ends with a tick
+    let (mut best, mut limit) = (u64::MAX, u64::MAX);
+    // a busy machine can hold up one attempt, not all of them
     for _ in 0..10 {
         let Ok(fs) = Fs::connect(files as u64) else {
             exit(42)
@@ -176,14 +177,19 @@ fn hurried_client() {
             exit(46);
         }
         fs.close();
-        if best <= TOGETHER_MS + 20 {
+        let t0 = uptime_ms();
+        sleep_ms(TOGETHER_MS);
+        limit = limit.min(uptime_ms() - t0);
+        if best <= limit {
             if kill(service) != 0 || wait_timeout(5000) != (service, 137) {
                 exit(48);
             }
             return;
         }
     }
-    uprintln!("timeouts: the last requests took {best} ms instead of {TOGETHER_MS}");
+    uprintln!(
+        "timeouts: the last requests took {best} ms, a sleep of {TOGETHER_MS} ms takes {limit}"
+    );
     exit(47)
 }
 

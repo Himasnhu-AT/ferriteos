@@ -292,7 +292,8 @@ pub struct Thread {
     idle_of: Option<usize>,
     /// The thread is inside [preempt_point]: interrupts may preempt it in the kernel.
     preemptible: bool,
-    /// The job's page meter: shared by every process of an unprivileged job, one per system process.
+    /// The job's page meter: shared by every process of an unprivileged job, one per system process, and
+    /// one for all threads that belong to no process.
     pub meter: Arc<Meter>,
     /// This process's own share of the messages its job may send (see [may_send]).
     sends: sandbox::rate::Bucket,
@@ -310,7 +311,14 @@ pub struct Thread {
 
 impl Thread {
     /// A thread record with every field at its neutral value; callers set what differs.
-    fn new(id: u32, name: String, state: State, ident: sandbox::Identity, job: u32) -> Thread {
+    fn new(
+        id: u32,
+        name: String,
+        state: State,
+        ident: sandbox::Identity,
+        job: u32,
+        meter: Arc<Meter>,
+    ) -> Thread {
         Thread {
             id,
             name,
@@ -359,7 +367,7 @@ impl Thread {
             job,
             job_owner: None,
             net_ok: false,
-            meter: Arc::new(Meter::of(sandbox::Class::System)),
+            meter,
             sends: sandbox::quota::process_sends(),
             objects: Arc::new(sandbox::quota::process_objects(ident.class)),
             using: [const { None }; 3],
@@ -439,6 +447,13 @@ impl Sched {
     fn current(&self) -> usize {
         self.cur[cpu::cpu_id()]
     }
+
+    /// The meter that all threads without a process share: that of the first one, which never ends. A
+    /// meter each would be of no use, and the 1000 records that a schedule() can have to walk would lie on
+    /// more pages for it.
+    fn kernel_meter(&self) -> Arc<Meter> {
+        self.threads[0].meter.clone()
+    }
 }
 
 static SCHED: Mutex<Sched> = Mutex::new(Sched {
@@ -504,6 +519,7 @@ pub fn init() {
             State::Running,
             sandbox::Identity::KERNEL,
             0,
+            Arc::new(Meter::of(sandbox::Class::System)),
         );
         t.on_cpu = AtomicBool::new(true);
         s.threads.push(Box::new(t));
@@ -542,6 +558,7 @@ pub fn register_cpu(cpu: usize) {
             State::Running,
             sandbox::Identity::KERNEL,
             id,
+            s.kernel_meter(),
         );
         t.on_cpu = AtomicBool::new(true);
         t.cpu = cpu;
@@ -864,7 +881,11 @@ fn spawn_inner(
                 sandbox::Identity::KERNEL,
                 id,
                 None,
-                Arc::new(Meter::of(sandbox::Class::System)),
+                if space.is_some() {
+                    Arc::new(Meter::of(sandbox::Class::System))
+                } else {
+                    s.kernel_meter()
+                },
                 None,
                 false,
                 sandbox::filter::ALL,
@@ -970,7 +991,7 @@ fn spawn_inner(
             }
         };
         s.next_id += 1;
-        let mut t = Thread::new(id, kept_name(name), State::Ready, ident, job);
+        let mut t = Thread::new(id, kept_name(name), State::Ready, ident, job, meter.clone());
         t.ready_since = crate::irq::ticks();
         t.sp = sp;
         t._stack = Some(stack);
@@ -1028,7 +1049,6 @@ fn spawn_inner(
         t.session = session;
         t.execed = !forked;
         t.net_ok = net_ok;
-        t.meter = meter;
         t._image = image;
         // a new thread or forked process starts with the signal mask of the thread that made it
         if origin == Origin::Thread || t.ctx.is_some() {
