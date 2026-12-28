@@ -12,7 +12,8 @@
 //! Peer death: an endpoint remembers the processes that have received on it. Once somebody has, and
 //! all of them have exited, senders (waiting or new) get [IpcError::PeerDead] instead of blocking
 //! forever. An endpoint nobody has received on yet is not dead (its server may still be starting),
-//! and a new receiver (a restarted server) brings a dead one back. This does not depend on who still
+//! unless it was offered as a service and its provider has ended (see [offer_ends]), and a new receiver
+//! (a restarted server) brings a dead one back. This does not depend on who still
 //! holds a receive capability, because the creator of a service endpoint usually keeps one. A process
 //! that only looked for a message (its receive timed out) before anybody was served does not count.
 //!
@@ -126,6 +127,10 @@ pub struct Endpoint {
     last_looker: Option<u32>,
     /// Some thread has taken a message from this endpoint, or died while serving it.
     served: bool,
+    /// Names the endpoint is registered under in the service registry, or may be in a moment.
+    offers: usize,
+    /// A process that had registered it has ended (see [offer_ends]).
+    orphaned: bool,
 }
 
 /// Gives back the memory of a queue that has emptied to less than a quarter: endpoints are many, and
@@ -145,7 +150,11 @@ fn trim_list(v: &mut Vec<u32>) {
 
 impl Endpoint {
     fn peer_dead(&self) -> bool {
-        self.served && self.servers.is_empty()
+        // nobody will come to serve what a provider that is gone offered, unless somebody else offers it
+        // too or has come to receive already. A child of the provider that has not come yet cannot be
+        // told from one that never will: a send is refused until it does.
+        let abandoned = self.orphaned && self.offers == 0 && self.lookers.is_empty();
+        self.servers.is_empty() && (self.served || abandoned)
     }
     /// Takes the i-th waiting sender out of the queue.
     fn take_sender(&mut self, i: usize) -> Option<Sender> {
@@ -158,6 +167,39 @@ impl Endpoint {
         self.receivers.retain(|&r| r != id);
         trim(&mut self.receivers);
     }
+}
+
+/// The endpoint behind `offer` is about to be registered as a service. Every call is taken back by one of
+/// [offer_ends].
+pub fn offered(offer: &Cap) {
+    let Obj::Endpoint(r) = &offer.obj else { return };
+    let d = sched::irq_save();
+    r.ep.lock().offers += 1;
+    sched::irq_restore(d);
+}
+
+/// The endpoint behind `offer` is not registered under some name any more, because the process that had
+/// registered it has ended (`provider_ended`) or because the registry refused it. If that was the last
+/// name, a provider has ended and nobody else serves the endpoint, whoever waits to send is told, and so
+/// is everybody who tries later: a provider can end before its first receive, and its clients would wait
+/// for ever. That holds for a refusal too: the provider may have ended while the registry decided.
+pub fn offer_ends(offer: &Cap, provider_ended: bool) {
+    let Obj::Endpoint(r) = &offer.obj else { return };
+    let d = sched::irq_save();
+    let waiting: Vec<u32> = {
+        let mut e = r.ep.lock();
+        e.offers -= 1;
+        e.orphaned |= provider_ended;
+        if e.peer_dead() {
+            e.senders.iter().map(|s| s.id).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for sender in waiting {
+        sched::wake(sender);
+    }
+    sched::irq_restore(d);
 }
 
 /// Called by an exiting thread for every endpoint it received on.
@@ -200,6 +242,8 @@ impl Endpoint {
             lookers: Vec::new(),
             last_looker: None,
             served: false,
+            offers: 0,
+            orphaned: false,
         }
     }
 }
@@ -218,6 +262,9 @@ pub enum Obj {
     Pipe(Arc<crate::pipe::End>),
     /// Standard input or output of the console, as a capability (see [Console]).
     Console(Console),
+    /// The service registry, for the names in the scope: R_RECV to register, R_SEND to connect (see
+    /// [crate::service]).
+    Registry(sandbox::services::Scope),
     /// A TCP socket: dropping the last reference schedules its close (see netdev).
     Socket(Arc<crate::netdev::SockHandle>),
 }
@@ -377,8 +424,9 @@ impl CapTable {
     }
 }
 
-/// Whether every process that served the endpoint has exited, which is when a send to it fails
-/// with [IpcError::PeerDead]. False while nobody has served it yet.
+/// Whether every process that served the endpoint has exited, or the provider that offered it as a service
+/// has and nobody else came to serve it, which is when a send to it fails with [IpcError::PeerDead].
+/// Otherwise false while nobody has served it yet.
 pub fn peer_is_dead(ep: &EpRef) -> bool {
     let d = sched::irq_save();
     let dead = ep.ep.lock().peer_dead();

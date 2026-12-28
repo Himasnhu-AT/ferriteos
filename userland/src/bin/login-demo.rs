@@ -33,6 +33,8 @@ const VFSD_START_MS: u64 = 60_000;
 /// The capability for console input the kernel starts this program with. It goes to login and to
 /// nothing else.
 const CONSOLE_IN: u64 = 0;
+/// The service registry, which the kernel gives this program too.
+const REGISTRY: u64 = 1;
 
 const INSTALLER_BADGE: u64 = 1;
 #[cfg(feature = "selftest")]
@@ -79,6 +81,29 @@ fn connect_control(cap: u64) -> Control {
             Err(_) => fail("cannot reach the file service control channel"),
         }
     }
+}
+
+#[cfg(feature = "selftest")]
+/// Finds the login service by its name, as a client will, and asks it something.
+fn ask_registered_authd() {
+    let authd = service_connect(REGISTRY, "authd");
+    check(authd >= 0, "the login service is not found by its name");
+    let reply = ep_create();
+    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
+    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = authproto::Request::Setup
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let sent = send_timeout(authd as u64, &m[..n], tx as u64, 60_000);
+    cap_close(tx as u64);
+    let (n, _) = recv_reply(reply as u64, &mut m, 60_000);
+    check(
+        sent == 0 && n > 0 && authproto::Reply::decode(&m[..n as usize]).is_ok(),
+        "the login service found by its name does not answer",
+    );
+    cap_close(reply as u64);
+    cap_close(authd as u64);
 }
 
 /// Waits for one particular child; any other child that exits first is a failure of the setup.
@@ -660,6 +685,13 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         send_timeout(auth_ep, BOOT_MSG, root_cap, 10_000) == 0,
         "authd did not take its bootstrap message",
     );
+
+    check(
+        service_register(REGISTRY, "authd", auth_ep) == 0,
+        "cannot register the login service",
+    );
+    #[cfg(feature = "selftest")]
+    ask_registered_authd();
 
     // login
     let login_cap = cap_derive(auth_ep, R_SEND | R_GRANT); // spawn only passes on a capability it may grant

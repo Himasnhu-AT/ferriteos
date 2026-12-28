@@ -231,6 +231,18 @@ pub const TABLE: &[Rule] = &[
     rule(61, "BLK_READ", FileService, &[DiskClaim]),
     rule(62, "BLK_WRITE", FileService, &[DiskClaim]),
     rule(63, "BLK_FLUSH", FileService, &[DiskClaim]),
+    rule(
+        104,
+        "SERVICE",
+        Open,
+        &[
+            Held(
+                "service registry, receive to register, send to connect and grant to narrow, for the name",
+            ),
+            Held("endpoint, send, receive and grant, to offer it"),
+            Relation("a system process, to register a reserved name"),
+        ],
+    ),
 ];
 
 /// Position in [TABLE] plus one for every number a syscall filter covers; 0 = no entry.

@@ -45,6 +45,16 @@ pub const SYS_BLK_OPEN: u64 = 60;
 pub const SYS_BLK_READ: u64 = 61;
 pub const SYS_BLK_WRITE: u64 = 62;
 pub const SYS_BLK_FLUSH: u64 = 63;
+/// The service registry. a0 = the operation, a1 = a capability for the registry, a2/a3 = a service name.
+/// 0 registers the name for the caller until it ends; a4 = an endpoint capability with the send,
+/// receive and grant rights, a copy of which clients get, to send only (needs R_RECV on a1; EEXIST if a live process has the
+/// name, EPERM for a reserved name unless the caller is a system process). 1 returns a capability to
+/// send to the service (needs R_SEND; ENOENT if there is none), which can be passed on if a1 can.
+/// 2 returns a copy of a1 that is good for this name only (needs R_GRANT). EPERM for a name a1 is not
+/// good for and for a right it lacks, EBADF if a1 is no registry or a4 no endpoint, EINVAL for a name that
+/// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
+/// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
+pub const SYS_SERVICE: u64 = 104;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
 /// bits 32..64. Only a system process may use it (EPERM otherwise).
@@ -150,7 +160,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_CLOCK: u64 = 51;
 
 /// a0 = an endpoint held with the send right. Returns 1 if every process that received on the
-/// endpoint has exited (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
+/// endpoint has exited, or the provider that offered it as a service has and nobody else came to receive
+/// on it (a send would fail), 0 otherwise. Nothing is sent: a service asks this about
 /// a client's reply endpoint to learn that the client died while holding something.
 pub const SYS_PEER_DEAD: u64 = 52;
 
@@ -243,6 +254,7 @@ const _: () = {
         SYS_BLK_READ,
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
+        SYS_SERVICE,
     );
 };
 
@@ -644,6 +656,88 @@ fn add_cap_emfile(c: Cap) -> u64 {
             drop(c);
             EMFILE
         }
+    }
+}
+
+/// SYS_SERVICE (see the constant).
+fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
+    use sandbox::services::{MAX_NAME, Name, Refused};
+    let need = match op {
+        0 => ipc::R_RECV,
+        1 => ipc::R_SEND,
+        2 => ipc::R_GRANT,
+        _ => return EINVAL,
+    };
+    let Some(Cap {
+        obj: Obj::Registry(scope),
+        rights,
+        ..
+    }) = cap_of(registry)
+    else {
+        return EBADF;
+    };
+    if rights & need == 0 {
+        return EPERM;
+    }
+    if len > MAX_NAME as u64 {
+        return EINVAL;
+    }
+    let Some(raw) = user_read(ptr, len) else {
+        return EFAULT;
+    };
+    let Some(name) = Name::new(&raw) else {
+        return EINVAL;
+    };
+    let refused = |why| match why {
+        Refused::Scope | Refused::Reserved => EPERM,
+        Refused::Taken => EEXIST,
+        Refused::Full => ENOMEM,
+        Refused::Unknown => ENOENT,
+    };
+    match op {
+        0 => {
+            let Some(cap) = cap_of(offer) else {
+                return EBADF;
+            };
+            if !matches!(cap.obj, Obj::Endpoint(_)) {
+                return EBADF;
+            }
+            // who cannot receive on it serves nobody: a client could register what it connected to, and
+            // keep it from being dead when its provider ends
+            let provider = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT;
+            if cap.rights & provider != provider {
+                return EPERM;
+            }
+            let Ok(offer) = cap.derive(ipc::R_SEND, None) else {
+                return EPERM;
+            };
+            let class = sched::with_process(|t| t.ident.class);
+            match crate::service::register(&scope, class, name, offer) {
+                Ok(()) => 0,
+                Err(why) => {
+                    if why == Refused::Reserved {
+                        report(format_args!(
+                            "sandbox: pid {} (class {class:?}) may not register the service {}",
+                            current_id(),
+                            core::str::from_utf8(name.as_bytes()).unwrap_or("?")
+                        ));
+                    }
+                    refused(why)
+                }
+            }
+        }
+        1 => match crate::service::connect(&scope, &name, rights & ipc::R_GRANT != 0) {
+            Ok(cap) => add_cap_emfile(cap),
+            Err(why) => refused(why),
+        },
+        _ => match scope.narrowed(name) {
+            Some(scope) => add_cap_emfile(Cap {
+                obj: Obj::Registry(scope),
+                rights,
+                badge: 0,
+            }),
+            None => EPERM,
+        },
     }
 }
 
@@ -1490,6 +1584,7 @@ fn dispatch(f: &mut Frame) {
             }
             Err(e) => e,
         },
+        SYS_SERVICE => service(a0, a1, (a2, a3), f.x[4]),
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
             // a0 = first block, a1 = user buffer of a2 blocks of 4096 bytes, 1 <= a2 <= 16 (flush
             // takes no arguments)
