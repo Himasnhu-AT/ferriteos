@@ -61,6 +61,7 @@ pub fn for_error(e: Error) -> u8 {
         | Error::EmptyInnerPlaintext
         | Error::BadRecordVersion
         | Error::FragmentedAcrossKeys
+        | Error::SecondHelloRetry
         | Error::EmptyRecordFlood => UNEXPECTED_MESSAGE,
         Error::BadFinished | Error::BadCertificateVerify | Error::BadCertificateSignature => {
             DECRYPT_ERROR
@@ -76,7 +77,7 @@ pub fn for_error(e: Error) -> u8 {
         Error::HandshakeTooLarge | Error::BufferFull | Error::OutputTooSmall | Error::Crypto => {
             INTERNAL_ERROR
         }
-        Error::ClientCertificateRequested | Error::HelloRetryRequest => HANDSHAKE_FAILURE,
+        Error::ClientCertificateRequested => HANDSHAKE_FAILURE,
         _ => ILLEGAL_PARAMETER,
     }
 }

@@ -9,9 +9,14 @@ pub const EXT_SERVER_NAME: u16 = 0;
 pub const EXT_SUPPORTED_GROUPS: u16 = 10;
 pub const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 pub const EXT_SUPPORTED_VERSIONS: u16 = 43;
+pub const EXT_COOKIE: u16 = 44;
 pub const EXT_KEY_SHARE: u16 = 51;
 
+pub const GROUP_SECP256R1: u16 = 0x0017;
 pub const GROUP_X25519: u16 = 0x001d;
+/// The groups we can do, in preference order. The first ClientHello carries a share for the first
+/// one only; a server that wants the other asks for it with a HelloRetryRequest.
+pub const GROUPS: [u16; 2] = [GROUP_X25519, GROUP_SECP256R1];
 pub const VERSION_TLS13: u16 = 0x0304;
 pub const VERSION_TLS12: u16 = 0x0303;
 
@@ -21,7 +26,10 @@ pub struct Params<'a> {
     /// Random legacy session id (middlebox compatibility mode, section D.4); the server must echo it.
     pub session_id: &'a [u8; 32],
     pub server_name: &'a str,
-    pub x25519_public: &'a [u8; 32],
+    /// The one key share: its group and the public key in the group's wire form.
+    pub share: (u16, &'a [u8]),
+    /// The cookie of a HelloRetryRequest, sent back unchanged.
+    pub cookie: Option<&'a [u8]>,
     pub suites: &'a [CipherSuite],
     pub sig_algs: &'a [u16],
 }
@@ -99,11 +107,13 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<usize, Error> {
     w.patch8(l)?;
     w.patch16(e)?;
 
-    // supported_groups: x25519 only
+    // supported_groups
     w.u16(EXT_SUPPORTED_GROUPS)?;
     let e = w.reserve16()?;
     let l = w.reserve16()?;
-    w.u16(GROUP_X25519)?;
+    for g in GROUPS {
+        w.u16(g)?;
+    }
     w.patch16(l)?;
     w.patch16(e)?;
 
@@ -117,13 +127,23 @@ pub fn build(p: &Params, out: &mut [u8]) -> Result<usize, Error> {
     w.patch16(l)?;
     w.patch16(e)?;
 
-    // key_share: one x25519 share
+    if let Some(cookie) = p.cookie {
+        w.u16(EXT_COOKIE)?;
+        let e = w.reserve16()?;
+        let l = w.reserve16()?;
+        w.bytes(cookie)?;
+        w.patch16(l)?;
+        w.patch16(e)?;
+    }
+
+    // key_share: one share
     w.u16(EXT_KEY_SHARE)?;
     let e = w.reserve16()?;
     let l = w.reserve16()?;
-    w.u16(GROUP_X25519)?;
+    let (group, public) = p.share;
+    w.u16(group)?;
     let k = w.reserve16()?;
-    w.bytes(p.x25519_public)?;
+    w.bytes(public)?;
     w.patch16(k)?;
     w.patch16(l)?;
     w.patch16(e)?;

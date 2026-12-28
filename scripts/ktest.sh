@@ -37,26 +37,75 @@ if [ "${KTEST_NO_NET:-0}" = 1 ]; then net_args=""; fi
 # boots without it and then requires the explicit "TCP disabled" lines (sockets must fail closed).
 rng_args="-device virtio-rng-device"
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then rng_args=""; fi
-# With a NIC, a throwaway HTTP server on the host serves a random file; the guest fetches it with wget
-# through slirp (10.0.2.2 is the host) and the kernel prints the byte count and CRC-32 it saw. The port
-# reaches the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit SKIPPED.
+# With a NIC, throwaway servers on the host, reached through slirp (10.0.2.2 is the host): a DNS server
+# that knows a few names, a UDP server that sends each datagram back reversed, and an HTTP server with a
+# random file, which the guest fetches with wget and of which it prints the byte count and CRC-32 it saw.
+# The ports reach the guest through fw_cfg. Without a NIC or without TCP the kernel prints an explicit
+# SKIPPED.
 fw_args=""
 http_port=""
 if [ "${KTEST_NO_NET:-0}" != 1 ] && [ "${KTEST_NO_RNG:-0}" != 1 ]; then
   command -v python3 >/dev/null || { echo "ktest: python3 is required for the HTTP test (or set KTEST_NO_NET=1)"; exit 1; }
   mkdir "$dir/www"
   cat >"$dir/serve.py" <<'PYEOF'
-import http.server, os, sys, zlib, functools
+import http.server, os, socket, struct, sys, threading, time, zlib, functools
 www, out = sys.argv[1], sys.argv[2]
 data = os.urandom(300000)
 open(os.path.join(www, "blob.bin"), "wb").write(data)
 open(os.path.join(out, "crc"), "w").write("%08x" % (zlib.crc32(data) & 0xFFFFFFFF))
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
+def dns(sock):
+    # n0 to n9 (10.99.0.0 to 10.99.0.9) are asked for by ten programs, and answered when all ten have
+    # been: the guest gets answers only if its lookups run at the same time.
+    # q00 to q19 (10.99.1.0 to 10.99.1.19) are asked for by twenty processes of one job, which may have
+    # sixteen lookups, and "other" (10.99.2.0) by another job. The first answers go out when there are
+    # sixteen of the twenty and the other one, and no more have come for half a second; then the rest is
+    # asked for and answered in the same way. No answer if there are ever more than sixteen.
+    wire = lambda host: bytes([len(host)]) + host.encode() + b"\x07ferrite\x04test\x00"
+    ten = {wire("n%d" % i): (10, 99, 0, i) for i in range(10)}
+    job = {wire("q%02d" % i): (10, 99, 1, i) for i in range(20)}
+    other = {wire("other"): (10, 99, 2, 0)}
+    known = {**ten, **job, **other}
+    asked, answered, since = {}, set(), None
+    def answer(names):
+        for name in sorted(names, reverse=True):
+            _, m, who = asked.pop(name)
+            record = b"\xc0\x0c" + struct.pack(">HHIH4B", 1, 1, 60, 4, *known[name])
+            sock.sendto(m[:2] + struct.pack(">5H", 0x8180, 1, 1, 0, 0) + m[12:] + record, who)
+            answered.add(name)
+    sock.settimeout(0.1)
+    while True:
+        try: m, who = sock.recvfrom(512)
+        except socket.timeout: m = b""
+        now = time.monotonic()
+        if m[12:-4] in known: asked[m[12:-4]] = (now, m, who)
+        # a question is repeated at least every 4 s for as long as somebody waits for the answer
+        asked = {k: v for k, v in asked.items() if now - v[0] < 5}
+        answer(asked.keys() & answered)  # the answer was lost
+        if ten.keys() <= asked.keys(): answer(ten)
+        waiting = asked.keys() & job.keys()
+        full = waiting and len(waiting) == min(16, len(job.keys() - answered))
+        if full and other.keys() <= asked.keys() | answered:
+            since = since or now
+            if now - since >= 0.5: answer(waiting | (asked.keys() & other.keys()))
+        else: since = None
+def udp(sock):
+    while True:
+        m, who = sock.recvfrom(65535)
+        sock.sendto(m[::-1], who)
+echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+echo.bind(("127.0.0.1", 0))
+open(os.path.join(out, "udp-port"), "w").write(str(echo.getsockname()[1]))
+threading.Thread(target=udp, args=(echo,), daemon=True).start()
+names = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+names.bind(("127.0.0.1", 0))
+open(os.path.join(out, "dns-port"), "w").write(str(names.getsockname()[1]))
+threading.Thread(target=dns, args=(names,), daemon=True).start()
 srv = http.server.ThreadingHTTPServer(("0.0.0.0", 0), functools.partial(H, directory=www))
 if len(sys.argv) > 4:
     # a TLS 1.3-only server on a second port, with an Ed25519 certificate; the guest pins its hash
-    import ssl, hashlib, threading
+    import ssl, hashlib
     cert, key = sys.argv[3], sys.argv[4]
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -89,7 +138,7 @@ PYEOF
     sleep 0.1
   done
   http_port=$(cat "$dir/port")
-  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port"
+  fw_args="-fw_cfg name=opt/ferrite/http-port,string=$http_port -fw_cfg name=opt/ferrite/dns-port,string=$(cat "$dir/dns-port") -fw_cfg name=opt/ferrite/udp-port,string=$(cat "$dir/udp-port")"
   if [ -n "$tls_args" ]; then
     fw_args="$fw_args -fw_cfg name=opt/ferrite/https-port,string=$(cat "$dir/tls-port") -fw_cfg name=opt/ferrite/https-pin,string=$(cat "$dir/tls-pin")"
   fi
@@ -421,13 +470,13 @@ sh_re '^\[[0-9]+\] spin$'
 # 'r' = ready, 'R' = running on another CPU (with more than one CPU the background job is running, not queued)
 sh_re '^ +[0-9]+ [rR] +[0-9]+ spin$'
 # commands that must have been refused ran nothing
-! printf '%s\n' "$clean" | grep -qxF -- "and-skipped"
-! printf '%s\n' "$clean" | grep -qF -- "the shell failed"
+! printf '%s\n' "$clean" | grep -qxF -- "and-skipped" || { echo "boot test FAILED: the shell ran what follows a failed command and &&"; exit 1; }
+! printf '%s\n' "$clean" | grep -qF -- "the shell failed" || { echo "boot test FAILED: the shell failed"; exit 1; }
 # the session ran in order
 a=$(printf '%s\n' "$clean" | grep -nxF "sh: session start" | head -1 | cut -d: -f1)
 b=$(printf '%s\n' "$clean" | grep -nxF "killed-status=137" | head -1 | cut -d: -f1)
 c=$(printf '%s\n' "$clean" | grep -nxF "sh: session end" | head -1 | cut -d: -f1)
-[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ]
+[ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] || { echo "boot test FAILED: the shell session ran out of order"; exit 1; }
 # text login (scripted over the serial console by the feeder above): failures, lockout, then a session
 # (the prompts have no newline, so other output can share their line: match text, not whole lines)
 login_text() { printf '%s\n' "$clean" | grep -qF -- "$1" || { echo "boot test FAILED: missing login output: $1"; exit 1; }; }
@@ -595,13 +644,16 @@ else
   echo "$out" | grep -q "selftest: virtio-blk timeout OK"
   # the file service found the disk blank and formatted it; the image now holds a filesystem
   echo "$out" | grep -q "^vfsd: formatted a blank disk ($((disk_mb * 256)) blocks of 4096 bytes)"
-  ! echo "$out" | grep -q "^vfsd: mounted the disk"
+  # once, and before anything mounted it; the restarts of the service later in this boot find it formatted
+  first=$(printf '%s\n' "$clean" | grep -E "^vfsd: (formatted|mounted)" | sed -n 1p)
+  case $first in "vfsd: formatted a blank disk"*) ;; *) echo "boot test FAILED: the first use of the blank disk was: $first"; exit 1 ;; esac
+  [ "$(printf '%s\n' "$clean" | grep -c "^vfsd: formatted")" -eq 1 ] || { echo "boot test FAILED: the disk was formatted more than once"; exit 1; }
   echo "$out" | grep -q "^virtio-blk: flushed at shutdown"
   [ "$(cksum <"$disk")" != "$(head -c $((disk_mb * 1048576)) /dev/zero | cksum)" ] || { echo "boot test FAILED: nothing was written to the disk"; exit 1; }
 fi
 if [ "${KTEST_NO_NET:-0}" = 1 ]; then
   echo "$out" | grep -q "selftest: virtio-net SKIPPED: no virtio-net device attached"
-  ! echo "$out" | grep -q "selftest: net DHCP OK"
+  ! echo "$out" | grep -q "selftest: net DHCP OK" || { echo "boot test FAILED: DHCP worked without a network device"; exit 1; }
 else
   # QEMU user networking is deterministic: fixed lease, gateway, DNS server and MAC
   echo "$out" | grep -q "^net: virtio-net up, mac 52:54:00:12:34:56"
@@ -620,16 +672,32 @@ fi
 if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   echo "$out" | grep -q "^net: TCP disabled: no entropy source"
   echo "$out" | grep -q "^net: DNS disabled: no entropy source"
+  echo "$out" | grep -q "^net: UDP sockets disabled: no entropy source"
   echo "$out" | grep -q "selftest: tcp SKIPPED: no entropy source"
-  ! echo "$out" | grep -q "selftest: tcp OK"
+  ! echo "$out" | grep -q "selftest: tcp OK" || { echo "boot test FAILED: TCP worked without an entropy source"; exit 1; }
 else
-  echo "$out" | grep -q "^net: TCP on (8 sockets, 16 KiB buffers each way, seed from virtio-rng)"
+  echo "$out" | grep -q "^net: TCP on (288 sockets, 48 per process, 16 KiB buffers each way, seed from virtio-rng)"
+  echo "$out" | grep -q "^net: UDP on (64 sockets, 16 per process, 32 KiB queues)"
   echo "$out" | grep -q "nc: connection from 127.0.0.1:"
   echo "$out" | grep -q "^hello tcp"
   echo "$out" | grep -q "nc: received 9 bytes"
   echo "$out" | grep -q "netcheck: all socket checks passed"
-  echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe"
+  # six programs hold every socket that is not reserved for the system, each up to its quota
+  echo "$out" | grep -q "^netcheck: 256 sockets at once in 6 programs"
+  # four processes of one job share its quota; a fork that accepts on its parent's listener is charged
+  echo "$out" | grep -q "^netcheck: 128 TCP and 32 UDP sockets per job, and an accepted one counts for who accepts"
+  echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"
   if [ -n "$http_port" ]; then
+    # a program sends datagrams to the host and gets the answers
+    echo "$clean" | grep -qxF "netcheck: datagrams of up to 1472 bytes went to the host and came back"
+    echo "$out" | grep -q "selftest: net udp OK (datagrams through slirp)"
+    # ten programs, one name each; the test's own DNS server answers only when it has all ten questions
+    echo "$out" | grep -q "selftest: net dns OK (10 programs resolved names at the same time; 20 lookups of one job shared its 16 places)"
+    for i in 0 1 2 3 4 5 6 7 8 9; do
+      echo "$clean" | grep -qxF "n$i.ferrite.test has address 10.99.0.$i"
+    done
+    # one job asked for more than it may at once: some had to wait, all got their answer, and another job was not held up
+    echo "$out" | grep -q "^netcheck: 20 lookups of one job and one of another at the same time"
     crc=$(cat "$dir/crc")
     echo "$out" | grep -q "wget: HTTP 200, 300000 bytes, crc32 $crc"
     echo "$out" | grep -q "selftest: net http OK (wget through slirp)"
@@ -643,6 +711,7 @@ else
     fi
   else
     echo "$out" | grep -q "selftest: net http SKIPPED: no NIC"
+    ! echo "$out" | grep -q "selftest: net dns OK" || { echo "boot test FAILED: names were looked up without a NIC"; exit 1; }
   fi
 fi
 # SYS_GETRANDOM: seeded from virtio-rng, or explicitly disabled (netcheck checks ENOTSUP in that case)
