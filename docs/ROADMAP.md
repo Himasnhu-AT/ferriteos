@@ -170,7 +170,7 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Higher-half map is W^X and exact: text RX, rodata RO, everything else RW+NX, devices nGnRE+NX, nothing EL0-reachable, every leaf at KBASE + PA, nothing past RAM, guard pages unmapped | T (`libs/kvm` host tests build the tables and audit them, and mutate one entry at a time to prove each violation is detected; the same audit runs over the live tables at boot) |
 | Address conversion is checked: a physical address outside the 39-bit space, or a non-kernel virtual address passed to `virt_to_phys`, is an error (a panic in the kernel), never silently accepted | T (`libs/kvm` host tests) |
 | User root tables share nothing with the kernel (a fresh root is all zero); EL0 reading kernel text at its higher-half address gets a permission fault; the old physical addresses (`0x4000_0000`, UART) are unmapped for EL0 and EL1 | T (ktest: `mm::mmu::selftest`, segv/badread/ptrcheck, ESR DFSC check in ktest.sh) |
-| Kernel image larger than the 12 MiB 4 KiB-page window fails at link time | T (linker `ASSERT`; `libs/kvm` layout validation tests for the same bound) |
+| Kernel image larger than the 16 MiB 4 KiB-page window fails at link time | T (linker `ASSERT`; `libs/kvm` layout validation tests for the same bound) |
 | Not done for #3: KASLR, PAN/PXN-user hardening beyond EL0-inaccessible kernel pages, RAM size from the device tree (done in #82: the kernel uses all the RAM the device tree reports), a separate read-only mapping granularity for the linear map beyond the image | P |
 | TLB: every address-space switch currently runs `tlbi vmalle1`; ASIDs would avoid the flush (ch. 19) | P |
 

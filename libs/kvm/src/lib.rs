@@ -27,7 +27,7 @@ pub const SPACE: u64 = 1 << 39;
 /// First kernel virtual address (the bottom of the TTBR1 range for T1SZ = 25).
 pub const KBASE: u64 = 0xFFFF_FF80_0000_0000;
 /// RAM that the image window maps with 4 KiB pages: the kernel image, its boot stack and slack.
-pub const IMAGE_WINDOW: u64 = 6 * L2_SPAN;
+pub const IMAGE_WINDOW: u64 = 8 * L2_SPAN;
 /// Level-2 tables (of 4 KiB pages) needed for the image window.
 pub const IMAGE_TABLES: usize = (IMAGE_WINDOW / L2_SPAN) as usize;
 
