@@ -875,6 +875,81 @@ fn an_append_session_only_adds_to_the_end() {
     assert_eq!(t.call(ROOT, write).status, 0);
 }
 
+/// On a full volume a long log is not turned over: it stays where it is, and so does the one before it.
+/// Once there is room again it is.
+#[test]
+fn a_long_log_stays_when_the_volume_is_full() {
+    const LOG: u64 = 7;
+    if !disk::on_disk() {
+        return; // a tree in memory has no blocks to run out of
+    }
+    let mut t = T {
+        s: disk::server_that_fills_up(),
+        buf: vec![0; BUF_SIZE],
+    };
+    let volume = t.s.vfs().fs_stats().map(|s| s.block_size * s.total_blocks);
+    let half = append_limit(volume) / 2;
+    let v = t.s.vfs_mut();
+    v.mkdir_p("/", "/log", 0o755).unwrap();
+    for (path, text, len) in [("/log/a", b'2', half + 1), ("/log/a.1", b'1', 9)] {
+        v.create_file_owned("/", path, 0o600, 51, 51).unwrap();
+        let data = vec![text; len as usize];
+        v.write_file("/", path, &data, false).unwrap();
+    }
+    v.commit().unwrap();
+    assert_eq!(t.ctl(bind(ROOT, 0, 0)), OK);
+    let append = Request::BindAppend {
+        badge: LOG,
+        uid: 51,
+        gid: 51,
+        root: "/log",
+    };
+    assert_eq!(t.ctl(append), OK);
+
+    // root fills the volume, at the end a block at a time, and each write is stored
+    let flags = O_WRITE | O_CREATE;
+    let path = "/fill";
+    let handle = t.call(ROOT, Request::Open { flags, path }).a as u32;
+    let mut offset = 0;
+    for len in [BUF_SIZE as u32, 4096] {
+        loop {
+            let write = Request::Write {
+                handle,
+                offset,
+                len,
+            };
+            let r = t.call(ROOT, write);
+            t.s.vfs_mut().commit().unwrap();
+            if r.status != OK {
+                assert_eq!(r.status, ENOSPC);
+                break;
+            }
+            offset += r.a;
+        }
+    }
+    assert!(offset > 16 << 20);
+
+    let file = |t: &T, path: &str| {
+        let v = t.s.vfs();
+        let size = v.stat("/log", path, false).unwrap().size as u64;
+        (size, v.read_file("/log", path).unwrap().first().copied())
+    };
+    let append = O_WRITE | O_APPEND;
+    for _ in 0..2 {
+        assert_eq!(t.open(LOG, "a", append), OK);
+        t.s.vfs_mut().commit().unwrap();
+        assert_eq!(file(&t, "a"), (half + 1, Some(b'2')));
+        assert_eq!(file(&t, "a.1"), (9, Some(b'1')));
+    }
+    let v = t.s.vfs_mut();
+    let fill = v.resolve("/", "/fill", true).unwrap();
+    v.set_len(fill, 0).unwrap();
+    v.commit().unwrap();
+    assert_eq!(t.open(LOG, "a", append), OK);
+    assert_eq!(file(&t, "a"), (0, None));
+    assert_eq!(file(&t, "a.1"), (half + 1, Some(b'2')));
+}
+
 /// A log that is half full when it is opened makes room for a new one, and so on. Only the last one is
 /// kept, so that logs do not fill the volume, whatever the session opens.
 #[test]
