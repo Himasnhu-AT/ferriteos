@@ -2533,15 +2533,14 @@ fn audit_refusal(call: u64, a0: u64, result: u64) {
             crate::audit::record(kind, call, 0);
         }
         // a process that is there, but not the caller's to end; one that has ended is no refusal
-        ESRCH if matches!(call, SYS_KILL | SYS_KILL_JOB) => {
-            if id_of(a0).is_some_and(sched::is_live_process) {
-                crate::audit::record(Kind::Kill, call, a0);
-            }
+        ESRCH
+            if matches!(call, SYS_KILL | SYS_KILL_JOB)
+                && id_of(a0).is_some_and(sched::is_live_process) =>
+        {
+            crate::audit::record(Kind::Kill, call, a0);
         }
-        ESRCH if call == SYS_KILL_GROUP => {
-            if id_of(a0).is_some_and(sched::is_live_group) {
-                crate::audit::record(Kind::Kill, call, a0);
-            }
+        ESRCH if call == SYS_KILL_GROUP && id_of(a0).is_some_and(sched::is_live_group) => {
+            crate::audit::record(Kind::Kill, call, a0);
         }
         _ => {}
     }
