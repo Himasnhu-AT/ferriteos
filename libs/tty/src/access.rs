@@ -73,8 +73,8 @@ impl Held {
     }
 
     /// For which of the groups in `lent` the caller acts, if any. A forked process that has not called exec
-    /// is a copy of its parent, and shells let it put their next job in the foreground. A group that was founded acts for the
-    /// foreground: a shell that a program starts puts itself in a group of its own first.
+    /// is a copy of its parent, and shells let it put their next job in the foreground. A group that was
+    /// founded acts for the foreground: a shell that a program starts puts itself in a group of its own first.
     fn acts_for(&self, c: &Caller) -> Option<usize> {
         [Some(c.group), c.parents.filter(|_| c.id > self.newest)]
             .into_iter()
@@ -93,6 +93,10 @@ impl Held {
 /// command left running could otherwise put itself in the foreground and read the next password, or switch
 /// the echo on while it is typed. When a shell takes the terminal back, all who had it from there on have
 /// lost their claim.
+///
+/// That protects the session's own shell and its jobs from each other. A shell that a program started is not
+/// protected from the group of that program: any process there can take the terminal back, since one of
+/// them has to when that shell has ended.
 #[derive(Debug, Default)]
 pub struct Owner(Option<Held>);
 
