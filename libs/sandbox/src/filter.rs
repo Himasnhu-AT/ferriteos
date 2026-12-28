@@ -34,6 +34,9 @@ pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
 pub const CONNECT: u64 = 41;
+pub const KILL_GROUP: u64 = 121;
+pub const CALL: u64 = 122;
+pub const TTY_CONTROL: u64 = 124;
 
 /// How many call numbers a filter covers. Numbers from here up name no system call: the index of
 /// [crate::authority::TABLE] has this many places, so an entry for a higher number does not compile.
@@ -64,9 +67,18 @@ const ALWAYS: u128 = mask(&[EXIT, FILTER]);
 /// May a process with `filter` make system call `n`? Numbers from [LIMIT] up name no call (see there).
 /// They are refused like any other number the filter does not name; only a process with no filter at
 /// all gets as far as the dispatcher, which answers them with ENOSYS.
+///
+/// [CALL] is [SEND] and then [RECV_REPLY] in one, so a filter that takes one of them away takes it
+/// away too, besides its own bit. [KILL_GROUP] is [KILL] for several processes, and goes with it.
 pub const fn allows(filter: u128, n: u64) -> bool {
     if n >= LIMIT {
         return filter == ALL;
+    }
+    if n == CALL && !(allows(filter, SEND) && allows(filter, RECV_REPLY)) {
+        return false;
+    }
+    if n == KILL_GROUP && !allows(filter, KILL) {
+        return false;
     }
     (filter | ALWAYS) & (1 << n) != 0
 }
@@ -82,6 +94,7 @@ const UTILITY: u128 = ALWAYS
         SEND,
         RECV,
         RECV_REPLY,
+        CALL,
         SHM_CREATE,
         SHM_MAP,
         SHM_UNMAP,
@@ -90,11 +103,13 @@ const UTILITY: u128 = ALWAYS
         SANDBOX_INFO,
         STREAM_READ,
         STREAM_WRITE,
+        TTY_CONTROL,
     ]);
 
 /// What a sandboxed application may call: everything that acts on itself, on its children and on the
-/// capabilities it holds. Not in it: the console, the process list, the network interface, the disk,
-/// starting a process as a user and ending a whole job.
+/// capabilities it holds. Not in it: process groups and sessions, which are for shells and what they
+/// start, the console, the process list, the network interface, the disk, starting a process as a user
+/// and ending a whole job.
 pub const APP: u128 = UTILITY
     | mask(&[
         KILL,
@@ -152,7 +167,8 @@ mod tests {
         for n in (0..LIMIT).filter(|&n| n != EXIT && n != FILTER) {
             assert!(!allows(0, n));
             assert!(allows(ALL, n));
-            assert!(allows(1 << n, n));
+            // the calls that take more than their own bit
+            assert_eq!(allows(1 << n, n), n != CALL && n != KILL_GROUP);
         }
     }
 
@@ -160,9 +176,29 @@ mod tests {
     fn the_upper_half_is_filtered_like_the_lower() {
         for n in 64..128 {
             assert!(!allows(0, n) && !allows(u64::MAX.into(), n), "{n}");
-            assert!(allows(from_halves(0, 1 << (n - 64)), n), "{n}");
+            assert!(allows(from_halves(u64::MAX, 1 << (n - 64)), n), "{n}");
+            let alone = allows(from_halves(0, 1 << (n - 64)), n);
+            assert_eq!(alone, n != CALL && n != KILL_GROUP, "{n}");
             assert!(!allows(!(1 << n), n), "{n}");
             assert!(!allows(from_halves(1 << (n - 64), 0), n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_request_and_its_answer_need_both_halves_of_the_exchange() {
+        let all_three = 1 << SEND | 1 << RECV_REPLY | 1 << CALL;
+        assert!(allows(all_three, CALL) && allows(ALL, CALL));
+        for one in [SEND, RECV_REPLY, CALL] {
+            assert!(!allows(all_three & !(1 << one), CALL), "{one}");
+            assert!(!allows(ALL & !(1 << one), CALL), "{one}");
+        }
+    }
+
+    #[test]
+    fn who_may_not_signal_a_process_may_not_signal_a_group() {
+        assert!(allows(1 << KILL | 1 << KILL_GROUP, KILL_GROUP));
+        for one in [KILL, KILL_GROUP] {
+            assert!(!allows(ALL & !(1 << one), KILL_GROUP), "{one}");
         }
     }
 
@@ -180,9 +216,11 @@ mod tests {
     }
 
     #[test]
-    fn no_utility_makes_a_call_from_64_up() {
+    fn the_calls_from_64_up_that_a_utility_makes() {
+        let two = 1 << (CALL - 64) | 1 << (TTY_CONTROL - 64);
         for name in ["cat", "ps", "kill", "sleep", "date"] {
-            assert_eq!(halves(for_utility(name)).1, 0, "{name}");
+            assert_eq!(halves(for_utility(name)).1, two, "{name}");
+            assert!(allows(for_utility(name), CALL), "{name}");
         }
     }
 

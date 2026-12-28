@@ -120,6 +120,10 @@ name = "handles"
 version = "0.1.0"
 
 [[package]]
+name = "jobctl"
+version = "0.1.0"
+
+[[package]]
 name = "kernel"
 version = "0.0.3"
 dependencies = [
@@ -134,6 +138,7 @@ dependencies = [
  "fsproto",
  "gfx",
  "handles",
+ "jobctl",
  "kvm",
  "linked_list_allocator",
  "net",
@@ -144,6 +149,7 @@ dependencies = [
  "smp",
  "spawnargs",
  "spin",
+ "tty",
  "utilspec",
  "virtq",
 ]
@@ -248,10 +254,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "termios"
+version = "0.1.0"
+
+[[package]]
 name = "tls"
 version = "0.1.0"
 dependencies = [
  "crypto",
+]
+
+[[package]]
+name = "tty"
+version = "0.1.0"
+dependencies = [
+ "jobctl",
+ "termios",
 ]
 
 [[package]]

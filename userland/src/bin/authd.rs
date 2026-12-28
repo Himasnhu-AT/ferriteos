@@ -623,7 +623,12 @@ impl Service {
                 (Status::Failed, 0)
             }
         };
-        reply(ep, status, value, "", NO_CAP);
+        // who does not hear that the password is right does not set a new one next, nor gives it back
+        if !reply(ep, status, value, "", NO_CAP)
+            && let Some(l) = self.session(asker)
+        {
+            l.confirmed.withdraw();
+        }
     }
 
     /// The session does not change its password after all.

@@ -1,0 +1,374 @@
+//! The rules of job control: process groups, sessions, and what stopping and continuing a process
+//! does, as POSIX has them. The kernel owns the processes and the locks; this crate decides, and is
+//! tested on the host.
+//!
+//! A *group* is the processes of one pipeline, a *session* the groups of one login. Both are named by
+//! the id of the process that started them. Ids are never used again, so the name of a group whose
+//! first process has ended still means that group.
+#![no_std]
+#![forbid(unsafe_code)]
+
+/// Signal numbers, as on Linux.
+pub const SIGCONT: u64 = 18;
+pub const SIGSTOP: u64 = 19;
+pub const SIGTSTP: u64 = 20;
+pub const SIGTTIN: u64 = 21;
+pub const SIGTTOU: u64 = 22;
+
+/// The signals whose default action is to stop the process, as a bit set.
+pub const STOPS: u64 = 1 << SIGSTOP | 1 << SIGTSTP | 1 << SIGTTIN | 1 << SIGTTOU;
+
+/// Does `sig` stop a process that has no handler for it and does not ignore it?
+pub const fn stops(sig: u64) -> bool {
+    sig < 64 && STOPS >> sig & 1 == 1
+}
+
+/// The pending signals that sending `sig` takes back, whatever the process does about `sig` itself:
+/// a stop and a continue never wait side by side, the later one counts.
+pub const fn cancels(sig: u64) -> u64 {
+    if sig == SIGCONT {
+        STOPS
+    } else if stops(sig) {
+        1 << SIGCONT
+    } else {
+        0
+    }
+}
+
+/// A live process, as far as job control looks at it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Process {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub group: u32,
+    pub session: u32,
+}
+
+/// Is `group` orphaned: nobody who could continue it is left? Somebody is as long as one of its
+/// processes has a live parent in another group of the same session (the shell that started the
+/// job). SIGTSTP, SIGTTIN and SIGTTOU do not stop an orphaned group, because it would stay stopped.
+pub fn orphaned(group: u32, live: impl Iterator<Item = Process> + Clone) -> bool {
+    !live.clone().filter(|p| p.group == group).any(|p| {
+        live.clone()
+            .any(|q| p.parent == Some(q.id) && q.group != p.group && q.session == p.session)
+    })
+}
+
+/// Why a process may not change a group or a session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The target is neither the caller nor a child of it.
+    NotYours,
+    /// The child runs a program of its own already: it has seen its group.
+    Running,
+    /// The rules of sessions forbid it.
+    NotPermitted,
+}
+
+/// May `caller` put `target` into `group`? `exists`: the group has a process, or one that has ended and
+/// was not waited for, in the caller's session. `running`: the target has a program of its own (it was
+/// spawned, or called exec).
+pub fn may_set_group(
+    caller: &Process,
+    target: &Process,
+    running: bool,
+    group: u32,
+    exists: bool,
+) -> Result<(), Refused> {
+    if target.id != caller.id {
+        if target.parent != Some(caller.id) {
+            return Err(Refused::NotYours);
+        }
+        if target.session != caller.session {
+            return Err(Refused::NotPermitted);
+        }
+        if running {
+            return Err(Refused::Running);
+        }
+    }
+    // the first process of a session keeps the session's first group
+    if target.session == target.id || !(group == target.id || exists) {
+        return Err(Refused::NotPermitted);
+    }
+    Ok(())
+}
+
+/// May a process start a session? Not while a group is named after it (`group_exists`): the new
+/// session's first group would have the same name.
+pub fn may_start_session(group_exists: bool) -> Result<(), Refused> {
+    if group_exists {
+        Err(Refused::NotPermitted)
+    } else {
+        Ok(())
+    }
+}
+
+/// The group of the children a process spawns from now on. A spawned child starts with its program,
+/// so nothing it runs could move it before it is seen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ChildGroup {
+    /// The group of the process that spawns it.
+    #[default]
+    Parents,
+    /// Each child starts one.
+    New,
+    /// This one, which was in the session of the process when it was named.
+    Join(u32),
+}
+
+impl ChildGroup {
+    /// The group of the new process `child` of a process in `parents`.
+    pub fn of(self, child: u32, parents: u32) -> u32 {
+        match self {
+            ChildGroup::Parents => parents,
+            ChildGroup::New => child,
+            ChildGroup::Join(group) => group,
+        }
+    }
+}
+
+/// May `caller` send SIGCONT to `target` though it is no child of it? Within a session, as POSIX has it:
+/// a shell continues the whole job it stopped, what the job itself started included. It holds for
+/// SIGCONT alone, which ends nothing and starts nothing that was not running before.
+pub fn may_continue(caller: &Process, target: &Process) -> bool {
+    caller.session == target.session
+}
+
+/// Something that happened to a child, for a parent that waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    /// Stopped, by this signal.
+    Stopped(u64),
+    Continued,
+}
+
+/// Flags of wait, with the values they have on Linux: report stopped, and continued, children too.
+pub const WUNTRACED: u64 = 2;
+pub const WCONTINUED: u64 = 8;
+
+/// Whether a process is stopped, and what its parent has not been told about that.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Control {
+    stopped: bool,
+    unreported: Option<Change>,
+}
+
+impl Control {
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// The process is stopped by `sig`. False: it was already, and nothing changes.
+    pub fn stop(&mut self, sig: u64) -> bool {
+        let news = !self.stopped;
+        if news {
+            *self = Control {
+                stopped: true,
+                unreported: Some(Change::Stopped(sig)),
+            };
+        }
+        news
+    }
+
+    /// The process runs again. False: it was not stopped, and nothing changes.
+    pub fn resume(&mut self) -> bool {
+        let news = self.stopped;
+        if news {
+            *self = Control {
+                stopped: false,
+                unreported: Some(Change::Continued),
+            };
+        }
+        news
+    }
+
+    /// What a wait with `flags` is told; each change is told once.
+    pub fn report(&mut self, flags: u64) -> Option<Change> {
+        let asked = match self.unreported? {
+            Change::Stopped(_) => WUNTRACED,
+            Change::Continued => WCONTINUED,
+        };
+        if flags & asked == 0 {
+            return None;
+        }
+        self.unreported.take()
+    }
+}
+
+/// The children a wait is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Which {
+    Any,
+    Process(u32),
+    Group(u32),
+}
+
+impl Which {
+    pub fn includes(self, child: u32, group: u32) -> bool {
+        match self {
+            Which::Any => true,
+            Which::Process(id) => id == child,
+            Which::Group(id) => id == group,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    const fn p(id: u32, parent: u32, group: u32, session: u32) -> Process {
+        Process {
+            id,
+            parent: Some(parent),
+            group,
+            session,
+        }
+    }
+
+    /// A login (2) that started a shell (10, a session of its own), and the shell's job: 11 and 12
+    /// in group 11, and 13, which 12 started.
+    const LOGIN: Process = p(2, 1, 2, 2);
+    const SHELL: Process = p(10, 2, 10, 10);
+    const JOB: [Process; 3] = [p(11, 10, 11, 10), p(12, 10, 11, 10), p(13, 12, 11, 10)];
+
+    fn all() -> Vec<Process> {
+        [&[LOGIN, SHELL], &JOB[..]].concat()
+    }
+
+    #[test]
+    fn the_stop_signals() {
+        let stop: Vec<u64> = (0..200).filter(|&s| stops(s)).collect();
+        assert_eq!(stop, [SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU]);
+    }
+
+    #[test]
+    fn a_stop_and_a_continue_take_each_other_back() {
+        for sig in 0..64 {
+            let want = match sig {
+                18 => 1 << 19 | 1 << 20 | 1 << 21 | 1 << 22,
+                19..=22 => 1 << 18,
+                _ => 0,
+            };
+            assert_eq!(cancels(sig), want, "{sig}");
+        }
+    }
+
+    #[test]
+    fn a_job_is_orphaned_when_its_shell_is_gone() {
+        assert!(!orphaned(11, all().into_iter()));
+        // one member with the shell as its parent is enough
+        assert!(!orphaned(11, all().into_iter().filter(|q| q.id != 11)));
+        // 13 is left, whose parent is in its own group
+        let left = all().into_iter().filter(|q| q.id != 10);
+        assert!(orphaned(11, left));
+        // the shell's own group: its parent is in another session
+        assert!(orphaned(10, all().into_iter()));
+        assert!(orphaned(99, all().into_iter()), "a group without processes");
+    }
+
+    #[test]
+    fn a_parent_that_has_ended_connects_nothing() {
+        let only = [p(13, 12, 11, 10), SHELL];
+        assert!(orphaned(11, only.into_iter()));
+    }
+
+    #[test]
+    fn whose_group_may_be_set() {
+        let child = p(14, 10, 10, 10);
+        let set =
+            |c: &Process, t: &Process, running, g, exists| may_set_group(c, t, running, g, exists);
+        // a forked child: into a group of its own, or one of the session
+        assert_eq!(set(&SHELL, &child, false, 14, false), Ok(()));
+        assert_eq!(set(&SHELL, &child, false, 11, true), Ok(()));
+        // the child itself, whatever it runs
+        assert_eq!(set(&child, &child, true, 14, false), Ok(()));
+        // a group that is not there, or not in this session
+        for running in [false, true] {
+            assert_eq!(
+                set(&child, &child, running, 77, false),
+                Err(Refused::NotPermitted)
+            );
+        }
+        // once it runs its own program its parent cannot move it
+        assert_eq!(set(&SHELL, &child, true, 14, false), Err(Refused::Running));
+        // a grandchild, a parent, a stranger
+        assert_eq!(
+            set(&SHELL, &JOB[2], false, 13, false),
+            Err(Refused::NotYours)
+        );
+        assert_eq!(set(&child, &SHELL, false, 10, true), Err(Refused::NotYours));
+        // a child in another session, and the first process of a session
+        assert_eq!(
+            set(&LOGIN, &SHELL, false, 10, true),
+            Err(Refused::NotPermitted)
+        );
+        assert_eq!(
+            set(&SHELL, &SHELL, true, 11, true),
+            Err(Refused::NotPermitted)
+        );
+    }
+
+    #[test]
+    fn sigcont_stays_in_the_session() {
+        for q in JOB {
+            assert!(may_continue(&SHELL, &q) && may_continue(&q, &SHELL));
+        }
+        let other = p(14, 13, 14, 14); // called setsid
+        assert!(!may_continue(&SHELL, &other) && !may_continue(&other, &SHELL));
+        assert!(!may_continue(&LOGIN, &SHELL) && !may_continue(&SHELL, &LOGIN));
+    }
+
+    #[test]
+    fn a_session_starts_only_under_an_unused_name() {
+        assert_eq!(may_start_session(false), Ok(()));
+        assert_eq!(may_start_session(true), Err(Refused::NotPermitted));
+    }
+
+    #[test]
+    fn the_group_of_a_child() {
+        assert_eq!(ChildGroup::default().of(20, 10), 10);
+        assert_eq!(ChildGroup::New.of(20, 10), 20);
+        assert_eq!(ChildGroup::Join(15).of(20, 10), 15);
+    }
+
+    #[test]
+    fn a_change_is_told_once_to_a_wait_that_asked() {
+        let mut c = Control::default();
+        assert!(!c.stopped() && !c.resume());
+        assert_eq!(c.report(WUNTRACED | WCONTINUED), None);
+        assert!(c.stop(SIGTSTP) && c.stopped());
+        assert!(!c.stop(SIGSTOP), "stopped already");
+        assert_eq!(c.report(0), None);
+        assert_eq!(c.report(WCONTINUED), None);
+        assert_eq!(c.report(WUNTRACED), Some(Change::Stopped(SIGTSTP)));
+        assert_eq!(c.report(WUNTRACED), None);
+        assert!(c.stopped(), "telling does not continue it");
+        assert!(c.resume() && !c.stopped());
+        assert_eq!(c.report(WUNTRACED), None);
+        assert_eq!(c.report(WCONTINUED), Some(Change::Continued));
+    }
+
+    #[test]
+    fn only_the_latest_change_is_told() {
+        let mut c = Control::default();
+        c.stop(SIGSTOP);
+        c.resume();
+        assert_eq!(c.report(WUNTRACED), None);
+        c.stop(SIGTTIN);
+        assert_eq!(
+            c.report(WUNTRACED | WCONTINUED),
+            Some(Change::Stopped(SIGTTIN))
+        );
+        assert_eq!(c.report(WUNTRACED | WCONTINUED), None);
+    }
+
+    #[test]
+    fn a_wait_names_its_children() {
+        assert!(Which::Any.includes(5, 4));
+        assert!(Which::Process(5).includes(5, 4) && !Which::Process(4).includes(5, 4));
+        assert!(Which::Group(4).includes(5, 4) && !Which::Group(5).includes(5, 4));
+    }
+}
