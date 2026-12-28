@@ -344,7 +344,9 @@ pub enum Request<'a> {
     /// Root control channel only: like [Request::BindConfined], but all the session can do is open files
     /// that exist with exactly O_WRITE | O_APPEND and write to their end. Everything else is EPERM: it
     /// cannot read, shorten, replace, remove or rename anything, or delegate, and a write that would make
-    /// a file longer than [append_limit] is ENOSPC and adds nothing. For the audit log.
+    /// a file longer than [append_limit] is ENOSPC and adds nothing. A file directly in `root` that is over
+    /// half as long when it is opened is renamed by the service to its name and `.1`, in place of an
+    /// earlier one, and the session gets a new empty one. For the audit log.
     BindAppend {
         badge: u64,
         uid: u32,

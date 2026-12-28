@@ -2160,6 +2160,11 @@ pub fn is_live_process(id: u32) -> bool {
     })
 }
 
+/// Is there a live user process in the group `group`?
+pub fn is_live_group(group: u32) -> bool {
+    without_irq(|| processes(&SCHED.lock()).any(|p| p.group == group))
+}
+
 /// Live user processes that run as `uid`.
 pub fn live_with_uid(uid: u32) -> usize {
     without_irq(|| {

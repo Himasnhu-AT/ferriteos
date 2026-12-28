@@ -1300,6 +1300,15 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
     arrives(fs, &["memory-quota", "uid=10003", "call=23"]); // SYS_STREAM_READ
     arrives(fs, &["memory-quota", "uid=10003", "call=0"]);
 
+    // and by the kernel, for a signal
+    let frame = start_refused("audit-frame", 10_006, &[]);
+    check(
+        wait_for(frame, "a program without room for a signal") == 139,
+        "a program without room for a signal",
+    );
+    arrives(fs, &["memory-quota", "uid=10006", "call=0"]);
+    arrives(fs, &["fault", "uid=10006", "detail=0x0"]);
+
     // the return from a signal handler has no result, whatever is in x0 then
     let signal = start_refused("audit-signal", 10_004, &[]);
     check(
@@ -1338,6 +1347,7 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
     check(wait_for(quiet, "a refused program") == HELD, "audit-quiet");
     arrives(fs, &["denied", "uid=10002", "call=60"]);
     arrives(fs, &["denied", "uid=10002", "call=105"]);
+    arrives(fs, &["kill-denied", "uid=10002", "call=121"]); // SYS_KILL_GROUP
     check(
         wait_timeout(0).0 == ETIMEDOUT,
         "the flood of the audit log was over too early",
@@ -1349,7 +1359,7 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
         refused > AUDIT_FLOOD as i64,
         "a program that floods the audit log",
     );
-    let most = audit::Gate::BURST + (uptime_ms() - t0) / audit::Gate::EVERY_MS + 3;
+    let most = audit::Gate::BURST + (uptime_ms() - t0) / audit::Gate::PAUSE_MS + 3;
     arrives(fs, &["denied", "uid=10001", "call=60"]);
     arrives(fs, &["not-shown", "uid=10001", "of=denied"]);
     // every refusal is a line, or in the count of one

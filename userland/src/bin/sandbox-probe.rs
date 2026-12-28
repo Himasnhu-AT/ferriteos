@@ -55,6 +55,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("no-console-child"), _) => authority::no_console_child(),
         (Some("audit-flood"), _) => authority::audit_flood(),
         (Some("audit-memory"), _) => authority::audit_memory(),
+        (Some("audit-frame"), _) => authority::audit_frame(),
         (Some("audit-signal"), _) => authority::audit_signal(),
         (Some("audit-break"), _) => authority::audit_break(),
         (Some("audit-quiet"), _) => authority::audit_quiet(),

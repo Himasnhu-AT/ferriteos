@@ -2473,9 +2473,9 @@ fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
     done
 }
 
-/// Leaves a record if the process touched a page that its job has no quota left for, itself or by a buffer
-/// it gave to the call `call`.
-fn audit_page(space: &spin::Mutex<AddrSpace>, call: u64) {
+/// Leaves a record if the process touched a page that its job has no quota left for, itself, by a buffer
+/// it gave to the call `call`, or by a signal whose frame goes there.
+pub fn audit_page(space: &spin::Mutex<AddrSpace>, call: u64) {
     let refused = space.lock().take_refused();
     if let Some(page) = refused {
         crate::audit::record(Kind::Memory, call, page as u64);
@@ -2534,8 +2534,12 @@ fn audit_refusal(call: u64, a0: u64, result: u64) {
         }
         // a process that is there, but not the caller's to end; one that has ended is no refusal
         ESRCH if matches!(call, SYS_KILL | SYS_KILL_JOB) => {
-            let id = a0.checked_sub(500).and_then(|i| u32::try_from(i).ok());
-            if id.is_some_and(sched::is_live_process) {
+            if id_of(a0).is_some_and(sched::is_live_process) {
+                crate::audit::record(Kind::Kill, call, a0);
+            }
+        }
+        ESRCH if call == SYS_KILL_GROUP => {
+            if id_of(a0).is_some_and(sched::is_live_group) {
                 crate::audit::record(Kind::Kill, call, a0);
             }
         }

@@ -1491,9 +1491,9 @@ pub fn audit_flood() -> ! {
     exit(if hidden && refused(100) { n + 101 } else { 1 })
 }
 
-/// Mode `audit-memory`: uses up its memory by letting the kernel write to one new page after the other,
-/// until that is refused, and then writes to that page itself, which ends it.
-pub fn audit_memory() -> ! {
+/// Uses up the memory of the job by letting the kernel write to one new page after the other, until that
+/// is refused. Returns the page that was, and the end of the pages, none of which behind it was touched.
+fn no_page_left() -> (u64, u64) {
     let Ok((r, w)) = pipe() else { exit(1) };
     // far more than a job of unprivileged processes may hold
     let len = 256 * 1024 * 1024;
@@ -1501,20 +1501,40 @@ pub fn audit_memory() -> ! {
     if a < 0 {
         exit(1)
     }
-    for page in (a as u64..a as u64 + len).step_by(4096) {
+    for page in (a as u64..a as u64 + len - 4096).step_by(4096) {
         if stream_write(w, b"x", 0) != 1 {
             exit(1)
         }
         match syscall5(SYS_STREAM_READ, [r, page, 1, 0, 0]).0 {
             1 => {}
-            -14 => {
-                // SAFETY: a page of the mapping above, which nothing else in this program uses.
-                unsafe { (page as *mut u8).write_volatile(1) };
-                exit(1)
-            }
+            -14 => return (page, a as u64 + len),
             _ => exit(1),
         }
     }
+    exit(1)
+}
+
+/// Mode `audit-memory`: uses up its memory and then writes to one more page itself, which ends it.
+pub fn audit_memory() -> ! {
+    let (page, _) = no_page_left();
+    // SAFETY: a page of the mapping that no_page_left has made, which nothing else in this program uses.
+    unsafe { (page as *mut u8).write_volatile(1) };
+    exit(1)
+}
+
+/// Mode `audit-frame`: a signal arrives when there is no page left for the stack its handler is to run
+/// on, which ends it.
+pub fn audit_frame() -> ! {
+    const STACK: u64 = 64 * 1024;
+    extern "C" fn handler(_: u64, _: u64) {}
+    if sigaction_flags(SIGUSR1, handler as *const () as usize, 0, SA_ONSTACK) < 0 {
+        exit(1)
+    }
+    let (page, end) = no_page_left();
+    if end - STACK <= page || sigaltstack(end - STACK, STACK) != 0 {
+        exit(1)
+    }
+    kill_signal(getpid() as i64, SIGUSR1);
     exit(1)
 }
 
@@ -1553,10 +1573,14 @@ pub fn audit_break() -> ! {
     exit(HELD)
 }
 
-/// Mode `audit-quiet`: is refused two things, once each. One of them is the audit records.
+/// Mode `audit-quiet`: is refused two things, once each. One of them is the audit records. It also tries
+/// to signal every group there is.
 pub fn audit_quiet() -> ! {
     let mut b = [0u8; audit::Event::SIZE];
-    let held = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM && audit_take(&mut b, 0).0 == EPERM;
+    let own = getpgid(0);
+    let held = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM
+        && audit_take(&mut b, 0).0 == EPERM
+        && (500..=getpid() as i64).all(|g| g == own || kill_group(g, SIGUSR1) == ESRCH);
     exit(if held { HELD } else { 1 })
 }
 
