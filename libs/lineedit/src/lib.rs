@@ -318,6 +318,19 @@ impl History {
         self.lens[self.n] = line.len();
         self.n += 1;
     }
+
+    /// Puts a line in front of all others, if there is room. A line is not kept twice in a row.
+    fn push_oldest(&mut self, line: &[u8]) {
+        if self.n == HISTORY_MAX || (self.n > 0 && &self.items[0][..self.lens[0]] == line) {
+            return;
+        }
+        self.items.copy_within(..self.n, 1);
+        self.lens.copy_within(..self.n, 1);
+        self.items[0].fill(0);
+        self.items[0][..line.len()].copy_from_slice(line);
+        self.lens[0] = line.len();
+        self.n += 1;
+    }
 }
 
 /// A completion that could not be carried out (the caller rings the bell).
@@ -901,15 +914,20 @@ impl LineReader {
         r
     }
 
-    /// Adds a line from an earlier session to the history, as the newest. False if it is not one that
-    /// could have been typed here: empty, longer than the limit or not printable ASCII.
-    pub fn add_history(&mut self, line: &str) -> bool {
-        let printable = line.bytes().all(|b| (b' '..=b'~').contains(&b));
-        let ok = printable && (1..=self.ed.max).contains(&line.len());
-        if ok {
-            self.ed.hist.push(line.as_bytes());
+    /// Adds lines from earlier sessions to the history, the oldest first: all of them are older than what
+    /// it has, and the newest are taken as far as there is room. Returns how many are none that could
+    /// have been typed here: empty, longer than the limit or not printable ASCII.
+    pub fn add_older<'a>(&mut self, lines: impl DoubleEndedIterator<Item = &'a str>) -> usize {
+        let mut unusable = 0;
+        for line in lines.rev() {
+            let printable = line.bytes().all(|b| (b' '..=b'~').contains(&b));
+            if printable && (1..=self.ed.max).contains(&line.len()) {
+                self.ed.hist.push_oldest(line.as_bytes());
+            } else {
+                unusable += 1;
+            }
         }
-        ok
+        unusable
     }
 
     /// The line after [Outcome::Line].
@@ -2114,11 +2132,9 @@ mod tests {
     fn lines_from_an_earlier_session_can_be_recalled() {
         let mut r = LineReader::with_history(8);
         for bad in ["", "123456789", "a\tb", "a\x1b[A", "a\x7f", "na\u{ef}ve"] {
-            assert!(!r.add_history(bad), "{bad:?}");
+            assert_eq!(r.add_older([bad].into_iter()), 1, "{bad:?}");
         }
-        for good in ["old", "12345678", " ~"] {
-            assert!(r.add_history(good), "{good:?}");
-        }
+        assert_eq!(r.add_older(["old", "12345678", "\t", " ~"].into_iter()), 1);
         let mut con = Script::new(std::vec![Ok(
             b"\x1b[A\x1b[A\n\x1b[A\x1b[A\x1b[A\x1b[A\n".to_vec()
         )]);
@@ -2126,6 +2142,29 @@ mod tests {
         assert_eq!(r.line(), "12345678");
         assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
         assert_eq!(r.line(), "old");
+    }
+
+    #[test]
+    fn lines_read_late_are_older_than_what_was_typed_meanwhile() {
+        let mut r = LineReader::with_history(8);
+        let mut con = Script::new(std::vec![Ok(b"new1\nnew2\n".to_vec())]);
+        for _ in 0..2 {
+            assert_eq!(r.read_line(&mut con, true, 10), Ok(Done::Line));
+        }
+        let entries = |r: &LineReader| -> Vec<String> {
+            (0..r.ed.history_len())
+                .map(|i| r.ed.history_entry(i).unwrap().into())
+                .collect()
+        };
+        assert_eq!(r.add_older(["a", "b", "b", "new1"].into_iter()), 0);
+        assert_eq!(entries(&r), ["a", "b", "new1", "new2"]);
+        // the newest of them, as far as there is room
+        let old: Vec<String> = (0..HISTORY_MAX).map(|i| std::format!("o{i}")).collect();
+        assert_eq!(r.add_older(old.iter().map(String::as_str)), 0);
+        let got = entries(&r);
+        assert_eq!(got.len(), HISTORY_MAX);
+        assert_eq!(got[..2], ["o4", "o5"]);
+        assert_eq!(got[11..], ["o15", "a", "b", "new1", "new2"]);
     }
 
     #[test]
