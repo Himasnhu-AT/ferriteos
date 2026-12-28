@@ -239,13 +239,18 @@ pub(crate) fn passwd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> 
             return 2;
         }
     };
-    // root is not asked for its own password before it changes another's. Whether a name is root's own the
-    // login service knows, and says so
+    // root is not asked for its own password before it changes another's
     let root = matches!(sys.whoami(), Ok((0, _)));
-    if (user.is_empty() || !root) && !confirm(sys, user) {
+    let own = user.is_empty() || user == "root" || !root;
+    if own && !confirm(sys, user) {
         return 1;
     }
     let Some(password) = new_password(sys, "passwd") else {
+        if own {
+            // what was said a moment ago must not be good for whoever types the next line here. If the
+            // login service does not answer, it runs out by itself
+            let _ = ask(sys, &Request::Withdraw);
+        }
         return 1;
     };
     let new = Request::SetPassword {

@@ -126,6 +126,12 @@ fn read_masked(
 ) -> Result<usize, PipeError> {
     let mut s = end.shared.state.lock();
     loop {
+        // a reader whose process is stopped takes nothing: what is in the pipe then is for another one, as
+        // the next line typed is for the shell. The call is made again when it continues.
+        if sched::stopping() {
+            s.readers.remove(me);
+            return Err(PipeError::Killed);
+        }
         match s.pipe.read(out) {
             ReadOutcome::Data(n) => {
                 let w = s.writers.take_all();

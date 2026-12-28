@@ -65,11 +65,15 @@ pub enum Request<'a> {
     DeleteUser { user: &'a str },
     /// The password of the account that the asking session belongs to, checked and counted like a sign-in.
     /// Only over a session's capability. Answered with [Status::Confirmed]: for the next few minutes the
-    /// session may change that password once. An empty `user` is the session's own; anybody else's is
-    /// [Status::Denied].
+    /// session may try once to change that password. An empty `user` is the session's own; anybody else's
+    /// is [Status::Denied].
     Confirm { user: &'a str, password: &'a [u8] },
+    /// Gives back what [Request::Confirm] allowed: the password is not changed after all. Only over a
+    /// session's capability. Answered with [Status::ConfirmFirst], also if there was nothing to give back.
+    Withdraw,
     /// A new password for an account; an empty `user` is the asking session's own. Only over a session's
-    /// capability. One's own needs [Request::Confirm] first, also for root (else [Status::ConfirmFirst]);
+    /// capability. One's own needs [Request::Confirm] first, also for root (else [Status::ConfirmFirst]),
+    /// and again after every attempt, whether it worked or not;
     /// anybody else's is for root to change. Answered with [Status::PasswordSet].
     SetPassword { user: &'a str, password: &'a [u8] },
     /// The `index`th account. Answered with [Status::Account] or, past the end,
@@ -87,6 +91,7 @@ impl Request<'_> {
             Request::AddUser { .. }
                 | Request::DeleteUser { .. }
                 | Request::Confirm { .. }
+                | Request::Withdraw
                 | Request::SetPassword { .. }
         )
     }
@@ -102,6 +107,7 @@ const OP_DELETE_USER: u8 = 20;
 const OP_ACCOUNT: u8 = 21;
 const OP_CONFIRM: u8 = 22;
 const OP_SET_PASSWORD: u8 = 23;
+const OP_WITHDRAW: u8 = 24;
 
 fn put(out: &mut [u8], n: &mut usize, b: &[u8]) -> Result<(), WireError> {
     let end = n.checked_add(b.len()).ok_or(WireError::NoSpace)?;
@@ -193,6 +199,7 @@ impl<'a> Request<'a> {
                 put(out, &mut n, &session.to_le_bytes())?;
             }
             Request::Setup => put(out, &mut n, &[OP_SETUP])?,
+            Request::Withdraw => put(out, &mut n, &[OP_WITHDRAW])?,
             Request::SetFirst { password } => {
                 if password.len() > MAX_PASSWORD {
                     return Err(WireError::TooLong);
@@ -238,6 +245,7 @@ impl<'a> Request<'a> {
             OP_ACCOUNT => Request::Account { index: i.u32()? },
             OP_LOGOUT => Request::Logout { session: i.u64()? },
             OP_SETUP => Request::Setup,
+            OP_WITHDRAW => Request::Withdraw,
             OP_SET_FIRST => {
                 let pl = i.u8()? as usize;
                 if pl > MAX_PASSWORD {
@@ -553,6 +561,7 @@ mod tests {
                 user: "",
                 password: b"mine",
             },
+            Request::Withdraw,
             Request::SetPassword {
                 user: &max_user,
                 password: &[b'p'; MAX_PASSWORD],
@@ -606,6 +615,7 @@ mod tests {
         assert!(Request::AddUser { user, password }.from_session());
         assert!(Request::DeleteUser { user }.from_session());
         assert!(Request::Confirm { user, password }.from_session());
+        assert!(Request::Withdraw.from_session());
         assert!(Request::SetPassword { user, password }.from_session());
     }
 

@@ -58,10 +58,37 @@ pub const MAX_JOB_THREADS: usize = 512;
 pub const MAX_USER_PROCS: usize = 96;
 /// Live processes and threads together that one user other than root may have (the limit on new threads).
 pub const MAX_USER_THREADS: usize = 640;
+/// Terminals one unprivileged job may have, one user other than root in all jobs, and all of these jobs
+/// together.
+pub const MAX_JOB_TERMINALS: usize = 16;
+pub const MAX_USER_TERMINALS: usize = 48;
+pub const MAX_TERMINALS: usize = 64;
 /// Spawns an unprivileged process may be below the system process that started its job.
 pub const MAX_SPAWN_DEPTH: u8 = 4;
 /// Process slots that unprivileged spawns can never take.
 pub const SYSTEM_RESERVE: usize = 16;
+
+/// Why there is no further terminal for a job.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoTerminal {
+    /// The job has [MAX_JOB_TERMINALS].
+    JobFull,
+    /// Its user has [MAX_USER_TERMINALS], or there are [MAX_TERMINALS].
+    NoneLeft,
+}
+
+/// May the unprivileged job `job` of `uid` make a terminal? `held` has the (job, uid) of each that exists.
+pub fn terminal_check(held: &[(u32, u32)], job: u32, uid: u32) -> Result<(), NoTerminal> {
+    let count = |f: &dyn Fn(&(u32, u32)) -> bool| held.iter().filter(|h| f(h)).count();
+    if count(&|h| h.0 == job) >= MAX_JOB_TERMINALS {
+        return Err(NoTerminal::JobFull);
+    }
+    let user_full = uid != 0 && count(&|h| h.1 == uid) >= MAX_USER_TERMINALS;
+    if user_full || held.len() >= MAX_TERMINALS {
+        return Err(NoTerminal::NoneLeft);
+    }
+    Ok(())
+}
 
 /// True if only system processes may start `program` (exact name match, no normalisation).
 pub fn is_system_program(program: &str) -> bool {

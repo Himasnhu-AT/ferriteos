@@ -61,6 +61,12 @@ pub const USER_SOCKETS: usize = 192;
 /// Sockets of the kernel's table that only system processes may take.
 pub const SOCKET_RESERVE: usize = 32;
 
+/// The same limits for UDP sockets, which are in a table of their own.
+pub const PROCESS_UDP_SOCKETS: usize = 16;
+pub const JOB_UDP_SOCKETS: usize = 32;
+pub const USER_UDP_SOCKETS: usize = 42;
+pub const UDP_SOCKET_RESERVE: usize = 8;
+
 /// The page limit of a job of this class.
 pub fn page_limit(class: Class) -> usize {
     match class {

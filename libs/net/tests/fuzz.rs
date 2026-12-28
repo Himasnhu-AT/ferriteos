@@ -5,7 +5,8 @@
 mod common;
 use common::world::World;
 use common::*;
-use net::{arp, checksum, dhcp, dns, eth, icmp, ipv4, udp};
+use net::udp_sock::{Config, Sock, UdpId};
+use net::{Error, Owner, arp, checksum, dhcp, dns, eth, icmp, ipv4, udp};
 
 struct Rng(u64);
 impl Rng {
@@ -105,6 +106,36 @@ fn seeds() -> Vec<Vec<u8>> {
     s
 }
 
+/// Opens UDP sockets on the ports that the seeds are sent to: one takes everything, one has the DNS
+/// server as its peer.
+fn sockets(w: &mut World) -> [UdpId; 2] {
+    let queue = || Box::leak(vec![0; 4096].into_boxed_slice());
+    let socks = Box::leak(Box::new([Sock::new(queue()), Sock::new(queue())]));
+    w.stack
+        .enable_udp(Config::default(), socks, [3; 32])
+        .unwrap();
+    let u = w.stack.udp().unwrap();
+    [5678, 50000].map(|port| {
+        let s = u.open(Owner::default()).unwrap();
+        u.bind(s, [0; 4], port).unwrap();
+        s
+    })
+}
+
+/// Takes one datagram from each socket and counts them.
+fn receive(w: &mut World, socks: [UdpId; 2], n: &mut [u32; 2]) {
+    let mut b = [0u8; 2048];
+    for (s, n) in socks.into_iter().zip(n) {
+        match w.stack.udp().unwrap().recv(s, &mut b) {
+            Ok(r) => {
+                assert_eq!(r.copied, r.len);
+                *n += 1;
+            }
+            Err(e) => assert_eq!(e, Error::WouldBlock),
+        }
+    }
+}
+
 fn check_sent(frame: &[u8]) {
     let (h, p) = eth::parse(frame).expect("sent frame: bad Ethernet");
     match h.ethertype {
@@ -146,6 +177,8 @@ fn stack_survives_mutated_frames_in_every_state() {
     let mut total = 0u32;
     for state in 0..4 {
         let mut w = World::new();
+        let socks = sockets(&mut w);
+        let mut received = [0; 2];
         match state {
             0 => w.dhcp_server = false, // unconfigured, sending DISCOVERs
             1 => w.run(100),            // bound
@@ -161,6 +194,10 @@ fn stack_survives_mutated_frames_in_every_state() {
                 w.run(100);
                 w.answer_arp = false;
             }
+        }
+        if state != 0 {
+            let peer = (DNS, 53);
+            w.stack.udp().unwrap().connect(socks[1], peer).unwrap();
         }
         let before = w.stack.stats().rx_frames;
         for i in 0..6000 {
@@ -182,12 +219,19 @@ fn stack_survives_mutated_frames_in_every_state() {
                     check_sent(x);
                 }
                 while w.stack.take_event().is_some() {}
+                receive(&mut w, socks, &mut received);
             }
         }
         let st = w.stack.stats();
         assert_eq!(st.rx_frames - before, 6000);
         assert!(st.rx_dropped <= st.rx_frames);
         assert!(w.stack.arp_entries() <= arp::CACHE_SIZE);
+        // mutated datagrams reached both sockets, except where there was no address
+        if state == 0 {
+            assert_eq!(received, [0; 2]);
+        } else {
+            assert!(received.iter().all(|&n| n > 20), "{received:?}");
+        }
     }
     assert_eq!(total, 24000);
 }

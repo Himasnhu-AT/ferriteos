@@ -4,13 +4,46 @@ use fsproto::wire::*;
 use fsserver::Server;
 use psinfo::PsEntry;
 use std::{
-    cell::RefCell,
+    alloc::{GlobalAlloc, Layout, System},
+    cell::{Cell, RefCell},
     collections::VecDeque,
     rc::{Rc, Weak},
 };
-use ush::{ECHILD, ESRCH, Procs, Res, Shell, Streams, Sys};
+use ush::history::{History, News};
+use ush::{ECHILD, EINTR, ENOMEM, ESRCH, ETIMEDOUT, Procs, Res, Shell, Streams, Sys};
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
+
+/// Counts what each thread has on the heap; a test runs in a thread of its own.
+struct Counting;
+thread_local! {
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(n: isize) {
+    LIVE.set(LIVE.get() + n);
+    PEAK.set(PEAK.get().max(LIVE.get()));
+}
+
+// SAFETY: every call goes to the system allocator unchanged; the counters need no memory and no
+// destructor.
+unsafe impl GlobalAlloc for Counting {
+    // SAFETY: the contract is the system allocator's, which the call is passed on to.
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        // SAFETY: the caller's layout, passed on.
+        unsafe { System.alloc(l) }
+    }
+    // SAFETY: as for `alloc`.
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        // SAFETY: `p` came from `alloc` above with this layout.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOC: Counting = Counting;
 
 type Buf = Rc<RefCell<Vec<u8>>>;
 
@@ -52,6 +85,12 @@ struct TestSys {
     blocked: Vec<(u64, Weak<RefCell<Vec<u8>>>)>,
     /// error of the next read from a pipe
     fail_read_pipe: Option<i32>,
+    /// requests to the file service so far
+    requests: usize,
+    /// the requests with these numbers come to nothing for whoever makes them, with this error; the
+    /// service has carried them out all the same, or not
+    lose: Option<(std::ops::Range<usize>, bool, i32)>,
+    uptime: u64,
 }
 
 impl TestSys {
@@ -84,11 +123,25 @@ impl TestSys {
             asked: Vec::new(),
             blocked: Vec::new(),
             fail_read_pipe: None,
+            requests: 0,
+            lose: None,
+            uptime: 1234,
         }
     }
 
     fn call(&mut self, req: Request<'_>) -> Res<Reply> {
+        self.requests += 1;
+        let lost = match &self.lose {
+            Some((which, done, e)) if which.contains(&(self.requests - 1)) => Some((*done, *e)),
+            _ => None,
+        };
+        if let Some((false, e)) = lost {
+            return Err(e);
+        }
         let r = self.server.handle(self.slot, req, &mut self.buf);
+        if let Some((_, e)) = lost {
+            return Err(e);
+        }
         if r.status < 0 { Err(r.status) } else { Ok(r) }
     }
 
@@ -251,7 +304,7 @@ impl Sys for TestSys {
         Ok(v)
     }
     fn uptime_ms(&mut self) -> u64 {
-        1234
+        self.uptime
     }
     fn unix_time(&mut self) -> u64 {
         self.clock
@@ -433,6 +486,28 @@ impl T {
     }
 }
 
+/// The shell has a heap of 2 MiB. Every level of a nested `$(...)` runs while the ones around it wait, so
+/// none may hold a copy of the commands inside it.
+#[test]
+fn nested_assignments_do_not_copy_the_line() {
+    let line = format!(
+        "{}: {}{}{}\n",
+        "x=$(".repeat(7),
+        "$(a) ".repeat(730),
+        "b".repeat(55_000),
+        ")".repeat(7)
+    );
+    assert!(line.len() < 64 << 10);
+    let mut t = T::new();
+    t.put("/deep.sh", line.as_bytes());
+    let before = LIVE.get();
+    PEAK.set(before);
+    let (_, o) = t.run("sh /deep.sh");
+    let peak = PEAK.get() - before;
+    assert!(o.contains("a: command not found"), "{o:.200}");
+    assert!(peak < 1536 << 10, "{peak} bytes");
+}
+
 #[test]
 fn echo_cat_redirects() {
     let mut t = T::new();
@@ -585,40 +660,65 @@ fn file_name_completion() {
     assert!(ush::complete::files(&mut t.sys, "/", "nodir/a").is_err());
 }
 
+const FILE: &str = "/home/.sh_history";
+
+/// A shell that begins without trouble, and the lines it finds.
+fn session(t: &mut T, home: &str, uid: u32) -> (History, Vec<String>) {
+    let mut h = History::new(home, uid);
+    let news = h.start(&mut t.sys);
+    assert_eq!(news.say, None);
+    (h, news.older)
+}
+
+fn quiet(news: News) {
+    assert_eq!(news, News::default());
+}
+
+fn said(news: News) -> String {
+    news.say.expect("the user is told")
+}
+
+/// A history that has ended does nothing more, and says nothing.
+fn over(t: &mut T, mut h: History) {
+    let asked = t.sys.requests;
+    quiet(h.add(&mut t.sys, "lost"));
+    quiet(h.finish(&mut t.sys));
+    assert_eq!(t.sys.requests, asked);
+}
+
 #[test]
 fn history_is_kept_across_sessions() {
-    use ush::history::{History, MAX, RECALL, TAIL};
-    const FILE: &str = "/home/.sh_history";
+    use ush::history::{MAX, RECALL, TAIL};
     let mut t = T::new();
     t.out("mkdir /home");
-    let open = |t: &mut T| History::open(&mut t.sys, "/home", 0).unwrap();
+    let open = |t: &mut T| session(t, "/home", 0);
     // none yet: it is made, for its owner only
     let (mut h, lines) = open(&mut t);
     assert!(lines.is_empty());
     assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
     // each line is there as soon as it is added, a repeated one once
     for line in ["ls", "echo a", "echo a", "", "ls"] {
-        h.add(&mut t.sys, line).unwrap();
+        quiet(h.add(&mut t.sys, line));
     }
     assert_eq!(t.file(FILE), b"ls\necho a\nls\n");
     // a later session adds to it, and so does one at the same time
     let (mut h2, lines) = open(&mut t);
     assert_eq!(lines, ["ls", "echo a", "ls"]);
-    h2.add(&mut t.sys, "ls").unwrap();
-    h2.add(&mut t.sys, "pwd").unwrap();
-    h.add(&mut t.sys, "id").unwrap();
+    quiet(h2.add(&mut t.sys, "ls"));
+    quiet(h2.add(&mut t.sys, "pwd"));
+    quiet(h.add(&mut t.sys, "id"));
     assert_eq!(open(&mut t).1, ["ls", "echo a", "ls", "pwd", "id"]);
     // removed under a running shell: it goes on with a new file, as private as the first
     t.out("rm /home/.sh_history");
-    h.add(&mut t.sys, "df").unwrap();
+    quiet(h.add(&mut t.sys, "df"));
     assert_eq!(t.file(FILE), b"df\n");
     assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
     // a line that begins with a space stays out of it
-    h.add(&mut t.sys, " wget --pin 0123").unwrap();
+    quiet(h.add(&mut t.sys, " wget --pin 0123"));
     assert_eq!(t.file(FILE), b"df\n");
     // others may not read it, whatever it was before
     t.sys.chmod(FILE, 0o644).unwrap();
-    h.add(&mut t.sys, "ps").unwrap();
+    quiet(h.add(&mut t.sys, "ps"));
     assert_eq!(t.sys.stat(FILE).unwrap().mode, 0o600);
     t.sys.chmod(FILE, 0o644).unwrap();
     open(&mut t);
@@ -627,7 +727,7 @@ fn history_is_kept_across_sessions() {
     t.put(FILE, b"one\n\n\xff\ntwo");
     let (mut h, lines) = open(&mut t);
     assert_eq!(lines, ["one", "\u{fffd}", "two"]);
-    h.add(&mut t.sys, "three").unwrap();
+    quiet(h.add(&mut t.sys, "three"));
     assert_eq!(t.file(FILE), b"one\n\n\xff\ntwo\nthree\n");
 
     // of a long file the end is read, in whole lines; a very long one is cut down to that
@@ -664,7 +764,7 @@ fn history_is_kept_across_sessions() {
         t.put(FILE, text.as_bytes());
         let (mut h, lines) = open(&mut t);
         assert!(lines.is_empty(), "{size}");
-        h.add(&mut t.sys, "after").unwrap();
+        quiet(h.add(&mut t.sys, "after"));
         let want = if cut {
             "after\n".into()
         } else {
@@ -676,55 +776,229 @@ fn history_is_kept_across_sessions() {
     // also while a shell runs
     let (mut h, _) = open(&mut t);
     t.put(FILE, "0123456\n".repeat(MAX as usize / 8 + 1).as_bytes());
-    h.add(&mut t.sys, "newest").unwrap();
+    quiet(h.add(&mut t.sys, "newest"));
     let left = t.file(FILE);
     assert!(left.len() as u64 <= TAIL && left.ends_with(b"\n0123456\nnewest\n"));
     assert_eq!(t.out("ls -a /home"), ".sh_history\n");
 
-    // what goes wrong is an error, and the file is as it was
+    // a write that is refused leaves the file as it was, and the line goes in with a later one
     t.put(FILE, b"kept\n");
     let (mut h, _) = open(&mut t);
     t.sys.fail_write_after = Some(0);
-    assert_eq!(h.add(&mut t.sys, "lost"), Err(ENOSPC));
+    assert!(said(h.add(&mut t.sys, "late")).contains("no space"));
+    assert_eq!(t.file(FILE), b"kept\n");
     t.sys.fail_write_after = None;
-    h.add(&mut t.sys, "lost").unwrap();
-    assert_eq!(t.file(FILE), b"kept\nlost\n");
-    t.sys.fail_read_after = Some(0);
-    assert!(History::open(&mut t.sys, "/home", 0).is_err());
-    t.sys.fail_read_after = None;
-    assert_eq!(History::open(&mut t.sys, "/none", 0).err(), Some(ENOENT));
+    quiet(h.add(&mut t.sys, "late"));
+    assert_eq!(t.file(FILE), b"kept\nlate\n");
+    // what stays wrong ends the history: it is said once, and no other line is written
+    let ends = |t: &mut T, home: &str, uid: u32, why: &str| {
+        let mut h = History::new(home, uid);
+        let what = said(h.start(&mut t.sys));
+        assert!(what.ends_with("; the history is not kept"), "{what}");
+        assert!(what.contains(why), "{what}");
+        over(t, h);
+    };
+    ends(&mut t, "/none", 0, "no such file");
     t.out("mkdir /other /other/.sh_history");
-    assert_eq!(History::open(&mut t.sys, "/other", 0).err(), Some(EISDIR));
+    ends(&mut t, "/other", 0, "is a directory");
     // a link is not followed, neither at the start nor later, whether it leads somewhere or not
     t.out("mkdir /linked; echo mine > /victim");
     for to in ["/victim", "/nowhere"] {
         t.sys.symlink(to, "/linked/.sh_history").unwrap();
-        assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(ELOOP));
+        ends(&mut t, "/linked", 0, "symbolic links");
         t.out("rm /linked/.sh_history");
-        let (mut h, _) = History::open(&mut t.sys, "/linked", 0).unwrap();
+        let (mut h, _) = session(&mut t, "/linked", 0);
         t.out("rm /linked/.sh_history");
         t.sys.symlink(to, "/linked/.sh_history").unwrap();
-        assert_eq!(h.add(&mut t.sys, "lost"), Err(ELOOP));
+        assert!(said(h.add(&mut t.sys, "lost")).ends_with("; the history is not kept"));
         t.out("rm /linked/.sh_history");
+        over(&mut t, h);
+        assert!(t.sys.lstat("/linked/.sh_history").is_err());
     }
     assert_eq!(t.file("/victim"), b"mine\n");
     assert!(t.sys.stat("/nowhere").is_err());
     // nor is a file that has a second name, or that belongs to somebody else
     t.out("ln /victim /linked/.sh_history");
-    assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(EPERM));
+    ends(&mut t, "/linked", 0, "not permitted");
     t.out("rm /linked/.sh_history");
-    let (mut h, _) = History::open(&mut t.sys, "/linked", 0).unwrap();
+    let (mut h, _) = session(&mut t, "/linked", 0);
+    quiet(h.add(&mut t.sys, "kept"));
     t.out("ln /linked/.sh_history /second");
-    assert_eq!(h.add(&mut t.sys, "lost"), Err(EPERM));
+    assert!(said(h.add(&mut t.sys, "lost")).contains("not permitted"));
     t.out("rm /second");
-    h.add(&mut t.sys, "kept").unwrap();
+    let (mut h, _) = session(&mut t, "/linked", 0);
     t.chown("/linked/.sh_history", 1000, 100);
-    assert_eq!(h.add(&mut t.sys, "lost"), Err(EPERM));
-    assert_eq!(History::open(&mut t.sys, "/linked", 0).err(), Some(EPERM));
-    assert!(History::open(&mut t.sys, "/linked", 1000).is_ok());
+    assert!(said(h.add(&mut t.sys, "lost")).contains("not permitted"));
+    ends(&mut t, "/linked", 0, "not permitted");
+    session(&mut t, "/linked", 1000);
     assert_eq!(t.file("/linked/.sh_history"), b"kept\n");
     assert_eq!(t.sys.stat("/victim").unwrap().mode, 0o644);
     assert_eq!(t.file("/victim"), b"mine\n");
+}
+
+/// Every request of a line that is added comes to nothing once, whether the service carried it out or not:
+/// that line and the ones around it are in the file once each and in order, and the user hears of it once.
+#[test]
+fn a_line_of_the_history_survives_a_lost_answer_and_is_written_once() {
+    use ush::history::MAX;
+    let long = "0123456\n".repeat(MAX as usize / 8 + 1);
+    for before in ["", "old\n", "no end", &long] {
+        for done in [false, true] {
+            for e in [ETIMEDOUT, EINTR, EAGAIN, ENOMEM, EIO, EBADF] {
+                for at in 0.. {
+                    let what = format!("{} bytes, {done}, {e}, {at}", before.len());
+                    let mut t = T::new();
+                    t.out("mkdir /home");
+                    t.put(FILE, before.as_bytes());
+                    t.sys.chmod(FILE, 0o644).unwrap();
+                    let mut h = History::new("/home", 0);
+                    t.sys.requests = 0;
+                    t.sys.lose = Some((at..at + 1, done, e));
+                    let mut told = 0;
+                    let mut older = None;
+                    let mut heard = |n: News| {
+                        told += usize::from(n.say.is_some());
+                        if !n.older.is_empty() {
+                            assert_eq!(older.replace(n.older), None, "{what}: read twice");
+                        }
+                    };
+                    heard(h.start(&mut t.sys));
+                    for line in ["ls", "echo a", "ls"] {
+                        heard(h.add(&mut t.sys, line));
+                    }
+                    let missed = t.sys.requests <= at;
+                    heard(h.finish(&mut t.sys));
+                    t.sys.lose = None;
+                    assert_eq!(told, usize::from(!missed), "{what}");
+                    assert_eq!(older.is_some(), !before.is_empty(), "{what}");
+                    let file = t.file(FILE);
+                    let end = if before == "no end" { "\n" } else { "" };
+                    let typed = format!("{end}ls\necho a\nls\n");
+                    assert!(file.ends_with(typed.as_bytes()), "{what}");
+                    let kept = &file[..file.len() - typed.len()];
+                    assert!(before.as_bytes().ends_with(kept), "{what}");
+                    assert!(
+                        before.len() as u64 > MAX || kept.len() == before.len(),
+                        "{what}"
+                    );
+                    if missed {
+                        assert!(at > 10);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The service carried the write out and did not say so, and the same lines are elsewhere in the file.
+#[test]
+fn a_written_line_is_told_from_the_same_line_typed_before_or_elsewhere() {
+    let start = |lines: &str, done: bool| {
+        let mut t = T::new();
+        t.out("mkdir /home");
+        t.put(FILE, lines.as_bytes());
+        let (mut h, _) = session(&mut t, "/home", 0);
+        // the write itself is the fourth request: lstat, owner, open, write
+        t.sys.requests = 0;
+        t.sys.lose = Some((3..4, done, ETIMEDOUT));
+        said(h.add(&mut t.sys, "make"));
+        (t, h)
+    };
+    // typed before: the old one does not count as the new one
+    let (mut t, mut h) = start("make\nls\n", false);
+    quiet(h.add(&mut t.sys, "pwd"));
+    assert_eq!(t.file(FILE), b"make\nls\nmake\npwd\n");
+    // another shell of the same user wrote after it: it is not at the end, and is there all the same
+    for (done, want) in [
+        (true, "ls\nmake\nother\npwd\n"),
+        (false, "ls\nother\nmake\npwd\n"),
+    ] {
+        let (mut t, mut h) = start("ls\n", done);
+        let (mut h2, _) = session(&mut t, "/home", 0);
+        quiet(h2.add(&mut t.sys, "other"));
+        quiet(h.add(&mut t.sys, "pwd"));
+        assert_eq!(t.file(FILE), want.as_bytes());
+    }
+    // the end of a longer line is not it
+    let (mut t, mut h) = start("ls\n", false);
+    let (mut h2, _) = session(&mut t, "/home", 0);
+    quiet(h2.add(&mut t.sys, "echo make"));
+    quiet(h.add(&mut t.sys, "pwd"));
+    assert_eq!(t.file(FILE), b"ls\necho make\nmake\npwd\n");
+    // cut down or removed meanwhile
+    for (now, want) in [("make\n", "make\npwd\n"), ("", "make\npwd\n")] {
+        let (mut t, mut h) = start("some\nlonger\nlines\n", true);
+        t.put(FILE, now.as_bytes());
+        quiet(h.add(&mut t.sys, "pwd"));
+        assert_eq!(t.file(FILE), want.as_bytes());
+    }
+}
+
+/// The file service does not answer for a while: also at the start of the session, and to its end.
+#[test]
+fn a_history_waits_for_a_file_service_that_is_away() {
+    use ush::history::{PAUSE_MS, RECALL};
+    let away = Some((0..usize::MAX, false, ETIMEDOUT));
+    let begin = || {
+        let mut t = T::new();
+        t.out("mkdir /home");
+        t.put(FILE, b"old\n");
+        t.sys.lose = away.clone();
+        let mut h = History::new("/home", 0);
+        assert!(said(h.start(&mut t.sys)).ends_with("; what you type is kept and written later"));
+        (t, h)
+    };
+    // typed before the file could be read: what is read is older than that
+    let (mut t, mut h) = begin();
+    t.sys.lose = None;
+    let news = h.add(&mut t.sys, "new");
+    assert_eq!((news.older, news.say), (vec!["old".to_string()], None));
+    assert_eq!(t.file(FILE), b"old\nnew\n");
+    // the line that was the last one of the session before, again
+    let (mut t, mut h) = begin();
+    t.sys.lose = None;
+    h.add(&mut t.sys, "old");
+    assert_eq!(t.file(FILE), b"old\n");
+
+    // after two failures in a row nobody waits for the service at every line
+    let (mut t, mut h) = begin();
+    quiet(h.add(&mut t.sys, "l0"));
+    let asked = t.sys.requests;
+    t.sys.uptime += PAUSE_MS - 1;
+    quiet(h.add(&mut t.sys, "l1"));
+    assert_eq!(t.sys.requests, asked);
+    t.sys.uptime += 1;
+    quiet(h.add(&mut t.sys, "l2"));
+    assert_eq!(t.sys.requests, asked + 1);
+    // the newest lines are kept, and how many were not is said
+    for i in 3..RECALL + 5 {
+        quiet(h.add(&mut t.sys, &format!("l{i}")));
+    }
+    t.sys.lose = None;
+    assert!(said(h.finish(&mut t.sys)).contains(" 5 line(s) may be missing"));
+    let want: String = (5..RECALL + 5).map(|i| format!("l{i}\n")).collect();
+    assert_eq!(t.file(FILE), format!("old\n{want}").as_bytes());
+
+    // to the end: one attempt, and the user is told
+    let (mut t, mut h) = begin();
+    quiet(h.add(&mut t.sys, "l0"));
+    quiet(h.add(&mut t.sys, "l1"));
+    let asked = t.sys.requests;
+    assert!(said(h.finish(&mut t.sys)).contains(" 2 line(s) may be missing"));
+    assert_eq!(t.sys.requests, asked + 1);
+    assert_eq!(
+        {
+            t.sys.lose = None;
+            t.file(FILE)
+        },
+        b"old\n"
+    );
+    // with nothing to write there is nothing to say, nor to wait for
+    let (mut t, mut h) = begin();
+    let asked = t.sys.requests;
+    quiet(h.finish(&mut t.sys));
+    assert_eq!(t.sys.requests, asked);
 }
 
 #[test]
@@ -1936,6 +2210,30 @@ fn scripts() {
 }
 
 #[test]
+fn a_line_with_too_many_words_is_not_run() {
+    let mut t = T::new();
+    let many = ["echo first\n", &"a;".repeat(32_750), "\necho last\n"].concat();
+    t.put("/many.sh", many.as_bytes());
+    let (s, o) = t.run("sh /many.sh");
+    let why = "sh: /many.sh:2: syntax error: more than 1500 words and operators";
+    assert!(o.starts_with(&format!("first\n{why}")), "{o}");
+    assert!(o.ends_with("\nlast\n"), "{o}");
+    assert_eq!((s, o.lines().count()), (0, 3), "{o}");
+    // the lines that wait for a script to end count too, and no longer
+    let long = ["false && echo", &" a".repeat(1200), "\n"].concat();
+    t.put("/inner.sh", long.as_bytes());
+    t.put("/outer.sh", ["sh /inner.sh; ", &long].concat().as_bytes());
+    for _ in 0..2 {
+        assert_eq!(t.run("sh /inner.sh"), (1, String::new()));
+        let o = t.run("sh /outer.sh").1;
+        assert!(
+            o.starts_with("sh: /inner.sh:1: syntax error: more than"),
+            "{o}"
+        );
+    }
+}
+
+#[test]
 fn write_errors_are_reported() {
     let mut t = T::new();
     t.out("echo x > /f");
@@ -2504,20 +2802,66 @@ fn passwd_asks_for_the_old_password_and_root_only_for_its_own() {
     typed(&mut t, &["correct horse", "correct horse"]);
     assert!(t.out("passwd bob").ends_with(changed));
     assert_eq!(t.sys.asked, [set("bob", b"correct horse")]);
+    let new = set("root", b"correct horse");
+    let old = confirm("root", b"the old one");
+    t.sys.asked.clear();
+    t.sys.answers = [(Status::Confirmed, 0), (Status::PasswordSet, 0)].into();
+    typed(&mut t, &all);
+    assert!(t.out("passwd root").ends_with(changed));
+    assert_eq!(t.sys.asked, [old.clone(), new.clone()]);
+    // too long over the new one: the old one is asked for again
     t.sys.asked.clear();
     t.sys.answers = [
+        (Status::Confirmed, 0),
         (Status::ConfirmFirst, 0),
         (Status::Confirmed, 0),
         (Status::PasswordSet, 0),
     ]
     .into();
-    typed(&mut t, &["correct horse", "correct horse", "the old one"]);
-    assert!(t.out("passwd root").ends_with(changed));
-    let new = set("root", b"correct horse");
-    assert_eq!(
-        t.sys.asked,
-        [new.clone(), confirm("root", b"the old one"), new]
+    typed(
+        &mut t,
+        &[
+            "the old one",
+            "correct horse",
+            "correct horse",
+            "the old one",
+        ],
     );
+    assert!(t.out("passwd root").ends_with(changed));
+    assert_eq!(t.sys.asked, [old.clone(), new.clone(), old, new]);
+    // no new one after all, by ^C, a mismatch or one that is too long: what the old one allowed is given
+    // back, and whoever types here next has to say it
+    let given_up: [(&[Option<&str>], &str); 4] = [
+        (&[None], "nothing was changed"),
+        (&[Some("correct horse"), None], "nothing was changed"),
+        (
+            &[Some("correct horse"), Some("correct house")],
+            "do not match",
+        ),
+        (&[Some(&"x".repeat(200))], "a password has at most"),
+    ];
+    for uid in [0, 1001] {
+        t.sys.ident = Some((uid, 100));
+        let (line, user) = [("passwd", ""), ("passwd root", "root")][usize::from(uid == 0)];
+        for (lines, words) in given_up {
+            t.sys.asked.clear();
+            t.sys.answers = [(Status::Confirmed, 0), (Status::ConfirmFirst, 0)].into();
+            t.sys.typed = [Some("the old one")]
+                .iter()
+                .chain(lines)
+                .map(|l| Ok(l.map(String::from)))
+                .collect();
+            t.fails(line, 1, words);
+            assert_eq!(
+                t.sys.asked,
+                [
+                    confirm(user, b"the old one"),
+                    format!("{:?}", Request::Withdraw)
+                ]
+            );
+        }
+    }
+    t.sys.ident = Some((0, 0));
     for (status, words) in [
         (Status::TooShort, "at least 8"),
         (Status::NoSuchUser, "no such account"),

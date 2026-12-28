@@ -32,8 +32,8 @@
 //! ([super::uspace::MAX_REGIONS], 256 entries of a few tens of bytes per process) and a thread's
 //! saved state (one box of under 1 KiB).
 //!
-//! The socket table is not in that sum: its 288 entries and their buffers (9 MiB) are allocated once,
-//! at boot, and neither programs nor peers can make them grow (see netdev). What a socket adds is one
+//! The socket tables are not in that sum: 288 TCP sockets with their buffers (9 MiB) and 64 UDP
+//! sockets with their queues (2 MiB) are allocated once, at boot, and neither programs nor peers can make them grow (see netdev). What a socket adds is one
 //! handle, which is an object behind a capability slot like the others. Who may have how many sockets
 //! is limited by process and by job (sandbox::quota).
 //!
@@ -106,7 +106,7 @@ pub fn io_len(len: u64) -> (u64, IoPermit) {
 }
 
 /// System calls that leave something new on the heap: endpoints, shared memory and its mappings,
-/// processes, pipes and sockets.
+/// processes, pipes, terminals and sockets.
 fn creates(call: u64) -> bool {
     matches!(
         call,
@@ -123,6 +123,7 @@ fn creates(call: u64) -> bool {
             | syscall::SYS_FORK
             | syscall::SYS_PIPE
             | syscall::SYS_LEND
+            | syscall::SYS_TTY_OPEN
             | syscall::SYS_SOCKET
             | syscall::SYS_ACCEPT
     )

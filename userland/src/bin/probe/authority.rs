@@ -218,9 +218,77 @@ fn fuzz_reset(held: &mut Held) {
         held.learn(w);
     }
     held.learn(shm_create(2) as u64);
+    if let Ok((master, slave)) = userland::tty::open(80, 24) {
+        held.learn(master);
+        held.learn(slave);
+    }
     held.learn(net_socket() as u64);
     held.learn(cap_derive_badged(ep as u64, R_SEND | R_GRANT, 7) as u64);
     while wait_timeout(0).0 >= 0 {}
+}
+
+/// SYS_CALL with somebody at the other end, who answers with noise too: only then its second half runs.
+fn fuzz_answered_calls(rng: &mut Rng) {
+    let (ask, reply) = (ep_create() as u64, ep_create() as u64);
+    let pid = fork();
+    if pid < 0 {
+        exit(3);
+    }
+    if pid == 0 {
+        rng.next();
+        fuzz_answers(rng, ask, reply)
+    }
+    let end = SCRATCH + SCRATCH_PAGES * 4096;
+    let mut answers = 0;
+    for _ in 0..600 {
+        let len = [0, 1, 8, 255, 256, 257, 4096, u64::MAX];
+        let mut a = [
+            ask,
+            SCRATCH,
+            rng.pick(&len),
+            rng.pick(&[NO_CAP, NO_CAP, ask, reply, 63, 64, NO_CAP - 1]),
+            20,
+            reply,
+            rng.pick(&[SCRATCH, SCRATCH + 1, end - 257, end - 256, end - 255]),
+            rng.pick(&[0, 1, 20, 20, 20, 60_001]),
+        ];
+        if rng.below(8) == 0 {
+            a[rng.pick(&[1, 6]) as usize] = rng.bad_ptr();
+        }
+        // the kernel writes into the scratch mapping, which holds no Rust value, or nowhere
+        let (n, cap, _) = syscall8(SYS_CALL, a);
+        if n >= 0 {
+            answers += 1;
+            cap_close(cap);
+        }
+    }
+    if kill(pid) != 0 || wait().0 != pid || answers < 50 {
+        exit(4);
+    }
+    cap_close(ask);
+    cap_close(reply);
+}
+
+fn fuzz_answers(rng: &mut Rng, ask: u64, reply: u64) -> ! {
+    let mut buf = [0u8; 256];
+    loop {
+        let (n, cap) = recv(ask, &mut buf);
+        if n < 0 {
+            exit(0);
+        }
+        cap_close(cap as u64);
+        let at = buf.as_ptr() as u64;
+        for _ in 0..rng.below(3) {
+            let ptr = rng.pick(&[at, at, 0, 0xffff_ff80_4008_0000]);
+            let len = rng.pick(&[0, 1, 256, 257, u64::MAX]);
+            let xfer = rng.pick(&[NO_CAP, ask, reply, 63, 64, NO_CAP - 1]);
+            syscall5(SYS_SEND, [reply, ptr, len, xfer, 0]);
+        }
+        if rng.below(16) != 0 {
+            let xfer = rng.pick(&[NO_CAP, NO_CAP, ask, reply]);
+            send_timeout(reply, &buf[..rng.below(257) as usize], xfer, 20);
+        }
+    }
 }
 
 /// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
@@ -236,6 +304,7 @@ pub fn fuzz() -> ! {
         exit(2); // the console write calls below would not get as far as their buffer
     }
     let mut rng = Rng(0x00fe_4417_e5ee_d001);
+    fuzz_answered_calls(&mut rng);
     let mut held = Held(core::array::from_fn(|i| i as u64));
     let calls: &[u64] = &[
         SYS_WRITE,
@@ -256,6 +325,11 @@ pub fn fuzz() -> ! {
         SYS_SLEEP,
         SYS_KILL,
         SYS_KILL_JOB,
+        SYS_PROCESS_GROUP,
+        SYS_KILL_GROUP,
+        SYS_CALL,
+        SYS_TTY_OPEN,
+        SYS_TTY_CONTROL,
         SYS_PS,
         SYS_CONSOLE_READ,
         SYS_CONSOLE_CAP,
@@ -325,16 +399,37 @@ pub fn fuzz() -> ! {
             rng.arg(&held),
             rng.arg(&held),
         ];
+        let mut last = [0; 2]; // the seventh and the eighth, for the one call that has them
         match n {
             // nothing readable, so nothing reaches the console
             SYS_WRITE => a[1] = rng.bad_ptr(),
             SYS_SEND => a[4] = rng.short_wait(),
+            SYS_CALL => {
+                // nothing that must be right for the request to go out is noise too often
+                a[4] = rng.pick(&[0, 0, 0, 1, 60_001]);
+                last = [SCRATCH, rng.pick(&[0, 0, 0, 1, 60_001])];
+                if rng.below(8) == 0 {
+                    last[0] = rng.bad_ptr();
+                }
+            }
             SYS_RECV | SYS_RECV_REPLY => a[3] = rng.short_wait(),
             SYS_WAIT => a[0] = rng.timeout(),
             SYS_SLEEP => a[0] = rng.short_wait(),
             SYS_CONSOLE_READ => a[2] = rng.short_wait(),
-            SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_SEND | SYS_SOCK_RECV => {
-                a[3] = rng.timeout()
+            SYS_STREAM_READ | SYS_STREAM_WRITE | SYS_SOCK_RECV => a[3] = rng.timeout(),
+            SYS_SOCKET => a[0] = rng.below(3),
+            SYS_SOCK_SEND => {
+                a[3] = rng.timeout();
+                // a datagram too: only ever towards this machine
+                a[4] = rng.pick(&[0, 0x7f00_0001 << 16 | 9, 1 << 48, u64::MAX]);
+            }
+            // not TIOCSCTTY: ^C in the noise, or the end of the terminal, would end this process. Nor
+            // those that wait for the master, which is this process as well. 0x5412 is TIOCSTI
+            SYS_TTY_CONTROL => {
+                a[1] = rng.pick(&[
+                    0x5401, 0x5402, 0x540b, 0x540f, 0x5410, 0x5412, 0x5413, 0x5414, 0x5422, 0x5429,
+                    a[1],
+                ])
             }
             SYS_ACCEPT => a[1] = rng.timeout(),
             SYS_CONNECT => {
@@ -378,15 +473,16 @@ pub fn fuzz() -> ! {
         }
         // the pointers in `a` that the kernel may write through are invalid or inside the scratch
         // mapping, which holds no Rust value
-        let (r0, r1) = syscall6_ret2(n, a);
+        let args = [a[0], a[1], a[2], a[3], a[4], a[5], last[0], last[1]];
+        let (r0, r1, _) = syscall8(n, args);
         match n {
             SYS_EP_CREATE | SYS_SHM_CREATE | SYS_CAP_DERIVE | SYS_CONSOLE_CAP | SYS_SOCKET
             | SYS_ACCEPT | SYS_SERVICE => held.learn(r0 as u64),
-            SYS_PIPE | SYS_LEND if r0 >= 0 => {
+            SYS_PIPE | SYS_LEND | SYS_TTY_OPEN if r0 >= 0 => {
                 held.learn(r0 as u64);
                 held.learn(r1);
             }
-            SYS_RECV | SYS_RECV_REPLY if r0 >= 0 => held.learn(r1),
+            SYS_RECV | SYS_RECV_REPLY | SYS_CALL if r0 >= 0 => held.learn(r1),
             _ => {}
         }
     }
@@ -569,8 +665,10 @@ fn syscall_filters() {
         SYS_KILL,
         SYS_KILL_JOB,
         SYS_PIPE,
+        SYS_TTY_OPEN,
         SYS_SOCKET,
         SYS_CONNECT,
+        SYS_SOCK_SEND,
         SYS_RESOLVE,
         SYS_NET_PING,
         SYS_BLK_OPEN,
@@ -578,7 +676,7 @@ fn syscall_filters() {
     if status != 0
         || mask & needed != needed
         || denied.iter().any(|&n| mask & bit(n) != 0)
-        || sandbox::filter::halves(mask).1 != 0
+        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64) | 1 << (SYS_TTY_CONTROL - 64)
     {
         fail(254, "a utility was not started with its syscall filter");
     }
@@ -1377,21 +1475,112 @@ pub fn output_child() -> ! {
     exit(if write(1, b"") == 0 { HELD } else { 1 })
 }
 
-/// Mode `audit-flood`: is refused the same thing [AUDIT_FLOOD] times without a pause, and once more
-/// when the audit log takes a line from this job again. Every refusal is as quick as the first.
+/// Mode `audit-flood`: is refused the same thing without a pause, [AUDIT_FLOOD] times and then until the
+/// writer of the pipe it holds as handle 0 is gone. What it is refused once after that is what it would
+/// like to hide, with some more of the same behind it. Exits with how often it was refused, or 1.
 pub fn audit_flood() -> ! {
-    let refused = || console_cap(true) == EPERM;
-    if !(0..AUDIT_FLOOD).all(|_| refused()) {
-        exit(1)
+    let refused = |times| (0..times).all(|_| console_cap(true) == EPERM);
+    let mut n = 0;
+    while n < AUDIT_FLOOD || stream_read(0, &mut [0u8; 1], 0) == ETIMEDOUT {
+        if !refused(1_000) {
+            exit(1)
+        }
+        n += 1_000;
     }
-    sleep_ms(audit::Gate::EVERY_MS + 500);
-    exit(if refused() { HELD } else { 1 })
+    let hidden = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM;
+    exit(if hidden && refused(100) { n + 101 } else { 1 })
 }
 
-/// Mode `audit-quiet`: is refused two things, once each. One of them is the audit records.
+/// Uses up the memory of the job by letting the kernel write to one new page after the other, until that
+/// is refused. Returns the page that was, and the end of the pages, none of which behind it was touched.
+fn no_page_left() -> (u64, u64) {
+    let Ok((r, w)) = pipe() else { exit(1) };
+    // far more than a job of unprivileged processes may hold
+    let len = 256 * 1024 * 1024;
+    let a = mmap_anon(len, PROT_READ | PROT_WRITE);
+    if a < 0 {
+        exit(1)
+    }
+    for page in (a as u64..a as u64 + len - 4096).step_by(4096) {
+        if stream_write(w, b"x", 0) != 1 {
+            exit(1)
+        }
+        match syscall5(SYS_STREAM_READ, [r, page, 1, 0, 0]).0 {
+            1 => {}
+            -14 => return (page, a as u64 + len),
+            _ => exit(1),
+        }
+    }
+    exit(1)
+}
+
+/// Mode `audit-memory`: uses up its memory and then writes to one more page itself, which ends it.
+pub fn audit_memory() -> ! {
+    let (page, _) = no_page_left();
+    // SAFETY: a page of the mapping that no_page_left has made, which nothing else in this program uses.
+    unsafe { (page as *mut u8).write_volatile(1) };
+    exit(1)
+}
+
+/// Mode `audit-frame`: a signal arrives when there is no page left for the stack its handler is to run
+/// on, which ends it.
+pub fn audit_frame() -> ! {
+    const STACK: u64 = 64 * 1024;
+    extern "C" fn handler(_: u64, _: u64) {}
+    if sigaction_flags(SIGUSR1, handler as *const () as usize, 0, SA_ONSTACK) < 0 {
+        exit(1)
+    }
+    let (page, end) = no_page_left();
+    if end - STACK <= page || sigaltstack(end - STACK, STACK) != 0 {
+        exit(1)
+    }
+    kill_signal(getpid() as i64, SIGUSR1);
+    exit(1)
+}
+
+/// Mode `audit-signal`: a signal handler interrupts it while its x0 holds what a refused call returns.
+/// Then it is refused something.
+pub fn audit_signal() -> ! {
+    extern "C" fn open_page(_: u64, _: u64, address: u64) {
+        if mprotect(address & !4095, 4096, PROT_READ | PROT_WRITE) != 0 {
+            exit(1)
+        }
+    }
+    let page = mmap_anon(4096, PROT_READ);
+    if page < 0 || sigaction(SIGSEGV, open_page as *const () as usize, 0) != 0 {
+        exit(1)
+    }
+    let x0: i64;
+    // SAFETY: the store is to the page mapped above, which nothing else uses. It is refused, the handler
+    // allows it, and it is done again with the same registers.
+    unsafe {
+        core::arch::asm!("str x0, [{page}]", page = in(reg) page, inout("x0") EPERM => x0, options(nostack))
+    };
+    let held = x0 == EPERM && syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM;
+    exit(if held { HELD } else { 1 })
+}
+
+/// Mode `audit-break`: touches a page that is there only from then on, and stops at a breakpoint.
+pub fn audit_break() -> ! {
+    let page = mmap_anon(4096, PROT_READ | PROT_WRITE);
+    if page > 0 {
+        // SAFETY: a store to the page mapped above, and an instruction that ends the process.
+        unsafe {
+            (page as *mut u8).write_volatile(1);
+            core::arch::asm!("brk #0")
+        }
+    }
+    exit(HELD)
+}
+
+/// Mode `audit-quiet`: is refused two things, once each. One of them is the audit records. It also tries
+/// to signal every group there is.
 pub fn audit_quiet() -> ! {
     let mut b = [0u8; audit::Event::SIZE];
-    let held = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM && audit_take(&mut b, 0).0 == EPERM;
+    let own = getpgid(0);
+    let held = syscall(SYS_BLK_OPEN, 0, 0, 0) == EPERM
+        && audit_take(&mut b, 0).0 == EPERM
+        && (500..=getpid() as i64).all(|g| g == own || kill_group(g, SIGUSR1) == ESRCH);
     exit(if held { HELD } else { 1 })
 }
 

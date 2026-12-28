@@ -1,7 +1,8 @@
-//! Interoperability with a real, independent TLS implementation: \`openssl s_server\`.
+//! Interoperability with a real, independent TLS implementation: `openssl s_server`.
 //!
-//! Skipped explicitly (printed, test passes) when no \`openssl\` binary supports TLS 1.3 with
-//! Ed25519. Certificates are created fresh for each run in the cargo tmp directory.
+//! Skipped explicitly (printed, test passes) when no `openssl` binary supports TLS 1.3 with
+//! Ed25519, except in CI (the `CI` variable is set), where that is a failure. Certificates are created
+//! fresh for each run in the cargo tmp directory.
 
 mod common;
 use common::*;
@@ -9,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use tls::client::{Authentication, Event};
+use tls::client::{Authentication, Client, Event};
 use tls::config::{Config, TimeSource, VerifyPolicy};
 use tls::{CipherSuite, Error};
 
@@ -31,7 +32,20 @@ struct Pki {
     ec_der: Vec<u8>,
 }
 
+/// The test PKI, or `None` (after saying so) when this machine cannot make one.
 fn make_pki(tag: &str) -> Option<Pki> {
+    let pki = try_make_pki(tag);
+    if pki.is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must run the OpenSSL tests: no openssl with Ed25519"
+        );
+        println!("SKIPPED: openssl with Ed25519 is not available");
+    }
+    pki
+}
+
+fn try_make_pki(tag: &str) -> Option<Pki> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tls-interop-{tag}"));
     std::fs::create_dir_all(&dir).ok()?;
     let ok = sh(&dir, &["genpkey", "-algorithm", "ed25519", "-out", "ca.key"])
@@ -69,6 +83,10 @@ fn free_port() -> u16 {
 }
 
 fn start_server(pki: &Pki, cert: &str, key: &str, suite: &str) -> Child {
+    start_server_with(pki, cert, key, suite, &[])
+}
+
+fn start_server_with(pki: &Pki, cert: &str, key: &str, suite: &str, more: &[&str]) -> Child {
     let port = free_port();
     let mut child = Command::new("openssl")
         .args([
@@ -84,6 +102,7 @@ fn start_server(pki: &Pki, cert: &str, key: &str, suite: &str) -> Child {
             suite,
             "-www",
         ])
+        .args(more)
         .current_dir(&pki.dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -126,6 +145,11 @@ fn session(
 ) -> Result<(Vec<u8>, Authentication, Option<CipherSuite>), Error> {
     let mut mem = Mem::new();
     let mut c = new_client(cfg, &mut mem);
+    let response = session_on(&mut c, port)?;
+    Ok((response, c.authentication(), c.cipher_suite()))
+}
+
+fn session_on(c: &mut Client, port: u16) -> Result<Vec<u8>, Error> {
     let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut out = vec![0u8; 20000];
     let mut inbuf = vec![0u8; 20000];
@@ -146,7 +170,7 @@ fn session(
                 Event::NeedInput => break,
                 Event::Send(n) => sock.write_all(&out[..n]).unwrap(),
                 Event::AppData(d) => response.extend_from_slice(d),
-                Event::Closed => return Ok((response, c.authentication(), c.cipher_suite())),
+                Event::Closed => return Ok(response),
             }
         }
         if c.is_connected() && !requested {
@@ -160,7 +184,7 @@ fn session(
         let n = sock.read(&mut inbuf).unwrap();
         if n == 0 {
             // The server closed the TCP connection without close_notify after sending the page.
-            return Ok((response, c.authentication(), c.cipher_suite()));
+            return Ok(response);
         }
         let mut data = &inbuf[..n];
         while !data.is_empty() {
@@ -172,7 +196,7 @@ fn session(
                     Ok(Event::Send(n)) => sock.write_all(&out[..n]).unwrap(),
                     Ok(Event::AppData(d)) => response.extend_from_slice(d),
                     Ok(Event::Closed) => {
-                        return Ok((response, c.authentication(), c.cipher_suite()));
+                        return Ok(response);
                     }
                     Err(e) => return Err(e),
                 }
@@ -200,7 +224,6 @@ const SUITES: [(&str, CipherSuite); 3] = [
 #[test]
 fn openssl_s_server_every_suite_and_policy() {
     let Some(pki) = make_pki("main") else {
-        println!("SKIPPED: openssl with Ed25519 is not available");
         return;
     };
     let anchors = [pki.ca_der.as_slice()];
@@ -276,7 +299,6 @@ fn openssl_s_server_every_suite_and_policy() {
 #[test]
 fn openssl_ecdsa_certificate_policies() {
     let Some(pki) = make_pki("ecdsa") else {
-        println!("SKIPPED: openssl with Ed25519 is not available");
         return;
     };
     let mut srv = start_server(&pki, "ec.pem", "ec.key", "TLS_AES_128_GCM_SHA256");
@@ -314,4 +336,39 @@ fn openssl_ecdsa_certificate_policies() {
     assert_eq!(session(cfg, port).err(), Some(Error::PeerAlert(40)));
     srv.kill().unwrap();
     srv.wait().unwrap();
+}
+
+/// OpenSSL asks for a retry when it has no key share for a group it takes: we send x25519 only at
+/// first. (Its cookies, s_server -stateless, cannot be tested this way: that command gives up on the
+/// change_cipher_spec before the second ClientHello, also when openssl s_client sends it.)
+#[test]
+fn openssl_forces_a_hello_retry() {
+    let Some(pki) = make_pki("retry") else {
+        return;
+    };
+    let anchors = [pki.ca_der.as_slice()];
+    for (name, suite) in SUITES {
+        for (group, retried) in [("X25519", false), ("P-256", true)] {
+            let args = ["-groups", group];
+            let mut srv = start_server_with(&pki, "leaf.pem", "leaf.key", name, &args);
+            let only = [suite];
+            let cfg = Config {
+                server_name: HOST,
+                suites: &only,
+                policy: VerifyPolicy::Verify {
+                    anchors: &anchors,
+                    time: TimeSource::Unix(unix_now()),
+                },
+            };
+            let mut mem = Mem::new();
+            let mut c = new_client(cfg, &mut mem);
+            let page = session_on(&mut c, port_of(&pki))
+                .unwrap_or_else(|e| panic!("{name} {group}: {e:?}"));
+            assert!(page.starts_with(b"HTTP/1.0 200 ok"), "{name} {group}");
+            assert_eq!(c.was_retried(), retried, "{name} {group}");
+            assert_eq!(c.authentication(), Authentication::CertificateChain);
+            srv.kill().unwrap();
+            srv.wait().unwrap();
+        }
+    }
 }

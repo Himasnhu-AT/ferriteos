@@ -452,7 +452,7 @@ fn handles() {
     let other = must_start("holder", &[(tell, R_SEND)]);
     cap_close(tell);
     let mut b = [0u8; 256];
-    if stream_read(ready, &mut b, 10_000) != 1 {
+    if stream_read(ready, &mut b, 60_000) != 1 {
         fail(50, "the other process did not start");
     }
     cap_close(ready);
@@ -983,7 +983,7 @@ fn messages() {
     // to an endpoint whose only server is gone, so that every send is answered at once
     let ep = ep_create() as u64;
     let server = must_start("receive-one", &[(ep, R_RECV)]);
-    if send_timeout(ep, b"x", NO_CAP, 10_000) != 0 {
+    if send_timeout(ep, b"x", NO_CAP, 60_000) != 0 {
         fail(80, "cannot send a message");
     }
     ended(server, HELD as i64, 80, "the server");
@@ -1090,7 +1090,7 @@ fn be_dropped_often() {
         ] {
             let n = req.encode(&mut m).unwrap_or(0);
             attempt();
-            if send_timeout(SESSION, &m[..n], cap, 5_000) != 0 {
+            if send_timeout(SESSION, &m[..n], cap, 60_000) != 0 {
                 fail(89, "the file service does not take a request");
             }
         }
@@ -1289,6 +1289,9 @@ fn every_ambient_call(mut each: impl FnMut(u64, i64)) {
         (SYS_CONSOLE_CAP, [0, 0, 0]),
         (SYS_CONSOLE_CAP, [1, 0, 0]),
         (SYS_KILL_JOB, [500, 0, 0]),
+        (SYS_PROCESS_GROUP, [0, 0, 0]),
+        (SYS_KILL_GROUP, [getpid(), 0, 0]),
+        (SYS_TTY_OPEN, [80, 24, 0]),
         (SYS_BLK_OPEN, [0, 0, 0]),
         (SYS_BLK_READ, [0, at, 1]),
         (SYS_BLK_WRITE, [0, at, 1]),

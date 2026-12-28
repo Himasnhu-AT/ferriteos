@@ -8,6 +8,7 @@ license.workspace = true
 audit = { path = "../audit", version = "0.1.0" }
 
 [dev-dependencies]
+fsproto = { path = "../fsproto", version = "0.1.0" }
 manifest = { path = "../manifest", version = "0.1.0" }
 
 [lints]

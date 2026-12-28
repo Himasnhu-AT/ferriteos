@@ -52,7 +52,7 @@ jobs:
   # No `needs: check`: a lint failure must not hide whether the OS still boots.
   boot:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90 # seven configurations take about 40 minutes; each boot has its own limit in ktest.sh
     strategy:
       fail-fast: false
       matrix:

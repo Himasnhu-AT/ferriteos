@@ -143,13 +143,13 @@ pub const TABLE: &[Rule] = &[
         23,
         "STREAM_READ",
         Open,
-        &[Held("pipe read end or console input, receive")],
+        &[Held("pipe read end, terminal or console input, receive")],
     ),
     rule(
         24,
         "STREAM_WRITE",
         Open,
-        &[Held("pipe write end or console output, send")],
+        &[Held("pipe write end, terminal or console output, send")],
     ),
     rule(
         25,
@@ -218,7 +218,16 @@ pub const TABLE: &[Rule] = &[
             "listening socket, receive; the new socket has no more rights",
         )],
     ),
-    rule(45, "SOCK_SEND", Open, &[Held("socket, send")]),
+    // connect and network: only for a datagram with a destination of its own
+    rule(
+        45,
+        "SOCK_SEND",
+        Open,
+        &[
+            Held("socket, send; connect to name a destination"),
+            Check::Network,
+        ],
+    ),
     rule(46, "SOCK_RECV", Open, &[Held("socket, receive")]),
     rule(47, "SHUTDOWN", Open, &[Held("socket, send")]),
     rule(48, "RESOLVE", Gate::Network, &[]),
@@ -263,6 +272,39 @@ pub const TABLE: &[Rule] = &[
         "JOB_LOWER",
         Open,
         &[Relation("the process that heads the job")],
+    ),
+    rule(
+        120,
+        "PROCESS_GROUP",
+        Open,
+        &[
+            Visible("processes of the caller's uid, to look at a group"),
+            Relation(
+                "the caller or a child that has not called exec, in the caller's session, to set one",
+            ),
+        ],
+    ),
+    rule(
+        121,
+        "KILL_GROUP",
+        Open,
+        &[Relation("the processes of the group that KILL would reach")],
+    ),
+    rule(
+        122,
+        "CALL",
+        Open,
+        &[Held("endpoint, send; endpoint, receive"), Grant],
+    ),
+    rule(123, "TTY_OPEN", Gate::Unconfined, &[]),
+    rule(
+        124,
+        "TTY_CONTROL",
+        Open,
+        &[
+            Held("terminal; control to change it"),
+            Relation("the caller's session, for its foreground group"),
+        ],
     ),
 ];
 
@@ -386,7 +428,7 @@ mod tests {
     // caller sees. These lists change only on purpose.
     #[test]
     fn the_gated_calls() {
-        assert_eq!(gated(Gate::Unconfined), ["CONSOLE_CAP"]);
+        assert_eq!(gated(Gate::Unconfined), ["CONSOLE_CAP", "TTY_OPEN"]);
         assert_eq!(
             gated(Gate::Network),
             ["NET_INFO", "NET_PING", "SOCKET", "RESOLVE"]

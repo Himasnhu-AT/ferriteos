@@ -98,17 +98,32 @@ pub enum Unfinished {
     Fs(String, Errno),
     /// This file was changed by hand after the change was made. Nothing was written: only a person can
     /// say which of the two is wanted.
-    Changed(&'static str),
+    Changed {
+        path: &'static str,
+        /// The change can still be dropped, by deleting [STATE]: no file has its new text yet, and the
+        /// three are valid together as they are. Else a sign-in depends on what [STATE] says.
+        droppable: bool,
+    },
 }
 
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Unfinished::Fs(path, e) => write!(f, "{path}: {}", wire::status_msg(*e)),
-            Unfinished::Changed(path) => write!(
-                f,
-                "{path} was changed by hand meanwhile. Undo that, or delete {STATE} to drop the change of the accounts, and restart"
-            ),
+            Unfinished::Changed { path, droppable } => {
+                write!(
+                    f,
+                    "{path} was changed by hand meanwhile. Undo that and restart"
+                )?;
+                if *droppable {
+                    write!(
+                        f,
+                        ", or delete {STATE} and restart: that drops the change of the accounts, and ids of \
+                         deleted accounts can then be given out again (look for files they left first)"
+                    )?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -292,16 +307,32 @@ pub fn finish<F: SystemFs>(fs: &mut F, state: &State) -> Result<(), Unfinished> 
         move |e| Unfinished::Fs(p, e)
     };
     let f = &change.files;
-    let mut behind = vec![];
+    let (mut behind, mut now) = (vec![], vec![]);
+    let (mut edited, mut begun) = (None, false);
     for ((path, new), was) in [(PASSWD, &f.passwd), (GROUP, &f.group), (SHADOW, &f.shadow)]
         .into_iter()
         .zip(&change.was)
     {
-        match text(fs, path).map_err(at(path))? {
-            Some(now) if now == *new => {}
-            Some(now) if digest(&now) == *was => behind.push((path, new)),
-            _ => return Err(Unfinished::Changed(path)),
+        let text = text(fs, path).map_err(at(path))?;
+        let old = text.as_ref().is_some_and(|t| digest(t) == *was);
+        if text.as_ref() == Some(new) {
+            begun |= !old; // the change may leave a file as it was
+        } else if old {
+            behind.push((path, new));
+        } else {
+            edited = edited.or(Some(path));
         }
+        now.push(text);
+    }
+    if let Some(path) = edited {
+        // An edit on top of a new text looks like any other edit. So whether the files go together is
+        // asked too: authd does not start with files that do not, and then nobody signs in.
+        let valid =
+            matches!(&now[..], [Some(p), Some(g), Some(s)] if UserDb::parse(p, g, s).is_ok());
+        return Err(Unfinished::Changed {
+            path,
+            droppable: !begun && valid,
+        });
     }
     if let Some((home, id)) = &change.home {
         if fs.size(home).map_err(at(home))?.is_none() {

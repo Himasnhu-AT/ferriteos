@@ -26,6 +26,7 @@ tls = { path = "../libs/tls" }
 ffs = { path = "../libs/ffs" }
 persist = { path = "../libs/persist" }
 vfs = { path = "../libs/vfs" }
+tty = { path = "../libs/tty" }
 
 [[bin]]
 name = "elf"
@@ -114,6 +115,13 @@ bench = false
 [[bin]]
 name = "ffs"
 path = "fuzz_targets/ffs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tty"
+path = "fuzz_targets/tty.rs"
 test = false
 doc = false
 bench = false

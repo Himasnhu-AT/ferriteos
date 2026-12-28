@@ -67,6 +67,18 @@ pub const EAGAIN: i32 = -11;
 /// ReplaceFromIf: the target is not the file the client named by its [Request::Ident].
 pub const ESTALE: i32 = -116;
 
+/// How long an append session can make a file on a volume of so many bytes, or on one that is kept in memory
+/// (None): what fills a log must not fill the volume with it.
+pub const fn append_limit(volume: Option<u64>) -> u64 {
+    const LEAST: u64 = 256 * 1024;
+    const MOST: u64 = 4 * 1024 * 1024;
+    match volume {
+        Some(bytes) if bytes / 64 > MOST => MOST,
+        Some(bytes) if bytes / 64 > LEAST => bytes / 64,
+        _ => LEAST,
+    }
+}
+
 /// What [Request::StatFs] answers with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FsStat {
@@ -331,7 +343,10 @@ pub enum Request<'a> {
     },
     /// Root control channel only: like [Request::BindConfined], but all the session can do is open files
     /// that exist with exactly O_WRITE | O_APPEND and write to their end. Everything else is EPERM: it
-    /// cannot read, shorten, replace, remove or rename anything, or delegate. For the audit log.
+    /// cannot read, shorten, replace, remove or rename anything, or delegate, and a write that would make
+    /// a file longer than [append_limit] is ENOSPC and adds nothing. A file directly in `root` that is over
+    /// half as long when it is opened is renamed by the service to its name and `.1`, in place of an
+    /// earlier one, and the session gets a new empty one. For the audit log.
     BindAppend {
         badge: u64,
         uid: u32,
@@ -1176,7 +1191,18 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 44] {
+    #[test]
+    fn a_log_and_its_predecessor_leave_most_of_a_volume_free() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(append_limit(None), MIB / 4);
+        assert_eq!(append_limit(Some(u64::MAX)), 4 * MIB);
+        for mib in 8..2048 {
+            let limit = append_limit(Some(mib * MIB));
+            assert!(limit >= MIB / 4 && 2 * limit <= mib * MIB / 16);
+        }
+    }
+
+    fn all() -> [Request<'static>; 45] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",

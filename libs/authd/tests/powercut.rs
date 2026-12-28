@@ -23,6 +23,10 @@ impl Disk {
     fn blank() -> Disk {
         Disk(Rc::new(RefCell::new(vec![[0; BLOCK_SIZE]; 512])))
     }
+    /// Another disk with the same contents.
+    fn copy(&self) -> Disk {
+        Disk(Rc::new(RefCell::new(self.0.borrow().clone())))
+    }
 }
 
 impl BlockDevice for Disk {
@@ -194,6 +198,15 @@ impl SystemFs for Machine {
         let len = data.len() as u32;
         self.call(Request::Replace { handle, len })?;
         self.call(Request::Close { handle }).map(|_| ())
+    }
+    fn volume(&mut self) -> Result<Option<u64>, Errno> {
+        if self.call(Request::StatFs)? == 0 {
+            return Ok(None);
+        }
+        let mut b = [0; FsStat::BYTES];
+        b.copy_from_slice(&self.buf[..FsStat::BYTES]);
+        let s = FsStat::from_bytes(&b);
+        Ok(Some(s.block_size * s.total_blocks))
     }
 }
 
@@ -549,6 +562,51 @@ fn a_power_cut_while_accounts_change_leaves_the_old_accounts_or_the_new_ones() {
     }
 }
 
+/// The log that a start of the machine finds half full makes room for a new one, and nothing of it is
+/// lost by a power cut on the way.
+#[test]
+fn a_long_audit_log_becomes_the_old_one_at_the_next_start() {
+    let disk = Disk::blank();
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    let limit = append_limit(m.volume().unwrap()) as usize;
+    drop(m);
+    let write = |path: &str, c: char, len: usize| {
+        let mut m = Machine::boot(&disk);
+        let v = m.server.vfs_mut();
+        v.write_file("/", path, c.to_string().repeat(len).as_bytes(), false)
+            .unwrap();
+        v.commit().unwrap();
+    };
+    write(audit::OLD_LOG, 'o', 10);
+    write(audit::LOG, 'n', limit / 2);
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    assert_eq!(m.size(audit::LOG).unwrap(), Some(limit as u64 / 2));
+    drop(m);
+    write(audit::LOG, 'n', limit / 2 + 1);
+    for cut in 0.. {
+        let disk = disk.copy();
+        let mut m = Machine::boot(&disk);
+        m.budget = cut;
+        let finished = install(&mut m).is_ok();
+        drop(m);
+        let mut m = Machine::boot(&disk);
+        install(&mut m).unwrap();
+        assert_eq!(m.size(audit::LOG).unwrap(), Some(0), "{cut}");
+        assert_eq!(m.size(audit::OLD_LOG).unwrap(), Some(limit as u64 / 2 + 1));
+        let v = m.server.vfs();
+        let log = v.stat("/", audit::LOG, true).unwrap();
+        assert_eq!(
+            (log.mode, log.uid, log.gid),
+            (0o600, audit::UID, audit::GID)
+        );
+        if finished {
+            break;
+        }
+    }
+}
+
 /// carol is added.
 fn addition() -> accounts::State {
     let mut mem = vec![ZERO_BLOCK; TINY.blocks()];
@@ -599,7 +657,10 @@ fn a_file_changed_by_hand_is_not_overwritten_by_an_earlier_change() {
             m.replace(path, edited.as_bytes()).unwrap();
             let files = account_files(&mut m);
             let got = accounts::finish(&mut m, &change);
-            assert_eq!(got, Err(accounts::Unfinished::Changed(path)), "{cut}");
+            let Err(accounts::Unfinished::Changed { path: said, .. }) = got else {
+                panic!("{cut}: {got:?}");
+            };
+            assert_eq!(said, path, "{cut}");
             assert_eq!(account_files(&mut m), files, "{cut}: something was written");
             // the change counts all the same
             assert_eq!(accounts::read(&mut m).unwrap().0, new);
@@ -607,6 +668,79 @@ fn a_file_changed_by_hand_is_not_overwritten_by_an_earlier_change() {
             accounts::finish(&mut m, &change).unwrap();
             assert_eq!(account_files(&mut m), new);
         }
+    }
+}
+
+/// An edit by hand that leaves the file valid, or one that does not.
+fn edited(path: &str, text: &str, valid: bool) -> String {
+    let line = |l: &str| match path {
+        _ if !valid => format!("eve:{l}"),
+        "/etc/passwd" => l.replace(":/bin/sh", ":/bin/ush"),
+        "/etc/shadow" if l.starts_with("alice:") => String::from("alice:!"),
+        _ => String::from(l),
+    };
+    let mut s: String = text.lines().map(|l| line(l) + "\n").collect();
+    if valid && path == "/etc/group" {
+        s += "eve:x:2000:\n";
+    }
+    assert_ne!(s, text);
+    s
+}
+
+/// A change and an edit by hand are in each other's way. The advice to drop the change by deleting the
+/// file it waits in is given only where the accounts are whole without it: else nobody could sign in.
+#[test]
+fn a_change_is_said_to_be_droppable_only_if_the_accounts_are_whole_without_it() {
+    let old = files();
+    let deletion = accounts::State {
+        last_id: 0,
+        pending: Some(accounts::Change::new(
+            &old,
+            files_of(&db_of(&old).without_user("bob").unwrap()),
+            None,
+        )),
+    };
+    for (what, change) in [("addition", addition()), ("deletion", deletion)] {
+        // how often the advice was given and withheld: before the first file has the change, and after
+        let mut advice = [0, 0];
+        for path in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+            for (valid, cut) in (0..60).flat_map(|cut| [(true, cut), (false, cut)]) {
+                let disk = Disk::blank();
+                let mut m = Machine::boot(&disk);
+                install(&mut m).unwrap();
+                accounts::store(&mut m, &change).unwrap();
+                m.requests = 0;
+                m.budget = cut;
+                let _ = accounts::finish(&mut m, &change);
+                drop(m);
+                let mut m = Machine::boot(&disk);
+                if accounts::state(&mut m).unwrap().pending.is_none() {
+                    break;
+                }
+                let begun = account_files(&mut m) != old;
+                let text = edited(path, &m.read(path).unwrap(), valid);
+                m.replace(path, text.as_bytes()).unwrap();
+                let why = accounts::finish(&mut m, &change).unwrap_err();
+                let accounts::Unfinished::Changed { droppable, .. } = why else {
+                    panic!("{what} {cut}: {why:?}");
+                };
+                let said = why.to_string();
+                assert_eq!(said.contains("or delete"), droppable);
+                // the highest id given out is in the file as well, so whoever deletes it has to know that
+                assert_eq!(said.contains("files they left"), droppable);
+                assert!(said.contains("Undo that"));
+                assert_eq!(droppable, valid && !begun, "{what} {path} {cut}");
+                advice[usize::from(droppable)] += 1;
+                if droppable {
+                    // as advised, and the next start has all accounts and the edit
+                    m.unlink(accounts::STATE).unwrap();
+                    let (now, _) = accounts::read(&mut m).unwrap();
+                    assert!(UserDb::parse(&now.passwd, &now.group, &now.shadow).is_ok());
+                    assert_eq!(m.read(path), Some(text));
+                }
+            }
+        }
+        assert!(advice[0] > 0 && advice[1] > 0, "{what}: {advice:?}");
     }
 }
 

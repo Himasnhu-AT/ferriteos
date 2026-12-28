@@ -3,8 +3,10 @@
 
 pub mod console;
 pub mod fs;
+pub mod tty;
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -61,6 +63,8 @@ pub const SYS_SIGALTSTACK: u64 = 58;
 /// Flags of [sigaction_flags]: run on the alternate stack; make an interrupted system call again.
 pub const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
+/// Flag of [sigaction_flags] for [SIGCHLD]: not when a child stops or continues.
+pub const SA_NOCLDSTOP: u64 = 1;
 pub const SIGSEGV: u64 = 11;
 pub const SIGCHLD: u64 = 17;
 pub const SYS_THREAD: u64 = 38;
@@ -80,6 +84,11 @@ pub const SYS_SHUTDOWN: u64 = 47;
 pub const SYS_RESOLVE: u64 = 48;
 pub const SYS_NET_DROP: u64 = 49;
 pub const SYS_GETRANDOM: u64 = 50;
+pub const SYS_PROCESS_GROUP: u64 = 120;
+pub const SYS_KILL_GROUP: u64 = 121;
+pub const SYS_CALL: u64 = 122;
+pub const SYS_TTY_OPEN: u64 = 123;
+pub const SYS_TTY_CONTROL: u64 = 124;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -88,6 +97,8 @@ pub const R_MAP: u64 = 8;
 pub const R_WRITE: u64 = 16;
 /// Socket right: connect, bind and listen.
 pub const R_CONNECT: u64 = 32;
+/// Terminal right: change settings, size and foreground group, throw away input, take it for a session.
+pub const R_CONTROL: u64 = 64;
 /// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.
@@ -273,21 +284,22 @@ pub fn syscall5(n: u64, a: [u64; 5]) -> (i64, i64) {
     (r0 as i64, r1 as i64)
 }
 
-/// Raw syscall with all six arguments, returning x0.
+/// Raw syscall with up to six arguments, returning x0.
 pub fn syscall6(n: u64, a: [u64; 6]) -> i64 {
-    syscall6_ret2(n, a).0
+    syscall8(n, [a[0], a[1], a[2], a[3], a[4], a[5], 0, 0]).0
 }
 
-/// Raw syscall with all six arguments, returning x0 and x1.
-pub fn syscall6_ret2(n: u64, a: [u64; 6]) -> (i64, u64) {
-    let (r, r1): (u64, u64);
-    // SAFETY: svc traps into the kernel, which validates every argument. The registers a call may
-    // set besides x0 (x1 and x2) are declared as outputs.
+/// Raw syscall with all eight arguments, returning x0, x1 and x2.
+pub fn syscall8(n: u64, a: [u64; 8]) -> (i64, u64, u64) {
+    let (r0, r1, r2): (u64, u64, u64);
+    // SAFETY: svc traps into the kernel, which validates every argument, buffers included. The
+    // registers a call may set are declared as outputs: x0 to x2.
     unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r, inlateout("x1") a[1] => r1,
-             inlateout("x2") a[2] => _, in("x3") a[3], in("x4") a[4], in("x5") a[5], options(nostack));
+        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
+             inlateout("x2") a[2] => r2, in("x3") a[3], in("x4") a[4], in("x5") a[5],
+             in("x6") a[6], in("x7") a[7], options(nostack));
     }
-    (r as i64, r1)
+    (r0 as i64, r1, r2)
 }
 
 pub const FOREVER: u64 = u64::MAX;
@@ -309,11 +321,17 @@ pub fn send(ep: u64, msg: &[u8], xfer: u64) -> i64 {
 /// receiver that is waiting already gets the message. A job that is over its rate waits for its
 /// turn within that time, and gets EAGAIN if the time is over first.
 pub fn send_timeout(ep: u64, msg: &[u8], xfer: u64, timeout_ms: u64) -> i64 {
+    in_turn(timeout_ms, |left| (send_now(ep, msg, xfer, left), 0)).0
+}
+
+/// Makes the call that sends a message until the job is not over its rate any more, or the time is up.
+/// The call is given the time that is left.
+fn in_turn(timeout_ms: u64, mut call: impl FnMut(u64) -> (i64, u64)) -> (i64, u64) {
     let mut left = timeout_ms;
     loop {
         let t0 = uptime_ms();
-        let r = send_now(ep, msg, xfer, left);
-        if r != errno::EAGAIN || left == 0 {
+        let r = call(left);
+        if r.0 != errno::EAGAIN || left == 0 {
             return r;
         }
         // a process whose filter has no SYS_SLEEP asks again at once: the kernel refuses cheaply
@@ -361,13 +379,7 @@ fn recv_call(n: u64, ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64, u64
 
 /// Raw syscall for the calls that set x2 besides x0 and x1: up to four arguments, returning all three.
 pub fn syscall_ret3(n: u64, a: [u64; 4]) -> (i64, u64, u64) {
-    let (r0, r1, r2): (u64, u64, u64);
-    // SAFETY: as in syscall(); the kernel validates every argument, buffers included.
-    unsafe {
-        asm!("svc #0", in("x8") n, inlateout("x0") a[0] => r0, inlateout("x1") a[1] => r1,
-             inlateout("x2") a[2] => r2, in("x3") a[3], options(nostack));
-    }
-    (r0 as i64, r1, r2)
+    syscall8(n, [a[0], a[1], a[2], a[3], 0, 0, 0, 0])
 }
 
 /// Waits for the answer to a request: like [recv_timeout], but ends with EPIPE as soon as no other
@@ -379,6 +391,37 @@ pub fn recv_reply(ep: u64, buf: &mut [u8], timeout_ms: u64) -> (i64, i64) {
     (n, h)
 }
 
+/// Sends a request and waits for its answer: [send_timeout] and then [recv_reply], each with
+/// `timeout_ms`, in one system call. If this process is stopped meanwhile, it stops with the answer in
+/// hand, and the server does not wait for it; signal handlers wait for the answer too.
+pub fn call(
+    ep: u64,
+    msg: &[u8],
+    xfer: u64,
+    reply: u64,
+    answer: &mut [u8; 256],
+    timeout_ms: u64,
+) -> (i64, i64) {
+    let buf = answer.as_mut_ptr() as u64;
+    let (n, cap) = in_turn(timeout_ms, |left| {
+        let (n, cap, _) = syscall8(
+            SYS_CALL,
+            [
+                ep,
+                msg.as_ptr() as u64,
+                msg.len() as u64,
+                xfer,
+                left,
+                reply,
+                buf,
+                timeout_ms,
+            ],
+        );
+        (n, cap)
+    });
+    (n, cap as i64)
+}
+
 /// Waits for any child to exit: returns (pid or negative error, exit status). ECHILD means no
 /// children are left.
 pub fn wait() -> (i64, i64) {
@@ -388,6 +431,72 @@ pub fn wait() -> (i64, i64) {
 /// Like wait, but returns ETIMEDOUT if no child exits within timeout_ms.
 pub fn wait_timeout(timeout_ms: u64) -> (i64, i64) {
     syscall5(SYS_WAIT, [timeout_ms, 0, 0, 0, 0])
+}
+
+/// Flags of [wait_for]: tell about children that stopped, and that were continued, too.
+pub const WUNTRACED: u64 = 2;
+pub const WCONTINUED: u64 = 8;
+
+/// What [wait_for] learned about a child.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChildEvent {
+    /// It ended, with this exit status.
+    Ended(i64),
+    /// It was stopped by this signal.
+    Stopped(u64),
+    Continued,
+}
+
+/// Like [wait_timeout], for the children `which` (0 = all, a pid, or minus a group) and the events
+/// `flags` name. Returns the child, or a negative error.
+pub fn wait_for(which: i64, flags: u64, timeout_ms: u64) -> Result<(i64, ChildEvent), i64> {
+    let (pid, value, kind) = syscall_ret3(SYS_WAIT, [timeout_ms, flags, which as u64, 0]);
+    if pid < 0 {
+        return Err(pid);
+    }
+    let event = match kind {
+        1 if flags != 0 => ChildEvent::Stopped(value),
+        2 if flags != 0 => ChildEvent::Continued,
+        _ => ChildEvent::Ended(value as i64),
+    };
+    Ok((pid, event))
+}
+
+/// The process group of `pid` (0 = the caller), or a negative error.
+pub fn getpgid(pid: i64) -> i64 {
+    syscall(SYS_PROCESS_GROUP, 0, pid as u64, 0)
+}
+
+/// The session of `pid` (0 = the caller), or a negative error.
+pub fn getsid(pid: i64) -> i64 {
+    syscall(SYS_PROCESS_GROUP, 1, pid as u64, 0)
+}
+
+/// Puts `pid` (0 = the caller), or a child that fork made and that has not called exec, into `group`
+/// (0 = one of its own).
+pub fn setpgid(pid: i64, group: i64) -> i64 {
+    syscall(SYS_PROCESS_GROUP, 2, pid as u64, group as u64)
+}
+
+/// Starts a session with the caller as its first process; returns its name.
+pub fn setsid() -> i64 {
+    syscall(SYS_PROCESS_GROUP, 3, 0, 0)
+}
+
+/// Where children spawned from now on go ([spawn_into]).
+pub const GROUP_OWN: i64 = 0;
+pub const GROUP_NEW: i64 = 1;
+
+/// Chooses the group of the children this process spawns from now on: its own ([GROUP_OWN]), a new one
+/// for each ([GROUP_NEW]), or an existing one. A spawned child runs its program at once, so its group
+/// is set before it starts.
+pub fn spawn_into(group: i64) -> i64 {
+    syscall(SYS_PROCESS_GROUP, 4, group as u64, 0)
+}
+
+/// Sends `sig` (0 = none, only look) to the processes of `group` that [kill_signal] may reach.
+pub fn kill_group(group: i64, sig: u64) -> i64 {
+    syscall(SYS_KILL_GROUP, group as u64, sig, 0)
 }
 
 /// Size of the buffer `net_info` fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
@@ -414,12 +523,14 @@ pub fn net_ping(ip: [u8; 4], timeout_ms: u64) -> i64 {
 pub mod errno {
     pub const EPERM: i64 = -1;
     pub const ENOENT: i64 = -2;
+    pub const EINTR: i64 = -4;
     pub const EBADF: i64 = -9;
     /// The job has sent more messages lately than it may (sandbox::rate): the message was not sent.
     pub const EAGAIN: i64 = -11;
     pub const EFAULT: i64 = -14;
     pub const EINVAL: i64 = -22;
     pub const EMFILE: i64 = -24;
+    pub const EMSGSIZE: i64 = -90;
     pub const ENOTSUP: i64 = -95;
     pub const ECONNRESET: i64 = -104;
     pub const ENOBUFS: i64 = -105;
@@ -447,7 +558,61 @@ pub fn net_socket() -> i64 {
     syscall(SYS_SOCKET, 0, 0, 0)
 }
 
-/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit).
+/// Creates a UDP socket, with the same rights and errors. It is bound with sock_bind, or by its
+/// first send to a random port; sock_connect gives it a peer.
+pub fn net_udp() -> i64 {
+    syscall(SYS_SOCKET, 1, 0, 0)
+}
+
+/// Sends one datagram from a UDP socket to ip:port (with sock_send: to its peer). Needs what
+/// sock_connect needs: the connect right, network access and SYS_CONNECT in the syscall filter. Returns its length; -EMSGSIZE: longer than fits in one packet.
+pub fn sock_send_to(h: u64, ip: [u8; 4], port: u16, data: &[u8], timeout_ms: u64) -> i64 {
+    let to = u64::from(u32::from_be_bytes(ip)) << 16 | u64::from(port);
+    syscall5(
+        SYS_SOCK_SEND,
+        [h, data.as_ptr() as u64, data.len() as u64, timeout_ms, to],
+    )
+    .0
+}
+
+/// What sock_recv_from received.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Datagram {
+    /// Bytes in the buffer.
+    pub copied: usize,
+    /// Length of the datagram: more than `copied` if the buffer was too small for it.
+    pub len: usize,
+    pub ip: [u8; 4],
+    pub port: u16,
+}
+
+/// Receives one datagram, or a negative error.
+pub fn sock_recv_from(h: u64, buf: &mut [u8], timeout_ms: u64) -> Result<Datagram, i64> {
+    let mut b = [0u8; 12];
+    let r = syscall5(
+        SYS_SOCK_RECV,
+        [
+            h,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            timeout_ms,
+            b.as_mut_ptr() as u64,
+        ],
+    )
+    .0;
+    if r < 0 {
+        return Err(r);
+    }
+    Ok(Datagram {
+        copied: r as usize,
+        len: u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize,
+        ip: [b[0], b[1], b[2], b[3]],
+        port: u16::from_le_bytes([b[4], b[5]]),
+    })
+}
+
+/// Connects to ip:port, waiting at most timeout_ms (0 only looks, FOREVER waits without limit). A UDP
+/// socket notes its peer at once, and what others sent it before is dropped.
 pub fn sock_connect(h: u64, ip: [u8; 4], port: u16, timeout_ms: u64) -> i64 {
     syscall5(
         SYS_CONNECT,
@@ -693,10 +858,18 @@ core::arch::global_asm!(
 /// Signal numbers, as on Linux.
 pub const SIGHUP: u64 = 1;
 pub const SIGINT: u64 = 2;
+pub const SIGQUIT: u64 = 3;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
 pub const SIGTERM: u64 = 15;
+pub const SIGCONT: u64 = 18;
+/// Stops the process and cannot be handled; the next three do unless they are.
+pub const SIGSTOP: u64 = 19;
+pub const SIGTSTP: u64 = 20;
+pub const SIGTTIN: u64 = 21;
+pub const SIGTTOU: u64 = 22;
+pub const SIGWINCH: u64 = 28;
 
 /// SIG_DFL and SIG_IGN for [sigaction].
 pub const SIG_DFL: usize = 0;
@@ -745,8 +918,9 @@ pub fn sigprocmask(how: u64, set: u64) -> i64 {
 }
 
 /// Sends signal `sig` to `pid`: a child of this process, or this process itself. Signal 0 or 9 ends
-/// the process; the others run its handler (or the default: ending it, except SIGCHLD, SIGCONT,
-/// SIGURG and SIGWINCH, which do nothing).
+/// the process; the others run its handler (or the default: ending it, except SIGCHLD, SIGURG and
+/// SIGWINCH, which do nothing, SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, which stop it, and SIGCONT,
+/// which continues it).
 pub fn kill_signal(pid: i64, sig: u64) -> i64 {
     syscall(SYS_KILL, pid as u64, sig, 0)
 }
@@ -814,7 +988,6 @@ pub fn thread_kill(tid: u64, sig: u64) -> i64 {
 
 /// Waits until the thread that was started with `tid_word` has ended.
 pub fn thread_join(tid_word: &core::sync::atomic::AtomicU32, tid: u32) {
-    use core::sync::atomic::Ordering;
     // the word holds the thread's id until the kernel clears it at the end of the thread
     while tid_word.load(Ordering::Acquire) == tid {
         futex_wait(tid_word, tid, FOREVER);
@@ -911,25 +1084,101 @@ pub fn audit_take(buf: &mut [u8], ms: u64) -> (i64, u64) {
     (n, lost as u64)
 }
 
-/// How often the boot test's flood of the audit log is refused before it pauses.
+/// How often the boot test's flood of the audit log is refused at least.
 pub const AUDIT_FLOOD: u64 = 200_000;
 
 /// The badge of the session that auditd writes the log with.
 pub const AUDITD_BADGE: u64 = 3;
 
-/// Starts auditd with a session of its own. Returns its pid and the capability it was given, to start it
-/// again with, or what could not be done. `ep` is the file service's endpoint.
-pub fn start_auditd(control: &fs::Control, ep: u64) -> Result<(i64, u64), &'static str> {
-    control
-        .bind_append(AUDITD_BADGE, audit::UID, audit::GID, audit::DIR)
-        .map_err(|_| "cannot bind the audit log's session")?;
-    let cap = cap_derive_badged(ep, R_SEND | R_GRANT, AUDITD_BADGE);
-    if cap < 0 {
-        return Err("cannot derive the audit log's capability");
+/// The audit service, for the program that starts the services. Nobody's work depends on it: what goes
+/// wrong with it is said on the console, and everything goes on without a log.
+pub struct Auditd {
+    pid: AtomicI64,
+    cap: AtomicU64,
+    starts: AtomicU32,
+}
+
+impl Default for Auditd {
+    fn default() -> Self {
+        Auditd::new()
     }
-    match spawn("auditd", cap as u64, R_SEND) {
-        pid if pid < 0 => Err("cannot start auditd"),
-        pid => Ok((pid, cap as u64)),
+}
+
+impl Auditd {
+    /// How often it is started before it is given up.
+    const MAX_STARTS: u32 = 5;
+    /// No process, and none that `wait` ever returns.
+    const NONE: i64 = i64::MIN;
+
+    pub const fn new() -> Auditd {
+        Auditd {
+            pid: AtomicI64::new(Auditd::NONE),
+            cap: AtomicU64::new(NO_CAP),
+            starts: AtomicU32::new(0),
+        }
+    }
+
+    /// Its pid, while it runs.
+    pub fn pid(&self) -> Option<i64> {
+        Some(self.pid.load(Ordering::Relaxed)).filter(|p| *p >= 0)
+    }
+
+    /// How often it has been started.
+    pub fn starts(&self) -> u32 {
+        self.starts.load(Ordering::Relaxed)
+    }
+
+    /// Starts it with a session of its own on the file service at `ep`. A volume that has no directory for
+    /// the log, and cannot be given one (it is full or read-only), is a reason to do without. `who` says so.
+    pub fn start(&self, who: &str, control: &fs::Control, ep: u64) {
+        let bound = control.bind_append(AUDITD_BADGE, audit::UID, audit::GID, audit::DIR);
+        if let Err(e) = bound {
+            let why = fsproto::wire::status_msg(e.0);
+            uprintln!(
+                "{who}: no audit log, {}: {why}; what is refused is not logged",
+                audit::DIR
+            );
+            return;
+        }
+        let cap = cap_derive_badged(ep, R_SEND | R_GRANT, AUDITD_BADGE);
+        if cap >= 0 {
+            self.cap.store(cap as u64, Ordering::Relaxed);
+        }
+        if cap < 0 || !self.spawn() {
+            uprintln!("{who}: cannot start the audit service; what is refused is not logged");
+        }
+    }
+
+    fn spawn(&self) -> bool {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        let pid = spawn("auditd", self.cap.load(Ordering::Relaxed), R_SEND);
+        self.pid.store(pid, Ordering::Relaxed);
+        pid >= 0
+    }
+
+    /// To be told of every child that has ended: whether `pid` was the audit service. It is started again,
+    /// a few times, and `who` says so.
+    pub fn ended(&self, who: &str, pid: i64) -> bool {
+        if self.pid() != Some(pid) {
+            return false;
+        }
+        self.pid.store(Auditd::NONE, Ordering::Relaxed);
+        let again = self.starts() < Auditd::MAX_STARTS && self.spawn();
+        uprintln!(
+            "{who}: the audit service stopped; {}",
+            if again {
+                "started it again"
+            } else {
+                "what is refused is not logged until a restart"
+            }
+        );
+        true
+    }
+
+    pub fn stop(&self) {
+        if let Some(pid) = self.pid() {
+            kill(pid);
+        }
     }
 }
 
@@ -964,7 +1213,7 @@ pub fn is_confined() -> bool {
     syscall(SYS_CONSOLE_CAP, 2, 0, 0) == errno::EPERM
 }
 
-/// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
+/// Reads from a stream capability (pipe read end, terminal or console input): the number of bytes, 0 at end
 /// of file, or a negative error (ETIMEDOUT when timeout_ms passes; 0 only looks).
 pub fn stream_read(h: u64, buf: &mut [u8], timeout_ms: u64) -> i64 {
     syscall5(

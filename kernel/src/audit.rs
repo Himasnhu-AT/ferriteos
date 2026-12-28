@@ -3,17 +3,20 @@
 //! Recording never waits for the reader and never allocates: a record goes into a ring of fixed size
 //! under a lock that is held for as long as it takes to copy one, with interrupts off. How many records
 //! one job can leave is limited by its [Gate]s, one for each kind, so that a flood of one kind hides
-//! nothing of another; what is not recorded is counted, and so is what a full ring loses.
+//! nothing of another; what is not recorded is counted, and so is what a full ring loses. The first
+//! refusal of each call is always recorded, and when the last process of a job ends its counts are.
 //!
-//! Lock order: [LOG] is a leaf, and [record] takes the scheduler lock before and after it, never
-//! with it. It must not be called with either held.
+//! Lock order: [LOG], then the scheduler lock, which [take] needs to block without missing a record.
+//! [record] takes the one after the other, never both. None of this may be called with either held, nor
+//! with the lock of an address space.
 use crate::sched;
 use audit::{Event, Gate, Kind, Ring};
 use core::sync::atomic::{AtomicU32, Ordering};
+use sandbox::quota::Meter;
 use spin::Mutex;
 
-/// Records that wait for the reader: 32 KiB of memory.
-const WAITING: usize = 512;
+/// Records that wait for the reader: 64 KiB of memory.
+const WAITING: usize = 1024;
 
 static LOG: Mutex<Ring<WAITING>> = Mutex::new(Ring::new());
 /// The thread that waits for a record, if any.
@@ -31,23 +34,54 @@ fn locked<R>(f: impl FnOnce(&mut Ring<WAITING>) -> R) -> R {
 /// kind lately, this one is only counted.
 pub fn record(kind: Kind, call: u64, detail: u64) {
     let at_ms = crate::desktop::uptime_ms();
+    // a spawn is always the same call: there it is the reason that tells one refusal from another
+    let what = if kind == Kind::Spawn { detail } else { call };
     let event = sched::with_process(|t| {
         let gate: &Gate = t.meter.audit(kind);
-        gate.admit(at_ms).map(|skipped| Event {
+        gate.admit(at_ms, what).map(|skipped| Event {
             at_ms,
             kind,
-            class: t.ident.class as u8,
             call: u16::try_from(call).unwrap_or(u16::MAX),
-            pid: 500 + t.id,
-            job: 500 + t.job,
-            uid: t.ident.uid,
             skipped,
             detail,
-            name: audit::name(&t.name),
+            ..of(t)
         })
     });
     if let Some(event) = event {
         push(event);
+    }
+}
+
+/// A record about the process of `t` that says nothing yet.
+pub fn of(t: &sched::Thread) -> Event {
+    Event {
+        at_ms: 0,
+        kind: Kind::Rest,
+        class: t.ident.class as u8,
+        call: 0,
+        pid: 500 + t.tgid,
+        job: 500 + t.job,
+        uid: t.ident.uid,
+        skipped: 0,
+        detail: 0,
+        name: audit::name(&t.name),
+    }
+}
+
+/// The last process of a job has ended: what of its refusals was only counted gets a record for each
+/// kind. `who` is that process (see [of]).
+pub fn job_ended(meter: &Meter, who: Event) {
+    let at_ms = crate::desktop::uptime_ms();
+    for kind in Kind::ALL {
+        let skipped = meter.audit(kind).take_skipped();
+        if skipped != 0 {
+            push(Event {
+                at_ms,
+                skipped,
+                detail: kind as u64,
+                ..who
+            });
+        }
     }
 }
 

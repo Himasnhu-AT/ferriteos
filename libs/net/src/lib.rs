@@ -23,6 +23,7 @@ pub mod stack;
 pub mod tcp;
 pub mod tcp_wire;
 pub mod udp;
+pub mod udp_sock;
 pub mod virtio_net;
 pub mod wget_opts;
 
@@ -36,6 +37,18 @@ pub type Ipv4 = [u8; 4];
 pub const MAC_BROADCAST: Mac = [0xff; 6];
 pub const IP_ANY: Ipv4 = [0; 4];
 pub const IP_BROADCAST: Ipv4 = [255; 4];
+
+/// Who a socket or a name lookup is charged to: the process that asked for it. What the limits are is
+/// up to the part of the stack that applies them ([`tcp::Config`], [`dns::Queries`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Owner {
+    pub process: u32,
+    pub job: u32,
+    /// The user, unless there is no limit on this one's sockets.
+    pub user: Option<u32>,
+    /// A system process: may also take what is reserved for those.
+    pub system: bool,
+}
 
 /// Everything that can go wrong parsing, building or sending a packet. One flat enum so that the
 /// boot log and the tests can name the exact reason.
@@ -112,13 +125,15 @@ pub enum Error {
     TooManySockets,
     /// The process, or its job, has as many sockets as it may.
     SocketQuota,
+    /// The datagram is longer than one that can be sent.
+    TooLong,
     /// The socket handle is stale or was never valid.
     BadSocket,
     /// The write side of the connection is closed.
     Closed,
     /// The operation is not allowed in the socket's current state.
     InvalidState,
-    /// No entropy source is available, so TCP cannot be used (initial sequence numbers and ports
+    /// No entropy source is available, so sockets cannot be used (initial sequence numbers and ports
     /// would be guessable).
     NoEntropy,
 }
