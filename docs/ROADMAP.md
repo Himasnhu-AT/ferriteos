@@ -189,6 +189,8 @@ Test status: **T** = automated test exists (in `scripts/ktest.sh`, host unit tes
 | Hostile syscall pointers (kernel addresses, wrapping lengths, unmapped, read-only target) are rejected | T (ptrcheck) |
 | ELF with overlapping segments, W+X segments, entry outside code, segment outside the user window is rejected | T (elf crate host tests) |
 | A process's frames and page tables are returned when it exits or faults | T (free-frame count compared before/after) |
+| A child's memory counts for its job no longer when `wait()` returns it | P: the parent is told of the end first. A parent near the job's memory limit that starts the next child at once can be refused although there will be room a moment later |
+| A sleep or a time limit in the kernel lasts as long as it says | P: it is at least that long, and longer where timer interrupts are handled late, because each tick is timed from the handling of the one before. In QEMU on a Mac 10 ticks take 114 to 150 ms instead of 100. The uptime in milliseconds reads the counter and is right |
 | A thread that never yields cannot starve others (preemption) | T (scheduler self-test) |
 | Starvation under a priority scheme; MLFQ priority boost (ch. 8) | P (three priority classes with aging exist, see docs/SMP.md; their effect has no host-independent test) |
 | Thread limit: spawn beyond `MAX_THREADS` (1024) fails with an error, and every thread up to it runs | T (selftest "thread limit": 1024 kernel threads at once, the next kernel spawn and the next user program refused, everything comes back; forkcheck: unprivileged processes stop at 128 in all) |

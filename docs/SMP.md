@@ -42,7 +42,8 @@ that parks the other CPUs first. Open work is tracked in
   processes Interactive, helpers Background; an Interactive thread that uses 3 whole slices in a row
   without blocking runs as Background until it blocks again (CPU hogs stay behind interactive work).
 * Preemption: every CPU's timer calls `sched::tick`. The system tick counter (`irq::ticks`) is advanced
-  by CPU 0's timer only, so deadlines and `HZ` do not depend on the CPU count.
+  by CPU 0's timer only, so deadlines and `HZ` do not depend on the CPU count. A tick is timed from the
+  handling of the one before, so what an interrupt comes late adds up: the counter can run behind, never ahead.
 * IPIs: SGI 1 (`irq::IPI_RESCHEDULE`) asks a CPU to run the scheduler. It is sent when a thread becomes
   ready (spawn, wake, message delivery) to one idle CPU, and when a thread is killed to the CPU it runs
   on, so a kill takes effect at once on any CPU. A stale idle flag costs a needless IPI or a missed one,
