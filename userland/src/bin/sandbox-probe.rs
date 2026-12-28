@@ -58,6 +58,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("terminal"), _) => session::terminal(),
         (Some("flood"), _) => session::flood(),
         (Some("deaf"), _) => session::deaf(),
+        (Some("stops-itself"), elsewhere) => session::stops_itself(elsewhere.is_some()),
+        (Some("quiet"), _) => session::quiet(),
         (Some("no-output"), _) => authority::no_output(),
         (Some("no-output-child"), _) => authority::no_output_child(),
         (Some("output-holder"), _) => authority::output_holder(),

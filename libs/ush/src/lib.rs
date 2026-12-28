@@ -219,8 +219,9 @@ pub trait Procs: Sys {
     /// The job in the foreground has ended, or it was stopped (^Z): the terminal is the shell's again.
     fn job_done(&mut self, group: u64, stopped: bool);
     /// Continues the job `group` after a stop, or gives one that runs in the background the terminal. A job
-    /// is known by the process of it that was started first.
-    fn resume(&mut self, group: u64, foreground: bool) -> Res<()>;
+    /// is known by the process of it that was started first; `pids` are those that have not ended, also when
+    /// they have left its group.
+    fn resume(&mut self, group: u64, pids: &[u64], foreground: bool) -> Res<()>;
     /// Was ^C typed while no job was in the foreground, since the last time this was asked?
     fn interrupted(&mut self) -> bool;
     /// Waits until something has happened to a child, and says to which. ECHILD when there is none;
@@ -582,6 +583,13 @@ impl Shell {
             Change::Stopped => self.halted.push(pid),
             Change::Continued => {}
         }
+        // the job that was stopped last is the last one
+        if let Some(i) = self.jobs.iter().position(|j| j.pids.contains(&pid))
+            && self.is_stopped(&self.jobs[i])
+        {
+            let job = self.jobs.remove(i);
+            self.jobs.push(job);
+        }
     }
 
     /// Of the processes of the job that are left, does none run?
@@ -628,10 +636,16 @@ impl Shell {
         self.warned = self.warned.saturating_sub(1);
         self.stop = sys.interrupted();
         if self.stop {
+            self.warned = 0;
             self.status = INTERRUPTED;
             return INTERRUPTED;
         }
-        self.run_line_at(sys, None, line)
+        let status = self.run_line_at(sys, None, line);
+        // what was said before this line is no answer to a ^D after it
+        if self.warned == 1 {
+            self.warned = 0;
+        }
+        status
     }
 
     fn run_line_at<P: Procs>(&mut self, sys: &mut P, at: Option<(&str, usize)>, line: &str) -> i32 {
@@ -1114,10 +1128,8 @@ impl Shell {
                     }
                     let _ = sys.kill(group); // not to wait for ever
                 }
-                let job = self.jobs.remove(i);
                 sys.job_done(group, true);
                 sys.console(format!("\n[{pid}] stopped {}\n", job.label).as_bytes());
-                self.jobs.push(job);
                 self.stop = true;
                 return SUSPENDED;
             }
@@ -1148,7 +1160,9 @@ impl Shell {
         let Some(job) = self.jobs.iter().find(|j| j.pid == pid) else {
             return false;
         };
-        match sys.resume(job.pids[0], foreground) {
+        let left = job.pids.iter().filter(|p| self.children.contains(p));
+        let left: Vec<u64> = left.copied().collect();
+        match sys.resume(job.pids[0], &left, foreground) {
             // ESRCH: all of it has ended since. What happens to it from now on is told again
             Ok(()) | Err(ESRCH) => {
                 self.halted.retain(|h| !job.pids.contains(h));
@@ -1343,6 +1357,10 @@ impl Shell {
     pub(crate) fn wait_for<P: Procs>(&mut self, sys: &mut P, pid: u64) -> Res<Option<i64>> {
         self.reap_finished(sys);
         loop {
+            // its last command can have ended while others of it are stopped
+            if self.jobs.iter().any(|j| j.pid == pid && self.is_stopped(j)) {
+                return Ok(None);
+            }
             if let Some(i) = self.reaped.iter().position(|r| r.0 == pid) {
                 let code = self.reaped[i].1;
                 match self.jobs.iter().position(|j| j.pid == pid) {

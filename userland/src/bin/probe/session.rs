@@ -143,3 +143,47 @@ pub fn deaf() -> ! {
         sleep_ms(1000);
     }
 }
+
+/// Stops itself and nothing else, in its job's group or in one of its own.
+pub fn stops_itself(elsewhere: bool) -> ! {
+    stdio::attach();
+    check(
+        !elsewhere || setpgid(0, 0) == 0,
+        "a program cannot start a group",
+    );
+    uprintln!("sandbox-probe: stops itself");
+    check(
+        kill_signal(getpid() as i64, SIGTSTP) == 0,
+        "a program cannot stop itself",
+    );
+    uprintln!("sandbox-probe: went on");
+    exit(HELD)
+}
+
+/// Switches the echo off, and finds it off when it has been stopped and continued in the meantime.
+pub fn quiet() -> ! {
+    if !stdio::attach() {
+        exit(2)
+    }
+    let mut set = tty::settings(stdio::STDIN).unwrap_or_default();
+    set.local &= !(lflag::ECHO | lflag::ICANON);
+    check(
+        tty::set(stdio::STDIN, &set, When::Now) == 0,
+        "cannot change the settings",
+    );
+    uprintln!("sandbox-probe: no echo");
+    let mut b = [0u8; 1];
+    let n = loop {
+        match stream_read(stdio::STDIN, &mut b, FOREVER) {
+            errno::EINTR => {}
+            n => break n,
+        }
+    };
+    check(n == 1 && b[0] == b'x', "cannot read a key");
+    check(
+        tty::settings(stdio::STDIN) == Ok(set),
+        "the settings are not as the program left them",
+    );
+    uprintln!("sandbox-probe: still no echo");
+    exit(HELD)
+}

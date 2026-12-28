@@ -402,11 +402,13 @@ impl Procs for TestSys {
         assert!(self.jobs.iter().any(|j| j.1.first() == Some(&group)));
         self.terminal_lent = false;
     }
-    fn resume(&mut self, group: u64, foreground: bool) -> Res<()> {
+    fn resume(&mut self, group: u64, pids: &[u64], foreground: bool) -> Res<()> {
         self.resumed.push((group, foreground));
         self.terminal_lent |= foreground;
         let job = self.jobs.iter().find(|j| j.1.first() == Some(&group));
-        for pid in job.expect("a job").1.clone() {
+        let job = &job.expect("a job").1;
+        assert!(pids.iter().all(|p| job.contains(p)), "another job's");
+        for &pid in pids {
             let Some(i) = self.stopped.iter().position(|s| s.0 == pid) else {
                 continue;
             };
@@ -2738,6 +2740,25 @@ fn which_job_goes_on() {
 }
 
 #[test]
+fn the_job_that_was_stopped_last_goes_on_first() {
+    let mut t = T::new();
+    t.run("run stops 3");
+    let first = t.sys.next_pid - 1;
+    t.run("run stops");
+    let second = t.sys.next_pid - 1;
+    t.out("bg spin");
+    let spin = t.sh.last_bg.unwrap();
+    // it stops again in the background, now after the second one
+    t.out(&format!("bg {first}"));
+    t.sys.resumed.clear();
+    // the one that runs was started last, and is brought back when none is stopped
+    let statuses = [(); 4].map(|()| t.run("fg").0);
+    assert_eq!(statuses[..3], [SUSPENDED, 9, 9]);
+    let order = [first, first, second, spin].map(|pid| (pid, true));
+    assert_eq!(t.sys.resumed, order);
+}
+
+#[test]
 fn a_stop_in_a_script_and_in_a_substitution() {
     let mut t = T::new();
     t.put("/s.sh", b"echo one\nrun stops\necho two\n");
@@ -2755,6 +2776,11 @@ fn a_stopped_job_is_not_waited_for_nor_forgotten() {
     let mut t = T::new();
     t.run("run stops");
     let pid = t.sys.next_pid - 1;
+    // the last command of a pipeline has ended, the first is stopped
+    t.run("run stops | cat");
+    let cat = t.sys.next_pid - 1;
+    t.fails(&format!("wait {cat}"), SUSPENDED, "is stopped");
+    assert_eq!(t.run(&format!("fg {cat}")).0, 0);
     t.fails("wait", SUSPENDED, "there are stopped jobs");
     t.fails(&format!("wait {pid}"), SUSPENDED, "is stopped");
     // the shell asks once before it leaves
@@ -2768,6 +2794,18 @@ fn a_stopped_job_is_not_waited_for_nor_forgotten() {
     t.sh.exit = None;
     t.out("echo another line");
     assert!(!t.sh.may_leave(&mut t.sys) && t.sh.may_leave(&mut t.sys));
+    // nothing after an `exit` that was refused runs, in a script or on the line
+    t.out("echo another line");
+    t.put("/s.sh", b"cd /none || exit 1\necho two\n");
+    let (status, out) = t.run("sh /s.sh; echo three");
+    assert_eq!((status, t.sh.exit), (1, None));
+    assert!(out.contains("there are stopped jobs"));
+    assert!(!out.contains("two") && !out.contains("three"), "{out}");
+    // an answer to another question is none to this one
+    t.out("echo another line");
+    assert!(!t.sh.may_leave(&mut t.sys));
+    t.out("echo another line");
+    assert!(!t.sh.may_leave(&mut t.sys));
     // one that was killed is over
     t.out(&format!("kill {pid}; echo; echo"));
     assert_eq!(t.out("jobs"), format!("[{pid}] done 137 stops\n"));

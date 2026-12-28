@@ -130,6 +130,8 @@ fn cd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
 
 fn exit<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     if sh.capture.is_none() && !sh.may_leave(sys) {
+        // what comes after it was not meant to run: `cd /build || exit 1; rm -r x`
+        sh.stop = true;
         return 1;
     }
     let code = match args {
@@ -236,8 +238,8 @@ pub(crate) fn starts_program(args: &[String]) -> bool {
     args.first().is_some_and(|a| num(a).is_none())
 }
 
-/// `fg [PID]` and `bg [PID]`: continue a job, by default the one that was stopped or started last; for `bg`
-/// one that is stopped.
+/// `fg [PID]` and `bg [PID]`: continue a job, by default the one that was stopped last. If none is stopped,
+/// `fg` brings the one back that was started last.
 fn go_on<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) -> i32 {
     let foreground = who == "fg";
     let pid = match args {
@@ -248,11 +250,15 @@ fn go_on<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) -> i
         },
     };
     sh.reap_finished(sys);
-    let fits = |j: &&crate::Job| match pid {
-        Some(pid) => j.pid == pid,
-        None => sh.is_stopped(j) || foreground && sh.is_running(j),
+    let mut last = sh.jobs.iter().rev();
+    let job = match pid {
+        Some(pid) => last.find(|j| j.pid == pid),
+        None => last.clone().find(|j| sh.is_stopped(j)).or_else(|| {
+            let mut running = last.filter(|j| foreground && sh.is_running(j));
+            running.next()
+        }),
     };
-    let Some(job) = sh.jobs.iter().rev().find(fits) else {
+    let Some(job) = job else {
         let why = match pid {
             Some(pid) => format!("{pid}: no such job"),
             None => String::from("no job to continue"),

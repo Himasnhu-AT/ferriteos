@@ -31,7 +31,8 @@ use userland::tty::Termios;
 use userland::*;
 use ush::history::History;
 use ush::{
-    Change, E, EFAULT, INTERRUPTED as ST_INTERRUPTED, Procs, Program, Res, Shell, Stdio, Stream, Sys,
+    Change, E, EFAULT, ESRCH, INTERRUPTED as ST_INTERRUPTED, Procs, Program, Res, Shell, Stdio,
+    Stream, Sys,
 };
 use utilspec::{In, Out, Stage};
 
@@ -133,8 +134,10 @@ struct Terminal {
     starting: Option<(bool, Option<i64>)>,
     /// The group in the foreground, if it is not the shell's.
     lent_to: Option<i64>,
-    /// The settings that the stopped jobs had made, by their groups.
-    left: Vec<(i64, Termios)>,
+    /// The rest of the job in the foreground was told to stop, because one of its processes was.
+    told_to_stop: bool,
+    /// The settings that the stopped jobs had made, by the names of the jobs.
+    left: Vec<(u64, Termios)>,
 }
 
 impl Terminal {
@@ -164,6 +167,7 @@ impl Terminal {
             group: getpgid(0),
             starting: None,
             lent_to: None,
+            told_to_stop: false,
             left: Vec::new(),
         })
     }
@@ -179,6 +183,7 @@ impl Terminal {
         let r = tty::set_foreground(TERM, group);
         if r == 0 {
             self.lent_to = Some(group);
+            self.told_to_stop = false;
             kill_group(group, SIGCONT);
             // typed after the job had started and before it had the terminal
             if INTERRUPTED.swap(false, core::sync::atomic::Ordering::Relaxed) {
@@ -188,19 +193,19 @@ impl Terminal {
         r
     }
 
-    /// Takes it from the job in the foreground, which has ended or is stopped.
-    fn take_back(&mut self, stopped: bool) {
-        if let Some(group) = self.lent_to.take() {
+    /// Takes it from `job`, the one in the foreground, which has ended or is stopped.
+    fn take_back(&mut self, job: u64, stopped: bool) {
+        if self.lent_to.take().is_some() {
             if stopped && let Ok(settings) = tty::settings(TERM) {
-                self.left.push((group, settings));
+                self.left.push((job, settings));
             }
             let _ = tty::set_foreground(TERM, self.group);
         }
     }
 
-    /// The settings for `group`, which goes on in the foreground.
-    fn settings_of(&mut self, group: i64) -> Termios {
-        match self.left.iter().position(|l| l.0 == group) {
+    /// The settings for `job`, which goes on in the foreground.
+    fn settings_of(&mut self, job: u64) -> Termios {
+        match self.left.iter().position(|l| l.0 == job) {
             Some(i) => self.left.swap_remove(i).1,
             None => self.for_commands,
         }
@@ -298,7 +303,20 @@ impl<'a> UserSys<'a> {
                 kill_group(getpgid(pid), SIGCONT);
                 None
             }
-            ChildEvent::Stopped(_) => Some(Change::Stopped),
+            ChildEvent::Stopped(sig) => {
+                // ^Z reaches the processes that exist: the job may just have been starting. For one that
+                // is stopped already this has no effect, SIGCONT takes it back
+                if let Some(t) = &mut self.term
+                    && sig == SIGTSTP
+                    && !t.told_to_stop
+                    && let Some(group) = t.lent_to
+                    && getpgid(pid) == group
+                {
+                    t.told_to_stop = true;
+                    kill_group(group, SIGTSTP);
+                }
+                Some(Change::Stopped)
+            }
             ChildEvent::Continued => Some(Change::Continued),
         }
     }
@@ -468,29 +486,47 @@ impl<'a> Procs for UserSys<'a> {
             t.starting = None;
         }
     }
-    fn job_done(&mut self, _group: u64, stopped: bool) {
+    fn job_done(&mut self, group: u64, stopped: bool) {
         if let Some(t) = &mut self.term {
-            t.take_back(stopped);
+            t.take_back(group, stopped);
         }
     }
-    fn resume(&mut self, group: u64, foreground: bool) -> Res<()> {
+    fn resume(&mut self, group: u64, pids: &[u64], foreground: bool) -> Res<()> {
         // a shell without a terminal is never told that a job was stopped
         let Some(t) = &mut self.term else {
             return Err(fsproto::wire::EINVAL);
         };
-        let group = i64::try_from(group).map_err(|_| EFAULT)?;
+        let job = i64::try_from(group).map_err(|_| EFAULT)?;
+        // some may have groups of their own by now
+        let mut groups: Vec<i64> = Vec::new();
+        for &pid in pids {
+            let its = getpgid(pid as i64);
+            if its > 0 && !groups.contains(&its) {
+                groups.push(its);
+            }
+        }
+        let first = if groups.contains(&job) {
+            job
+        } else {
+            *groups.first().ok_or(ESRCH)?
+        };
         if foreground {
-            if t.lent_to != Some(group) {
+            if t.lent_to != Some(first) {
                 let settings = t.settings_of(group);
                 t.set(&settings);
             }
-            // a group that is gone cannot get it
-            return match t.lend(group) {
-                0 => Ok(()),
-                e => Err(e as E),
-            };
+            // this continues it too; a group that is gone cannot get it
+            let r = t.lend(first);
+            if r != 0 {
+                return Err(r as E);
+            }
+        } else {
+            kill_group(first, SIGCONT);
         }
-        status(kill_group(group, SIGCONT)).map(|_| ())
+        for &its in groups.iter().filter(|&&g| g != first) {
+            kill_group(its, SIGCONT);
+        }
+        Ok(())
     }
     fn interrupted(&mut self) -> bool {
         INTERRUPTED.swap(false, core::sync::atomic::Ordering::Relaxed)

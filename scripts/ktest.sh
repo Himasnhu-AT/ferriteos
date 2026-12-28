@@ -278,6 +278,31 @@ feeder() {
   sleep 1
   feed '\032'
   await '$ ' && feed 'echo after-z=$?; bg; wait; echo bg-status=$?\n'
+  # one process of a job that stops takes the others with it, as if ^Z came while they were started
+  await '$ ' && feed 'sleep 60000 | run sandbox-probe stops-itself\n'
+  await 'stopped sandbox-probe'
+  await '$ ' && feed 'fg\n'
+  await 'went on' && feed '\003'
+  await '$ ' && feed 'echo alone-status=$?\n'
+  # and one that has left the group of its job is continued with it
+  await '$ ' && feed 'sleep 60000 | run sandbox-probe stops-itself elsewhere\n'
+  await 'stops itself'
+  sleep 1
+  feed '\032'
+  await 'stopped sandbox-probe'
+  await '$ ' && feed 'fg\n'
+  await 'went on' && feed '\003'
+  await '$ ' && feed 'echo elsewhere-status=$?\n'
+  # a job finds the settings that it made, whatever the shell did in the meantime
+  await '$ ' && feed 'run sandbox-probe quiet\n'
+  await 'no echo' && feed '\032'
+  await 'stopped sandbox-probe'
+  await '$ ' && feed 'echo echoes; fg\n'
+  await 'echoes'
+  sleep 1
+  feed 'x'
+  await 'still no echo'
+  await '$ ' && feed 'echo quiet-status=$?\n'
   # a program from a file is a part of a pipeline like any other
   await '$ ' && feed 'run /bin/diskprog piped | cat > from-a-program; cat < from-a-program\n'
   # cursor keys, history and tab completion (escape sequences as a terminal sends them)
@@ -538,6 +563,9 @@ sh_line "terminal-status=42"
 sh_line "for-the-shell"
 sh_line "fg-status=0"
 sh_line "after-z=148"
+sh_line "alone-status=130"
+sh_line "elsewhere-status=130"
+sh_line "quiet-status=42"
 sh_line "bg-status=0"
 sh_line "flood-status=130"
 sh_line "deaf-status=130"
