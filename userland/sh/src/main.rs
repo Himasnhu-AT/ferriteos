@@ -27,7 +27,7 @@ use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::{PipeConsole, SysConsole};
 use userland::fs::{File, Fs};
 use userland::*;
-use ush::history::History;
+use ush::history::{History, News};
 use ush::{E, EFAULT, Procs, Res, Shell, Sys};
 use utilspec::{In, Out, Stage};
 
@@ -413,32 +413,33 @@ impl Completer for ShellCompleter<'_, '_> {
     }
 }
 
-/// Takes over the lines typed in earlier sessions. None, with a message, if there is no file to keep
-/// them in.
-fn open_history(sys: &mut UserSys, home: &str, uid: u32, rd: &mut LineReader) -> Option<History> {
-    let (history, lines) = match History::open(sys, home, uid) {
-        Ok(h) => h,
-        Err(e) => {
-            history_lost(e);
-            return None;
-        }
-    };
-    let unusable = lines.iter().filter(|l| !rd.add_history(l)).count();
+/// How long the end of a session may be held up by lines that are not in the history file yet.
+const LAST_TRY_MS: u64 = 300;
+
+/// Does what the history asks for: lines of earlier sessions go to the line editor, messages to the user.
+fn history_news(news: News, rd: &mut LineReader) {
+    if let Some(what) = news.say {
+        say(&alloc::format!("sh: {what}\n"));
+    }
+    let unusable = rd.add_older(news.older.iter().map(String::as_str));
     if unusable > 0 {
         say(&alloc::format!(
             "sh: {unusable} line(s) of {} cannot be used\n",
             ush::history::FILE
         ));
     }
-    Some(history)
 }
 
-fn history_lost(e: E) {
-    say(&alloc::format!(
-        "sh: {}: {}; the history is not kept\n",
-        ush::history::FILE,
-        ush::errmsg(e)
-    ));
+/// Ends the session. Whoever signs out does not wait for the file service, but it gets one more chance to
+/// take the lines that are not in the history file yet.
+fn leave(sys: &mut UserSys, history: Option<History>, status: u64) -> ! {
+    if let Some(mut h) = history {
+        sys.fs.hurry(LAST_TRY_MS);
+        if let Some(what) = h.finish(sys).say {
+            say(&alloc::format!("sh: {what}\n"));
+        }
+    }
+    exit(status)
 }
 
 /// The interactive loop over any console; `term` is the terminal's stream handles, if any.
@@ -481,8 +482,12 @@ fn interactive_on<C: lineedit::Console>(
     // "/" is what a shell without a home directory is given
     let mut history = match home {
         "/" => None,
-        _ => open_history(&mut sys, home, uid, &mut io.borrow_mut().rd),
+        _ => Some(History::new(home, uid)),
     };
+    if let Some(h) = &mut history {
+        let news = h.start(&mut sys);
+        history_news(news, &mut io.borrow_mut().rd);
+    }
     loop {
         say(prompt);
         let mut completer = ShellCompleter {
@@ -496,21 +501,19 @@ fn interactive_on<C: lineedit::Console>(
         };
         match done {
             Ok(Done::Line) => {
-                if let Some(h) = &mut history
-                    && let Err(e) = h.add(&mut sys, &line)
-                {
-                    history_lost(e);
-                    history = None;
+                if let Some(h) = &mut history {
+                    let news = h.add(&mut sys, &line);
+                    history_news(news, &mut io.borrow_mut().rd);
                 }
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {
-                    exit(code as u64)
+                    leave(&mut sys, history, code as u64)
                 }
             }
             Ok(Done::Interrupted) => {}
             Ok(Done::Eof) => {
                 say("exit\n");
-                exit(shell.status as u64)
+                leave(&mut sys, history, shell.status as u64)
             }
             Ok(Done::Rejected(r)) => say(match r {
                 Reject::TooLong => "sh: line too long (at most 1000 characters); not run\n",
@@ -519,11 +522,13 @@ fn interactive_on<C: lineedit::Console>(
             }),
             Err(IoError::Lost) => say("\nsh: console input was lost; the line was discarded\n"),
             // the terminal closed its end: the session is over
-            Err(IoError::Other(0)) if term.is_some() => exit(shell.status as u64),
+            Err(IoError::Other(0)) if term.is_some() => {
+                leave(&mut sys, history, shell.status as u64)
+            }
             Err(IoError::Timeout) => {} // cannot happen with FOREVER; the prompt is shown again
             Err(IoError::Other(e)) => {
                 say(&alloc::format!("sh: console read failed ({e})\n"));
-                exit(1)
+                leave(&mut sys, history, 1)
             }
         }
     }

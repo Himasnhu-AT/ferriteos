@@ -59,6 +59,9 @@ pub struct BlockDev {
     /// request header at +0 (16 bytes), status byte at +16
     io: usize,
     bounce: usize,
+    /// The request that took longest since the start: milliseconds and type. The file service answers
+    /// nobody while it waits for the disk, so this says whether a slow answer was the disk's.
+    slowest: (u64, u32),
 }
 
 impl BlockDev {
@@ -90,6 +93,7 @@ impl BlockDev {
             q,
             io: mem,
             bounce: mem + 4096,
+            slowest: (0, T_IN),
         })
     }
 
@@ -111,9 +115,12 @@ impl BlockDev {
         data: usize,
         device_writes: bool,
     ) -> Result<(), BlkError> {
+        let t0 = crate::desktop::uptime_ms();
         self.start(ty, sector, data, device_writes)?;
         self.t.notify(0);
-        self.wait_done(TIMEOUT_MS)?;
+        let done = self.wait_done(TIMEOUT_MS);
+        self.slowest = self.slowest.max((crate::desktop::uptime_ms() - t0, ty));
+        done?;
         // SAFETY: status byte in the io frame, written by the device before the used entry.
         let s = unsafe { ((self.io + 16) as *const u8).read_volatile() };
         status_to_result(s)
@@ -487,7 +494,16 @@ pub fn shutdown_flush() {
     if !geometry().is_some_and(|g| !g.read_only) {
         return;
     }
-    match flush() {
+    let done = flush();
+    if let Ok((ms, ty)) = with_dev(|d| Ok(d.slowest)) {
+        let what = match ty {
+            T_FLUSH => "flush",
+            T_OUT => "write",
+            _ => "read",
+        };
+        crate::println!("virtio-blk: the slowest request took {ms} ms ({what})");
+    }
+    match done {
         Ok(()) => crate::println!("virtio-blk: flushed at shutdown"),
         Err(e) => crate::println!("virtio-blk: FLUSH AT SHUTDOWN FAILED: {e:?}"),
     }

@@ -77,6 +77,7 @@ pub type E = i32;
 pub type Res<T> = Result<T, E>;
 
 pub const ESRCH: E = -3;
+pub const EINTR: E = -4;
 pub const E2BIG: E = -7;
 pub const ECHILD: E = -10;
 pub const EAGAIN: E = -11;
@@ -92,6 +93,7 @@ pub const ENOSESSION: E = -107;
 pub fn errmsg(e: E) -> &'static str {
     match e {
         ESRCH => "no such process",
+        EINTR => "interrupted",
         E2BIG => "argument list too long",
         ECHILD => "no child processes",
         EAGAIN => "too many processes",
