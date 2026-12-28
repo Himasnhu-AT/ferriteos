@@ -34,7 +34,6 @@ pub const RECV_REPLY: u64 = 32;
 pub const FILTER: u64 = 33;
 pub const SPAWN_IMAGE: u64 = 35;
 pub const CONNECT: u64 = 41;
-pub const PROCESS_GROUP: u64 = 120;
 pub const KILL_GROUP: u64 = 121;
 pub const CALL: u64 = 122;
 pub const TTY_CONTROL: u64 = 124;
@@ -201,11 +200,6 @@ mod tests {
         for one in [KILL, KILL_GROUP] {
             assert!(!allows(ALL & !(1 << one), KILL_GROUP), "{one}");
         }
-    }
-
-    #[test]
-    fn an_application_has_no_process_groups() {
-        assert!(!allows(APP, PROCESS_GROUP) && !allows(APP, KILL_GROUP));
     }
 
     #[test]

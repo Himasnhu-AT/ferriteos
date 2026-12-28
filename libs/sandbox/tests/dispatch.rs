@@ -110,6 +110,8 @@ fn an_application_cannot_make_an_ambient_call() {
             "BLK_READ",
             "BLK_WRITE",
             "BLK_FLUSH",
+            "PROCESS_GROUP",
+            "KILL_GROUP",
         ]
     );
     assert_eq!(for_utility("cat") & !APP, 0);
