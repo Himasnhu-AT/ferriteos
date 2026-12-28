@@ -724,8 +724,11 @@ fn a_change_is_said_to_be_droppable_only_if_the_accounts_are_whole_without_it() 
                 let accounts::Unfinished::Changed { droppable, .. } = why else {
                     panic!("{what} {cut}: {why:?}");
                 };
-                assert_eq!(why.to_string().contains("delete"), droppable);
-                assert!(why.to_string().contains("Undo that"));
+                let said = why.to_string();
+                assert_eq!(said.contains("or delete"), droppable);
+                // the highest id given out is in the file as well, so whoever deletes it has to know that
+                assert_eq!(said.contains("files they left"), droppable);
+                assert!(said.contains("Undo that"));
                 assert_eq!(droppable, valid && !begun, "{what} {path} {cut}");
                 advice[usize::from(droppable)] += 1;
                 if droppable {
