@@ -11,13 +11,17 @@
 //! - a connected socket receives only from its peer: what others sent before it was connected is
 //!   dropped. A socket that sends without having been bound gets a random port, so that somebody off
 //!   the path has to guess where an answer is expected.
-use crate::rng::ChaCha20Rng;
+use crate::rng::{self, ChaCha20Rng};
 use crate::{Error, IP_ANY, IP_BROADCAST, Ipv4, Owner, dhcp, ipv4, udp};
 
 /// Entries of the largest table.
 pub const MAX_SOCKETS: usize = 64;
-/// The most data one datagram carries: what fits in an Ethernet frame.
-pub const MAX_DATA: usize = ipv4::MTU - ipv4::HEADER_LEN - udp::HEADER_LEN;
+/// The most data one datagram carries.
+pub const MAX_DATA: usize = ipv4::MAX_PAYLOAD - udp::HEADER_LEN;
+/// The most that is sent in one packet; a longer datagram is sent in fragments.
+pub const MAX_UNFRAGMENTED: usize = ipv4::MTU - ipv4::HEADER_LEN - udp::HEADER_LEN;
+/// The size of a queue that can hold a datagram of any length.
+pub const FULL_QUEUE: usize = RECORD + MAX_DATA;
 /// Queued in front of each datagram: the sender's address and port, and the length.
 const RECORD: usize = 8;
 const EPHEMERAL_LO: u16 = 49152;
@@ -151,27 +155,37 @@ pub struct Udp {
     cfg: Config,
     local_ip: Ipv4,
     rng: ChaCha20Rng,
+    /// See [`Udp::part_id`].
+    id_key: [u8; 32],
+    parts_sent: u16,
     dropped: u32,
 }
 
 impl Udp {
-    /// `socks` are 1 to [`MAX_SOCKETS`] entries whose queues hold at least one datagram of the
-    /// largest size; `seed` must come from a real entropy source.
+    /// `socks` are 1 to [`MAX_SOCKETS`] entries whose queues hold at least one datagram that came in
+    /// one packet; `seed` must come from a real entropy source.
     pub fn new(cfg: Config, socks: &'static mut [Sock], seed: [u8; 32]) -> Result<Udp, Error> {
         if seed == [0; 32] {
             return Err(Error::NoEntropy);
         }
         if socks.is_empty()
             || socks.len() > MAX_SOCKETS
-            || socks.iter().any(|s| s.queue.len() < RECORD + MAX_DATA)
+            || socks
+                .iter()
+                .any(|s| s.queue.len() < RECORD + MAX_UNFRAGMENTED)
         {
             return Err(Error::NoSpace);
         }
+        let mut rng = ChaCha20Rng::from_seed(seed);
+        let mut id_key = [0u8; 32];
+        rng.fill(&mut id_key);
         Ok(Udp {
             socks,
             cfg,
             local_ip: IP_ANY,
-            rng: ChaCha20Rng::from_seed(seed),
+            rng,
+            id_key,
+            parts_sent: 0,
             dropped: 0,
         })
     }
@@ -368,6 +382,21 @@ impl Udp {
     /// Takes the oldest datagram off the queue (`WouldBlock`: there is none). A socket that is not
     /// bound cannot receive (`InvalidState`).
     pub fn recv(&mut self, id: UdpId, out: &mut [u8]) -> Result<Received, Error> {
+        let (from, len) = self.next(id)?;
+        let s = self.sock(id)?;
+        s.take(&mut [], RECORD);
+        let copied = len.min(out.len());
+        s.take(&mut out[..copied], len);
+        Ok(Received { copied, len, from })
+    }
+
+    /// The length of the datagram that [`Udp::recv`] would take, with the same errors: so much memory
+    /// is needed for it, and none while there is no datagram.
+    pub fn next_len(&mut self, id: UdpId) -> Result<usize, Error> {
+        Ok(self.next(id)?.1)
+    }
+
+    fn next(&mut self, id: UdpId) -> Result<((Ipv4, u16), usize), Error> {
         let s = self.sock(id)?;
         if s.port == 0 {
             return Err(Error::InvalidState);
@@ -376,10 +405,19 @@ impl Udp {
             return Err(Error::WouldBlock);
         }
         let mut h = [0u8; RECORD];
-        s.take(&mut h, RECORD);
-        let (from, len) = record(h);
-        let copied = len.min(out.len());
-        s.take(&mut out[..copied], len);
-        Ok(Received { copied, len, from })
+        s.take(&mut h, 0);
+        Ok(record(h))
+    }
+
+    /// The IPv4 id of a datagram that leaves in fragments. It must differ from those of the last ones
+    /// to the same address. It also has to say nothing to anybody else: with the id of the answers to
+    /// pings, which anyone can ask for, somebody off the path could forge a fragment that fits. So
+    /// these are counted by themselves, from a start for each address that only we can compute.
+    pub(crate) fn part_id(&mut self, to: Ipv4) -> u16 {
+        self.parts_sent = self.parts_sent.wrapping_add(1);
+        let mut nonce = [0u8; 12];
+        nonce[..4].copy_from_slice(&to);
+        let b = rng::block(&self.id_key, 0, &nonce);
+        u16::from_le_bytes([b[0], b[1]]).wrapping_add(self.parts_sent)
     }
 }

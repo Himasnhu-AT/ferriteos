@@ -5,6 +5,7 @@
 mod common;
 use common::world::World;
 use common::*;
+use net::reassembly::Slot;
 use net::udp_sock::{Config, Sock, UdpId};
 use net::{Error, Owner, arp, checksum, dhcp, dns, eth, icmp, ipv4, udp};
 
@@ -69,6 +70,23 @@ fn mutate(r: &mut Rng, seed: &[u8]) -> Vec<u8> {
     f
 }
 
+/// A part of a UDP packet to a port that has a socket.
+fn fragment(offset: usize, more: bool, data: &[u8]) -> Vec<u8> {
+    let whole = udp_datagram(GW, IP, 1234, 5678, &[7; 101]);
+    let part = ipv4::Part { offset, more };
+    let h = ipv4::Header {
+        src: GW,
+        dst: IP,
+        proto: ipv4::PROTO_UDP,
+        ttl: 64,
+        id: 1,
+    };
+    let mut p = vec![0; 20];
+    ipv4::emit_part(&mut p, &h, part, data.len()).unwrap();
+    p.extend_from_slice(&whole[offset..offset + data.len()]);
+    eth_frame(US, GW_MAC, eth::ETHERTYPE_IPV4, &p)
+}
+
 fn seeds() -> Vec<Vec<u8>> {
     let mut s = vec![
         arp_frame(1, GW_MAC, GW, [0; 6], IP),
@@ -76,6 +94,9 @@ fn seeds() -> Vec<Vec<u8>> {
         icmp_echo_frame(US, GW_MAC, GW, IP, false, 1, 1, b"abcdefgh"),
         icmp_echo_frame(US, GW_MAC, GW, IP, true, 0x4645, 1, b"abcdefgh"),
         udp_frame(US, GW_MAC, GW, IP, 1234, 5678, b"junk"),
+        fragment(0, true, &[7; 64]),
+        fragment(64, true, &[7; 32]),
+        fragment(96, false, &[7; 13]),
         udp_frame(
             US,
             GW_MAC,
@@ -106,9 +127,15 @@ fn seeds() -> Vec<Vec<u8>> {
     s
 }
 
-/// Opens UDP sockets on the ports that the seeds are sent to: one takes everything, one has the DNS
-/// server as its peer.
+/// Makes room for fragments and opens UDP sockets on the ports that the seeds are sent to: the caller
+/// connects the second one to the DNS server.
 fn sockets(w: &mut World) -> [UdpId; 2] {
+    let slots: Vec<Slot> = (0..3)
+        .map(|_| Slot::new(Box::leak(vec![0; ipv4::MAX_PAYLOAD].into_boxed_slice())))
+        .collect();
+    w.stack
+        .enable_reassembly(Box::leak(slots.into_boxed_slice()))
+        .unwrap();
     let queue = || Box::leak(vec![0; 4096].into_boxed_slice());
     let socks = Box::leak(Box::new([Sock::new(queue()), Sock::new(queue())]));
     w.stack
@@ -240,9 +267,11 @@ fn stack_survives_mutated_frames_in_every_state() {
 fn a_stack_that_is_being_fuzzed_still_works_afterwards() {
     let mut r = Rng(12345);
     let mut w = World::new();
+    sockets(&mut w);
     w.run(100);
+    let seeds = seeds();
     for i in 0..5000 {
-        let f = mutate(&mut r, &seeds()[i % 9]);
+        let f = mutate(&mut r, &seeds[i % seeds.len()]);
         let now = w.now;
         w.stack.rx(now, &f, &mut |_| {});
     }

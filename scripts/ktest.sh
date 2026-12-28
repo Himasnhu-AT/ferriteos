@@ -658,7 +658,7 @@ if [ "${KTEST_NO_RNG:-0}" = 1 ]; then
   ! echo "$out" | grep -q "selftest: tcp OK" || { echo "boot test FAILED: TCP worked without an entropy source"; exit 1; }
 else
   echo "$out" | grep -q "^net: TCP on (288 sockets, 48 per process, 16 KiB buffers each way, seed from virtio-rng)"
-  echo "$out" | grep -q "^net: UDP on (64 sockets, 16 per process, 32 KiB queues)"
+  echo "$out" | grep -q "^net: UDP on (64 sockets, 16 per process, 64 KiB queues)"
   echo "$out" | grep -q "nc: connection from 127.0.0.1:"
   echo "$out" | grep -q "^hello tcp"
   echo "$out" | grep -q "nc: received 9 bytes"
@@ -668,9 +668,11 @@ else
   # four processes of one job share its quota; a fork that accepts on its parent's listener is charged
   echo "$out" | grep -q "^netcheck: 128 TCP and 32 UDP sockets per job, and an accepted one counts for who accepts"
   echo "$out" | grep -q "selftest: tcp OK (loopback nc, socket API, errors, rights, net_ok ratchet, kill-safe, 256 at once"
+  # the memory for I/O that all users share is held only while data is copied, so nobody can keep it from others
+  echo "$out" | grep -q "selftest: net buffers OK (waiting programs hold none, long datagrams wait for theirs)"
   if [ -n "$http_port" ]; then
-    # a program sends datagrams to the host and gets the answers
-    echo "$clean" | grep -qxF "netcheck: datagrams of up to 1472 bytes went to the host and came back"
+    # a program sends datagrams to the host and gets the answers; more than 1472 bytes take fragments
+    echo "$clean" | grep -qxF "netcheck: datagrams of up to 8000 bytes went to the host and came back"
     echo "$out" | grep -q "selftest: net udp OK (datagrams through slirp)"
     # ten programs, one name each; the test's own DNS server answers only when it has all ten questions
     echo "$out" | grep -q "selftest: net dns OK (10 programs resolved names at the same time; 20 lookups of one job shared its 16 places)"

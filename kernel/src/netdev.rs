@@ -5,6 +5,7 @@
 //! the holder may otherwise be preempted by a thread that then spins on it with interrupts masked
 //! inside a syscall. Nothing blocks or yields while holding it.
 use crate::desktop::uptime_ms;
+use crate::mm::heap;
 use crate::sched;
 use crate::virtio_net::{InitError, Nic, NicError};
 use alloc::boxed::Box;
@@ -12,6 +13,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use net::reassembly::Slot;
 use net::tcp::{self, MAX_SOCKETS, SockId, State};
 use net::udp_sock::{self, UdpId};
 use net::{Error, Ipv4, Owner, Stack, eth, stack::Completion};
@@ -32,6 +34,7 @@ pub const EINTR: i64 = -4;
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
 pub const EAGAIN: i64 = -11;
+pub const EFAULT: i64 = -14;
 pub const EMFILE: i64 = -24;
 pub const EPIPE: i64 = -32;
 pub const EBADFD: i64 = -77;
@@ -47,8 +50,12 @@ pub const ECONNREFUSED: i64 = -111;
 /// table (9 MiB) are taken from the heap once, at boot: opening a socket needs no memory but its
 /// handle, and nothing a program or a peer does can make them grow.
 const SOCK_BUF: usize = 16 * 1024;
-/// Queue of received datagrams of one UDP socket: 2 MiB for the whole table, taken in the same way.
-const UDP_QUEUE: usize = 32 * 1024;
+/// Queue of received datagrams of one UDP socket: 4 MiB for the whole table, taken in the same way. It
+/// has room for the longest datagram there is.
+const UDP_QUEUE: usize = 64 * 1024;
+const _: () = assert!(UDP_QUEUE >= udp_sock::FULL_QUEUE);
+/// Packets that can be put together from fragments at the same time, with 64 KiB each.
+const REASSEMBLY: usize = 8;
 /// Hardware address used when there is no NIC: locally administered, never put on a wire.
 const NO_NIC_MAC: net::Mac = [0x02, 0, 0, 0, 0, 1];
 /// Size of the buffer SYS_NET_INFO fills: ip, mask, gateway, dns (4 bytes each), mac (6), 2 zero.
@@ -308,6 +315,12 @@ fn start(nic: Option<Nic>) {
         ),
     }
     enable_udp(&mut stack);
+    let slots: Vec<Slot> = (0..REASSEMBLY)
+        .map(|_| Slot::new(leak(net::ipv4::MAX_PAYLOAD)))
+        .collect();
+    stack
+        .enable_reassembly(Box::leak(slots.into_boxed_slice()))
+        .expect("room for fragments");
     let n = Net {
         nic,
         stack,
@@ -414,7 +427,7 @@ fn errno(e: Error) -> i64 {
         Error::ConnRefused => ECONNREFUSED,
         Error::NotConnected => ENOTCONN,
         Error::AddrInUse => EADDRINUSE,
-        Error::TooManySockets => ENOBUFS,
+        Error::TooManySockets | Error::NoSpace => ENOBUFS,
         Error::SocketQuota => EMFILE,
         Error::BadSocket => EBADF,
         Error::TooLong => EMSGSIZE,
@@ -491,6 +504,15 @@ fn wait_net<T>(
         } else {
             sched::sleep_ms(1);
         }
+    }
+}
+
+/// What [wait_net] is told: an error that only takes time is no result yet.
+fn unless_pending<T>(r: Result<T, Error>) -> Result<Option<T>, i64> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::WouldBlock | Error::NeedArp | Error::CacheFull) => Ok(None),
+        Err(e) => Err(errno(e)),
     }
 }
 
@@ -621,78 +643,150 @@ pub fn sock_accept(
     })
 }
 
-/// TCP: queues at least one byte (a partial write is normal) and returns how many were taken. UDP:
-/// sends `data` as one datagram to `to`, or to the peer; waits only for the hardware address of the
-/// next hop.
+/// Sends `len` bytes, or fewer, that `read` copies from the caller (`None`: it cannot, EFAULT). TCP:
+/// queues at least one byte (a partial write is normal) and returns how many were taken. UDP: sends all
+/// of it as one datagram to `to`, or to the peer; waits for the hardware address of the next hop and,
+/// if it is long, for memory (ENOBUFS when that does not come in time). Nothing is read before the data
+/// can go, so a caller that waits holds no memory.
 pub fn sock_send(
     h: &SockHandle,
-    data: &[u8],
+    len: usize,
     to: Option<(Ipv4, u16)>,
     deadline: Option<u64>,
+    read: &dyn Fn(usize) -> Option<Vec<u8>>,
 ) -> Result<usize, i64> {
     let id = match h.id {
         Id::Tcp(id) => id,
-        Id::Udp(id) => return udp_send(id, data, to, deadline),
+        Id::Udp(id) => return udp_send(id, len, to, deadline, read),
     };
     if to.is_some() {
         return Err(EINVAL); // a connection has one destination
     }
-    wait_net(deadline, |n| {
-        match n.stack.tcp().map_err(errno)?.send(id, data) {
-            Ok(k) => Ok(Some(k)),
-            Err(Error::WouldBlock) => Ok(None),
-            Err(e) => Err(errno(e)),
+    loop {
+        let room = wait_net(deadline, |n| {
+            unless_pending(n.stack.tcp().map_err(errno)?.room(id))
+        })?;
+        let (k, _io) = heap::io_len(room.min(len) as u64);
+        let data = read(k as usize).ok_or(EFAULT)?;
+        match with_tcp(|t, _| t.send(id, &data)) {
+            Err(EAGAIN) => {} // another thread took the room
+            r => return r,
         }
-    })
+    }
 }
+
+/// How many fragments go out without a break. The device takes them one by one, and as long as that
+/// lasts the lock is held: the longest datagram has 45.
+const PARTS_AT_ONCE: usize = 8;
 
 fn udp_send(
     id: UdpId,
-    data: &[u8],
+    len: usize,
     to: Option<(Ipv4, u16)>,
     deadline: Option<u64>,
+    read: &dyn Fn(usize) -> Option<Vec<u8>>,
 ) -> Result<usize, i64> {
-    wait_net(deadline, |n| {
-        let Net {
-            nic,
-            stack,
-            tx_errors,
-            ..
-        } = n;
-        match stack.udp_send(id, uptime_ms(), to, data, &mut |f| xmit(nic, tx_errors, f)) {
-            Ok(()) => Ok(Some(data.len())),
-            Err(Error::NeedArp | Error::CacheFull) => Ok(None),
-            Err(e) => Err(errno(e)),
+    let exempt = heap::io_exempt();
+    loop {
+        wait_net(deadline, |n| {
+            unless_pending(n.stack.udp_ready(id, uptime_ms(), to, len))
+        })?;
+        let _io = wait_net(deadline, |_| Ok(heap::io_datagram(len, exempt)))
+            .map_err(|e| if e == ETIMEDOUT { ENOBUFS } else { e })?;
+        let data = read(len).ok_or(EFAULT)?;
+        let sent = with_net(|g| {
+            let n = g.as_mut().ok_or(ENODEV)?;
+            let Net {
+                nic,
+                stack,
+                tx_errors,
+                ..
+            } = n;
+            unless_pending(
+                stack.udp_start(id, uptime_ms(), to, &data, &mut |f| xmit(nic, tx_errors, f)),
+            )
+        })?;
+        // the address of the next hop was forgotten in between: wait for it again, without the memory
+        let Some(rest) = sent else { continue };
+        let Some(mut rest) = rest else {
+            return Ok(len);
+        };
+        loop {
+            // see wait_net: a syscall runs with interrupts masked
+            sched::without_irq(sched::preempt_point);
+            let done = with_net(|g| {
+                let n = g.as_mut().ok_or(ENODEV)?;
+                let Net {
+                    nic,
+                    stack,
+                    tx_errors,
+                    ..
+                } = n;
+                stack
+                    .udp_go_on(&mut rest, &data, PARTS_AT_ONCE, &mut |f| {
+                        xmit(nic, tx_errors, f)
+                    })
+                    .map_err(errno)
+            })?;
+            if done {
+                return Ok(len);
+            }
         }
-    })
+    }
 }
 
-/// TCP: reads at least one byte, or returns 0 at the end of the stream. UDP: takes one datagram and
-/// also says who sent it and how long it was.
-pub fn sock_recv(
-    h: &SockHandle,
-    out: &mut [u8],
-    deadline: Option<u64>,
-) -> Result<(usize, Option<udp_sock::Received>), i64> {
-    wait_net(deadline, |n| {
+/// What [sock_recv] took, with the share of the memory it is in.
+pub struct Taken {
+    pub data: Vec<u8>,
+    /// Of a datagram: who sent it and how long it was.
+    pub about: Option<udp_sock::Received>,
+    _io: heap::IoPermit,
+}
+
+/// Takes up to `room` bytes. TCP: at least one, or none at the end of the stream. UDP: one datagram. The
+/// memory for it is taken when it is there, not while the caller waits. If there is none for a long
+/// datagram, it stays in the queue, and the caller waits for that too: ENOBUFS when time is up.
+pub fn sock_recv(h: &SockHandle, room: usize, deadline: Option<u64>) -> Result<Taken, i64> {
+    let exempt = heap::io_exempt();
+    let mut no_memory = false;
+    let r = wait_net(deadline, |n| {
         let r = match h.id {
-            Id::Tcp(id) => n
-                .stack
-                .tcp()
-                .map_err(errno)?
-                .recv(id, out)
-                .map(|k| (k, None)),
+            Id::Tcp(id) => {
+                let t = n.stack.tcp().map_err(errno)?;
+                let len = t.unread(id).map_err(errno)?.min(room);
+                let (len, _io) = heap::io_len_for(len as u64, exempt);
+                let mut data = Vec::new();
+                let r = if len == 0 {
+                    t.recv(id, &mut [0]) // says why there is nothing
+                } else {
+                    data.resize(len as usize, 0);
+                    t.recv(id, &mut data)
+                };
+                r.map(|_| Taken {
+                    data,
+                    about: None,
+                    _io,
+                })
+            }
             Id::Udp(id) => {
-                let r = n.stack.udp().map_err(errno)?.recv(id, out);
-                r.map(|r| (r.copied, Some(r)))
+                let u = n.stack.udp().map_err(errno)?;
+                u.next_len(id).and_then(|len| {
+                    let len = len.min(room);
+                    let _io = heap::io_datagram(len, exempt);
+                    no_memory = _io.is_none();
+                    let _io = _io.ok_or(Error::WouldBlock)?;
+                    let mut data = alloc::vec![0; len];
+                    let about = Some(u.recv(id, &mut data)?);
+                    Ok(Taken { data, about, _io })
+                })
             }
         };
-        match r {
-            Ok(r) => Ok(Some(r)),
-            Err(Error::WouldBlock) => Ok(None),
-            Err(e) => Err(errno(e)),
-        }
-    })
+        unless_pending(r)
+    });
+    match r {
+        Err(ETIMEDOUT) if no_memory => Err(ENOBUFS),
+        r => r,
+    }
 }
 
 pub fn sock_shutdown(h: &SockHandle) -> Result<(), i64> {

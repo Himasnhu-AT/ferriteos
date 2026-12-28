@@ -3,7 +3,7 @@ mod common;
 use common::world::World;
 use common::*;
 use net::stack::Completion;
-use net::udp_sock::{Config, MAX_DATA, Received, Sock, Udp, UdpId};
+use net::udp_sock::{Config, MAX_UNFRAGMENTED, Received, Sock, Udp, UdpId};
 use net::{Error, Ipv4, Owner, Stack, dns};
 
 const LO: Ipv4 = [127, 0, 0, 1];
@@ -247,7 +247,7 @@ fn a_full_queue_drops_the_newest_and_keeps_the_rest_whole() {
         let mut sent = vec![];
         let before = w.stack.udp().unwrap().dropped();
         while w.stack.udp().unwrap().dropped() == before {
-            let len = (round * 37 + sent.len() * 211) % (MAX_DATA + 1);
+            let len = (round * 37 + sent.len() * 211) % (MAX_UNFRAGMENTED + 1);
             let d: Vec<u8> = (0..len as u32).map(|i| (i + next) as u8).collect();
             next += 1;
             send(&mut w, c, Some((LO, 700)), &d).unwrap();
@@ -284,19 +284,22 @@ fn a_datagram_that_does_not_fit_the_buffer_says_so() {
 }
 
 #[test]
-fn the_largest_datagram_fills_a_frame() {
+fn how_much_memory_a_datagram_needs_is_known_before_it_is_taken() {
     let mut w = world();
-    let s = open(&mut w);
-    let f = send(&mut w, s, Some((GW, 5)), &[7; MAX_DATA]).unwrap();
-    assert_eq!(f[0].len(), 14 + 1500);
-    assert_eq!(
-        send(&mut w, s, Some((GW, 5)), &[7; MAX_DATA + 1]),
-        Err(Error::TooLong)
-    );
-    assert_eq!(
-        send(&mut w, s, Some((LO, 5)), &[7; MAX_DATA + 1]),
-        Err(Error::TooLong)
-    );
+    let s = bound(&mut w, [0; 4], 700);
+    let c = open(&mut w);
+    let next = |w: &mut World, s| w.stack.udp().unwrap().next_len(s);
+    assert_eq!(next(&mut w, c), Err(Error::InvalidState));
+    assert_eq!(next(&mut w, s), Err(Error::WouldBlock));
+    send(&mut w, c, Some((LO, 700)), b"0123456789").unwrap();
+    send(&mut w, c, Some((LO, 700)), b"").unwrap();
+    for _ in 0..2 {
+        assert_eq!(next(&mut w, s), Ok(10));
+    }
+    assert_eq!(recv(&mut w, s).unwrap().0, b"0123456789");
+    assert_eq!(next(&mut w, s), Ok(0));
+    assert_eq!(recv(&mut w, s).unwrap().0, b"");
+    assert_eq!(next(&mut w, s), Err(Error::WouldBlock));
 }
 
 #[test]
@@ -498,8 +501,8 @@ fn a_lost_address_is_not_used_any_more() {
 fn the_table_refuses_no_entropy_and_small_queues() {
     let new = |n, queue, seed| Udp::new(Config::default(), socks(n, queue), seed).err();
     assert_eq!(new(1, QUEUE, [0; 32]), Some(Error::NoEntropy));
-    assert_eq!(new(1, MAX_DATA + 7, [1; 32]), Some(Error::NoSpace));
+    assert_eq!(new(1, MAX_UNFRAGMENTED + 7, [1; 32]), Some(Error::NoSpace));
     assert_eq!(new(0, QUEUE, [1; 32]), Some(Error::NoSpace));
     assert_eq!(new(65, QUEUE, [1; 32]), Some(Error::NoSpace));
-    assert_eq!(new(1, MAX_DATA + 8, [1; 32]), None);
+    assert_eq!(new(1, MAX_UNFRAGMENTED + 8, [1; 32]), None);
 }

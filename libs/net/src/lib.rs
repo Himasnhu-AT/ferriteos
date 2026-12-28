@@ -4,8 +4,9 @@
 //! The crate is `no_std`, allocation-free and `forbid(unsafe_code)`. It does no I/O and reads no
 //! clock: the caller feeds received frames and the current time in milliseconds to [`Stack`] and
 //! sends whatever frames the stack hands back. Every parser is strict: a packet that is malformed,
-//! truncated, inconsistent, fragmented or uses a feature this stack does not implement is rejected
-//! with a specific [`Error`], never guessed at.
+//! truncated, inconsistent or uses a feature this stack does not implement is rejected with a specific
+//! [`Error`], never guessed at. TCP and UDP packets in fragments are put together ([`reassembly`]);
+//! other fragments are rejected too.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -18,6 +19,7 @@ pub mod hex;
 pub mod http;
 pub mod icmp;
 pub mod ipv4;
+pub mod reassembly;
 pub mod rng;
 pub mod stack;
 pub mod tcp;
@@ -64,9 +66,11 @@ pub enum Error {
     Options,
     /// A checksum does not verify.
     BadChecksum,
-    /// The IPv4 packet is a fragment (more-fragments flag or non-zero offset). Reassembly is not
-    /// implemented, so fragments are rejected explicitly instead of being delivered as if whole.
+    /// The IPv4 packet is a fragment (more-fragments flag or non-zero offset) where only a whole one is
+    /// accepted.
     Fragmented,
+    /// A fragment overlaps one that is there already, or contradicts the length of the packet.
+    Overlap,
     /// A reserved bit or field holds a value the standard forbids.
     BadField,
     /// An address is not allowed in this position (multicast source, zero port, ...).
@@ -123,7 +127,7 @@ pub enum Error {
     TooManySockets,
     /// The process, or its job, has as many sockets as it may.
     SocketQuota,
-    /// The datagram is longer than one that can be sent.
+    /// The datagram is longer than one can be, or than there is room for.
     TooLong,
     /// The socket handle is stale or was never valid.
     BadSocket,
