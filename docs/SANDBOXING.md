@@ -370,6 +370,7 @@ Needed for bring-up, and designed so it cannot be left on by accident or turned 
 - **Shared memory cannot be lent** (`EINVAL`). A mapping outlives the capability, and unmapping it behind the holder's back would let any client crash the service it shares a buffer with. Whoever shares memory therefore gives it for good, and must never put anything else into it later. The file service keeps to that by sharing nothing of its own: the buffer of a session is an object that the client makes for this one session (`userland/src/fs.rs`), and the service lets go of it when the session ends or the client attaches anew. A capability on loan cannot be offered as a service either, because the registry keeps what is offered as long as its provider lives.
 - This takes the place of the derive tree planned in S5: a loan is marked where it is given, and an ordinary `derive` costs nothing more than before.
 - What taking back does not undo is what was done with the capability while it was there: a message that was delivered, a file session that a service opened for its holder. A service ends those itself (`vfsd`: `Unbind`).
+- One gap is left: a program that reads the console itself (`console::read`) looks whether its loan is over just before it takes the lock of the input, not under it. If the loan ends on another CPU between the two, it can still get what is waiting there.
 - T: `libs/loans`, `libs/handles`; boot: `sandbox-probe` (`probe/lending.rs`) and `netcheck`.
 
 ## 7. Staged implementation plan
