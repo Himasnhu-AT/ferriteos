@@ -139,7 +139,7 @@ Read for this document: `README.md`, `docs/ROADMAP.md`, `kernel/src/{ipc,syscall
 | G8 | *Partly closed since: a send rate per job; a sender still chooses its own timeout, or none.* **IPC is unmetered.** No send rate, no per-process cap on queued messages (bounded only by the thread limit times 256 bytes). `send` may wait forever (`deadline_arg`). | `ipc.rs:send`, `syscall.rs:70` (`deadline_arg`) |
 | G9 | *Closed since for confined sessions (`Request::BindConfined`).* **The file service has one global namespace.** Every session resolves from `/` with absolute paths only; an absolute symlink target resets resolution to inode 0 (`stack = vec![0]`), so even a "private directory" session could follow a symlink out. ".." is clamped only at the global root. | `fsserver/src/lib.rs:91-97, 275`, `vfs/src/lib.rs:266-290` |
 | G10 | *Closed since for applications: a second control channel binds only application identities (see Status). `authd` still holds the unrestricted one.* **The control channel can bind any uid, including 0**, to any badge. Whoever holds it (init, authd) is all-powerful; `appd` would need a *delegated* bind with a bounded uid range. | `fsserver/src/lib.rs:221-` (`control`), `vfsd/src/main.rs` (badge 0 branch) |
-| G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot, an application's session can start at most 3 others, and 4 slots are kept from applications; the table is still fixed (16 sessions).* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
+| G11 | *Partly closed since: `vfsd` unmaps a closed session's window and reuses its slot, an application's session can start at most 3 others, and 4 slots are kept from applications; the table is still fixed (24 sessions).* **Session table is tiny and leaks slots**: `MAX_SESSIONS = 8`, `MAX_HANDLES = 16`, `MAX_BINDINGS = 16`; a slot whose shm window was mapped can never be reused (`retire_slot`) because there is no shm unmap. "One session per app per root" cannot work until this is fixed. | `fsserver/src/lib.rs:18-21, 156` |
 | G12 | *Closed since: per-uid limits on space and metadata, and the filesystem is as large as its disk (1 MiB in memory when there is none).* **No storage quota per uid**; `vfsd` serves one 1 MiB in-memory fs. | `vfsd/src/main.rs:23` (`FS_CAPACITY`) |
 | G13 | *Partly closed since: the registry exists and is a capability (see Status); there is no `appd` that wires applications to it.* **No service registry or registration capability.** Services are reached through caps passed at spawn (good: no ambient lookup), but nothing enforces who may *provide* a service, and there is no `appd`. | ROADMAP M20 row |
 | G14 | *Partly closed since: TCP and UDP sockets are capabilities; creating or connecting them, naming the destination of a datagram and resolving names need a per-process network flag; there is still no `netd` process and no host policy.* **Networking is in the kernel with ambient syscalls**; no sockets, no `netd`, no host policy. | `netdev.rs`, ROADMAP M12 |
@@ -304,7 +304,7 @@ Done for applications: `vfsd` serves two control channels, the unrestricted one 
 The kernel does not need to know the uid for file access (the file service derives it from the badge); the kernel records it only for audit and `ps`.
 
 ### 6.9 Services and the registry
-No global name lookup exists for apps; `appd` wires `connect` caps at spawn. A *provider* (a service that registers a name) needs a `Register` capability that only `init`/`appd` hand out, and a name on `RESERVED_SERVICES` (`authd`, `vfsd`, `init`, `appd`, `audit`, `netd`, `fs`, `compositor`, `kernel`) can be registered only by its system owner.
+No global name lookup exists for apps; `appd` wires `connect` caps at spawn. A *provider* (a service that registers a name) needs a `Register` capability that only `init`/`appd` hand out, and a name on `RESERVED_SERVICES` (`authd`, `vfsd`, `init`, `appd`, `audit`, `netd`, `fs`, `compositor`, `kernel`, `svcd`) can be registered only by its system owner. `svcd` can also be looked up only by a system process, whatever a caller was handed (`PRIVATE_SERVICES`): it is the service manager's way to the login service (6.14).
 Done in the kernel: `SYS_SERVICE` with a capability that is good for all names or for one, to register, to connect or both, and the reserved names (T: `libs/sandbox/tests/services.rs`; boot: `sandbox-probe`). What a client gets is a copy of the endpoint capability the provider chose to offer, with the send right only (and the grant right if the registry capability has it).
 The table has 32 places. As many as there are reserved names are kept for those, and the processes of a job that is not the system's have at most four names together, so applications cannot keep a system service from starting again. When a provider ends, its names are free and whoever waits on its endpoint, or sends to it later, gets `EPIPE`, also if the provider never served anybody; an endpoint that another process serves goes on. Not done: `appd`, and which names an application may provide, which belongs to the design of the service manager.
 `libs/manifest` already refuses to let an app *request* a reserved service. Manifest version 1 has no `provide` capability: an app cannot publish a system-wide service; two apps cooperate by a parent passing an endpoint to a child it spawned.
@@ -342,7 +342,9 @@ Done:
   signs in, finds a line of every kind from the escape suite, then has a program refused at least 200 000 times in a loop while the services answer and another program's refusals arrive. That
   program does one other thing that is refused and ends: this has its line, and lines and counts add up. `ktest` signs in on a read-only disk without the directory.
 
-Not done: refusals by the file service (`EACCES`), wrong passwords at `authd`, and starts and ends of programs are not recorded; no hash chain.
+- Every start and end of a unit's process has a line (kind `unit`: `program=` is the unit's name, `pid` and `uid` are the process's), with `by=root session=` if root asked for it and `by=svcd` if the service manager did it by itself. `SYS_UNIT_RECORD` (108) takes them, from the program `svcd` only. What the service manager does by itself is held to the limit above, as one job; what root asked for always has its line (T: boot, `login-demo`).
+
+Not done: refusals by the file service (`EACCES`), wrong passwords at `authd`, and starts and ends of other programs are not recorded; no hash chain.
 
 What one program can still do to the log: be refused every call in every way there is. That is at most 110 KB on its first day and then 27 KB a day (T: `one_job_cannot_fill_the_log`, which allows 128 and 32 KiB), against the 256 KiB of the shortest log. Each sign-in is a job of its own, and so is each application that is started: many of them one after the other can together still turn the log over twice, and what was in it before is then gone.
 
@@ -360,11 +362,45 @@ Needed for bring-up, and designed so it cannot be left on by accident or turned 
 
 - Everything made from the copy is on the same loan: further copies, those in a message or in the table of a forked child, a registry capability narrowed from it, the client capability got through a lent registry, a connection accepted from a lent listener. A copy that is lent on has a loan under the first (at most 4 under each other): ending the inner one leaves the outer one alone, ending the outer one ends both.
 - When `SYS_LEND` returns from ending a loan, nothing on it works: each copy has been taken out of the table it was in and dropped, so a pipe's reader sees the end of file, a waiting client sees that nobody will answer and a socket is closed. A call that waits with such a copy, or is sending one in a message, ends with `EBADF`; so does a `SYS_CALL` whose request the server already has, if the endpoint for the answer is taken back. A message that was already on its way arrives without the capability.
+- `R_HAND`, a right for copies of a capability that has the grant right, lets the holder give the copy away in a message once: what arrives has neither right. The login service uses it to lend a session something that the session's programs cannot pass on. It does not count for a program that is started.
 - The right to end a loan is itself a capability. Whoever only has the copy cannot end it, and closing the right instead of using it makes the loan a gift.
 - **Shared memory cannot be lent** (`EINVAL`). A mapping outlives the capability, and unmapping it behind the holder's back would let any client crash the service it shares a buffer with. Whoever shares memory therefore gives it for good, and must never put anything else into it later. The file service keeps to that by sharing nothing of its own: the buffer of a session is an object that the client makes for this one session (`userland/src/fs.rs`), and the service lets go of it when the session ends or the client attaches anew. A capability on loan cannot be offered as a service either, because the registry keeps what is offered as long as its provider lives.
 - This takes the place of the derive tree planned in S5: a loan is marked where it is given, and an ordinary `derive` costs nothing more than before.
 - What taking back does not undo is what was done with the capability while it was there: a message that was delivered, a file session that a service opened for its holder. A service ends those itself (`vfsd`: `Unbind`).
 - T: `libs/loans`, `libs/handles`; boot: `sandbox-probe` (`probe/lending.rs`) and `netcheck`.
+
+### 6.14 Services described by files
+Root describes a service in `/etc/units/NAME.unit`, and the service manager `svcd` starts it, starts it again when it fails, and stops it. In the shell of root's session `svc` shows the services, `svc start`, `stop` and `restart NAME` change one, and `svc reload` reads the files again.
+
+```text
+# comment lines start with #
+run = /usr/bin/greeter --loud
+user = alice
+restart = on-failure
+```
+
+| Key | Value | Without it |
+|---|---|---|
+| `run` | the absolute path of a program file, and its arguments, separated by spaces; there is no quoting | the file is refused |
+| `user` | the account it runs as | the file is refused |
+| `needs` | names of up to 8 other units, separated by commas, that must be ready first; it stops when one of them stops | none |
+| `restart` | `never`, `on-failure` (another status than 0) or `always` | `on-failure` |
+| `ready` | `started`, or `told`: when the program sends the byte 1 to its handle 1 | `started` |
+| `start-ms`, `stop-ms` | how long it may take to be ready, and to end after SIGTERM before it is killed (at most 120 000) | 10 000 and 2 000 |
+| `network` | `yes` or `no` | `no` |
+| `memory-mib`, `processes` | its limits, at most 32 of each | 32 |
+
+A mistake costs that unit only; `svc` shows the line. At most 32 units, 4096 bytes each.
+
+- **Nobody runs as an account that root has not listed.** `/etc/unit-accounts` has one name per line. `svcd` has no authority to act as anybody: for each start it asks `authd` for a file-service session of the account, and `authd` reads the list itself, each time. The list must be a plain file that belongs to root and that nobody else can write, looked at on the open file; otherwise nobody is listed. Root, the accounts of services and unknown names are refused also if they are listed. **An account that is taken off the list keeps the units that run until root stops them; the next start is refused.** `userdel` refuses an account while a unit runs as it, and names the unit.
+- Such a session is not a sign-in: it cannot change accounts or passwords, cannot be asked for by anybody but `svcd`, and ends with the unit. Six units can have one at once, besides the sessions of people; another unit waits and `svc` says so.
+- **What `svcd` itself can do is bounded by the kernel**, because it reads what others wrote and is a system process (only those can choose a child's uid): it can start the program `unitrun` as a person's uid (1000 to 9999), and nothing else, no copy of itself and no other program in its place (`sandbox::manager_may_start`). It reads `/etc/units` as uid 52, which owns nothing. The directory and each file must be root's and not writable by others, and a link is not followed.
+- A unit is a job of its own. `unitrun` lowers the job's limits, closes the system calls that a sandboxed application does not have either, and only then reads the program, with the account's rights. The program starts with two handles, 0 for its files and 1 to say that it is ready. It has no console: what it prints is lost.
+- Only a live session of root's reaches `svcd`. `authd` lends it a capability for one request, which programs of the session cannot pass on (`R_HAND`, 6.13) and which ends at the sign-out. `svc` works at the terminal only, like `passwd`.
+- The kernel starts `svcd`, and starts it again with a growing pause when it ends, after ending every unit it had started. When the file service or the login service ends, the units end too, and are started again with the next one, except those that root had stopped.
+- T: `libs/units`, `libs/authd` (`only_a_listed_person_is_an_account_for_units`), `libs/sandbox` (`the_service_manager_starts_units_as_people_and_nothing_else`, `a_private_name_is_found_by_system_processes_only`), `libs/ush` (`svc_shows_the_units_and_starts_and_stops_them`), fuzz target `units`; boot: `login-demo` (`userland/src/bin/demo/units.rs`), `sandbox-probe`.
+
+Not done: `vfsd`, `authd`, `auditd` and `deskd` are not units yet, `svc` shows them as part of the system and cannot start or stop them. A unit does not outlive the file service. What root stopped with `svc stop` starts again at the next start of the machine, and when `svcd` itself had to be started again; to keep a unit from starting, remove its file. The output of units is not kept.
 
 ## 7. Staged implementation plan
 

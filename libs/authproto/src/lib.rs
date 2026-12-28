@@ -66,7 +66,7 @@ pub enum Request<'a> {
     /// the login session.
     Share { session: u64 },
     /// Adds an account that signs in with this password. Only over a session's capability (see
-    /// [session requests](Request::from_session)), and only root's. Answered with
+    /// [session requests](Request::asker)), and only root's. Answered with
     /// [Status::AccountDone] or [Status::AccountUnfinished] and the new uid.
     AddUser { user: &'a str, password: &'a [u8] },
     /// Deletes an account; its files stay. As [Request::AddUser], with the uid it had.
