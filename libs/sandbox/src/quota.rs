@@ -7,6 +7,7 @@
 use crate::Class;
 use crate::rate::Bucket;
 use crate::report::Reports;
+use audit::{Gate, Gates, Kind};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -92,14 +93,15 @@ impl<M: Deref<Target = Meter>> Drop for Charge<M> {
     }
 }
 
-/// What one job uses of what is limited per job: pages against a fixed limit, messages against a rate, and
-/// lines on the console.
+/// What one job uses of what is limited per job: pages against a fixed limit, messages against a rate, lines
+/// on the console, and lines in the audit log.
 #[derive(Debug)]
 pub struct Meter {
     used: AtomicUsize,
     limit: usize,
     reports: Reports,
     sends: Bucket,
+    audit: Gates,
 }
 
 /// The share of a new process.
@@ -114,7 +116,13 @@ impl Meter {
             limit,
             reports: Reports::new(),
             sends: Bucket::new(JOB_SENDS_PER_SEC, JOB_SEND_BURST),
+            audit: Gates::new(),
         }
+    }
+
+    /// Whether a refusal of this kind still gets a record of its own.
+    pub fn audit(&self, kind: Kind) -> &Gate {
+        self.audit.of(kind)
     }
 
     /// Counts a message that a process of the job wants to send now, against the process's `own` share

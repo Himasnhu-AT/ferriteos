@@ -739,6 +739,302 @@ fn applications_together_leave_sessions_for_the_system() {
     assert_eq!(t.s.session_for(ROOT).err(), Some(EMFILE));
 }
 
+/// The audit log's session: it adds to the end of a file that is there, and nothing else, so what is
+/// in the log cannot be read, changed or removed by whoever writes it.
+#[test]
+fn an_append_session_only_adds_to_the_end() {
+    const LOG: u64 = 7;
+    let append = |badge| Request::BindAppend {
+        badge,
+        uid: 51,
+        gid: 51,
+        root: "/log",
+    };
+    let mut t = T {
+        s: disk::server(1 << 20),
+        buf: vec![0; BUF_SIZE],
+    };
+    assert_eq!(t.ctl(bind(ROOT, 0, 0)), 0);
+    let mkdir = Request::Mkdir { path: "/log" };
+    assert_eq!(t.call(ROOT, mkdir).status, 0);
+    let made = t.open(ROOT, "/log/a", O_WRITE | O_CREATE);
+    assert_eq!(made, 0);
+    let chown = Request::Chown {
+        path: "/log/a",
+        uid: 51,
+        gid: 51,
+    };
+    assert_eq!(t.call(ROOT, chown).status, 0);
+    // only the root channel makes one, once for a badge, and never as root
+    assert_eq!(t.ctl_with(&BindPolicy::APP, append(LOG)), EPERM);
+    assert_eq!(t.ctl(append(LOG)), 0);
+    assert_eq!(t.ctl(append(LOG)), EEXIST);
+    assert_eq!(t.ctl(append(ROOT)), EEXIST);
+    let as_root = Request::BindAppend {
+        badge: 8,
+        uid: 0,
+        gid: 0,
+        root: "/log",
+    };
+    assert_eq!(t.ctl(as_root), EINVAL);
+
+    for flags in 0..128 {
+        if flags != O_WRITE | O_APPEND {
+            assert_eq!(t.open(LOG, "a", flags), EPERM, "{flags:#x}");
+        }
+    }
+    assert_eq!(t.open(LOG, "b", O_WRITE | O_APPEND), ENOENT);
+    let opened = t.call(
+        LOG,
+        Request::Open {
+            flags: O_WRITE | O_APPEND,
+            path: "a",
+        },
+    );
+    assert_eq!(opened.status, 0);
+    let handle = opened.a as u32;
+    for (offset, text) in [(0, b"one "), (0, b"two ")] {
+        t.buf[..4].copy_from_slice(text);
+        let write = Request::Write {
+            handle,
+            offset,
+            len: 4,
+        };
+        assert_eq!(t.call(LOG, write).status, 0);
+    }
+    for r in [
+        Request::Read {
+            handle,
+            offset: 0,
+            len: 4,
+        },
+        Request::Truncate { handle, len: 0 },
+        Request::Replace { handle, len: 0 },
+        Request::Unlink { path: "a" },
+        Request::Rename { from: "a", to: "b" },
+        Request::ReplaceFrom { from: "a", to: "a" },
+        Request::Chmod {
+            path: "a",
+            mode: 0o666,
+        },
+        Request::Mkdir { path: "d" },
+        Request::Link { from: "a", to: "b" },
+        Request::Stat { path: "a" },
+    ] {
+        assert_eq!(t.call(LOG, r).status, EPERM, "{r:?}");
+    }
+    assert_eq!(t.s.delegate(LOG), Err(EPERM));
+    let read = t.call(
+        ROOT,
+        Request::Open {
+            flags: O_READ,
+            path: "/log/a",
+        },
+    );
+    let read = Request::Read {
+        handle: read.a as u32,
+        offset: 0,
+        len: 100,
+    };
+    assert_eq!(t.call(ROOT, read).a, 8);
+    assert_eq!(&t.buf[..8], b"one two ");
+
+    // the log has an end: a write that does not fit adds nothing, a shorter one still does
+    let size = |t: &T| t.s.vfs().stat("/", "/log/a", true).unwrap().size as u64;
+    let volume = t.s.vfs().fs_stats().map(|s| s.block_size * s.total_blocks);
+    let limit = append_limit(volume);
+    let write = |len| Request::Write {
+        handle,
+        offset: 0,
+        len,
+    };
+    while size(&t) + 4096 <= limit {
+        assert_eq!(t.call(LOG, write(4096)).status, 0);
+    }
+    let left = (limit - size(&t)) as u32;
+    assert!(left > 0);
+    assert_eq!(t.call(LOG, write(left + 1)).status, ENOSPC);
+    assert_eq!(size(&t), limit - u64::from(left));
+    assert_eq!(t.call(LOG, write(left)).status, 0);
+    assert_eq!(t.call(LOG, write(1)).status, ENOSPC);
+    assert_eq!(size(&t), limit);
+    // and there is room for everybody else
+    let other = t.call(
+        ROOT,
+        Request::Open {
+            flags: O_WRITE | O_CREATE,
+            path: "/note",
+        },
+    );
+    let handle = other.a as u32;
+    let write = Request::Write {
+        handle,
+        offset: 0,
+        len: 4096,
+    };
+    assert_eq!(t.call(ROOT, write).status, 0);
+}
+
+/// On a full volume a long log is not turned over: it stays where it is, and so does the one before it.
+/// Once there is room again it is.
+#[test]
+fn a_long_log_stays_when_the_volume_is_full() {
+    const LOG: u64 = 7;
+    if !disk::on_disk() {
+        return; // a tree in memory has no blocks to run out of
+    }
+    let mut t = T {
+        s: disk::server_that_fills_up(),
+        buf: vec![0; BUF_SIZE],
+    };
+    let volume = t.s.vfs().fs_stats().map(|s| s.block_size * s.total_blocks);
+    let half = append_limit(volume) / 2;
+    let v = t.s.vfs_mut();
+    v.mkdir_p("/", "/log", 0o755).unwrap();
+    for (path, text, len) in [("/log/a", b'2', half + 1), ("/log/a.1", b'1', 9)] {
+        v.create_file_owned("/", path, 0o600, 51, 51).unwrap();
+        let data = vec![text; len as usize];
+        v.write_file("/", path, &data, false).unwrap();
+    }
+    v.commit().unwrap();
+    assert_eq!(t.ctl(bind(ROOT, 0, 0)), OK);
+    let append = Request::BindAppend {
+        badge: LOG,
+        uid: 51,
+        gid: 51,
+        root: "/log",
+    };
+    assert_eq!(t.ctl(append), OK);
+
+    // root fills the volume, at the end a block at a time, and each write is stored
+    let flags = O_WRITE | O_CREATE;
+    let path = "/fill";
+    let handle = t.call(ROOT, Request::Open { flags, path }).a as u32;
+    let mut offset = 0;
+    for len in [BUF_SIZE as u32, 4096] {
+        loop {
+            let write = Request::Write {
+                handle,
+                offset,
+                len,
+            };
+            let r = t.call(ROOT, write);
+            t.s.vfs_mut().commit().unwrap();
+            if r.status != OK {
+                assert_eq!(r.status, ENOSPC);
+                break;
+            }
+            offset += r.a;
+        }
+    }
+    assert!(offset > 16 << 20);
+
+    let file = |t: &T, path: &str| {
+        let v = t.s.vfs();
+        let size = v.stat("/log", path, false).unwrap().size as u64;
+        (size, v.read_file("/log", path).unwrap().first().copied())
+    };
+    let append = O_WRITE | O_APPEND;
+    for _ in 0..2 {
+        assert_eq!(t.open(LOG, "a", append), OK);
+        t.s.vfs_mut().commit().unwrap();
+        assert_eq!(file(&t, "a"), (half + 1, Some(b'2')));
+        assert_eq!(file(&t, "a.1"), (9, Some(b'1')));
+    }
+    let v = t.s.vfs_mut();
+    let fill = v.resolve("/", "/fill", true).unwrap();
+    v.set_len(fill, 0).unwrap();
+    v.commit().unwrap();
+    assert_eq!(t.open(LOG, "a", append), OK);
+    assert_eq!(file(&t, "a"), (0, None));
+    assert_eq!(file(&t, "a.1"), (half + 1, Some(b'2')));
+}
+
+/// A log that is half full when it is opened makes room for a new one, and so on. Only the last one is
+/// kept, so that logs do not fill the volume, whatever the session opens.
+#[test]
+fn a_long_log_is_turned_over_when_it_is_opened() {
+    const LOG: u64 = 7;
+    const PIECE: u32 = 4096;
+    let mut t = T {
+        s: disk::server(1 << 20),
+        buf: vec![0; BUF_SIZE],
+    };
+    let v = t.s.vfs_mut();
+    v.mkdir_p("/", "/log", 0o755).unwrap();
+    v.create_file_owned("/", "/log/a", 0o600, 51, 51).unwrap();
+    v.commit().unwrap();
+    let bind = Request::BindAppend {
+        badge: LOG,
+        uid: 51,
+        gid: 51,
+        root: "/log",
+    };
+    assert_eq!(t.ctl(bind), 0);
+    let volume = t.s.vfs().fs_stats().map(|s| s.block_size * s.total_blocks);
+    let half = append_limit(volume) / 2;
+    // opens `path`, adds pieces of `text` until the file is `until` long, and closes it
+    let add = |t: &mut T, path: &'static str, text: u8, until: u64| {
+        t.buf[..PIECE as usize].fill(text);
+        let flags = O_WRITE | O_APPEND;
+        let opened = t.call(LOG, Request::Open { flags, path });
+        assert_eq!(opened.status, 0);
+        let handle = opened.a as u32;
+        let mut len = t.s.vfs().stat("/log", path, true).unwrap().size as u64;
+        while len < until {
+            let write = Request::Write {
+                handle,
+                offset: 0,
+                len: PIECE.min((until - len) as u32),
+            };
+            len += t.call(LOG, write).a;
+        }
+        assert_eq!(t.call(LOG, Request::Close { handle }).status, 0);
+    };
+    let file = |t: &T, path: &str| {
+        let v = t.s.vfs();
+        let st = v.stat("/log", path, false).unwrap();
+        let first = v.read_file("/log", path).unwrap().first().copied();
+        (st.size as u64, first, (st.mode, st.uid, st.gid))
+    };
+    let own = (0o600, 51, 51);
+
+    add(&mut t, "a", b'1', half);
+    add(&mut t, "a", b'1', half + 1);
+    assert_eq!(file(&t, "a"), (half + 1, Some(b'1'), own));
+    assert!(!t.s.vfs().exists("/log", "a.1"));
+    add(&mut t, "a", b'2', 10);
+    assert_eq!(file(&t, "a"), (10, Some(b'2'), own));
+    assert_eq!(file(&t, "a.1"), (half + 1, Some(b'1'), own));
+    add(&mut t, "a", b'2', half + 2);
+    add(&mut t, "a", b'3', 20);
+    assert_eq!(file(&t, "a"), (20, Some(b'3'), own));
+    assert_eq!(file(&t, "a.1"), (half + 2, Some(b'2'), own));
+    // the old one has no older one, and is no way around the limit
+    add(&mut t, "a.1", b'2', 2 * half);
+    let flags = O_WRITE | O_APPEND;
+    assert_eq!(t.open(LOG, "a.1", flags), 0);
+    let names = |t: &T| {
+        let v = t.s.vfs();
+        let dir = v.resolve("/", "/log", true).unwrap();
+        v.readdir(dir).unwrap().len()
+    };
+    assert_eq!(names(&t), 2);
+    // a log whose old one is in the way goes on to its limit, and nobody else's files are turned over
+    let v = t.s.vfs_mut();
+    v.unlink("/log", "a.1").unwrap();
+    v.mkdir_p("/log", "a.1/full", 0o755).unwrap();
+    v.symlink("a", "/log", "b").unwrap();
+    add(&mut t, "a", b'3', half + 1);
+    add(&mut t, "a", b'3', half + 3);
+    add(&mut t, "b", b'3', half + 4);
+    assert_eq!(file(&t, "a"), (half + 4, Some(b'3'), own));
+    let v = t.s.vfs_mut();
+    v.chown("/log", "a", Some(0), Some(0)).unwrap();
+    assert_eq!(t.open(LOG, "a", flags), EACCES);
+    assert_eq!(names(&t), 3);
+}
+
 fn app_directory(t: &mut T, path: &str, uid: u32) {
     let v = t.s.vfs_mut();
     let d = v.mkdir_p("/", path, 0o700).unwrap();

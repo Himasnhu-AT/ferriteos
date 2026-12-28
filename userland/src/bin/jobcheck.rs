@@ -372,7 +372,9 @@ fn sleeper() -> ! {
             Ok((_, e)) if e == ended => {}
             Ok((_, ChildEvent::Stopped(SIGSTOP))) => {
                 sleep_ms(20);
-                send_to(pid, SIGCONT);
+                // it can have ended all the same: the stop came when it was in its last system call,
+                // after which nothing is left to stop. One that is there and is not continued does not end
+                kill_signal(pid, SIGCONT);
                 expect(pid, 0, ended, "the sleeper");
             }
             r => {

@@ -15,9 +15,14 @@ name = "audio"
 version = "0.1.0"
 
 [[package]]
+name = "audit"
+version = "0.1.0"
+
+[[package]]
 name = "authd"
 version = "0.1.0"
 dependencies = [
+ "audit",
  "authproto",
  "fsproto",
  "perm",
@@ -135,6 +140,9 @@ version = "0.1.0"
 [[package]]
 name = "sandbox"
 version = "0.1.0"
+dependencies = [
+ "audit",
+]
 
 [[package]]
 name = "scopeguard"
@@ -184,6 +192,7 @@ dependencies = [
 name = "userland"
 version = "0.1.0"
 dependencies = [
+ "audit",
  "authd",
  "authproto",
  "deskproto",

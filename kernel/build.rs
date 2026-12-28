@@ -37,6 +37,7 @@ fn main() {
         "ping",
         "installer",
         "authd",
+        "auditd",
         "login",
         "login-demo",
         "deskd",

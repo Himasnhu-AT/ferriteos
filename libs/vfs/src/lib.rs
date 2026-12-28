@@ -1428,6 +1428,15 @@ impl Vfs {
         self.insert(p, &name, Kind::File(Vec::new()), mode, Some((uid, gid)))
     }
 
+    /// NoSpace unless the volume has room for one more file or name. It stays true until something is
+    /// written: a rename or a removal takes none of it.
+    pub fn room_for_entry(&mut self) -> Res<()> {
+        match &mut self.store {
+            Some(store) => store.get_mut().reserve(),
+            None => Ok(()),
+        }
+    }
+
     /// [Vfs::create_file_owned] in a directory that has been looked up already.
     pub fn create_file_at(
         &mut self,

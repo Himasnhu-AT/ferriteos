@@ -23,4 +23,6 @@ pub trait SystemFs {
     fn unlink(&mut self, path: &str) -> Result<(), Errno>;
     /// Makes `data` the whole contents of the existing file `path`.
     fn replace(&mut self, path: &str, data: &[u8]) -> Result<(), Errno>;
+    /// The size of the volume in bytes, or None for one that is kept in memory.
+    fn volume(&mut self) -> Result<Option<u64>, Errno>;
 }

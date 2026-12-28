@@ -84,25 +84,44 @@ extern "C" fn limit_thread(_: usize) {
     use core::sync::atomic::Ordering::{Acquire, Relaxed};
     LIMIT_RAN.fetch_add(1, Relaxed);
     // stays alive until the test lets it go, however long that takes, so that all of them exist at
-    // once (and a slow machine cannot make the test fail by being slow)
+    // once (and a slow machine cannot make the test fail by being slow). It sleeps: 1000 threads that look
+    // again every few ticks can keep a slow machine busy with nothing else
     while !LIMIT_RELEASE.load(Acquire) {
-        sched::sleep_ms(20);
+        sched::set_blocked(None);
+        sched::block();
     }
+}
+
+/// The number of free kernel stacks when no finished thread still has one. [settle] is not enough for that: it
+/// waits for the memory of processes, and the scheduler takes a thread's record and stack away later.
+fn stacks_at_rest() -> usize {
+    settle();
+    let t0 = desktop::uptime_ms();
+    while sched::snapshot().iter().any(|t| t.2 == sched::State::Dead) {
+        assert!(
+            desktop::uptime_ms() < t0 + PATIENCE_MS,
+            "finished threads were not reaped"
+        );
+        sched::yield_now();
+        irq::wait();
+    }
+    mm::kstack::free_slots()
 }
 
 /// The scheduler holds [sched::MAX_THREADS] threads at once, all of them run, and the next spawn is
 /// refused (for a kernel thread and for a user program alike); finished threads give everything back.
 fn thread_limit_selftest() {
     use core::sync::atomic::Ordering::Relaxed;
-    settle();
+    let slots = stacks_at_rest();
     let base = sched::snapshot().len();
-    let (frames, slots) = (mm::frame::free_count(), mm::kstack::free_slots());
+    let frames = mm::frame::free_count();
     LIMIT_RAN.store(0, Relaxed);
     LIMIT_RELEASE.store(false, Relaxed);
-    let mut spawned = 0;
-    while sched::spawn("limit", limit_thread, spawned).is_some() {
-        spawned += 1;
+    let mut ids = alloc::vec::Vec::with_capacity(sched::MAX_THREADS);
+    while let Some(id) = sched::spawn("limit", limit_thread, 0) {
+        ids.push(id);
     }
+    let spawned = ids.len();
     assert_eq!(
         base + spawned,
         sched::MAX_THREADS,
@@ -137,6 +156,8 @@ fn thread_limit_selftest() {
     // they end by themselves and are reaped; stacks and frames come back
     let t1 = desktop::uptime_ms();
     while sched::snapshot().len() > base && desktop::uptime_ms() < t1 + PATIENCE_MS {
+        // each time: one may just have looked and not be asleep yet
+        ids.iter().for_each(|&id| sched::wake(id));
         sched::yield_now();
         irq::wait();
     }
@@ -669,7 +690,7 @@ fn run_probe(name: &str, exits_ok: u32, what: &str) {
 
 /// Memory management seen from user programs: mmap, demand paging, copy-on-write.
 fn mm_selftest() {
-    let slots = mm::kstack::free_slots();
+    let slots = stacks_at_rest();
     run_probe("mmapcheck", 1, "mmap, munmap, mprotect, demand paging");
     run_probe("forkcheck", 9, "fork, copy-on-write, exec, the job limit");
     run_probe(

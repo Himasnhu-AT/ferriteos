@@ -43,6 +43,18 @@ fn on_a_disk(capacity: usize) -> vfs::Vfs {
     persist::open(Sparse(BTreeMap::new()), options).unwrap().vfs
 }
 
+/// An empty file service on a volume of 32 MiB whose capacity is no limit, so that it gets full block by
+/// block.
+pub fn server_that_fills_up() -> fsserver::Server {
+    let options = persist::Options {
+        capacity: Some((1 << 30, 1 << 30)),
+        ..persist::Options::default()
+    };
+    let mut s = fsserver::Server::new(1 << 20);
+    *s.vfs_mut() = persist::open(Sparse(BTreeMap::new()), options).unwrap().vfs;
+    s
+}
+
 /// An empty file service, as [fsserver::Server::new] makes it.
 pub fn server(capacity: usize) -> fsserver::Server {
     let mut s = fsserver::Server::new(capacity);

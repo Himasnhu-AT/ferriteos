@@ -143,6 +143,8 @@ struct Binding {
     root: Option<Ino>,
     /// The channel it was bound over; a delegate has its parent's.
     by: Channel,
+    /// The session may only add to the end of files (see [Request::BindAppend]).
+    append: bool,
     /// The number of the session opened last with the badge, or where they start.
     last_number: u64,
 }
@@ -427,10 +429,44 @@ impl Server {
             cred,
             root,
             by,
+            append: false,
             last_number: self.session_base,
         });
         self.session_base = self.session_base.wrapping_add(1 << 32);
         Ok(())
+    }
+
+    /// [Request::BindAppend]. A badge that is bound already is EEXIST, whatever to.
+    fn bind_append(&mut self, badge: u64, cred: Cred, root: &str) -> Result<(), i32> {
+        if self.binding(badge).is_some() {
+            return Err(EEXIST);
+        }
+        self.bind_confined(badge, cred, root)?;
+        if let Some(b) = self
+            .bindings
+            .iter_mut()
+            .flatten()
+            .find(|b| b.badge == badge)
+        {
+            b.append = true;
+        }
+        Ok(())
+    }
+
+    /// EPERM for what a session that may only append does not get to do.
+    fn check_append(&self, slot: usize, req: &Request<'_>) -> Result<(), Reply> {
+        if !self.appends(self.badge_of(slot).unwrap_or(0)) {
+            return Ok(());
+        }
+        match req {
+            Request::Open { flags, .. } if *flags == O_WRITE | O_APPEND => Ok(()),
+            Request::Write { .. } | Request::Close { .. } | Request::Whoami => Ok(()),
+            _ => Err(Reply::err(EPERM)),
+        }
+    }
+
+    fn appends(&self, badge: u64) -> bool {
+        self.binding(badge).is_some_and(|b| b.append)
     }
 
     fn binding(&self, badge: u64) -> Option<&Binding> {
@@ -481,7 +517,16 @@ impl Server {
         if self.delegated.iter().any(|(c, _)| *c == parent) {
             return Err(EPERM);
         }
-        let Binding { cred, root, by, .. } = *self.binding(parent).ok_or(EACCES)?;
+        let Binding {
+            cred,
+            root,
+            by,
+            append,
+            ..
+        } = *self.binding(parent).ok_or(EACCES)?;
+        if append {
+            return Err(EPERM);
+        }
         if root.is_some() && self.delegates_of(parent).len() >= MAX_APP_DELEGATES {
             return Err(EMFILE);
         }
@@ -618,6 +663,14 @@ impl Server {
                 ngroups,
                 root,
             } => self.control_bind(policy, badge, (uid, gid, &groups, ngroups), Some(root)),
+            Request::BindAppend {
+                badge,
+                uid,
+                gid,
+                root,
+            } => self
+                .control_cred(policy, (uid, gid, &[0; MAX_GROUPS], 0), true)
+                .and_then(|cred| self.bind_append(badge, cred, root)),
             Request::Unbind { badge } => match self.binding(badge) {
                 None => Err(ENOENT),
                 Some(b) => policy
@@ -851,11 +904,13 @@ impl Server {
         if self.sessions.get(slot).is_none_or(|s| s.is_none()) {
             return Err(Reply::err(EPROTO));
         }
+        self.check_append(slot, &req)?;
         match req {
             Request::AttachReply | Request::AttachShm { .. } => Err(Reply::err(EPROTO)),
-            Request::Bind { .. } | Request::BindConfined { .. } | Request::Unbind { .. } => {
-                Err(Reply::err(EPERM))
-            }
+            Request::Bind { .. }
+            | Request::BindConfined { .. }
+            | Request::BindAppend { .. }
+            | Request::Unbind { .. } => Err(Reply::err(EPERM)),
             // these carry a capability or end a session's link; only the server program does them
             Request::Delegate | Request::Revoke { .. } => Err(Reply::err(EPROTO)),
             Request::Whoami => {
@@ -954,6 +1009,11 @@ impl Server {
                 } else {
                     usize::try_from(offset).map_err(|_| Reply::err(EINVAL))?
                 };
+                if self.badge_of(slot).is_some_and(|b| self.appends(b))
+                    && (off as u64).saturating_add(len as u64) > append_limit(self.volume())
+                {
+                    return Err(Reply::err(ENOSPC));
+                }
                 let n = self.vfs.write_at(h.ino, off, &tmp).map_err(fail)?;
                 Ok(Reply::new(OK, n as u64, 0))
             }
@@ -1341,6 +1401,7 @@ impl Server {
         if flags & O_TRUNC != 0 {
             self.vfs.set_len(ino, 0).map_err(fail)?;
         }
+        let ino = self.turn_over(slot, ino, path)?;
         self.vfs.pin(ino).map_err(fail)?;
         if let Some(s) = self.sessions[slot].as_mut() {
             s.handles[free] = Some(Handle {
@@ -1350,6 +1411,45 @@ impl Server {
             });
         }
         Ok(Reply::new(OK, free as u64, 0))
+    }
+
+    /// A log that an append session opens at `path` and that has used up half of what it may become (see
+    /// [append_limit]) is renamed to `path` and `.1`, in place of an earlier one, and an empty file with
+    /// its owner and mode takes its place. Returns the file to write to. The session itself could do
+    /// neither. A power cut leaves the one state or the other: nothing is stored between the two steps.
+    fn turn_over(&mut self, slot: usize, log: Ino, path: &str) -> Result<Ino, Reply> {
+        let badge = self.badge_of(slot).unwrap_or(0);
+        let Some(Binding {
+            append: true,
+            root: Some(root),
+            ..
+        }) = self.binding(badge).copied()
+        else {
+            return Ok(log);
+        };
+        let st = self.vfs.stat_ino(log).map_err(fail)?;
+        // only the name itself, not what a link leads to; and a log has one predecessor, not many
+        let named = self.vfs.entry_ino(root, path) == Ok(Some(log)) && !path.ends_with(".1");
+        if !named || st.size as u64 <= append_limit(self.volume()) / 2 {
+            return Ok(log);
+        }
+        let old = alloc::format!("{path}.1");
+        let turned = self.vfs.confined(root, Cred::ROOT, |v| {
+            // Room for the new name is asked for first: the space of the `.1` that goes is not free before
+            // the commit, so on a full volume neither the new log nor the way back would have any.
+            if v.room_for_entry().is_err() || v.rename("/", path, &old).is_err() {
+                return Ok(log); // it can still grow to its limit
+            }
+            v.create_file_owned("/", path, st.mode, st.uid, st.gid)
+                .or_else(|_| v.rename("/", &old, path).map(|()| log))
+        });
+        turned.and_then(|r| r).map_err(fail)
+    }
+
+    /// The size of the volume in bytes, or None for one that is kept in memory.
+    fn volume(&self) -> Option<u64> {
+        let stats = self.vfs.fs_stats()?;
+        Some(stats.block_size.saturating_mul(stats.total_blocks))
     }
 
     fn stat_reply(&self, ino: Ino) -> Result<Reply, Reply> {

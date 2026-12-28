@@ -4,6 +4,7 @@ use crate::mm::uspace::{AddrSpace, MapError, Shm};
 use crate::sched;
 use crate::signal;
 use alloc::sync::Arc;
+use audit::Kind;
 #[cfg(feature = "selftest")]
 use core::sync::atomic::{AtomicU32, Ordering};
 use sandbox::authority;
@@ -56,6 +57,11 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 /// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
 /// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
+/// Takes records of what was refused (see libs/audit), oldest first. a0 = buffer, a1 = its size in
+/// bytes (room for 1 to [AUDIT_MAX] records), a2 = the longest time to wait for one in milliseconds
+/// (FOREVER = no limit). Returns how many records it wrote, and in x1 how many were lost since the last
+/// call because nobody took them in time. Only for the program `auditd`.
+pub const SYS_AUDIT: u64 = 105;
 /// Like SYS_SPAWN, but the child runs as a given uid. a3 = rights mask in its low 8 bits, option
 /// bits in bits 8..32 (only [SPAWN_USER_NO_NET] is defined, any other bit is EINVAL) and the uid in
 /// bits 32..64. Only a system process may use it (EPERM otherwise).
@@ -317,6 +323,7 @@ const _: () = {
         SYS_BLK_WRITE,
         SYS_BLK_FLUSH,
         SYS_SERVICE,
+        SYS_AUDIT,
     );
 };
 
@@ -395,6 +402,9 @@ const EPIPE: u64 = (-32i64) as u64;
 const EOVERFLOW: u64 = (-75i64) as u64;
 const ENOTSUP: u64 = (-95i64) as u64;
 
+/// Most records one audit call returns.
+const AUDIT_MAX: usize = 64;
+
 /// Most bytes one console_read call can be asked for.
 const CONSOLE_READ_MAX: u64 = 4096;
 
@@ -461,6 +471,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
             let n = sched::with_current(|t| (t.id, t.ident));
             #[cfg(feature = "selftest")]
             SPAWN_DENIALS[d as usize].fetch_add(1, Ordering::Relaxed);
+            crate::audit::record(Kind::Spawn, SYS_SPAWN, d as u64);
             report(format_args!(
                 "sandbox: pid {} (class {:?}, uid {}, depth {}) may not start {} ({d})",
                 n.0,
@@ -478,6 +489,7 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
         crate::proc::SpawnError::Quota(r) => {
             #[cfg(feature = "selftest")]
             QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
+            crate::audit::record(Kind::Memory, SYS_SPAWN, 0);
             let id = current_id();
             report(format_args!(
                 "sandbox: pid {id} may not start {} (job memory quota: {r:?})",
@@ -670,6 +682,15 @@ fn user_readable(ptr: u64, len: u64) -> bool {
     len == 0 || space.ensure(ptr as usize, len as usize, false) && end > ptr
 }
 
+/// Whether the caller could write `len` bytes at `ptr` now.
+fn user_writable(ptr: u64, len: u64) -> bool {
+    let (Some(space), Some(end)) = (current_space(), ptr.checked_add(len)) else {
+        return false;
+    };
+    let mut space = space.lock();
+    len == 0 || space.ensure(ptr as usize, len as usize, true) && end > ptr
+}
+
 pub fn user_write(ptr: u64, data: &[u8]) -> bool {
     current_space().is_some_and(|s| s.lock().write(ptr as usize, data))
 }
@@ -691,6 +712,7 @@ fn map_shm_for_caller(va: u64, shm: &Arc<Shm>, writable: bool) -> u64 {
     match r {
         Ok(()) => 0,
         Err(MapError::Quota(r)) => {
+            crate::audit::record(Kind::Memory, SYS_SHM_MAP, 0);
             let id = current_id();
             report(format_args!(
                 "sandbox: pid {id} may not map shared memory: job memory quota ({r:?})"
@@ -866,7 +888,8 @@ const STREAM_MAX: u64 = 64 * 1024;
 const SHM_MAX_PAGES: u64 = 1024;
 
 /// SYS_SEND: `ep` = endpoint, `ptr`/`len` = message, `xfer` = capability to transfer (or -1).
-fn send_message(ep: u64, ptr: u64, len: u64, xfer: u64, timeout: u64) -> u64 {
+/// `call` is the system call that this is for.
+fn send_message(call: u64, ep: u64, ptr: u64, len: u64, xfer: u64, timeout: u64) -> u64 {
     let Some(Cap {
         obj: Obj::Endpoint(ep),
         rights,
@@ -884,6 +907,7 @@ fn send_message(ep: u64, ptr: u64, len: u64, xfer: u64, timeout: u64) -> u64 {
     // over the job's rate the send is refused at once, whatever the timeout: it never waits for its
     // turn, and the receiver is not bothered
     if !sched::may_send() {
+        crate::audit::record(Kind::Rate, call, 0);
         return EAGAIN;
     }
     let Some(data) = user_read(ptr, len) else {
@@ -1174,7 +1198,7 @@ fn dispatch(f: &mut Frame) {
             u64::from(ipc::peer_is_dead(&ep))
         }
         SYS_EP_CREATE => add_cap(Cap::new_endpoint()),
-        SYS_SEND => send_message(a0, a1, a2, a3, f.x[4]),
+        SYS_SEND => send_message(SYS_SEND, a0, a1, a2, a3, f.x[4]),
         // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
         // x1 and the badge of the capability the sender used in x2
         SYS_RECV | SYS_RECV_REPLY => {
@@ -1191,7 +1215,7 @@ fn dispatch(f: &mut Frame) {
             let Some(new) = ipc::serve(&ep, current_id()) else {
                 return f.x[0] = ENOMEM;
             };
-            let sent = send_message(a0, a1, a2, a3, f.x[4]);
+            let sent = send_message(SYS_CALL, a0, a1, a2, a3, f.x[4]);
             if sent != 0 {
                 if new {
                     ipc::serves_no_more(&ep, current_id());
@@ -1221,6 +1245,7 @@ fn dispatch(f: &mut Frame) {
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
                     #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
+                    crate::audit::record(Kind::Memory, SYS_SHM_CREATE, a0);
                     report(format_args!(
                         "sandbox: pid {} may not create shared memory: job memory quota ({r:?})",
                         current_id()
@@ -1899,6 +1924,27 @@ fn dispatch(f: &mut Frame) {
             Err(e) => e,
         },
         SYS_SERVICE => service(a0, a1, (a2, a3), f.x[4]),
+        SYS_AUDIT => {
+            let max = a1 as usize / audit::Event::SIZE;
+            if !(1..=AUDIT_MAX).contains(&max) {
+                return f.x[0] = EINVAL;
+            }
+            let deadline = match deadline_arg(a2) {
+                Ok(d) => d,
+                Err(e) => return f.x[0] = e,
+            };
+            // a record that is taken is gone, so the buffer is looked at first
+            if !user_writable(a0, a1) {
+                return f.x[0] = EFAULT;
+            }
+            let (events, lost) = crate::audit::take(max, deadline);
+            let bytes: alloc::vec::Vec<u8> = events.iter().flat_map(|e| e.encode()).collect();
+            if !user_write(a0, &bytes) {
+                return f.x[0] = EFAULT;
+            }
+            f.x[1] = lost;
+            events.len() as u64
+        }
         SYS_BLK_READ | SYS_BLK_WRITE | SYS_BLK_FLUSH => {
             // a0 = first block, a1 = user buffer of a2 blocks of 4096 bytes, 1 <= a2 <= 16 (flush
             // takes no arguments)
@@ -2439,7 +2485,23 @@ fn resolve_fault(ec: u64, esr: u64, far: u64) -> bool {
         0x24 => Access::Read,
         _ => return false,
     };
-    current_space().is_some_and(|s| s.lock().resolve(far as usize, acc))
+    let Some(space) = current_space() else {
+        return false;
+    };
+    let done = space.lock().resolve(far as usize, acc);
+    if !done {
+        audit_page(&space, 0);
+    }
+    done
+}
+
+/// Leaves a record if the process touched a page that its job has no quota left for, itself, by a buffer
+/// it gave to the call `call`, or by a signal whose frame goes there.
+pub fn audit_page(space: &spin::Mutex<AddrSpace>, call: u64) {
+    let refused = space.lock().take_refused();
+    if let Some(page) = refused {
+        crate::audit::record(Kind::Memory, call, page as u64);
+    }
 }
 
 /// Called from the vector of interrupts taken in user mode, after the interrupt was handled, with the
@@ -2471,6 +2533,41 @@ fn restartable(call: u64) -> bool {
     )
 }
 
+/// Leaves a record if the call `call` with the first argument `a0` was refused for want of authority.
+/// The one place for that, whichever check refused it. (Quotas and refused spawns are recorded where they
+/// are found, since their error numbers have other causes too; a spawn that is EPERM leaves both records.)
+fn audit_refusal(call: u64, a0: u64, result: u64) {
+    match result {
+        // no result of its own: x0 is what the interrupted code had there
+        _ if call == SYS_SIGRETURN => {}
+        EFAULT => {
+            if let Some(space) = current_space() {
+                audit_page(&space, call);
+            }
+        }
+        EPERM => {
+            let allowed = sched::with_process(|t| sandbox::filter::allows(t.filter, call));
+            let kind = if allowed {
+                Kind::Denied
+            } else {
+                Kind::Filtered
+            };
+            crate::audit::record(kind, call, 0);
+        }
+        // a process that is there, but not the caller's to end; one that has ended is no refusal
+        ESRCH
+            if matches!(call, SYS_KILL | SYS_KILL_JOB)
+                && id_of(a0).is_some_and(sched::is_live_process) =>
+        {
+            crate::audit::record(Kind::Kill, call, a0);
+        }
+        ESRCH if call == SYS_KILL_GROUP && id_of(a0).is_some_and(sched::is_live_group) => {
+            crate::audit::record(Kind::Kill, call, a0);
+        }
+        _ => {}
+    }
+}
+
 /// Called from the lower-EL synchronous vector with a pointer to the saved registers.
 #[unsafe(no_mangle)]
 extern "C" fn lower_sync_handler(f: *mut Frame) {
@@ -2483,6 +2580,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     if ec == 0x15 {
         let (call, a0) = (f.x[8], f.x[0]);
         dispatch(f);
+        audit_refusal(call, a0, f.x[0]);
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
         let restart = (f.x[0] == EINTR && again).then_some(a0);
@@ -2493,6 +2591,8 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     let far: u64;
     // SAFETY: reading FAR_EL1 has no side effects.
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
+    // for any other exception the register still holds the address of an earlier fault
+    let far = if matches!(ec, 0x20 | 0x24) { far } else { 0 };
     if resolve_fault(ec, esr, far) {
         signal::leave_kernel(f, None);
         return;
@@ -2511,6 +2611,10 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         f.elr,
         far
     ));
+    if let Some(space) = current_space() {
+        audit_page(&space, 0); // no memory for a signal handler's frame
+    }
+    crate::audit::record(Kind::Fault, 0, far);
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
     sched::exit_process(sched::EXIT_FAULT)

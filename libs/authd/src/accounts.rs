@@ -111,11 +111,18 @@ impl fmt::Display for Unfinished {
         match self {
             Unfinished::Fs(path, e) => write!(f, "{path}: {}", wire::status_msg(*e)),
             Unfinished::Changed { path, droppable } => {
-                write!(f, "{path} was changed by hand meanwhile. Undo that")?;
+                write!(
+                    f,
+                    "{path} was changed by hand meanwhile. Undo that and restart"
+                )?;
                 if *droppable {
-                    write!(f, ", or delete {STATE} to drop the change of the accounts,")?;
+                    write!(
+                        f,
+                        ", or delete {STATE} and restart: that drops the change of the accounts, and ids of \
+                         deleted accounts can then be given out again (look for files they left first)"
+                    )?;
                 }
-                write!(f, " and restart")
+                Ok(())
             }
         }
     }

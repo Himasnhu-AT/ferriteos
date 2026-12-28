@@ -292,7 +292,8 @@ pub struct Thread {
     idle_of: Option<usize>,
     /// The thread is inside [preempt_point]: interrupts may preempt it in the kernel.
     preemptible: bool,
-    /// The job's page meter: shared by every process of an unprivileged job, one per system process.
+    /// The job's page meter: shared by every process of an unprivileged job, one per system process, and
+    /// one for all threads that belong to no process.
     pub meter: Arc<Meter>,
     /// This process's own share of the messages its job may send (see [may_send]).
     sends: sandbox::rate::Bucket,
@@ -302,7 +303,14 @@ pub struct Thread {
 
 impl Thread {
     /// A thread record with every field at its neutral value; callers set what differs.
-    fn new(id: u32, name: String, state: State, ident: sandbox::Identity, job: u32) -> Thread {
+    fn new(
+        id: u32,
+        name: String,
+        state: State,
+        ident: sandbox::Identity,
+        job: u32,
+        meter: Arc<Meter>,
+    ) -> Thread {
         Thread {
             id,
             name,
@@ -351,7 +359,7 @@ impl Thread {
             job,
             job_owner: None,
             net_ok: false,
-            meter: Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+            meter,
             sends: sandbox::quota::process_sends(),
             _image: None,
             on_cpu: AtomicBool::new(false),
@@ -429,6 +437,13 @@ impl Sched {
     fn current(&self) -> usize {
         self.cur[cpu::cpu_id()]
     }
+
+    /// The meter that all threads without a process share: that of the first one, which never ends. A
+    /// meter each would be of no use, and the 1000 records that a schedule() can have to walk would lie on
+    /// more pages for it.
+    fn kernel_meter(&self) -> Arc<Meter> {
+        self.threads[0].meter.clone()
+    }
 }
 
 static SCHED: Mutex<Sched> = Mutex::new(Sched {
@@ -494,6 +509,7 @@ pub fn init() {
             State::Running,
             sandbox::Identity::KERNEL,
             0,
+            Arc::new(Meter::new(page_limit(sandbox::Class::System))),
         );
         t.on_cpu = AtomicBool::new(true);
         s.threads.push(Box::new(t));
@@ -532,6 +548,7 @@ pub fn register_cpu(cpu: usize) {
             State::Running,
             sandbox::Identity::KERNEL,
             id,
+            s.kernel_meter(),
         );
         t.on_cpu = AtomicBool::new(true);
         t.cpu = cpu;
@@ -828,7 +845,11 @@ fn spawn_inner(
                 sandbox::Identity::KERNEL,
                 id,
                 None,
-                Arc::new(Meter::new(page_limit(sandbox::Class::System))),
+                if space.is_some() {
+                    Arc::new(Meter::new(page_limit(sandbox::Class::System)))
+                } else {
+                    s.kernel_meter()
+                },
                 None,
                 false,
                 sandbox::filter::ALL,
@@ -928,7 +949,7 @@ fn spawn_inner(
             }
         };
         s.next_id += 1;
-        let mut t = Thread::new(id, kept_name(name), State::Ready, ident, job);
+        let mut t = Thread::new(id, kept_name(name), State::Ready, ident, job, meter.clone());
         t.ready_since = crate::irq::ticks();
         t.sp = sp;
         t._stack = Some(stack);
@@ -984,7 +1005,6 @@ fn spawn_inner(
         t.session = session;
         t.execed = !forked;
         t.net_ok = net_ok;
-        t.meter = meter;
         t._image = image;
         // a new thread or forked process starts with the signal mask of the thread that made it
         if origin == Origin::Thread || t.ctx.is_some() {
@@ -1306,7 +1326,7 @@ extern "C" fn thread_exit() -> ! {
     let mut ended_child = None;
     let mut orphans = Vec::new();
     let mut ended_session = None;
-    let (space, caps) = {
+    let (space, caps, over) = {
         let mut s = SCHED.lock();
         let c = s.current();
         s.threads[c].state = State::Dead;
@@ -1316,6 +1336,7 @@ extern "C" fn thread_exit() -> ! {
         let released = (
             s.threads[c].space.take(),
             core::mem::take(&mut s.threads[c].caps),
+            job_over(&s, c),
         );
         let t = &s.threads[c];
         let (me, parent) = (t.id, t.parent);
@@ -1368,6 +1389,9 @@ extern "C" fn thread_exit() -> ! {
     mmu::switch_root(mmu::empty_root());
     drop(space);
     drop(caps);
+    if let Some((meter, who)) = over {
+        crate::audit::job_ended(&meter, who);
+    }
     #[cfg(feature = "selftest")]
     RELEASING.fetch_sub(1, core::sync::atomic::Ordering::Release);
     // a thread of a process that is ending can have registered a service after the first one let go of
@@ -1393,6 +1417,17 @@ extern "C" fn thread_exit() -> ! {
     loop {
         crate::irq::wait();
     }
+}
+
+/// For the audit log, if nobody is left who shares the meter of the thread in slot `c`, which is Dead: a job
+/// is over, and only a member could have added one.
+fn job_over(s: &Sched, c: usize) -> Option<(Arc<Meter>, audit::Event)> {
+    let t = &s.threads[c];
+    let left = s
+        .threads
+        .iter()
+        .any(|o| o.state != State::Dead && Arc::ptr_eq(&o.meter, &t.meter));
+    (!left).then(|| (t.meter.clone(), crate::audit::of(t)))
 }
 
 /// What job control looks at in the live processes.
@@ -2169,6 +2204,21 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64, bool)> {
             .map(|t| (t.id, t.name.clone(), t.state, t.ticks, t.control.stopped()))
             .collect()
     })
+}
+
+/// Is there a live user process with this id?
+pub fn is_live_process(id: u32) -> bool {
+    without_irq(|| {
+        let s = SCHED.lock();
+        s.threads
+            .iter()
+            .any(|t| t.id == id && t.space.is_some() && t.state != State::Dead && !t.is_thread)
+    })
+}
+
+/// Is there a live user process in the group `group`?
+pub fn is_live_group(group: u32) -> bool {
+    without_irq(|| processes(&SCHED.lock()).any(|p| p.group == group))
 }
 
 /// Live user processes that run as `uid`.

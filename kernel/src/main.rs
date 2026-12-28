@@ -7,6 +7,7 @@
 
 extern crate alloc;
 
+mod audit;
 mod boot;
 mod console;
 mod cpu;
@@ -107,6 +108,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     console::init_rx();
     irq::enable();
     cpu::start_secondaries();
+    audit::started();
     #[cfg(feature = "selftest")]
     selftest::scheduling();
     // before the user-mode tests: the login scenario's file service keeps its files on this disk
@@ -123,6 +125,10 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     selftest::user_mode();
     #[cfg(feature = "selftest")]
     selftest::network();
+    // The self-tests started the audit service too, over files in memory: the record of this start went
+    // there and is gone. The system that starts now gets it again, before what the tests left waiting.
+    #[cfg(feature = "selftest")]
+    audit::started();
     #[cfg(not(feature = "selftest"))]
     netdev::init("net: no virtio-net device attached");
 
