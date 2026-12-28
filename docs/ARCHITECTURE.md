@@ -47,7 +47,8 @@ From then on it counts, and whoever reads the accounts looks there first. Then i
 finishes that at the next boot if the power went off. If one of the three files was edited by hand since `authd` read it, a change is refused until the next start.
 A file edited by hand while a change was still on its way into it is not overwritten either: the change counts, says on the console that it waits, and further
 changes are refused until somebody undoes the edit and restarts. Only while none of the three files has the change yet can it be dropped instead, by deleting
-`/var/lib/authd/accounts` (and with it the memory of ids given out); `authd` says so on the console when that is so. Later that file must stay: without it the
+`/var/lib/authd/accounts`; `authd` says so on the console when that is so. The memory of the ids given out goes with it: a new account can then get the id of a
+deleted one, and with it the files that one left, so those have to be looked for first. Later that file must stay: without it the
 three files do not go together, and `authd` does not start.
 
 The development accounts are listed in the [README](../README.md#try-it). Passwords use Argon2id: 19 MiB and 2 passes (OWASP's minimum), and 4 MiB and 2 passes in an
