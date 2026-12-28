@@ -148,8 +148,91 @@ fn made_from_a_loan() {
     }
 }
 
-/// Whoever waits with a capability that is taken back is told at once. Every borrower is two processes:
+/// The pids of a borrower and its fork, once each has said that it is about to wait.
+fn borrowers(ready: u64) -> [u64; 2] {
+    [(); 2].map(|()| {
+        let mut b = [0u8; 256];
+        if recv_timeout(ready, &mut b, 10_000).0 != 8 {
+            fail(395, "a borrower did not come to its wait");
+        }
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    })
+}
+
+/// Waits until both are blocked in the kernel. After what [borrowers] has taken from them nothing blocks
+/// them but the call that is tested.
+fn wait_until_blocked(pids: [u64; 2]) {
+    let t0 = uptime_ms();
+    loop {
+        let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+        let n = ps(&mut buf).max(0) as usize;
+        let blocked = |e: &psinfo::PsEntry| pids.contains(&e.pid) && e.state_char() == 'B';
+        let found = buf.chunks_exact(psinfo::RECORD_SIZE).take(n);
+        if found
+            .filter_map(|r| psinfo::PsEntry::decode(r).ok())
+            .filter(blocked)
+            .count()
+            == 2
+        {
+            return;
+        }
+        if uptime_ms() > t0 + 10_000 {
+            fail(396, "a borrower does not wait");
+        }
+        sleep_ms(1);
+    }
+}
+
+/// Lends `over` to a borrower that waits with it in the call `what`, takes it back, and does `at_once` with
+/// what the borrower waited for before the borrower can have looked again. Every borrower is two processes:
 /// it forks before it waits.
+fn taken_from(what: &str, over: u64, rights: u64, at_once: impl FnOnce()) {
+    let ready = endpoint();
+    let (h, end) = lend(over, rights | R_GRANT);
+    let caps = [(h, rights), (ready, R_SEND)];
+    let pid = spawn_caps_user("sandbox-probe", &["borrower", what], &caps, UID);
+    let pids = borrowers(ready);
+    if what != "print" {
+        wait_until_blocked(pids); // that one does not wait, it writes again and again
+    }
+    let ended = loan_end(end);
+    at_once();
+    if pid < 0 || ended != 0 || reap() != HELD as i64 {
+        fail(
+            340,
+            "a wait did not end when what it waits with was taken back",
+        );
+    }
+    cap_close(end);
+    cap_close(ready);
+}
+
+/// Writes until there is no room: how many bytes that were.
+fn fill(h: u64) -> usize {
+    let mut all = 0;
+    loop {
+        match stream_write(h, &[b'x'; 1024], 0) {
+            ETIMEDOUT => return all,
+            n if n > 0 => all += n as usize,
+            _ => fail(397, "a stream could not be filled"),
+        }
+    }
+}
+
+/// Reads all there is: how many bytes that were.
+fn drain(h: u64) -> usize {
+    let mut all = 0;
+    loop {
+        match stream_read(h, &mut [0u8; 1024], 0) {
+            ETIMEDOUT => return all,
+            n if n > 0 => all += n as usize,
+            _ => fail(397, "a stream could not be read"),
+        }
+    }
+}
+
+/// Whoever waits with a capability that is taken back is told at once, and from then on it neither takes
+/// what comes nor adds anything, however soon that is possible.
 fn waits_end() {
     let ep = endpoint();
     let Ok((r, w)) = pipe() else {
@@ -160,34 +243,49 @@ fn waits_end() {
         fail(387, "no terminal")
     }
     let master = master as u64;
-    for (what, over, rights) in [
-        ("send", ep, R_SEND),
-        ("ask", ep, R_SEND),
-        ("recv", ep, R_RECV),
-        ("read", r, R_RECV),
-        ("write", w, R_SEND),
-        ("read", master, R_RECV),
-        ("read", slave, R_RECV),
-        ("print", console_cap(true) as u64, R_SEND),
-    ] {
-        let (h, end) = lend(over, rights | R_GRANT);
-        let pid = spawn_user("sandbox-probe", &["borrower", what], h, rights, UID);
-        sleep_ms(150); // for both to wait; if they are late, they find the handle closed
-        if pid < 0 || loan_end(end) != 0 || reap() != HELD as i64 {
-            fail(
-                340,
-                "a wait did not end when what it waits with was taken back",
-            );
+    taken_from("send", ep, R_SEND, || {});
+    taken_from("ask", ep, R_SEND, || {});
+    taken_from("recv", ep, R_RECV, || {
+        if send_timeout(ep, b"mine", NO_CAP, 0) == 0 {
+            fail(398, "a message went to who may not receive any more");
         }
-        cap_close(end);
+    });
+    // what is written right after the end of the loan is for the next reader
+    for (from, to, line) in [
+        (r, w, &b"mine"[..]),
+        (master, slave, b"mine"),
+        (slave, master, b"mine\n"),
+    ] {
+        taken_from("read", from, R_RECV, || {
+            if stream_write(to, line, 0) != line.len() as i64 {
+                fail(397, "a stream took nothing");
+            }
+        });
+        let mut b = [0u8; 16];
+        let n = stream_read(from, &mut b, 0);
+        if n != line.len() as i64 || &b[..line.len()] != line {
+            fail(398, "a stream was read by who may not any more");
+        }
     }
+    drain(master); // the echo
+    // and room that is made then is not for the borrower
+    for (to, from) in [(w, r), (slave, master)] {
+        let full = fill(to);
+        let mut read = 0;
+        taken_from("write", to, R_SEND, || read = drain(from));
+        if read + drain(from) != full {
+            fail(399, "a stream was written to by who may not any more");
+        }
+    }
+    taken_from("print", console_cap(true) as u64, R_SEND, || {});
     // a message that nobody has taken yet, with a lent capability in it; the endpoint is a new one,
     // because the other one's server has ended
     let nobody = endpoint();
     let (h, end) = lend(w, R_SEND | R_GRANT);
-    let caps = [(nobody, R_SEND), (h, R_SEND | R_GRANT)];
+    let ready = endpoint();
+    let caps = [(nobody, R_SEND), (h, R_SEND | R_GRANT), (ready, R_SEND)];
     let pid = spawn_caps_user("sandbox-probe", &["borrower", "hand-over"], &caps, UID);
-    sleep_ms(150);
+    wait_until_blocked(borrowers(ready));
     if pid < 0 || loan_end(end) != 0 || reap() != HELD as i64 {
         fail(
             341,
@@ -198,17 +296,20 @@ fn waits_end() {
     // the endpoint for the answer to a request that has been taken
     let (service, answers) = (endpoint(), endpoint());
     let (h, end) = lend(answers, R_RECV | R_GRANT);
-    let caps = [(service, R_SEND), (h, R_RECV)];
+    let caps = [(service, R_SEND), (h, R_RECV), (ready, R_SEND)];
     let pid = spawn_caps_user("sandbox-probe", &["borrower", "answer"], &caps, UID);
+    let pids = borrowers(ready);
     let asked = (0..2).all(|_| recv_timeout(service, &mut [0u8; 256], 10_000).0 == 1);
-    sleep_ms(50);
+    wait_until_blocked(pids);
     if pid < 0 || !asked || loan_end(end) != 0 || reap() != HELD as i64 {
         fail(
             388,
             "the wait for an answer did not end when its endpoint was taken back",
         );
     }
-    for h in [end, ep, nobody, r, w, master, slave, service, answers] {
+    for h in [
+        end, ep, nobody, r, w, master, slave, service, answers, ready,
+    ] {
         cap_close(h);
     }
 }
@@ -222,18 +323,26 @@ pub fn borrower(what: &str) -> ! {
     let child = fork();
     let copy = cap_derive(0, 0);
     let mut buf = [0u8; 256];
+    // handle 0 is an endpoint that stays in two of the modes, and handle 1 is what was lent
+    let lent = u64::from(matches!(what, "hand-over" | "answer"));
+    if what == "print" && write(1, b"") != 0 {
+        exit(4)
+    }
+    // from here on nothing but the call below makes this process wait
+    if send_timeout(lent + 1, &getpid().to_le_bytes(), NO_CAP, LONG_MS) != 0 {
+        exit(5)
+    }
     let got = match what {
         "send" => send_timeout(0, b"x", NO_CAP, LONG_MS),
         "recv" => recv_timeout(0, &mut buf, LONG_MS).0,
         "read" => stream_read(0, &mut buf, LONG_MS),
         "write" => loop {
-            let n = stream_write(0, &[0; 4096], LONG_MS);
+            let n = stream_write(0, b"theirs", LONG_MS);
             if n <= 0 {
                 break n;
             }
         },
         "ask" => call(0, b"x", NO_CAP, answers as u64, &mut buf, LONG_MS).0,
-        // handle 0 is an endpoint that stays, handle 1 is what was lent
         "hand-over" => send_timeout(0, b"x", 1, LONG_MS),
         "answer" => call(0, b"x", NO_CAP, 1, &mut buf, LONG_MS).0,
         "print" => {
@@ -246,7 +355,6 @@ pub fn borrower(what: &str) -> ! {
         }
         _ => 0,
     };
-    let lent = u64::from(matches!(what, "hand-over" | "answer"));
     let gone = dead(lent) && (lent == 1 || dead(copy as u64));
     if got != EBADF || !gone || child < 0 {
         exit(2)

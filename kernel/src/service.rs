@@ -24,15 +24,29 @@ fn locked<R>(f: impl FnOnce(&mut Registry<Cap>) -> R) -> R {
 const SLOWLY_REFUSED: &[u8] = b"probe-slow";
 
 /// Registers `name` for the calling process. Its clients get `offer`, a capability to send on an
-/// endpoint, with the badge it has.
-pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(), Refused> {
+/// endpoint, with the badge it has. `gone` says whether the caller's registry capability was taken back
+/// (asked under the lock: it must take none); then nothing is registered and the error is None.
+pub fn register(
+    scope: &Scope,
+    class: Class,
+    name: Name,
+    offer: Cap,
+    gone: impl Fn() -> bool,
+) -> Result<(), Option<Refused>> {
     let owner = Provider {
         process: sched::current_pid(),
         job: sched::with_process(|t| t.job),
     };
     // before it can be found, and taken back by [owner_gone]
     crate::ipc::offered(&offer);
-    locked(|r| r.register(scope, class, name, owner, offer)).map_err(|(why, offer)| {
+    locked(|r| {
+        if gone() {
+            return Err((None, offer));
+        }
+        r.register(scope, class, name, owner, offer)
+            .map_err(|(why, offer)| (Some(why), offer))
+    })
+    .map_err(|(why, offer)| {
         #[cfg(feature = "selftest")]
         if name.as_bytes() == SLOWLY_REFUSED {
             sched::sleep_ms(20);

@@ -1680,7 +1680,19 @@ pub fn owed_an_answer(yes: bool) {
 /// Must the thread in slot `i` not start to wait: a signal is waiting for it, or a capability its system
 /// call works with was taken back?
 fn wait_is_over(s: &Sched, i: usize) -> bool {
-    signal_waiting(s, i) || s.threads[i].using.iter().flatten().any(|l| l.is_over())
+    signal_waiting(s, i) || uses_what_is_over(&s.threads[i])
+}
+
+fn uses_what_is_over(t: &Thread) -> bool {
+    t.using.iter().flatten().any(|l| l.is_over())
+}
+
+/// Was a capability that the calling thread's system call works with taken back? A call asks this under the
+/// lock of the object, each time before it moves something: a thread that was woken because the loan ended,
+/// or that has only just looked the capability up, may find something to do by then, and it is for others.
+/// It gives up as if a signal had come; [done_with_caps] makes a closed handle of that.
+pub fn taken_back() -> bool {
+    with_current(|t| uses_what_is_over(t))
 }
 
 /// Should a wait of the calling thread end early: it was killed, a signal is waiting for it, or a

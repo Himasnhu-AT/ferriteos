@@ -128,7 +128,8 @@ fn read_masked(
     loop {
         // a reader whose process is stopped takes nothing: what is in the pipe then is for another one, as
         // the next line typed is for the shell. The call is made again when it continues.
-        if sched::stopping() {
+        // Nor does one whose capability was taken back, whatever has come for others since.
+        if sched::stopping() || sched::taken_back() {
             s.readers.remove(me);
             return Err(PipeError::Killed);
         }
@@ -237,6 +238,11 @@ fn write_masked(
 ) -> Result<usize, PipeError> {
     let mut s = end.shared.state.lock();
     loop {
+        // as for a reader: the room that is there now is not for this one
+        if sched::taken_back() {
+            s.writers.remove(me);
+            return Err(PipeError::Killed);
+        }
         match s.pipe.write(data) {
             WriteOutcome::Wrote(n) => {
                 let r = s.readers.take_all();

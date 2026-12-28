@@ -876,9 +876,11 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
                 return EPERM;
             };
             let class = sched::with_process(|t| t.ident.class);
-            match crate::service::register(&scope, class, name, offer) {
+            let gone = || loan.as_ref().is_some_and(|l| l.is_over());
+            match crate::service::register(&scope, class, name, offer, gone) {
                 Ok(()) => 0,
-                Err(why) => {
+                Err(None) => EBADF,
+                Err(Some(why)) => {
                     if why == Refused::Reserved {
                         report(format_args!(
                             "sandbox: pid {} (class {class:?}) may not register the service {}",
@@ -1189,15 +1191,15 @@ fn dispatch(f: &mut Frame) {
             }
             // console output is never ambient: the caller must hold it. What is confined never does
             // and writes only to the streams it was given
-            if sched::with_process(|t| t.caps.console_output(ipc::R_SEND).is_none()) {
+            let Some(out) = sched::held(|caps| caps.console_output(ipc::R_SEND)) else {
                 return f.x[0] = EPERM;
-            }
+            };
             let (len, _io) = crate::mm::heap::io_len(len);
             match user_read(ptr, len) {
-                Some(d) => {
-                    crate::console::write_bytes(&d);
-                    len
-                }
+                Some(d) => match crate::console::write_bytes(&d, || out.is_dead()) {
+                    0 if out.is_dead() => EPERM, // taken back meanwhile
+                    n => n as u64,
+                },
                 None => EFAULT,
             }
         }
@@ -1691,8 +1693,10 @@ fn dispatch(f: &mut Frame) {
                 Obj::Tty(_) if data.is_empty() => 0,
                 Obj::Tty(end) => end.write(&data, deadline).map_or_else(|e| e, |n| n as u64),
                 Obj::Console(ipc::Console::Out) => {
-                    crate::console::write_bytes(&data);
-                    a2
+                    match crate::console::write_bytes(&data, || cap.is_dead()) {
+                        0 if cap.is_dead() => EBADF, // taken back meanwhile
+                        n => n as u64,
+                    }
                 }
                 _ => EBADF,
             };

@@ -143,8 +143,11 @@ const MAX_LINE: usize = 2048;
 
 /// Writes raw bytes (user program output) to the UART. A long write goes out in chunks of whole
 /// lines, with the lock released and interrupts let in between them (only a line longer than
-/// [MAX_LINE] is split); it stops early if the calling process is killed.
-pub fn write_bytes(mut b: &[u8]) {
+/// [MAX_LINE] is split); it stops early if the calling process is killed, or once `gone` says that the
+/// caller may not write any more (asked under the output lock: it must take none). Returns how many bytes
+/// went out.
+pub fn write_bytes(data: &[u8], gone: impl Fn() -> bool) -> usize {
+    let mut b = data;
     loop {
         let n = if b.len() <= WRITE_CHUNK {
             b.len()
@@ -159,7 +162,12 @@ pub fn write_bytes(mut b: &[u8]) {
             }
         };
         let (now, rest) = b.split_at(n);
+        let mut stopped = false;
         with_out(|| {
+            stopped = gone();
+            if stopped {
+                return;
+            }
             for &c in now {
                 if c == b'\n' {
                     put(b'\r');
@@ -167,13 +175,16 @@ pub fn write_bytes(mut b: &[u8]) {
                 put(c);
             }
         });
-        if rest.is_empty() {
-            return;
+        if stopped {
+            return data.len() - b.len();
         }
         b = rest;
+        if rest.is_empty() {
+            return data.len();
+        }
         crate::sched::preempt_point();
         if crate::sched::killed_user() {
-            return;
+            return data.len() - b.len();
         }
     }
 }

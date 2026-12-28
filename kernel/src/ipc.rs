@@ -536,6 +536,12 @@ pub fn send(ep: &EpRef, me: u32, msg: Msg, deadline: Option<u64>) -> Result<(), 
 
 fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let mut e = ep.lock();
+    // taken back since the call looked its capabilities up: nothing is sent any more
+    if sched::taken_back() {
+        drop(e);
+        drop(msg);
+        return Err(IpcError::Killed);
+    }
     // hand over directly if a receiver is already waiting (skipping receivers that are gone)
     while let Some(r) = e.receivers.pop_front() {
         trim(&mut e.receivers);
@@ -656,6 +662,10 @@ fn recv_masked(
     glance: bool,
 ) -> Result<Msg, IpcError> {
     let mut e = ep.lock();
+    // what is here now is for others; further down it is asked after each wait
+    if sched::taken_back() {
+        return Err(IpcError::Killed);
+    }
     if serve_locked(ep, &mut e, me).is_none() {
         return Err(IpcError::TooMany);
     }

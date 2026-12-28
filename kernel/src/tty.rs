@@ -285,8 +285,9 @@ impl End {
             let mut s = self.shared.state.lock();
             // the one it was woken from has forgotten it, the others are left here
             self.list(&mut s).remove(thread);
-            // a stopped process takes nothing from the one that runs in its place
-            let looked = if !self.master && sched::stopping() {
+            // a stopped process takes nothing from the one that runs in its place, and nobody does anything
+            // with a handle that was taken back
+            let looked = if sched::taken_back() || !self.master && sched::stopping() {
                 Err(Error::Interrupted)
             } else if let Some(sig) = self.background(&s, what) {
                 drop(s);
@@ -342,6 +343,17 @@ impl End {
         } else {
             &mut s.slaves
         }
+    }
+
+    /// Looks at the terminal, unless the handle was taken back.
+    fn look<T>(&self, f: impl FnOnce(&State) -> T) -> Result<T, u64> {
+        without_irq(|| {
+            let s = self.shared.state.lock();
+            if sched::taken_back() {
+                return Err(EINTR);
+            }
+            Ok(f(&s))
+        })
     }
 
     /// The signal for the caller's group, or the refusal, if it is in the background and may not do that.
@@ -510,7 +522,7 @@ impl End {
         let slave_only = || if self.master { Err(ENOTTY) } else { Ok(()) };
         match request {
             Request::GetSettings => {
-                let set = without_irq(|| self.shared.state.lock().tty.settings());
+                let set = self.look(|s| s.tty.settings())?;
                 give(arg, &set.encode())
             }
             Request::Set { drain, flush } => {
@@ -540,7 +552,7 @@ impl End {
                 })
             }
             Request::GetSize => {
-                let size = without_irq(|| self.shared.state.lock().tty.size());
+                let size = self.look(|s| s.tty.size())?;
                 give(arg, &size.encode())
             }
             Request::SetSize => {
@@ -569,7 +581,7 @@ impl End {
             Request::LeaveSession => {
                 slave_only()?;
                 let me = me();
-                let owner = without_irq(|| self.shared.state.lock().owner.session());
+                let owner = self.look(|s| s.owner.session())?;
                 match owner {
                     Some(s) if s == me.session && me.id == s => {
                         session_ended(s);
@@ -581,10 +593,7 @@ impl End {
             }
             Request::GetForeground | Request::GetSession => {
                 let me = me();
-                let owned = without_irq(|| {
-                    let s = self.shared.state.lock();
-                    s.owner.session().zip(s.owner.foreground())
-                });
+                let owned = self.look(|s| s.owner.session().zip(s.owner.foreground()))?;
                 let (session, group) = owned
                     .filter(|(s, _)| self.master || *s == me.session)
                     .ok_or(ENOTTY)?;
@@ -633,6 +642,9 @@ impl End {
                 return Err(EPERM);
             }
             let mut s = self.shared.state.lock();
+            if sched::taken_back() {
+                return Err(EINTR);
+            }
             let had = s.owner.session();
             s.owner.take(&me, has_one).map_err(|_| EPERM)?;
             if had.is_none() {

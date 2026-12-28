@@ -214,6 +214,103 @@ fn lent_listener() {
     }
 }
 
+/// The exit status of a child for which everything went well. Not 0: the kernel's test counts those.
+const HELD: u64 = 77;
+
+/// Lends `over` to a child that waits with it in `call`, takes it back, and does `at_once` before the child
+/// can have looked again. Its call must end with EBADF.
+fn taken_from(what: &str, over: u64, rights: u64, call: fn(u64) -> i64, at_once: impl FnOnce()) {
+    let ready = endpoint();
+    let Ok((h, end)) = cap_lend(over, rights) else {
+        check(false, "a socket cannot be lent");
+        exit(1)
+    };
+    let pid = fork();
+    check(pid >= 0, "fork");
+    if pid == 0 {
+        expect("tell the parent", send(ready, b"r", NO_CAP), 0);
+        expect(what, call(h), EBADF);
+        exit(HELD)
+    }
+    expect("a child", recv_timeout(ready, &mut [0u8; 256], 10_000).0, 1);
+    // a wait for the network is short sleeps, and from here on the child makes no others
+    let t0 = uptime_ms();
+    loop {
+        let mut buf = [0u8; 64 * psinfo::RECORD_SIZE];
+        let n = ps(&mut buf).max(0) as usize;
+        let mut all = buf
+            .chunks_exact(psinfo::RECORD_SIZE)
+            .take(n)
+            .filter_map(|r| psinfo::PsEntry::decode(r).ok());
+        if all.any(|e| e.pid == pid as u64 && e.state_char() == 'S') {
+            break;
+        }
+        check(uptime_ms() < t0 + 10_000, "the child does not wait");
+        yield_now(); // asleep, this process would wake together with the child and never see it sleep
+    }
+    expect("take a socket back", loan_end(end), 0);
+    at_once();
+    check(wait() == (pid, HELD as i64), what);
+    for h in [ready, h, end] {
+        cap_close(h);
+    }
+}
+
+/// Whoever waits with a socket that is taken back takes nothing from it after that and adds nothing,
+/// however soon there is something to take or room.
+fn taken_back_while_waiting() {
+    const LONG_MS: u64 = 30_000;
+    let (ln, c, s) = pair(7011);
+    let mut b = [0u8; 2048];
+    taken_from(
+        "receive with a socket that was taken back",
+        s,
+        R_RECV,
+        |h| sock_recv(h, &mut [0u8; 16], LONG_MS),
+        || expect("send", sock_send(c, b"mine", 0), 4),
+    );
+    expect("what came is still there", sock_recv(s, &mut b, 2000), 4);
+    check(&b[..4] == b"mine", "something else came");
+    // full only when the other end has no room either
+    let mut full = 0;
+    loop {
+        match sock_send(s, &[b'x'; 2048], 200) {
+            ETIMEDOUT => break,
+            n => full += n,
+        }
+        check(full > 0, "send until there is no room");
+    }
+    let mut got = 0;
+    taken_from(
+        "send with a socket that was taken back",
+        s,
+        R_SEND,
+        |h| sock_send(h, b"theirs", LONG_MS),
+        || {
+            while let n @ 1.. = sock_recv(c, &mut b, 0) {
+                got += n;
+            }
+        },
+    );
+    while let n @ 1.. = sock_recv(c, &mut b, 500) {
+        got += n;
+    }
+    expect("bytes that arrived", got, full);
+    let c2 = net_socket() as u64;
+    taken_from(
+        "accept with a listener that was taken back",
+        ln,
+        R_SEND | R_RECV,
+        |h| sock_accept(h, LONG_MS).0,
+        || expect("connect", sock_connect(c2, LO, 7011, 5000), 0),
+    );
+    let s2 = sock_accept(ln, 2000).0;
+    check(s2 >= 0, "the connection went to who may not accept it");
+    for h in [ln, c, s, c2, s2 as u64] {
+        cap_close(h);
+    }
+}
+
 fn errors() {
     let x = net_socket();
     check(x >= 0, "socket");
@@ -243,6 +340,7 @@ fn errors() {
     );
     expect("recv timeout", sock_recv(c, &mut b, 30), ETIMEDOUT);
     lent_listener();
+    taken_back_while_waiting();
     // not a socket, not a handle
     expect("send on an unknown handle", sock_send(60, b"x", 10), EBADF);
     let ep = ep_create();
