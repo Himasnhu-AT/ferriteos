@@ -218,15 +218,15 @@ fn fuzz_reset(held: &mut Held) {
         held.learn(w);
     }
     held.learn(shm_create(2) as u64);
+    if let Ok((master, slave)) = userland::tty::open(80, 24) {
+        held.learn(master);
+        held.learn(slave);
+    }
     held.learn(net_socket() as u64);
     held.learn(cap_derive_badged(ep as u64, R_SEND | R_GRANT, 7) as u64);
     while wait_timeout(0).0 >= 0 {}
 }
 
-/// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
-/// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
-/// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
-/// program's own data to write to.
 /// SYS_CALL with somebody at the other end, who answers with noise too: only then its second half runs.
 fn fuzz_answered_calls(rng: &mut Rng) {
     let (ask, reply) = (ep_create() as u64, ep_create() as u64);
@@ -291,6 +291,10 @@ fn fuzz_answers(rng: &mut Rng, ask: u64, reply: u64) -> ! {
     }
 }
 
+/// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
+/// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
+/// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
+/// program's own data to write to.
 pub fn fuzz() -> ! {
     let h = shm_create(SCRATCH_PAGES);
     if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
@@ -324,6 +328,8 @@ pub fn fuzz() -> ! {
         SYS_PROCESS_GROUP,
         SYS_KILL_GROUP,
         SYS_CALL,
+        SYS_TTY_OPEN,
+        SYS_TTY_CONTROL,
         SYS_PS,
         SYS_CONSOLE_READ,
         SYS_CONSOLE_CAP,
@@ -417,6 +423,14 @@ pub fn fuzz() -> ! {
                 // a datagram too: only ever towards this machine
                 a[4] = rng.pick(&[0, 0x7f00_0001 << 16 | 9, 1 << 48, u64::MAX]);
             }
+            // not TIOCSCTTY: ^C in the noise, or the end of the terminal, would end this process. Nor
+            // those that wait for the master, which is this process as well. 0x5412 is TIOCSTI
+            SYS_TTY_CONTROL => {
+                a[1] = rng.pick(&[
+                    0x5401, 0x5402, 0x540b, 0x540f, 0x5410, 0x5412, 0x5413, 0x5414, 0x5422, 0x5429,
+                    a[1],
+                ])
+            }
             SYS_ACCEPT => a[1] = rng.timeout(),
             SYS_CONNECT => {
                 // only ever towards this machine
@@ -464,7 +478,7 @@ pub fn fuzz() -> ! {
         match n {
             SYS_EP_CREATE | SYS_SHM_CREATE | SYS_CAP_DERIVE | SYS_CONSOLE_CAP | SYS_SOCKET
             | SYS_ACCEPT | SYS_SERVICE => held.learn(r0 as u64),
-            SYS_PIPE if r0 >= 0 => {
+            SYS_PIPE | SYS_TTY_OPEN if r0 >= 0 => {
                 held.learn(r0 as u64);
                 held.learn(r1);
             }
@@ -651,6 +665,7 @@ fn syscall_filters() {
         SYS_KILL,
         SYS_KILL_JOB,
         SYS_PIPE,
+        SYS_TTY_OPEN,
         SYS_SOCKET,
         SYS_CONNECT,
         SYS_SOCK_SEND,
@@ -661,7 +676,7 @@ fn syscall_filters() {
     if status != 0
         || mask & needed != needed
         || denied.iter().any(|&n| mask & bit(n) != 0)
-        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64)
+        || sandbox::filter::halves(mask).1 != 1 << (SYS_CALL - 64) | 1 << (SYS_TTY_CONTROL - 64)
     {
         fail(254, "a utility was not started with its syscall filter");
     }

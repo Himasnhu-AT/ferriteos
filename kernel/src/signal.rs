@@ -226,6 +226,15 @@ pub fn raise_thread(thread: u32, sig: u64) -> bool {
     sched::post_thread_signal(thread, if drop_it { 0 } else { sig }, fatal)
 }
 
+/// Would `sig` do nothing now, because the calling thread blocks it or the process ignores it?
+pub fn unheard(sig: u64) -> bool {
+    let Some((space, blocked)) = sched::with_current(|t| Some((t.space.clone()?, t.sig_blocked)))
+    else {
+        return true;
+    };
+    blocked >> sig & 1 != 0 || space.lock().sig[sig as usize].handler == SIG_IGN
+}
+
 fn ignored(space: &alloc::sync::Arc<spin::Mutex<crate::mm::uspace::AddrSpace>>, sig: u64) -> bool {
     let handler = space.lock().sig[sig as usize].handler;
     handler == SIG_IGN || handler == SIG_DFL && IGNORED_BY_DEFAULT >> sig & 1 == 1

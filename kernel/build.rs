@@ -83,6 +83,7 @@ fn main() {
             "mtcheck",
             "proccheck",
             "jobcheck",
+            "ttycheck",
             "ptrcheck",
             "init",
             "ipc-demo",

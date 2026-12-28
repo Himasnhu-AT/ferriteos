@@ -578,6 +578,7 @@ fn confined_child() -> ! {
         || write(1, b"") != EPERM
         || console_cap(false) != EPERM
         || console_cap(true) != EPERM
+        || userland::tty::open(80, 24) != Err(EPERM)
         || console_read(&mut b, 0) != EPERM;
     if free {
         exit(1)

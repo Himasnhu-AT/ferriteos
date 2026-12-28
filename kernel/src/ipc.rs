@@ -35,6 +35,9 @@ pub const R_MAP: u8 = 8;
 pub const R_WRITE: u8 = 16;
 /// Socket capability: connect, bind and listen (a socket handed on without it can only move data).
 pub const R_CONNECT: u8 = 32;
+/// Terminal capability: change its settings, its size and its foreground group, throw away what waits, and
+/// take it for a session. A handle for output alone has it not.
+pub const R_CONTROL: u8 = 64;
 
 pub const MAX_MSG: usize = 256;
 const MAX_CAPS: usize = 64;
@@ -264,6 +267,8 @@ pub enum Obj {
     Shm(Arc<Shm>),
     /// One end of a byte pipe (see [crate::pipe]).
     Pipe(Arc<crate::pipe::End>),
+    /// One side of a terminal (see [crate::tty]).
+    Tty(Arc<crate::tty::End>),
     /// Standard input or output of the console, as a capability (see [Console]).
     Console(Console),
     /// The service registry, for the names in the scope: R_RECV to register, R_SEND to connect (see

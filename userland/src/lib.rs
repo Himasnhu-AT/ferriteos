@@ -3,6 +3,7 @@
 
 pub mod console;
 pub mod fs;
+pub mod tty;
 
 use core::arch::asm;
 
@@ -82,6 +83,8 @@ pub const SYS_GETRANDOM: u64 = 50;
 pub const SYS_PROCESS_GROUP: u64 = 120;
 pub const SYS_KILL_GROUP: u64 = 121;
 pub const SYS_CALL: u64 = 122;
+pub const SYS_TTY_OPEN: u64 = 123;
+pub const SYS_TTY_CONTROL: u64 = 124;
 
 pub const R_SEND: u64 = 1;
 pub const R_RECV: u64 = 2;
@@ -90,6 +93,8 @@ pub const R_MAP: u64 = 8;
 pub const R_WRITE: u64 = 16;
 /// Socket right: connect, bind and listen.
 pub const R_CONNECT: u64 = 32;
+/// Terminal right: change settings, size and foreground group, throw away input, take it for a session.
+pub const R_CONTROL: u64 = 64;
 /// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.
@@ -849,6 +854,7 @@ core::arch::global_asm!(
 /// Signal numbers, as on Linux.
 pub const SIGHUP: u64 = 1;
 pub const SIGINT: u64 = 2;
+pub const SIGQUIT: u64 = 3;
 pub const SIGKILL: u64 = 9;
 pub const SIGUSR1: u64 = 10;
 pub const SIGUSR2: u64 = 12;
@@ -859,6 +865,7 @@ pub const SIGSTOP: u64 = 19;
 pub const SIGTSTP: u64 = 20;
 pub const SIGTTIN: u64 = 21;
 pub const SIGTTOU: u64 = 22;
+pub const SIGWINCH: u64 = 28;
 
 /// SIG_DFL and SIG_IGN for [sigaction].
 pub const SIG_DFL: usize = 0;
@@ -1095,7 +1102,7 @@ pub fn is_confined() -> bool {
     syscall(SYS_CONSOLE_CAP, 2, 0, 0) == errno::EPERM
 }
 
-/// Reads from a stream capability (pipe read end or console input): the number of bytes, 0 at end
+/// Reads from a stream capability (pipe read end, terminal or console input): the number of bytes, 0 at end
 /// of file, or a negative error (ETIMEDOUT when timeout_ms passes; 0 only looks).
 pub fn stream_read(h: u64, buf: &mut [u8], timeout_ms: u64) -> i64 {
     syscall5(

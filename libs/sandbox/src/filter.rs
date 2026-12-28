@@ -36,6 +36,7 @@ pub const SPAWN_IMAGE: u64 = 35;
 pub const CONNECT: u64 = 41;
 pub const KILL_GROUP: u64 = 121;
 pub const CALL: u64 = 122;
+pub const TTY_CONTROL: u64 = 124;
 
 /// How many call numbers a filter covers. Numbers from here up name no system call: the index of
 /// [crate::authority::TABLE] has this many places, so an entry for a higher number does not compile.
@@ -102,6 +103,7 @@ const UTILITY: u128 = ALWAYS
         SANDBOX_INFO,
         STREAM_READ,
         STREAM_WRITE,
+        TTY_CONTROL,
     ]);
 
 /// What a sandboxed application may call: everything that acts on itself, on its children and on the
@@ -214,9 +216,10 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_the_only_call_from_64_up_that_a_utility_makes() {
+    fn the_calls_from_64_up_that_a_utility_makes() {
+        let two = 1 << (CALL - 64) | 1 << (TTY_CONTROL - 64);
         for name in ["cat", "ps", "kill", "sleep", "date"] {
-            assert_eq!(halves(for_utility(name)).1, 1 << (CALL - 64), "{name}");
+            assert_eq!(halves(for_utility(name)).1, two, "{name}");
             assert!(allows(for_utility(name), CALL), "{name}");
         }
     }

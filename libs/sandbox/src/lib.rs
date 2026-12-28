@@ -50,6 +50,9 @@ pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "lo
 pub const MAX_JOB_PROCS: usize = 32;
 /// Live processes and threads together that one job may hold (the limit on new threads).
 pub const MAX_JOB_THREADS: usize = 512;
+/// Terminals one unprivileged job may have, and all of these jobs together.
+pub const MAX_JOB_TERMINALS: usize = 16;
+pub const MAX_TERMINALS: usize = 64;
 /// Spawns an unprivileged process may be below the system process that started its job.
 pub const MAX_SPAWN_DEPTH: u8 = 4;
 /// Process slots that unprivileged spawns can never take.

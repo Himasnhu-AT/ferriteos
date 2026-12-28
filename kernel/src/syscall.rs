@@ -198,6 +198,18 @@ pub const SYS_KILL_GROUP: u64 = 121;
 /// handlers run then. Between two calls it would leave the server waiting. Only what ends the process
 /// ends the wait. EINTR: a handler ran before the request was taken, which is withdrawn.
 pub const SYS_CALL: u64 = 122;
+/// Makes a terminal of a0 columns and a1 rows (0 = not known). Returns the master side in x0, for
+/// whoever shows it and types, and the slave side in x1, for the programs of a session. Bytes are moved
+/// with SYS_STREAM_READ and SYS_STREAM_WRITE. EMFILE: the job has 16 or no handle is free; ENOMEM: there
+/// are too many.
+pub const SYS_TTY_OPEN: u64 = 123;
+/// The ioctl of a terminal: a0 = one of its sides, a1 = the request and a2 = its argument, with the
+/// numbers and structures of Linux on aarch64: TCGETS, TCSETS, TCSETSW, TCSETSF, TCFLSH, TIOCGWINSZ,
+/// TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID. Every handle can look,
+/// changing something takes the right to control, and TIOCSCTTY that to send and to receive as well; a
+/// system process cannot make it. ENOTTY: no terminal, not that of the caller's session, or
+/// another request.
+pub const SYS_TTY_CONTROL: u64 = 124;
 
 // the numbers the filter rules are written in
 const _: () = {
@@ -213,6 +225,7 @@ const _: () = {
     assert!(f::STREAM_READ == SYS_STREAM_READ && f::STREAM_WRITE == SYS_STREAM_WRITE);
     assert!(f::SPAWN_IMAGE == SYS_SPAWN_IMAGE && f::CLOCK == SYS_CLOCK && f::CALL == SYS_CALL);
     assert!(f::KILL_GROUP == SYS_KILL_GROUP);
+    assert!(f::TTY_CONTROL == SYS_TTY_CONTROL);
     assert!(f::CONNECT == SYS_CONNECT);
 };
 
@@ -289,6 +302,8 @@ const _: () = {
         SYS_PROCESS_GROUP,
         SYS_KILL_GROUP,
         SYS_CALL,
+        SYS_TTY_OPEN,
+        SYS_TTY_CONTROL,
         SYS_BLK_OPEN,
         SYS_BLK_READ,
         SYS_BLK_WRITE,
@@ -340,25 +355,26 @@ fn current_id() -> u32 {
     sched::with_current(|t| t.id)
 }
 
-const EPERM: u64 = (-1i64) as u64;
+pub const EPERM: u64 = (-1i64) as u64;
 const ENOENT: u64 = (-2i64) as u64;
 const E2BIG: u64 = (-7i64) as u64;
 const EBADF: u64 = (-9i64) as u64;
 const EACCES: u64 = (-13i64) as u64;
-const ENOMEM: u64 = (-12i64) as u64;
+pub const ENOMEM: u64 = (-12i64) as u64;
 const EAGAIN: u64 = (-11i64) as u64;
-const EINTR: u64 = (-4i64) as u64;
+pub const EINTR: u64 = (-4i64) as u64;
 const ECHILD: u64 = (-10i64) as u64;
-const ETIMEDOUT: u64 = (-110i64) as u64;
+pub const ETIMEDOUT: u64 = (-110i64) as u64;
 const ESRCH: u64 = (-3i64) as u64;
 const ERANGE: u64 = (-34i64) as u64;
-const EIO: u64 = (-5i64) as u64;
+pub const EIO: u64 = (-5i64) as u64;
+pub const ENOTTY: u64 = (-25i64) as u64;
 const EBUSY: u64 = (-16i64) as u64;
 const EEXIST: u64 = (-17i64) as u64;
 const ENODEV: u64 = (-19i64) as u64;
 const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
-const EMFILE: u64 = (-24i64) as u64;
+pub const EMFILE: u64 = (-24i64) as u64;
 const EMSGSIZE: u64 = (-90i64) as u64;
 /// Writing to a pipe nobody reads.
 const EPIPE: u64 = (-32i64) as u64;
@@ -595,7 +611,13 @@ fn current_space() -> Option<Arc<spin::Mutex<AddrSpace>>> {
     sched::with_current(|t| t.space.clone())
 }
 
-fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
+/// Overwrites what went through a stream: it may have been a password on its way from a terminal.
+fn wipe(data: &mut [u8]) {
+    data.fill(0);
+    core::hint::black_box(&data);
+}
+
+pub fn user_read(ptr: u64, len: u64) -> Option<alloc::vec::Vec<u8>> {
     current_space()?.lock().read(ptr as usize, len as usize)
 }
 
@@ -608,7 +630,7 @@ fn user_readable(ptr: u64, len: u64) -> bool {
     len == 0 || space.ensure(ptr as usize, len as usize, false) && end > ptr
 }
 
-fn user_write(ptr: u64, data: &[u8]) -> bool {
+pub fn user_write(ptr: u64, data: &[u8]) -> bool {
     current_space().is_some_and(|s| s.lock().write(ptr as usize, data))
 }
 
@@ -916,7 +938,7 @@ fn receive_message(
 }
 
 /// The kernel's id for the pid `pid` a program names.
-fn id_of(pid: u64) -> Option<u32> {
+pub fn id_of(pid: u64) -> Option<u32> {
     pid.checked_sub(500).and_then(|i| u32::try_from(i).ok())
 }
 
@@ -1469,6 +1491,38 @@ fn dispatch(f: &mut Frame) {
             f.x[1] = wh;
             rh
         }
+        SYS_TTY_OPEN => {
+            let (Ok(columns), Ok(rows)) = (u16::try_from(a0), u16::try_from(a1)) else {
+                return f.x[0] = EINVAL;
+            };
+            if sched::with_process(|t| t.caps.free_slots()) < 2 {
+                return f.x[0] = EMFILE;
+            }
+            let (master, slave) = match crate::tty::create(columns, rows) {
+                Ok(pair) => pair,
+                Err(e) => return f.x[0] = e,
+            };
+            let [mh, sh] = [master, slave].map(|end| {
+                add_cap_emfile(Cap {
+                    obj: Obj::Tty(end),
+                    rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONTROL,
+                    badge: 0,
+                })
+            });
+            f.x[1] = sh;
+            mh
+        }
+        SYS_TTY_CONTROL => match cap_of(a0) {
+            Some(Cap {
+                obj: Obj::Tty(end),
+                rights,
+                ..
+            }) if rights & (ipc::R_SEND | ipc::R_RECV | ipc::R_CONTROL) != 0 => {
+                end.control(rights, a1, a2)
+            }
+            Some(_) => ENOTTY,
+            None => EBADF,
+        },
         SYS_CONSOLE_CAP => {
             // a0 = 0 for input, 1 for output. Neither can be made from nothing: the result is a copy
             // of a capability for it that the caller already holds and may pass on (R_GRANT), and
@@ -1488,7 +1542,7 @@ fn dispatch(f: &mut Frame) {
             }
         }
         SYS_STREAM_WRITE => {
-            // a0 = stream capability (pipe write end or console output), a1/a2 = data, a3 = timeout
+            // a0 = stream capability (pipe write end, terminal or console output), a1/a2 = data, a3 = timeout
             // in ms (0 = do not wait, u64::MAX = forever). Returns how many bytes were taken (at
             // least 1 for a non-empty write; a pipe may take less than offered) or a negative error:
             // EPIPE when nobody reads the pipe any more.
@@ -1506,10 +1560,10 @@ fn dispatch(f: &mut Frame) {
                 Err(e) => return f.x[0] = e,
             };
             let (a2, _io) = crate::mm::heap::io_len(a2);
-            let Some(data) = user_read(a1, a2) else {
+            let Some(mut data) = user_read(a1, a2) else {
                 return f.x[0] = EFAULT;
             };
-            match &cap.obj {
+            let r = match &cap.obj {
                 Obj::Pipe(end) if end.is_write() => {
                     if data.is_empty() {
                         return f.x[0] = 0;
@@ -1522,16 +1576,21 @@ fn dispatch(f: &mut Frame) {
                         Err(crate::pipe::PipeError::Closed) => EBADF,
                     }
                 }
+                Obj::Tty(_) if data.is_empty() => 0,
+                Obj::Tty(end) => end.write(&data, deadline).map_or_else(|e| e, |n| n as u64),
                 Obj::Console(ipc::Console::Out) => {
                     crate::console::write_bytes(&data);
                     a2
                 }
                 _ => EBADF,
-            }
+            };
+            wipe(&mut data);
+            r
         }
         SYS_STREAM_READ => {
-            // a0 = stream capability (pipe read end or console input), a1/a2 = buffer, a3 = timeout.
-            // Returns the number of bytes, 0 at end of file (pipes only), or a negative error.
+            // a0 = stream capability (pipe read end, terminal or console input), a1/a2 = buffer, a3 =
+            // timeout. Returns the number of bytes, 0 at end of file (not for the console), or a
+            // negative error.
             let Some(cap) = cap_of(a0) else {
                 return f.x[0] = EBADF;
             };
@@ -1559,6 +1618,10 @@ fn dispatch(f: &mut Frame) {
                         Err(_) => return f.x[0] = EBADF,
                     }
                 }
+                Obj::Tty(end) => match end.read(&mut data, deadline) {
+                    Ok(n) => n,
+                    Err(e) => return f.x[0] = e,
+                },
                 Obj::Console(ipc::Console::In) => match crate::console::read(&mut data, deadline) {
                     Ok(n) => n,
                     Err(crate::console::ReadError::Lost) => return f.x[0] = EOVERFLOW,
@@ -1567,10 +1630,9 @@ fn dispatch(f: &mut Frame) {
                 },
                 _ => return f.x[0] = EBADF,
             };
-            if !user_write(a1, &data[..n]) {
-                return f.x[0] = EFAULT;
-            }
-            n as u64
+            let copied = user_write(a1, &data[..n]);
+            wipe(&mut data);
+            if copied { n as u64 } else { EFAULT }
         }
         SYS_SHM_MAP_EXACT => {
             let Some(Cap {
@@ -2376,6 +2438,7 @@ fn restartable(call: u64) -> bool {
             | SYS_ACCEPT
             | SYS_SOCK_SEND
             | SYS_SOCK_RECV
+            | SYS_TTY_CONTROL
     )
 }
 
