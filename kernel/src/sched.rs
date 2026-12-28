@@ -599,7 +599,7 @@ pub enum SpawnFail {
     Quota(Refused),
     /// The spawning process has been killed; it must not leave a child behind.
     Killed,
-    /// The group it chose for its children ([set_child_group]) is not in its session any more.
+    /// It may not join its children to the group it chose any more ([set_child_group]).
     NoGroup,
 }
 
@@ -960,7 +960,7 @@ fn spawn_inner(
                 // looked at again: the group may be gone since it was chosen, and its first process may
                 // have started a session under the same number
                 if let jobctl::ChildGroup::Join(group) = p.child_group
-                    && !group_exists(&s, p.id, group, p.session)
+                    && !may_start_in(&s, &place(p), group)
                 {
                     return Err((SpawnFail::NoGroup, caps));
                 }
@@ -1935,6 +1935,12 @@ pub fn has_group(group: u32) -> bool {
     })
 }
 
+/// The id of the process or thread that was started last. Every later one has a higher id: they are counted
+/// up, and the kernel stops (overflow-checks) rather than use one again.
+pub fn newest_id() -> u32 {
+    without_irq(|| SCHED.lock().next_id - 1)
+}
+
 /// Is there a process `id` that has not ended?
 pub fn is_alive(id: u32) -> bool {
     without_irq(|| processes(&SCHED.lock()).any(|p| p.id == id))
@@ -1974,10 +1980,20 @@ fn group_exists(s: &Sched, caller: u32, group: u32, session: u32) -> bool {
             .any(|e| e.parent == caller && e.group == group && e.session == session)
 }
 
-/// Puts the calling process or a child of it into `group` ([jobctl::may_set_group]). None: there is no
+/// What job control looks at in the processes that have ended and that their parents have not waited for.
+fn unwaited(s: &Sched) -> impl Iterator<Item = jobctl::Process> + '_ {
+    s.exits.iter().map(|e| jobctl::Process {
+        id: e.child,
+        parent: Some(e.parent),
+        group: e.group,
+        session: e.session,
+    })
+}
+
+/// Puts the calling process or a child of it into `group` ([jobctl::set_group]). None: there is no
 /// such process.
 pub fn set_group(target: u32, group: u32) -> Option<Result<(), jobctl::Refused>> {
-    without_irq(|| {
+    let (r, founded) = without_irq(|| {
         let mut s = SCHED.lock();
         let caller = place(&s.threads[leader_of(&s, s.current())]);
         let i = s
@@ -1985,12 +2001,26 @@ pub fn set_group(target: u32, group: u32) -> Option<Result<(), jobctl::Refused>>
             .iter()
             .position(|t| t.id == target && is_process(t))?;
         let (to, running) = (place(&s.threads[i]), s.threads[i].execed);
-        let exists = group_exists(&s, caller.id, group, caller.session);
-        let r = jobctl::may_set_group(&caller, &to, running, group, exists);
+        let r = jobctl::set_group(&caller, &to, running, group, processes(&s), unwaited(&s));
         if r.is_ok() {
             s.threads[i].group = group;
         }
-        Some(r)
+        Some((r.map(|_| ()), (r == Ok(true)).then_some(to)))
+    })?;
+    if let Some(was) = founded {
+        crate::tty::group_founded(was.session, was.group, group);
+    }
+    Some(r)
+}
+
+/// The calling process for a terminal: its place, and, while it is a forked copy that has not called exec,
+/// the group of its parent, whose program it runs.
+pub fn own_place_and_parents() -> (jobctl::Process, Option<u32>) {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let t = &s.threads[leader_of(&s, s.current())];
+        let me = place(t);
+        (me, jobctl::parents_group(&me, t.execed, processes(&s)))
     })
 }
 
@@ -2010,15 +2040,21 @@ pub fn start_session() -> Result<u32, jobctl::Refused> {
     })
 }
 
-/// Chooses the group of the children that the calling process spawns from now on. False: the group
-/// to join is not in its session.
+/// May the process `p` start its children in `group` ([jobctl::may_join])?
+fn may_start_in(s: &Sched, p: &jobctl::Process, group: u32) -> bool {
+    let kin = jobctl::is_kin(p.id, group, p.session, processes(s), unwaited(s));
+    jobctl::may_join(p.group, p.session, group, kin)
+}
+
+/// Chooses the group of the children that the calling process spawns from now on. False: it may not
+/// join them to that group.
 pub fn set_child_group(choice: jobctl::ChildGroup) -> bool {
     without_irq(|| {
         let mut s = SCHED.lock();
         let l = leader_of(&s, s.current());
         let me = place(&s.threads[l]);
         if let jobctl::ChildGroup::Join(group) = choice
-            && !group_exists(&s, me.id, group, me.session)
+            && !may_start_in(&s, &me, group)
         {
             return false;
         }

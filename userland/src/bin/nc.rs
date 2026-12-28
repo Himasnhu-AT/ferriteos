@@ -32,7 +32,7 @@ fn dump(h: u64) -> u64 {
         if n == 0 {
             return total;
         }
-        write(1, &buf[..n as usize]);
+        print_bytes(&buf[..n as usize]);
         total += n as u64;
     }
 }
@@ -40,6 +40,7 @@ fn dump(h: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    stdio::attach();
     let Ok(a) = args(ptr, len) else { usage() };
     if a.get(0) == Some("-l") {
         let (Some(port), 2) = (a.get(1).and_then(parse_port), a.len()) else {

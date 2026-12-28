@@ -268,6 +268,7 @@ fn opt_error(e: OptError) -> ! {
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    stdio::attach();
     let Ok(a) = args(ptr, len) else { usage() };
     let opts = match wget_opts::parse(a.iter()) {
         Ok(o) => o,
@@ -467,7 +468,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let mut done = false;
     let account = |chunk: &[u8], body: &mut Body, crc: &mut u32| -> bool {
         if show {
-            write(1, chunk);
+            print_bytes(chunk);
         }
         *crc = crc32(*crc, chunk);
         match body.feed(chunk.len()) {

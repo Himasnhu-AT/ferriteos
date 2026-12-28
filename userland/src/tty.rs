@@ -1,7 +1,7 @@
 //! Terminals: a pair of handles whose bytes are moved with [crate::stream_read] and
 //! [crate::stream_write]. The functions return 0 or more, or a negative error.
 use crate::{SYS_TTY_CONTROL, SYS_TTY_OPEN, syscall, syscall2};
-pub use termios::{Termios, Winsize, cc, iflag, lflag, oflag};
+pub use termios::{Keys, RESET, Termios, Winsize, cc, iflag, lflag, oflag};
 
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
@@ -34,6 +34,24 @@ pub fn open(columns: u16, rows: u16) -> Result<(u64, u64), i64> {
     } else {
         Ok((master as u64, slave as u64))
     }
+}
+
+/// A terminal for a session whose keyboard and screen this process has: like [open], but with ends of
+/// lines as the programs write them. The console and the desktop's window begin a new line at an LF.
+pub fn open_session(columns: u16, rows: u16) -> Result<(u64, u64), i64> {
+    let (master, slave) = open(columns, rows)?;
+    let done = settings(slave).and_then(|mut s| {
+        s.output &= !oflag::ONLCR;
+        match set(slave, &s, When::Now) {
+            0 => Ok((master, slave)),
+            e => Err(e),
+        }
+    });
+    if done.is_err() {
+        crate::cap_close(master);
+        crate::cap_close(slave);
+    }
+    done
 }
 
 /// Any request, with a number or the address of what is read or written as its argument.

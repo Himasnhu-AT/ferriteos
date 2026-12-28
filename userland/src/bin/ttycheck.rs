@@ -15,13 +15,29 @@ use scenes::*;
 /// As in jobcheck, every scenario is the first process of a sandbox job and of a session.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
-pub extern "C" fn _start(_: usize, _: usize) -> ! {
+pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
+    let Ok(a) = args(ptr, len) else { exit(100) };
+    if let (Some(what), Some(Ok(h))) = (a.get(0), a.get(1).map(str::parse)) {
+        // a process of a scenario called exec, see [becomes]
+        HANDLES[1].store(h, SeqCst);
+        match what {
+            "tries" => tries_everything(),
+            "founds, and tries at the prompt" => tries_with_a_claim(true),
+            "founds, and tries later" => tries_with_a_claim(false),
+            _ => founds_its_group(),
+        }
+        exit(OK)
+    }
     share_a_page();
     scenario("lines, echo and settings", lines);
     scenario("a long text through a terminal", long_text);
     scenario("the keys that send signals", keys);
     scenario("a program that floods its output", flood);
     scenario("the background", background);
+    scenario("what a command left running", left_running);
+    scenario("a shell that a program starts", inner_shell);
+    scenario("shells inside shells", shells_in_shells);
+    scenario("a stop that crosses with the shell", crossing_stop);
     scenario("a stopped reader and the next one", stopped_reader);
     scenario("waits that are cut short", waits);
     scenario("two at the master", two_at_the_master);
@@ -42,6 +58,7 @@ const ENOTTY: i64 = -25;
 const EMFILE: i64 = -24;
 const ENOMEM: i64 = -12;
 const EIO: i64 = -5;
+const EUSERS: i64 = -87;
 
 /// The handles of the terminal of a scenario. A process that is forked has the same ones.
 static HANDLES: [AtomicU64; 2] = [const { AtomicU64::new(NO_CAP) }; 2];
@@ -435,7 +452,7 @@ fn background() -> ! {
         send_to(pid, SIGKILL);
         expect(pid, 0, ChildEvent::Ended(137), "SIGKILL");
     }
-    // one that does not listen gets an error for a read, and may change things
+    // one that does not listen gets an error for a read, and may change things while it is a copy of the shell
     let pid = job(|| {
         for sig in [SIGTTIN, SIGTTOU] {
             check(sigaction(sig, SIG_IGN, 0) >= 0, "sigaction failed");
@@ -487,6 +504,268 @@ fn background() -> ! {
     word(5).store(1, SeqCst);
     passes(word(6), 0, "the orphan waits");
     check(word(6).load(SeqCst) == 1, "an orphan did not get EIO");
+    exit(OK)
+}
+
+/// Runs this program anew, for `what` with the terminal. A process that called exec is no copy of the shell.
+fn becomes(what: &str) -> ! {
+    exec_embedded("ttycheck", &[what, decimal(slave(), &mut [0; 20])]);
+    check(false, "cannot exec");
+    exit(1)
+}
+
+/// In the background, with a handle that has every right: tries all that would let it read what is typed for
+/// others.
+fn tries_everything() {
+    let set = Termios::default();
+    let mut b = [0u8; 32];
+    for sig in [SIGTTIN, SIGTTOU] {
+        check(sigaction(sig, SIG_IGN, 0) >= 0, "sigaction failed");
+    }
+    // from its group, and from one of its own
+    for new in [false, true] {
+        check(!new || setpgid(0, 0) == 0, "cannot start a group");
+        for (group, what) in [
+            (getsid(0), "joined the shell"),
+            (tty::foreground(slave()), "joined the foreground"),
+        ] {
+            check(group > 0 && group != getpgid(0), "it is there already");
+            check(setpgid(0, group) == EPERM, what);
+            check(spawn_into(group) == EPERM, what);
+        }
+        let own = getpgid(0);
+        for (r, what) in [
+            (
+                tty::set_foreground(slave(), own),
+                "put itself in the foreground",
+            ),
+            (tty::set(slave(), &set, When::Now), "changed the settings"),
+            (
+                tty::set_size(slave(), Winsize::default()),
+                "changed the size",
+            ),
+            (tty::flush(slave(), 0), "threw the input away"),
+            (stream_read(slave(), &mut b, 0), "read the input"),
+        ] {
+            check(r == EIO, what);
+        }
+    }
+}
+
+/// A program that starts a group of its own while its job has the terminal, and has a claim to it for as
+/// long. It tries when the shell has the terminal back, or when the next job has it.
+fn tries_with_a_claim(at_the_prompt: bool) {
+    let was = getpgid(0);
+    check(setpgid(0, 0) == 0, "cannot start a group");
+    let t0 = uptime_ms();
+    loop {
+        let now = tty::foreground(slave());
+        if (now == getsid(0)) == at_the_prompt && now != was {
+            break;
+        }
+        check(uptime_ms() < t0 + SOON, "the terminal goes nowhere");
+        sleep_ms(5);
+    }
+    tries_everything()
+}
+
+/// Commands left processes behind, or go on in the background: copies that have not called exec, of the shell
+/// and of a program; what these start; programs with a group that was founded while they could. They get
+/// nothing of what is typed for the shell and for the next command, a password for example, and cannot
+/// switch the echo on for it.
+fn left_running() -> ! {
+    terminal();
+    job(|| {
+        for round in 0..2 {
+            passes(word(2), round, "the shell does not go on");
+            tries_everything();
+            word(4).store(round + 1, SeqCst);
+        }
+        exit(OK)
+    });
+    let command = foreground_job(|| {
+        until_foreground();
+        child(|| {
+            let founders = [
+                child(|| becomes("founds, and tries at the prompt")),
+                child(|| becomes("founds, and tries later")),
+            ];
+            let t0 = uptime_ms();
+            while founders.iter().any(|&f| getpgid(f) != f) {
+                check(uptime_ms() < t0 + SOON, "a group is not founded");
+                sleep_ms(5);
+            }
+            word(1).store(1, SeqCst);
+            for (round, founder) in (0..).zip(founders) {
+                passes(word(2), round, "the shell does not go on");
+                let copy = child(|| {
+                    tries_everything();
+                    exit(OK)
+                });
+                expect(copy, 0, ChildEvent::Ended(OK as i64), "a copy of it");
+                let pid = child(|| becomes("tries"));
+                expect(pid, 0, ChildEvent::Ended(OK as i64), "a child of it");
+                expect(founder, 0, ChildEvent::Ended(OK as i64), "a founder");
+                tries_everything();
+                word(3).store(round + 1, SeqCst);
+            }
+            exit(OK)
+        });
+        passes(word(1), 0, "a child does not run");
+        exit(OK)
+    });
+    expect(command, 0, ChildEvent::Ended(OK as i64), "the command");
+    back_to_the_shell();
+    let pid = job(|| becomes("tries"));
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "in the background");
+    types(b"for the ");
+    word(2).store(1, SeqCst);
+    passes(word(3), 0, "what was left does not run");
+    passes(word(4), 0, "a copy of the shell does not run");
+    types(b"shell\n");
+    reads(b"for the shell\n", "the shell's line");
+    is_untouched(&Termios::default());
+    shows(b"for the shell\r\n", "the echo of the line");
+    word(1).store(0, SeqCst);
+    let next = foreground_job(reads_without_echo);
+    passes(word(1), 0, "the next command does not run");
+    types(b"for the ");
+    word(2).store(2, SeqCst);
+    passes(word(3), 1, "what was left does not run");
+    passes(word(4), 1, "a copy of the shell does not run");
+    types(b"job\n");
+    expect(next, 0, ChildEvent::Ended(OK as i64), "the next command");
+    shows(b"", "the line was echoed");
+    exit(OK)
+}
+
+/// Nobody has changed the terminal since its settings became `set`.
+fn is_untouched(set: &Termios) {
+    check(tty::settings(slave()) == Ok(*set), "the settings changed");
+    let size = tty::size(slave()).map(|s| (s.rows, s.columns));
+    check(size == Ok((24, 80)), "the size changed");
+}
+
+/// Reads a line as a program that asks for a password does.
+fn reads_without_echo() -> ! {
+    until_foreground();
+    let mut quiet = Termios::default();
+    quiet.local &= !lflag::ECHO;
+    check(
+        tty::set(slave(), &quiet, When::Now) == 0,
+        "cannot switch the echo off",
+    );
+    word(1).store(1, SeqCst);
+    reads(b"for the job\n", "the job read something else");
+    is_untouched(&quiet);
+    exit(OK)
+}
+
+/// Every job lends the terminal to the next one, up to the 16 groups that it is lent through. The last one
+/// cannot, and keeps it, until the shell takes it back from all of them.
+fn shells_in_shells() -> ! {
+    const JOBS: usize = 16;
+    terminal();
+    for i in 0..JOBS {
+        let pid = job(|| {
+            passes(word(1), 0, "the others do not start");
+            let me = getpgid(0);
+            let i = (0..JOBS).find(|i| word(10 + i).load(SeqCst) as i64 == me);
+            let Some(next) = i.map(|i| i + 1).filter(|&next| next < JOBS) else {
+                naps() // the one too many
+            };
+            until_foreground();
+            let r = tty::set_foreground(slave(), pid_in(10 + next));
+            // with the shell and the next one it would be this many groups
+            let want = if next + 2 <= 16 { 0 } else { EUSERS };
+            check(r == want, "the 17th group, or not the 16th, is refused");
+            if want != 0 {
+                check(tty::foreground(slave()) == me, "the terminal is gone");
+                word(2).store(1, SeqCst);
+            }
+            naps()
+        });
+        word(10 + i).store(pid as u64, SeqCst);
+    }
+    let first = pid_in(10);
+    check(
+        tty::set_foreground(slave(), first) == 0,
+        "cannot set the foreground",
+    );
+    word(1).store(1, SeqCst);
+    passes(word(2), 0, "the terminal does not come to the last one");
+    back_to_the_shell();
+    for i in 0..JOBS {
+        send_to(pid_in(10 + i), SIGKILL);
+    }
+    exit(OK)
+}
+
+/// A shell that a program starts puts itself in a group of its own and takes the terminal, until it ends.
+fn inner_shell() -> ! {
+    terminal();
+    let command = foreground_job(|| {
+        until_foreground();
+        let shell = child(|| becomes("founds"));
+        expect(shell, 0, ChildEvent::Ended(OK as i64), "the inner shell");
+        reads(b"for the program\n", "the terminal did not come back");
+        exit(OK)
+    });
+    types(b"for the inner shell\nfor the program\n");
+    expect(command, 0, ChildEvent::Ended(OK as i64), "the program");
+    exit(OK)
+}
+
+fn founds_its_group() {
+    let was = getpgid(0);
+    check(sigaction(SIGTTOU, SIG_IGN, 0) >= 0, "sigaction failed");
+    check(setpgid(0, 0) == 0, "cannot start a group");
+    let own = getpgid(0);
+    check(
+        own != was && tty::set_foreground(slave(), own) == 0,
+        "cannot take the terminal",
+    );
+    reads(b"for the inner shell\n", "the line of the inner shell");
+    check(
+        tty::set_foreground(slave(), was) == 0,
+        "cannot give it back",
+    );
+    check(
+        tty::set_foreground(slave(), own) == EIO,
+        "took it a second time",
+    );
+}
+
+/// The job reads just when the shell gives it the terminal. Stopped or not, it goes on.
+fn crossing_stop() -> ! {
+    terminal();
+    for i in 0..60 {
+        word(1).store(0, SeqCst);
+        let pid = job(|| {
+            word(1).store(1, SeqCst);
+            reads(b"for the job\n", "the job read something else");
+            exit(OK)
+        });
+        while word(1).load(SeqCst) == 0 {
+            core::hint::spin_loop();
+        }
+        for turn in 0..i * 40 {
+            core::hint::black_box(turn);
+        }
+        check(
+            tty::set_foreground(slave(), pid) == 0,
+            "cannot set the foreground",
+        );
+        send_to(pid, SIGCONT);
+        types(b"for the job\n");
+        expect(
+            pid,
+            0,
+            ChildEvent::Ended(OK as i64),
+            "a job that was continued",
+        );
+        back_to_the_shell();
+    }
     exit(OK)
 }
 

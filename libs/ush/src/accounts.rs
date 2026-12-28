@@ -128,7 +128,28 @@ fn new_password<P: Procs>(sys: &mut P, who: &str) -> Option<String> {
     Some(first)
 }
 
-pub(crate) fn useradd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
+/// Did a ^C come while the login service was asked something? Then nothing more is asked, and the rest of the
+/// command line does not run.
+fn stopped<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str) -> bool {
+    sh.stop |= sys.interrupted();
+    if sh.stop {
+        Shell::err(sys, who, "nothing was changed");
+    }
+    sh.stop
+}
+
+/// Runs one of the three (see [crate::builtins::changes_accounts]).
+pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[String]) -> i32 {
+    let status = match name {
+        "useradd" => useradd(sh, sys, args),
+        "userdel" => userdel(sh, sys, args),
+        _ => passwd(sh, sys, args),
+    };
+    sys.asked(status == 0);
+    status
+}
+
+fn useradd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     let name = match name_arg(sys, "useradd", args) {
         Ok(n) => n,
         Err(status) => return status,
@@ -174,7 +195,7 @@ pub(crate) fn useradd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) ->
     }
 }
 
-pub(crate) fn userdel<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
+fn userdel<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     let name = match name_arg(sys, "userdel", args) {
         Ok(n) => n,
         Err(status) => return status,
@@ -226,7 +247,7 @@ fn confirm<P: Procs>(sys: &mut P, user: &str) -> bool {
     false
 }
 
-pub(crate) fn passwd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
+fn passwd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     let user: &str = match args {
         [] => "",
         [name] if !name.is_empty() && name.len() <= MAX_USER => name,
@@ -242,14 +263,21 @@ pub(crate) fn passwd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> 
     // root is not asked for its own password before it changes another's
     let root = matches!(sys.whoami(), Ok((0, _)));
     let own = user.is_empty() || user == "root" || !root;
-    if own && !confirm(sys, user) {
-        return 1;
+    // what was said a moment ago must not be good for whoever types the next line here. If the login
+    // service does not answer, it runs out by itself
+    let withdraw = |sys: &mut P| drop(ask(sys, &Request::Withdraw));
+    if own {
+        if !confirm(sys, user) {
+            return 1;
+        }
+        if stopped(sh, sys, "passwd") {
+            withdraw(sys);
+            return 1;
+        }
     }
     let Some(password) = new_password(sys, "passwd") else {
         if own {
-            // what was said a moment ago must not be good for whoever types the next line here. If the
-            // login service does not answer, it runs out by itself
-            let _ = ask(sys, &Request::Withdraw);
+            withdraw(sys);
         }
         return 1;
     };
@@ -261,6 +289,11 @@ pub(crate) fn passwd<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> 
     if matches!(answer, Ok((Status::ConfirmFirst, _))) {
         if !confirm(sys, user) {
             wipe(password);
+            return 1;
+        }
+        if stopped(sh, sys, "passwd") {
+            wipe(password);
+            withdraw(sys);
             return 1;
         }
         answer = ask(sys, &new);

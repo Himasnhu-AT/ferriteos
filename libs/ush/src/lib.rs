@@ -77,6 +77,7 @@ pub type E = i32;
 pub type Res<T> = Result<T, E>;
 
 pub const ESRCH: E = -3;
+/// A signal came while the shell waited.
 pub const EINTR: E = -4;
 pub const E2BIG: E = -7;
 pub const ECHILD: E = -10;
@@ -85,6 +86,8 @@ pub const ENOMEM: E = -12;
 pub const EFAULT: E = -14;
 pub const EPIPE: E = -32;
 pub const ERANGE: E = -34;
+/// The terminal cannot be lent to one more shell or job inside the others.
+pub const EUSERS: E = -87;
 pub const ETIMEDOUT: E = -110;
 /// A utility that needs the file service was started without a session.
 pub const ENOSESSION: E = -107;
@@ -101,6 +104,7 @@ pub fn errmsg(e: E) -> &'static str {
         EFAULT => "bad address",
         EPIPE => "broken pipe",
         ERANGE => "buffer too small",
+        EUSERS => "too many shells inside each other",
         ETIMEDOUT => "timed out",
         ENOSESSION => "no file-service session",
         -27 => "line too long",
@@ -159,6 +163,37 @@ pub trait Sys {
     fn sleep_ms(&mut self, ms: u64) -> Res<()>;
 }
 
+/// A program that `run` starts.
+pub enum Program {
+    /// One of the kernel's built-in set.
+    Named(String),
+    /// The bytes of an executable file.
+    File(Vec<u8>),
+}
+
+/// What one of the standard streams of a program is.
+pub enum Stream<'a, T> {
+    Terminal,
+    /// The end of the input at once.
+    Nothing,
+    Pipe(&'a T),
+}
+
+impl<T> Clone for Stream<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Stream<'_, T> {}
+
+/// The standard streams of a program.
+pub struct Stdio<'a, Rd, Wr> {
+    pub stdin: Stream<'a, Rd>,
+    pub stdout: Stream<'a, Wr>,
+    pub stderr: Stream<'a, Wr>,
+}
+
 /// What the shell needs on top of [Sys]: processes, pipes and the console.
 pub trait Procs: Sys {
     /// Read end of a pipe.
@@ -170,24 +205,40 @@ pub trait Procs: Sys {
     /// The (uid, gid) the file service says this shell acts as.
     fn whoami(&mut self) -> Res<(u32, u32)>;
     /// Prints `prompt` and reads a line that is not shown while it is typed and not remembered. None
-    /// if it was given up (^C, ^D). ENOSYS where there is no terminal, EINVAL for a line with
-    /// characters that cannot be used.
+    /// if it was given up: with ^D, or with ^C, also one from before the question, and then
+    /// [Procs::interrupted] is true. ENOSYS where there is no terminal, EINVAL for a line with
+    /// characters that cannot be used. What is typed afterwards is not shown either, until
+    /// [Procs::asked].
     fn hidden_line(&mut self, _prompt: &str) -> Res<Option<String>> {
         Err(ENOSYS)
     }
+    /// The built-in that may have asked with [Procs::hidden_line] has ended. If it did not do its work,
+    /// what has been typed since is thrown away: it can be the answer to a question that did not come, a
+    /// new password, and must not become a command that is shown and remembered.
+    fn asked(&mut self, _worked: bool) {}
     /// Puts a session's request to the login service and returns the status and value of its reply.
     /// ENOSYS in a shell that was given no way to it.
     fn change_account(&mut self, _request: &authproto::Request) -> Res<(authproto::Status, u64)> {
         Err(ENOSYS)
     }
-    /// Starts a program of the kernel's built-in set with these arguments (already checked against
-    /// the limits of [spawnargs]); returns its pid.
-    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
-    /// Starts the executable `image` (the bytes of a program file) as a process of its own.
-    /// `argv[0]` is the file's absolute path; the program receives the arguments after it. Returns
-    /// its pid.
-    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String]) -> Res<u64>;
-    /// Waits for any child: (pid, exit status). ECHILD when there is none.
+    /// Starts a program with these arguments (already checked against the limits of [spawnargs]) and
+    /// streams; returns its pid. For a file `args[0]` is its absolute path, and the program receives the
+    /// arguments after it.
+    fn start_program(
+        &mut self,
+        program: Program,
+        args: &[String],
+        io: Stdio<Self::Rd, Self::Wr>,
+    ) -> Res<u64>;
+    /// The processes started from now on, up to [Procs::job_started], are one job: what is typed at the
+    /// terminal, ^C included, is for them if it is in the `foreground`.
+    fn new_job(&mut self, foreground: bool);
+    fn job_started(&mut self);
+    /// The shell has waited for its job in the foreground: the terminal is the shell's again.
+    fn job_done(&mut self);
+    /// Was ^C typed while no job was in the foreground, since the last time this was asked?
+    fn interrupted(&mut self) -> bool;
+    /// Waits for any child: (pid, exit status). ECHILD when there is none; EINTR if ^C was typed.
     fn wait_any(&mut self) -> Res<(u64, i64)>;
     /// Like [Procs::wait_any] but never blocks: None if no child has exited yet (or there is none).
     fn try_wait_any(&mut self) -> Res<Option<(u64, i64)>>;
@@ -219,6 +270,8 @@ pub(crate) const BULK: usize = fsproto::wire::BUF_SIZE;
 pub(crate) const SCRIPT_MAX: usize = 64 * 1024;
 /// Most bytes a `$(...)` can print: what the arguments of a command can hold.
 pub const SUBST_MAX: usize = spawnargs::MAX_BYTES;
+/// The status of a command that ^C ended. The commands after it do not run.
+pub const INTERRUPTED: i32 = 130;
 /// Most commands in one pipeline.
 pub const STAGES_MAX: usize = 32;
 /// Most bytes of expanded words the shell holds at a time: those of one pipeline and, while a
@@ -277,8 +330,22 @@ struct Plan {
 }
 
 impl Plan {
+    /// Does the shell do it itself? It starts the program of a `run`.
     fn is_builtin(&self) -> bool {
-        builtins::is_builtin(&self.name)
+        builtins::is_builtin(&self.name) && !self.is_run()
+    }
+
+    fn is_run(&self) -> bool {
+        self.name == "run"
+    }
+
+    /// What the user calls it.
+    fn label(&self) -> &str {
+        if self.is_run() {
+            &self.args[0]
+        } else {
+            &self.name
+        }
     }
 }
 
@@ -291,6 +358,8 @@ pub struct Shell {
     pub last_bg: Option<u64>,
     /// Set by `exit`.
     pub exit: Option<i32>,
+    /// ^C was typed: nothing more of the line runs, nor of the script it runs.
+    stop: bool,
     /// Deepest nesting of `sh FILE`.
     pub max_depth: u32,
     /// Shell variables (`NAME=value`, `$NAME`): never exported to programs, which have no environment.
@@ -332,6 +401,7 @@ impl Shell {
             status: 0,
             last_bg: None,
             exit: None,
+            stop: false,
             max_depth: 4,
             vars: Vec::new(),
             children: Vec::new(),
@@ -487,15 +557,21 @@ impl Shell {
         let mut status = self.status;
         for (n, line) in text.lines().enumerate() {
             status = self.run_line_at(sys, Some((name, n + 1)), line);
-            if self.exit.is_some() {
+            if self.exit.is_some() || self.stop {
                 break;
             }
         }
         status
     }
 
-    /// Runs one command line and returns its status (also stored in `self.status`).
+    /// Runs one command line and returns its status (also stored in `self.status`). A ^C that was typed
+    /// since the last [Procs::interrupted] is for this line: nothing of it runs.
     pub fn run_line<P: Procs>(&mut self, sys: &mut P, line: &str) -> i32 {
+        self.stop = sys.interrupted();
+        if self.stop {
+            self.status = INTERRUPTED;
+            return INTERRUPTED;
+        }
         self.run_line_at(sys, None, line)
     }
 
@@ -526,7 +602,11 @@ impl Shell {
             };
             if run {
                 self.status = self.run_pipeline(sys, &item.pipe, item.conn == Conn::Bg);
-                if self.exit.is_some() {
+                self.stop |= sys.interrupted();
+                if self.stop {
+                    self.status = INTERRUPTED;
+                }
+                if self.exit.is_some() || self.stop {
                     break;
                 }
             }
@@ -740,8 +820,11 @@ impl Shell {
                 }
             }
         }
+        if self.stop {
+            return INTERRUPTED; // in a `$(...)`
+        }
         let name = stages[0].args[0].as_str();
-        let unfit = matches!(name, "run" | "bg") || builtins::changes_accounts(name);
+        let unfit = name == "bg" || builtins::changes_accounts(name);
         if self.capture.is_some() && (bg || unfit) {
             let what = if bg { "&" } else { name };
             Self::err(
@@ -770,8 +853,22 @@ impl Shell {
                 return 127;
             }
         }
-        if alone && stages[0].redirs.is_empty() && builtins::is_builtin(&stages[0].args[0]) {
-            let s = &stages[0];
+        let bg = if stages[0].args[0] == "bg" {
+            if let Err(why) = builtins::check_run("bg", &stages[0].args[1..]) {
+                Self::err(sys, "bg", &why);
+                return 2;
+            }
+            stages[0].args[0] = "run".into();
+            true
+        } else {
+            bg
+        };
+        if alone
+            && let s = &stages[0]
+            && s.redirs.is_empty()
+            && s.args[0] != "run"
+            && builtins::is_builtin(&s.args[0])
+        {
             return builtins::run(self, sys, &s.args[0], &s.args[1..]);
         }
         // every command is planned, and every file it names opened once, before the first built-in runs:
@@ -860,6 +957,9 @@ impl Shell {
         let stderr = plan_stderr(&targets, output.as_ref().map(|o| o.0.as_str()))
             .map_err(|why| (2, "sh".into(), why))?;
         let builtin = builtins::is_builtin(&name);
+        if name == "run" {
+            builtins::check_run(&name, &args).map_err(|why| (2, name.clone(), why))?;
+        }
         let fs = (!builtin && utilspec::needs_fs(&name, &args))
             || input.is_some()
             || output.is_some()
@@ -892,15 +992,76 @@ impl Shell {
     }
 
     fn run_stages<P: Procs>(&mut self, sys: &mut P, plans: Vec<Plan>, bg: bool) -> i32 {
-        let n = plans.len();
-        let mut pids: Vec<u64> = Vec::new();
+        sys.new_job(!bg);
+        // the programs of the pipeline, and what copies between files and those that `run` starts
+        let (mut pids, mut helpers) = (Vec::new(), Vec::new());
+        let started = self.start_stages(sys, &plans, &mut pids, &mut helpers);
+        sys.job_started();
+        self.children.extend(pids.iter().chain(&helpers));
+        let status = match started {
+            Err(status) => {
+                let all = || pids.iter().chain(&helpers);
+                for pid in all() {
+                    let _ = sys.kill(*pid);
+                }
+                for pid in all() {
+                    let _ = self.wait_through(sys, *pid);
+                }
+                status
+            }
+            Ok(output) => {
+                if let Some(r) = output {
+                    // before waiting for the pipeline: it cannot end while the pipe is full
+                    self.capture_pipe(sys, &r);
+                    sys.close_rd(r);
+                }
+                let (Some(&last), Some(plan)) = (pids.last(), plans.last()) else {
+                    return 0;
+                };
+                if bg {
+                    self.last_bg = Some(last);
+                    let label = String::from(plan.label());
+                    self.say(sys, &format!("[{last}] {label}\n"));
+                    self.jobs.push((last, label));
+                    return 0;
+                }
+                let mut status = 0;
+                for pid in helpers.into_iter().chain(pids) {
+                    match self.wait_through(sys, pid) {
+                        Ok(code) => {
+                            status = status_of(code);
+                            self.stop |= status == INTERRUPTED;
+                        }
+                        Err(e) => {
+                            Self::err(sys, "sh", &format!("waiting for {pid}: {}", errmsg(e)));
+                            status = 1;
+                        }
+                    }
+                }
+                status
+            }
+        };
+        if !bg {
+            sys.job_done();
+        }
+        status
+    }
+
+    /// Starts the commands of a pipeline. Ok: the pipe that the last one prints to, if its output is
+    /// captured; Err: the status, after a message. What was started is in `pids` and `helpers` in both
+    /// cases.
+    fn start_stages<P: Procs>(
+        &mut self,
+        sys: &mut P,
+        plans: &[Plan],
+        pids: &mut Vec<u64>,
+        helpers: &mut Vec<u64>,
+    ) -> Result<Option<P::Rd>, i32> {
         let mut prev: Option<P::Rd> = None;
-        let mut failed = false;
         for (i, plan) in plans.iter().enumerate() {
             let name = plan.name.as_str();
-            let program = if plan.is_builtin() { "echo" } else { name };
             // the output of the last stage goes to the console, or to the shell for a `$(...)`
-            let last = i + 1 == n;
+            let last = i + 1 == plans.len();
             let (nrd, nwr) = if last && (self.capture.is_none() || plan.stage.stdout != Out::Cap) {
                 (None, None)
             } else {
@@ -912,23 +1073,24 @@ impl Shell {
                             "sh",
                             &format!("{name}: cannot create a pipe: {}", errmsg(e)),
                         );
-                        failed = true;
-                        break;
+                        if let Some(r) = prev {
+                            sys.close_rd(r);
+                        }
+                        return Err(1);
                     }
                 }
             };
             // a stage whose input or output is redirected to a file does not use the pipe on that side
-            let stdin = if plan.stage.stdin == In::Cap {
-                prev.as_ref()
+            let stdin = prev.as_ref().filter(|_| plan.stage.stdin == In::Cap);
+            let stdout = nwr.as_ref().filter(|_| plan.stage.stdout == Out::Cap);
+            let started = if plan.is_run() {
+                self.start_run(sys, plan, stdin, stdout, helpers)
+                    .map_err(|why| (2, "run", why))
             } else {
-                None
+                let program = if plan.is_builtin() { "echo" } else { name };
+                sys.start_util(program, &plan.stage, &plan.args, stdin, stdout)
+                    .map_err(|e| (1, "sh", format!("{name}: cannot start: {}", errmsg(e))))
             };
-            let stdout = if plan.stage.stdout == Out::Cap {
-                nwr.as_ref()
-            } else {
-                None
-            };
-            let started = sys.start_util(program, &plan.stage, &plan.args, stdin, stdout);
             // the shell's copies of the pipe ends go now, started or not: that is what lets a reader
             // see end of file and a writer see a broken pipe
             if let Some(r) = prev.take() {
@@ -937,56 +1099,123 @@ impl Shell {
             if let Some(w) = nwr {
                 sys.close_wr(w);
             }
-            prev = nrd;
             match started {
-                Ok(pid) => {
-                    self.children.push(pid);
-                    pids.push(pid);
+                Ok(pid) => pids.push(pid),
+                Err((status, who, why)) => {
+                    Self::err(sys, who, &why);
+                    if let Some(r) = nrd {
+                        sys.close_rd(r);
+                    }
+                    return Err(status);
                 }
-                Err(e) => {
-                    Self::err(sys, "sh", &format!("{name}: cannot start: {}", errmsg(e)));
-                    failed = true;
-                    break;
-                }
+            }
+            prev = nrd;
+        }
+        Ok(prev)
+    }
+
+    /// Starts the program of a `run`. It gets streams and no files: for each of them that is a file a
+    /// `cat` reads or writes it. Returns the pid of the program, or what is wrong with it.
+    fn start_run<P: Procs>(
+        &self,
+        sys: &mut P,
+        plan: &Plan,
+        stdin: Option<&P::Rd>,
+        stdout: Option<&P::Wr>,
+        helpers: &mut Vec<u64>,
+    ) -> Result<u64, String> {
+        let (program, args) = builtins::load(self, sys, &plan.args)?;
+        let stage = &plan.stage;
+        let files = [
+            matches!(stage.stdin, In::File(_)),
+            matches!(stage.stdout, Out::File { .. }),
+            matches!(stage.stderr, ErrOut::File { .. }),
+        ];
+        let mut pipes = [None, None, None];
+        let mut made = Ok(());
+        for (place, _) in pipes.iter_mut().zip(files).filter(|(_, file)| *file) {
+            match sys.pipe() {
+                Ok(ends) => *place = Some(ends),
+                Err(e) => made = Err(format!("cannot create a pipe: {}", errmsg(e))),
             }
         }
-        if let Some(r) = prev.take() {
-            // before waiting for the pipeline: it cannot end while the pipe is full
-            if !failed {
-                self.capture_pipe(sys, &r);
+        let started = made.and_then(|()| {
+            let mut cat = |sys: &mut P, stage: Stage, from: Option<&P::Rd>, to: Option<&P::Wr>| {
+                sys.start_util("cat", &stage, &[], from, to)
+                    .map(|pid| helpers.push(pid))
+                    .map_err(|e| format!("cat: cannot start: {}", errmsg(e)))
+            };
+            let copy = |stdin, stdout| Stage {
+                stands_for: None,
+                cwd: stage.cwd.clone(),
+                fs: true,
+                stdin,
+                stdout,
+                stderr: ErrOut::Cap,
+            };
+            let mut io = Stdio {
+                stdin: match stage.stdin {
+                    In::Null => Stream::Nothing,
+                    _ => stdin.map_or(Stream::Terminal, Stream::Pipe),
+                },
+                stdout: stdout.map_or(Stream::Terminal, Stream::Pipe),
+                stderr: Stream::Terminal,
+            };
+            if let Some((r, w)) = &pipes[0] {
+                cat(sys, copy(stage.stdin.clone(), Out::Cap), None, Some(w))?;
+                io.stdin = Stream::Pipe(r);
             }
+            if let Some((_, w)) = &pipes[1] {
+                io.stdout = Stream::Pipe(w);
+            }
+            match &pipes[2] {
+                Some((_, w)) => io.stderr = Stream::Pipe(w),
+                None if stage.stderr == ErrOut::ToOut => io.stderr = io.stdout,
+                None => {}
+            }
+            let pid = sys.start_program(program, &args, io).map_err(|e| {
+                let why = match e {
+                    ENOENT => "no such program",
+                    EINVAL => "not a program this system can run",
+                    e => errmsg(e),
+                };
+                format!("{}: {why}", plan.args[0])
+            })?;
+            let outputs = [
+                (&pipes[1], Some(stage.stdout.clone())),
+                (
+                    &pipes[2],
+                    match stage.stderr.clone() {
+                        ErrOut::File { path, append } => Some(Out::File { path, append }),
+                        _ => None,
+                    },
+                ),
+            ];
+            for (pipe, file) in outputs {
+                if let (Some((r, _)), Some(file)) = (pipe, file)
+                    && let Err(why) = cat(sys, copy(In::Cap, file), Some(r), None)
+                {
+                    helpers.push(pid);
+                    return Err(why);
+                }
+            }
+            Ok(pid)
+        });
+        for (r, w) in pipes.into_iter().flatten() {
             sys.close_rd(r);
+            sys.close_wr(w);
         }
-        if failed {
-            for pid in &pids {
-                let _ = sys.kill(*pid);
-            }
-            for pid in &pids {
-                let _ = self.wait_for(sys, *pid);
-            }
-            return 1;
-        }
-        let Some(&last) = pids.last() else {
-            return 0;
-        };
-        if bg {
-            self.last_bg = Some(last);
-            let label = plans[n - 1].name.clone();
-            self.say(sys, &format!("[{last}] {label}\n"));
-            self.jobs.push((last, label));
-            return 0;
-        }
-        let mut status = 0;
-        for pid in pids {
+        started
+    }
+
+    /// [Shell::wait_for] for the job in the foreground: only the job is told of a ^C.
+    fn wait_through<P: Procs>(&mut self, sys: &mut P, pid: u64) -> Res<i64> {
+        loop {
             match self.wait_for(sys, pid) {
-                Ok(code) => status = status_of(code),
-                Err(e) => {
-                    Self::err(sys, "sh", &format!("waiting for {pid}: {}", errmsg(e)));
-                    status = 1;
-                }
+                Err(EINTR) => {}
+                r => return r,
             }
         }
-        status
     }
 
     /// The status of a child that has exited and was collected but not yet waited for.
@@ -1039,13 +1268,12 @@ fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str
     let has = |list: &[Redir]| s.redirs.iter().any(|(r, _)| list.contains(r));
     let apart = !alone || !s.redirs.is_empty();
     match s.args[0].as_str() {
+        "run" => None,
         _ if bg => Some("cannot run in the background"),
         _ if has(&[Redir::ErrOut, Redir::ErrAppend, Redir::ErrToOut]) => {
             Some("cannot have its error messages redirected")
         }
-        "run" | "bg" if apart => {
-            Some("cannot be redirected or part of a pipeline (the program prints to the console)")
-        }
+        "bg" if apart => Some("cannot be redirected or part of a pipeline (write 'run NAME &')"),
         name if apart && builtins::changes_accounts(name) => Some(
             "cannot be redirected or part of a pipeline (it changes the accounts, and says so at the terminal)",
         ),

@@ -228,6 +228,38 @@ feeder() {
   await '$ ' && feed 'echo crlf\r\n'
   await '$ ' && feed 'echo one\necho two\n'
   await '$ '
+  # a program that reads the terminal gets edited lines, and ^D ends its input
+  await '$ ' && feed 'cat\n'
+  sleep 1
+  feed 'parroz\177t\n'
+  await 'parrot' && feed '\004'
+  await '$ ' && feed 'echo cat-status=$?\n'
+  # what is typed ahead behind a program is for the program, not the next command
+  await '$ ' && feed 'cat\ntyped-ahead for the program\n'
+  await 'typed-ahead for the program' && feed '\004'
+  # a program finds a terminal, and leaves it in a bad state
+  await '$ ' && feed 'run sandbox-probe terminal\n'
+  await '$ ' && feed 'echo terminal-status=$?\n'
+  # ^C ends a program that prints without end, and one that never reads while its input is full
+  await '$ ' && feed 'run sandbox-probe flood; echo not-reached\n'
+  await 'flood flood'
+  sleep 1
+  feed '\003'
+  await '$ ' && feed 'echo flood-status=$?\n'
+  await '$ ' && feed 'run sandbox-probe deaf\n'
+  await 'does not listen' && feed "$(printf '%07000d' 0)\n\003"
+  await '$ ' && feed 'echo deaf-status=$?\n'
+  # a program that has lost the terminal gets it again when it reads
+  await '$ ' && feed 'run sandbox-probe gives-away\n'
+  await 'the terminal is with the shell' && feed 'for the program\n'
+  await '$ ' && feed 'echo gives-away-status=$?\n'
+  # and a utility, which runs with a filter
+  await '$ ' && feed 'sleep 60000\n'
+  sleep 1
+  feed '\003'
+  await '$ ' && feed 'echo utility-status=$?\n'
+  # a program from a file is a part of a pipeline like any other
+  await '$ ' && feed 'run /bin/diskprog piped | cat > from-a-program; cat < from-a-program\n'
   # cursor keys, history and tab completion (escape sequences as a terminal sends them)
   await '$ ' && feed 'echo hist-one\n'
   await '$ ' && feed '\033[A\n'
@@ -285,7 +317,8 @@ fpid=$!
 wait "$qpid" || status=$?
 kill "$fpid" 2>/dev/null || true
 exec 3>&-
-out=$(cat "$log")
+# the output of the program that prints without end is some MiB
+out=$(grep -a -v '^flood flood' "$log")
 echo "$out"
 if [ -s "$dir/feeder.err" ]; then
   cat "$dir/feeder.err"
@@ -474,6 +507,18 @@ sh_line "down-restores-the-draft"
 [ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
 sh_line "cat: /nonexistent5: no such file or directory"
 sh_line "completed-a-command"
+# the terminal of the session: a program's lines, signals, streams
+[ "$(printf '%s\n' "$clean" | grep -cxF "parrot")" -eq 1 ] || { echo "boot test FAILED: a program did not get the line that was typed for it"; exit 1; }
+sh_line "cat-status=0"
+sh_line "typed-ahead for the program"
+sh_line "sandbox-probe: the terminal of a session OK, 80 by 24"
+sh_line "terminal-status=42"
+sh_line "flood-status=130"
+sh_line "deaf-status=130"
+sh_line "gives-away-status=42"
+sh_line "utility-status=130"
+! printf '%s\n' "$clean" | grep -qxF "not-reached" || { echo "boot test FAILED: ^C did not end the command line"; exit 1; }
+sh_line "diskprog: running as uid 1000 class 2, arguments [piped]"
 sh_line "viaconsole"
 # command substitution at the console (the line as typed has a prompt before it)
 sh_re '^today: up [0-9]+ ms$'
@@ -495,6 +540,7 @@ login_text "cat: /etc/shadow: permission denied"
 login_text "sh: /etc/evil: permission denied"
 login_text "sh: line too long (at most 1000 characters); not run"
 login_text "sandbox-probe: console input refused, also to what this program starts"
+login_text "sandbox-probe: no way to the login service"
 sh_line "console-probe=42"
 sh_line "login-service-probe=42"
 sh_line "userdel: bob: only root can change the accounts"
@@ -515,7 +561,7 @@ login_text "login: session ended (status 0)"
 login_text "login: stopped 1 program(s) the session left running"
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
-# the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on pipes as alice, file requests, identity
+# the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on a terminal as alice, file requests, identity
 echo "$out" | grep -q "selftest: desktop session OK"
 # unknown user and wrong password answer identically (5 refusals: ghost + four wrong passwords)
 [ "$(printf '%s\n' "$clean" | grep -c '^Login incorrect$')" -ge 5 ] || { echo "boot test FAILED: expected 5 refusals"; exit 1; }
@@ -831,7 +877,8 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "login: starting a session for root (uid 0)" 90
     await '# ' && feed 'echo kept > /root/kept\n'
     await '# ' && feed 'cat /etc/shadow\n' # root may: see stored_with
-    await '# ' && feed 'exit 0\n'
+    await '# ' && feed "${last:-exit 0\\n}"
+    await "$(printf '\030\033\\\033[?1047l')" 30 # the start of what resets the serial terminal
     await "login: session ended (status 0)" 30
   }
   # root's password is stored with these parameters, as the shell of a boot that began with it shows
@@ -947,8 +994,17 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   feeder8() {
     await "no display device: headless mode" 180
     await "login: " 120 && feed 'root\n'
+    # keys that were typed ahead in a session are not for the next prompt: no name is entered there
+    last='exit 0\nghost\nghost\n'
     root_session
-    await "login: " && feed 'root\n'
+    last=''
+    await "login: "
+    sleep 2
+    if tail -c +$((pos + 1)) "$log" | grep -a -q "Password: "; then
+      echo "feeder: keys of a session reached the next sign-in" >"$dir/feeder.err"
+      exit 1
+    fi
+    feed 'root\n'
     root_session
   }
   release_image=$image
@@ -1036,10 +1092,27 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     sign_out
     # her own she changes herself, and only with the old one
     sign_in carol 'from root' '$ '
+    # what is typed while the old one is checked would be the new one: it is not shown, nor does it become a
+    # command when the old one was wrong
     feed 'passwd\n'
-    await "Current password: " && feed 'battery staple\n'
+    await "Current password: " && feed 'battery staple\ntyped too early\n'
     await "passwd: that is not the password" 90
     await '$ '
+    feed 'cat .sh_history\n' && await '$ '
+    # ^C at a question, or while the answer is checked, is for the whole command line
+    feed 'passwd; echo went-on\n'
+    await "Current password: " && feed '\003'
+    await '$ ' && feed 'echo at-the-question=$?\n' && await '$ '
+    feed 'passwd; echo went-on\n'
+    await "Current password: " && feed 'from root\n\003'
+    await "passwd: nothing was changed" 90
+    await '$ ' && feed 'echo while-checked=$?\n' && await '$ '
+    # the check of the old one takes a few tenths of a second: this comes in the middle, or else at the next
+    # question, and is not shown at either
+    feed 'passwd\n'
+    await "Current password: " && feed 'from root\n' && sleep 0.05 && feed 'typed while checked\n'
+    await "Again: " 90 && feed '\003'
+    await "passwd: nothing was changed" && await '$ '
     feed 'passwd\n'
     await "Current password: " && feed 'from root\n'
     new_password 'battery staple'
@@ -1054,6 +1127,10 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p11() { printf '%s\n' "$clean11" | grep -qxF -- "$1" || { echo "eleventh boot FAILED: missing: $1"; exit 1; }; }
   p11 "uid=1000 gid=1000"
   p11 "/home/carol"
+  p11 "passwd" # in the history
+  p11 "at-the-question=130"
+  p11 "while-checked=130"
+  ! printf '%s\n' "$clean11" | grep -qxF "went-on" || { echo "eleventh boot FAILED: a command ran after ^C at a password"; exit 1; }
   p11 "userdel: root: only root can change the accounts"
   echo "eleventh boot passed: root made an account and its owner signed in"
   feeder12() {
@@ -1102,7 +1179,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p12() { printf '%s\n' "$clean12" | grep -qxF -- "$1" || { echo "twelfth boot FAILED: missing: $1"; exit 1; }; }
   [ "$(printf '%s\n' "$clean12" | grep -cxF "mine")" -eq 1 ] || { echo "twelfth boot FAILED: the new account's file did not survive, or somebody else read it"; exit 1; }
   p12 "cat: /home/carol/note: permission denied"
-  for pw in 'battery staple' 'other password' 'from root' 'better horse'; do
+  for pw in 'battery staple' 'other password' 'from root' 'better horse' 'typed too early' 'typed while checked'; do
     ! printf '%s\n' "$clean11$clean12" | grep -qF -- "$pw" || { echo "twelfth boot FAILED: a password appeared in the console output"; exit 1; }
   done
   echo "twelfth boot passed: an account and its changed password outlived the power going off, a deleted one cannot sign in, and root changed its own password"

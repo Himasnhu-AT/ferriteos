@@ -6,7 +6,8 @@
 //! - Bytes are moved with SYS_STREAM_READ and SYS_STREAM_WRITE, everything else is SYS_TTY_CONTROL.
 //! - Work under the lock of a terminal (interrupts are off then) is done in pieces of [PIECE] bytes, and
 //!   between two of them interrupts are let in; a read by a program copies at most the 4 KiB that can wait
-//!   there. Signals are sent, and waiting threads woken, when the lock is free again.
+//!   there. Waiting threads are woken and signals sent when the lock is free again, except for SIGTTIN and
+//!   SIGTTOU, which are sent under it.
 //! - The order of the locks: [SESSIONS], then a terminal, then the scheduler's or that of an address
 //!   space.
 //! - A wait can be ended by a signal, by a kill, and by the other side closing. A process that was
@@ -19,7 +20,7 @@ use crate::ipc::{R_CONTROL, R_RECV, R_SEND};
 use crate::sched::{self, irq_restore, irq_save, without_irq};
 use crate::signal;
 use crate::syscall::{
-    EFAULT, EINTR, EINVAL, EIO, EMFILE, ENOMEM, ENOTTY, EPERM, ETIMEDOUT, id_of, user_read,
+    EFAULT, EINTR, EINVAL, EIO, EMFILE, ENOMEM, ENOTTY, EPERM, ETIMEDOUT, EUSERS, id_of, user_read,
     user_write,
 };
 use alloc::sync::{Arc, Weak};
@@ -76,6 +77,7 @@ pub fn dead_session_selftest() {
         group: gone,
         session: gone,
         system: false,
+        parents: None,
     };
     assert_eq!(slave.become_controlling(late), Err(EPERM));
     without_irq(|| assert!(SESSIONS.lock().iter().all(|(s, _)| *s != gone)));
@@ -150,16 +152,17 @@ fn tick_of_ms(ms: u64) -> u64 {
 }
 
 fn me() -> Caller {
-    let p = sched::own_place();
+    let (p, parents) = sched::own_place_and_parents();
     Caller {
         id: p.id,
         group: p.group,
         session: p.session,
+        parents,
         system: sched::with_current(|t| t.ident.class == sandbox::Class::System),
     }
 }
 
-/// Sends `sig` to every process of `group` that is in `session`. No lock may be held.
+/// Sends `sig` to every process of `group` that is in `session`. No lock but that of a terminal may be held.
 fn signal_group(session: u32, group: u32, sig: u64) {
     for id in sched::members(session, group) {
         signal::raise(id, sig);
@@ -255,6 +258,18 @@ pub fn session_ended(session: u32) {
     }
 }
 
+/// A program of `session` put itself from the group `old` in one of its own, `new` ([Owner::founded]). No lock
+/// may be held.
+pub fn group_founded(session: u32, old: u32, new: u32) {
+    let shared = without_irq(|| {
+        let all = SESSIONS.lock();
+        all.iter().find(|(s, _)| *s == session)?.1.upgrade()
+    });
+    if let Some(shared) = shared {
+        without_irq(|| shared.state.lock().owner.founded(old, new));
+    }
+}
+
 /// Takes the threads that wait on either side.
 fn everybody(s: &mut State) -> Vec<u32> {
     let mut all = s.slaves.take_all();
@@ -289,15 +304,18 @@ impl End {
             // with a handle that was taken back
             let looked = if sched::taken_back() || !self.master && sched::stopping() {
                 Err(Error::Interrupted)
-            } else if let Some(sig) = self.background(&s, what) {
-                drop(s);
-                irq_restore(d);
-                let sig = sig?;
-                let p = sched::own_place();
-                signal_group(p.session, p.group, sig);
-                return Err(Error::Interrupted);
             } else {
-                step(&mut s)
+                match self.background(&s, what) {
+                    None => step(&mut s),
+                    Some(Ok(sig)) => {
+                        // under the lock: whoever brings the group to the foreground now continues it after
+                        // this, and it would otherwise stop with nobody to know
+                        let p = sched::own_place();
+                        signal_group(p.session, p.group, sig);
+                        Err(Error::Interrupted)
+                    }
+                    Some(Err(e)) => Err(e),
+                }
             };
             let until = match looked {
                 Ok(Step::Done(t)) => {
@@ -610,11 +628,16 @@ impl End {
                 let group = id_of(id.into()).ok_or(EINVAL)?;
                 let me = me();
                 let exists = sched::has_group(group);
-                let set = |s: &mut State| Step::Done(s.owner.set_foreground(&me, group, exists));
+                // the newest process is asked for under the lock: no other change comes in between
+                let set = |s: &mut State| {
+                    let newest = sched::newest_id();
+                    Step::Done(s.owner.set_foreground(&me, group, exists, newest))
+                };
                 match self.run(Some(Use::Change), None, |s| Ok(set(s))) {
                     Ok(Ok(())) => Ok(0),
                     Ok(Err(Refused::NotYours)) => Err(ENOTTY),
                     Ok(Err(Refused::NotPermitted)) => Err(EPERM),
+                    Ok(Err(Refused::TooDeep)) => Err(EUSERS),
                     Err(e) => Err(e.code()),
                 }
             }

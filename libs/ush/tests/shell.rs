@@ -10,7 +10,10 @@ use std::{
     rc::{Rc, Weak},
 };
 use ush::history::{History, News};
-use ush::{ECHILD, EINTR, ENOMEM, ESRCH, ETIMEDOUT, Procs, Res, Shell, Streams, Sys};
+use ush::{
+    ECHILD, EINTR, ENOMEM, ESRCH, ETIMEDOUT, INTERRUPTED, Procs, Program, Res, Shell, Stdio,
+    Stream, Streams, Sys,
+};
 use utilspec::{In, Stage};
 const EACCES_: i32 = -13;
 
@@ -81,10 +84,24 @@ struct TestSys {
     /// what it answers before that, one after the other
     answers: VecDeque<(authproto::Status, u64)>,
     asked: Vec<String>,
+    /// ^C is typed while the login service works on a request that begins with this
+    interrupt_request: Option<&'static str>,
+    /// for each built-in that may ask hidden questions, whether it did its work
+    asked_and_worked: Vec<bool>,
     /// processes that printed more than a pipe holds, and the pipe: they end when it has been read
     blocked: Vec<(u64, Weak<RefCell<Vec<u8>>>)>,
     /// error of the next read from a pipe
     fail_read_pipe: Option<i32>,
+    /// the job that is being started: is it in the foreground, and its processes
+    starting: Option<(bool, Vec<u64>)>,
+    /// every job that was started, likewise
+    jobs: Vec<(bool, Vec<u64>)>,
+    /// a job in the foreground has the terminal
+    terminal_lent: bool,
+    /// ^C was typed at the shell itself
+    typed_interrupt: bool,
+    /// it is typed when the shell waits next
+    interrupt_when_waiting: bool,
     /// requests to the file service so far
     requests: usize,
     /// the requests with these numbers come to nothing for whoever makes them, with this error; the
@@ -121,12 +138,27 @@ impl TestSys {
             login: None,
             answers: Default::default(),
             asked: Vec::new(),
+            interrupt_request: None,
+            asked_and_worked: Vec::new(),
             blocked: Vec::new(),
             fail_read_pipe: None,
+            starting: None,
+            jobs: Vec::new(),
+            terminal_lent: false,
+            typed_interrupt: false,
+            interrupt_when_waiting: false,
             requests: 0,
             lose: None,
             uptime: 1234,
         }
+    }
+
+    /// The pid of a process that the shell starts, which it only does as part of a job.
+    fn new_process(&mut self) -> u64 {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        self.starting.as_mut().expect("a job").1.push(pid);
+        pid
     }
 
     fn call(&mut self, req: Request<'_>) -> Res<Reply> {
@@ -325,38 +357,100 @@ impl Procs for TestSys {
         self.ident.ok_or(EACCES_)
     }
     fn hidden_line(&mut self, prompt: &str) -> Res<Option<String>> {
+        if self.typed_interrupt {
+            return Ok(None);
+        }
         self.console(prompt.as_bytes());
         self.console(b"\n");
-        self.typed.pop_front().expect("nothing more was typed")
+        let line = self.typed.pop_front().expect("nothing more was typed");
+        if line == Err(EINTR) {
+            self.typed_interrupt = true;
+            return Ok(None);
+        }
+        line
+    }
+    fn asked(&mut self, worked: bool) {
+        self.asked_and_worked.push(worked);
     }
     fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
         self.asked.push(format!("{req:?}"));
+        let asked = self.asked.last().unwrap();
+        if self.interrupt_request.is_some_and(|r| asked.starts_with(r)) {
+            self.typed_interrupt = true;
+        }
         self.answers.pop_front().or(self.login).ok_or(ENOSYS)
     }
-    fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
-        let pid = self.next_pid;
-        self.spawned.push((name.to_string(), args.to_vec()));
-        match name {
-            "hello" => self.exited.push_back((pid, 0)),
-            "fail" => self.exited.push_back((pid, 3)),
-            "spin" => self.alive.push((pid, name.into())),
+    fn start_program(
+        &mut self,
+        program: Program,
+        args: &[String],
+        io: Stdio<Buf, Buf>,
+    ) -> Res<u64> {
+        let name = match program {
+            // what the kernel does with bytes that are not an executable
+            Program::File(image) if !image.starts_with(b"\x7fELF") => return Err(EINVAL),
+            Program::File(image) => {
+                self.images.push((image, args.to_vec()));
+                let pid = self.new_process();
+                self.exited.push_back((pid, 7));
+                return Ok(pid);
+            }
+            Program::Named(name) => name,
+        };
+        self.spawned.push((name.clone(), args.to_vec()));
+        let to = |s: Stream<Buf>| match s {
+            Stream::Pipe(p) => p.clone(),
+            Stream::Terminal => self.console.clone(),
+            Stream::Nothing => panic!("output goes nowhere"),
+        };
+        let (out, err) = (to(io.stdout), to(io.stderr));
+        let code = match name.as_str() {
+            "hello" => 0,
+            "fail" => 3,
+            "spin" => {
+                let pid = self.new_process();
+                self.alive.push((pid, name));
+                return Ok(pid);
+            }
+            "interrupted" => 130,
+            // says what its input is, in capitals, and how it is called on the other stream
+            "shout" => {
+                let input = match io.stdin {
+                    Stream::Pipe(p) => std::mem::take(&mut *p.borrow_mut()),
+                    Stream::Terminal => b"terminal".to_vec(),
+                    Stream::Nothing => b"nothing".to_vec(),
+                };
+                out.borrow_mut().extend(input.to_ascii_uppercase());
+                err.borrow_mut()
+                    .extend(format!("shout{args:?}\n").as_bytes());
+                4
+            }
             _ => return Err(ENOENT),
-        }
-        self.next_pid += 1;
+        };
+        let pid = self.new_process();
+        self.exited.push_back((pid, code));
         Ok(pid)
     }
-    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String]) -> Res<u64> {
-        // what the kernel does with bytes that are not an executable
-        if !image.starts_with(b"\x7fELF") {
-            return Err(EINVAL);
-        }
-        let pid = self.next_pid;
-        self.next_pid += 1;
-        self.images.push((image.to_vec(), argv.to_vec()));
-        self.exited.push_back((pid, 7));
-        Ok(pid)
+    fn new_job(&mut self, foreground: bool) {
+        assert!(self.starting.is_none() && !self.terminal_lent);
+        self.starting = Some((foreground, Vec::new()));
+        self.terminal_lent = foreground;
+    }
+    fn job_started(&mut self) {
+        self.jobs.push(self.starting.take().expect("a job"));
+    }
+    fn job_done(&mut self) {
+        assert!(self.starting.is_none() && self.terminal_lent);
+        self.terminal_lent = false;
+    }
+    fn interrupted(&mut self) -> bool {
+        std::mem::take(&mut self.typed_interrupt)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
+        if std::mem::take(&mut self.interrupt_when_waiting) {
+            self.typed_interrupt = true;
+            return Err(EINTR);
+        }
         let (pid, code) = self.exited.pop_front().ok_or(ECHILD)?;
         let full = |(p, pipe): &(u64, Weak<RefCell<Vec<u8>>>)| {
             *p == pid && pipe.upgrade().is_some_and(|b| b.borrow().len() > PIPE)
@@ -404,8 +498,7 @@ impl Procs for TestSys {
         {
             return Err(*e);
         }
-        let pid = self.next_pid;
-        self.next_pid += 1;
+        let pid = self.new_process();
         self.started
             .push((name.to_string(), args.to_vec(), stage.clone()));
         // the stage header decides what the process gets, exactly as in the real system
@@ -458,6 +551,7 @@ impl T {
     fn run(&mut self, line: &str) -> (i32, String) {
         self.sys.console.borrow_mut().clear();
         let s = self.sh.run_line(&mut self.sys, line);
+        assert!(!self.sys.terminal_lent, "{line}: the shell has no terminal");
         let out = String::from_utf8(self.sys.console.borrow().clone()).unwrap();
         (s, out)
     }
@@ -1290,12 +1384,7 @@ fn command_substitution_changes_nothing_outside() {
 #[test]
 fn command_substitution_refuses_what_it_cannot_do() {
     let mut t = T::new();
-    // such a program prints to the console itself
-    for (line, what) in [
-        ("X=$(run hello)", "'run'"),
-        ("X=$(bg spin)", "'bg'"),
-        ("X=$(echo a &)", "'&'"),
-    ] {
+    for (line, what) in [("X=$(bg spin)", "'bg'"), ("X=$(echo a &)", "'&'")] {
         t.fails(line, 2, &format!("{what} is not supported inside $(...)"));
     }
     t.put("/bg.sh", b"echo a &\n");
@@ -1581,9 +1670,11 @@ fn built_ins_that_cannot_be_piped_or_redirected_do_nothing() {
     let mut t = T::new();
     t.put("/s.sh", b"cat\n");
     for (line, why) in [
-        ("run hello | cat", "prints to the console"),
-        ("echo a | bg spin", "prints to the console"),
-        ("run hello > /out", "prints to the console"),
+        ("echo a | bg spin", "write 'run NAME &'"),
+        ("bg spin > /out", "write 'run NAME &'"),
+        ("run", "usage"),
+        ("run > /out", "usage"),
+        ("echo a | run cat > /out", "cat is a utility"),
         ("echo a | sh /s.sh", "cannot read a script's input"),
         ("sh /s.sh < /s.sh", "cannot read a script's input"),
         ("cd / 2> /out", "error messages redirected"),
@@ -2692,6 +2783,113 @@ fn cksum_prints_the_crc32c_and_the_size() {
 }
 
 #[test]
+fn a_program_that_run_starts_is_a_command_like_any_other() {
+    let mut t = T::new();
+    t.put("/in", b"from a file\n");
+    // its streams are the terminal, a pipe, or a file that somebody else reads or writes for it
+    assert_eq!(t.run("run shout a b").1, "TERMINALshout[\"a\", \"b\"]\n");
+    assert_eq!(t.run("echo hi | run shout"), (4, "HI\nshout[]\n".into()));
+    assert_eq!(t.run("echo hi | run shout | cat").0, 0);
+    assert_eq!(
+        t.run("run shout < /in"),
+        (4, "FROM A FILE\nshout[]\n".into())
+    );
+    assert_eq!(t.run("run shout < /in > /out"), (4, "shout[]\n".into()));
+    assert_eq!(t.file("/out"), b"FROM A FILE\n");
+    assert_eq!(t.run("run shout < /in 2> /err >> /out"), (4, String::new()));
+    assert_eq!(t.file("/out"), b"FROM A FILE\nFROM A FILE\n");
+    assert_eq!(t.file("/err"), b"shout[]\n");
+    assert_eq!(t.run("run shout < /in > /out 2>&1"), (4, String::new()));
+    assert_eq!(t.file("/out"), b"FROM A FILE\nshout[]\n");
+    assert_eq!(
+        t.out("run shout x < /in 2>&1 | grep -v FILE"),
+        "shout[\"x\"]\n"
+    );
+    // a file wins over a pipe, as for a utility
+    assert_eq!(
+        t.run("echo no | run shout < /in").1,
+        "FROM A FILE\nshout[]\n"
+    );
+    // in a substitution
+    assert_eq!(t.out("echo $(echo hi | run shout 2> /err)"), "HI\n");
+    t.put("/s.sh", b"run shout < /in 2> /err\n");
+    assert_eq!(t.out("sh /s.sh | cat"), "FROM A FILE\n");
+    // in the background, where the terminal is not to be read
+    let shown = t.out("run shout & wait");
+    assert!(
+        shown.contains("] shout\n") && shown.contains("NOTHING"),
+        "{shown}"
+    );
+    // the status when it cannot start; nothing is left, and what came before is ended
+    t.fails(
+        "cat /in | run nosuch > /out",
+        2,
+        "run: nosuch: no such program",
+    );
+    t.fails("run shout < /none", 1, "/none: no such file");
+    t.sys.refuse = Some(("cat".into(), -11));
+    t.fails("run shout < /in", 2, "cat: cannot start");
+    t.fails("run shout > /out", 2, "cat: cannot start");
+    assert_eq!(t.sh.live_children(), 0);
+}
+
+#[test]
+fn the_processes_of_a_pipeline_are_one_job() {
+    let mut t = T::new();
+    t.put("/in", b"x\n");
+    t.sys.jobs.clear();
+    t.out("cat /in | cat | wc -l");
+    t.run("run shout < /in > /out");
+    t.out("echo a & wait");
+    let jobs = core::mem::take(&mut t.sys.jobs);
+    let shape: Vec<_> = jobs.iter().map(|(fg, pids)| (*fg, pids.len())).collect();
+    assert_eq!(shape, [(true, 3), (true, 3), (false, 1)]);
+    // each command of a list and of a substitution is a job of its own
+    t.out("echo a; echo $(echo b)");
+    let shape: Vec<_> = t
+        .sys
+        .jobs
+        .iter()
+        .map(|(fg, pids)| (*fg, pids.len()))
+        .collect();
+    assert_eq!(shape, [(true, 1); 3]);
+}
+
+#[test]
+fn an_interrupt_ends_the_line_and_the_script() {
+    let mut t = T::new();
+    for line in [
+        "run interrupted; echo more",
+        "run interrupted || echo more",
+        "run interrupted | cat; echo more",
+        "echo $(run interrupted) more",
+        "echo $(run interrupted; echo more)",
+        "X=$(run interrupted); echo more",
+    ] {
+        assert_eq!(t.run(line), (INTERRUPTED, String::new()), "{line}");
+        // the next line runs again
+        assert_eq!(t.out("echo $?"), "130\n", "{line}");
+    }
+    // before the first command starts
+    t.sys.typed_interrupt = true;
+    assert_eq!(t.run("echo x; echo y"), (INTERRUPTED, String::new()));
+    assert_eq!(t.out("echo $?"), "130\n");
+    t.put("/s.sh", b"echo one\nrun interrupted\necho two\n");
+    assert_eq!(t.run("sh /s.sh; echo three"), (INTERRUPTED, "one\n".into()));
+    // while the shell itself waits
+    let shown = t.out("bg spin");
+    let pid: u64 = shown[1..shown.find(']').unwrap()].parse().unwrap();
+    for line in ["wait", "wait $!"] {
+        t.sys.interrupt_when_waiting = true;
+        assert_eq!(
+            t.run(&format!("{line}; echo more")),
+            (INTERRUPTED, String::new())
+        );
+    }
+    assert!(t.out("jobs").contains(&format!("[{pid}] running spin")));
+}
+
+#[test]
 fn useradd_asks_twice_and_puts_it_to_the_login_service() {
     use authproto::Status;
     let mut t = T::new();
@@ -2884,6 +3082,103 @@ fn passwd_asks_for_the_old_password_and_root_only_for_its_own() {
     t.fails("passwd", 1, "nothing was changed");
     t.fails("passwd bob new", 2, "usage: passwd [NAME]");
     assert_eq!(t.sys.asked, [""; 0]);
+}
+
+/// What was asked of the login service, without what was in it.
+fn requests(t: &mut T) -> Vec<String> {
+    let name = |r: String| r.split(' ').next().unwrap().to_string();
+    t.sys.asked.drain(..).map(name).collect()
+}
+
+#[test]
+fn an_interrupt_at_a_hidden_question_ends_the_whole_command_line() {
+    use authproto::Status;
+    let mut t = T::new();
+    let one = || Ok(Some(String::from("correct horse")));
+    let cases: [(u32, &str, usize, &[&str]); 5] = [
+        (0, "useradd eve", 0, &[]),
+        (0, "useradd eve", 1, &[]),
+        (1001, "passwd", 0, &[]),
+        (1001, "passwd", 1, &["Confirm", "Withdraw"]),
+        (1001, "passwd", 2, &["Confirm", "Withdraw"]),
+    ];
+    for (uid, line, answers, asked) in cases {
+        for (key, status) in [(Err(EINTR), INTERRUPTED), (Ok(None), 0)] {
+            t.sys.ident = Some((uid, 100));
+            t.sys.answers = [(Status::Confirmed, 0), (Status::Failed, 0)].into();
+            t.sys.typed = (0..answers).map(|_| one()).chain([key]).collect();
+            let (got, out) = t.run(&format!("{line}; echo went on"));
+            assert_eq!(got, status, "{line}, {answers} answers: {out}");
+            assert!(out.contains("nothing was changed"), "{out}");
+            // ^D only ends the question
+            assert_eq!(out.contains("went on"), status == 0, "{out}");
+            assert!(t.sys.typed.is_empty());
+            assert_eq!(requests(&mut t), asked);
+        }
+    }
+    assert_eq!(t.out("echo next"), "next\n");
+}
+
+#[test]
+fn an_interrupt_while_a_password_is_checked_comes_before_the_next_question() {
+    use authproto::Status::{ConfirmFirst, Confirmed, Failed, PasswordSet};
+    let mut t = T::new();
+    let line = "passwd; echo went on";
+    let answer = |n: usize| (0..n).map(|_| Ok(Some("correct horse".into()))).collect();
+    t.sys.interrupt_request = Some("Confirm");
+    t.sys.answers = [(Confirmed, 0), (Failed, 0)].into();
+    t.sys.typed = answer(1);
+    let (status, out) = t.run(line);
+    assert_eq!(status, INTERRUPTED, "{out}");
+    assert!(
+        !out.contains("New password") && !out.contains("went on"),
+        "{out}"
+    );
+    assert!(out.contains("nothing was changed"), "{out}");
+    assert_eq!(requests(&mut t), ["Confirm", "Withdraw"]);
+    // the login service wants to hear the old one again
+    t.sys.ident = Some((0, 0));
+    t.sys.answers = [(ConfirmFirst, 0), (Confirmed, 0), (Failed, 0)].into();
+    t.sys.typed = answer(3);
+    let (status, out) = t.run("passwd bob; echo went on");
+    assert_eq!(status, INTERRUPTED, "{out}");
+    assert!(
+        out.contains("nothing was changed") && !out.contains("went on"),
+        "{out}"
+    );
+    assert_eq!(requests(&mut t), ["SetPassword", "Confirm", "Withdraw"]);
+    // a change that has been asked for is made, and that is said
+    t.sys.ident = Some((1001, 100));
+    t.sys.interrupt_request = Some("SetPassword");
+    t.sys.answers = [(Confirmed, 0), (PasswordSet, 0)].into();
+    t.sys.typed = answer(3);
+    let (status, out) = t.run(line);
+    assert_eq!(status, INTERRUPTED, "{out}");
+    assert!(out.ends_with("passwd: the password is changed\n"), "{out}");
+}
+
+#[test]
+fn what_was_typed_ahead_of_a_question_that_did_not_come_is_thrown_away() {
+    use authproto::Status;
+    let mut t = T::new();
+    let answers = |n: usize| (0..n).map(|_| Ok(Some("correct horse".into()))).collect();
+    for refused in [
+        Status::WrongPassword,
+        Status::Locked,
+        Status::Busy,
+        Status::Denied,
+    ] {
+        t.sys.answers = [(refused, 0)].into();
+        t.sys.typed = answers(1);
+        t.run("passwd");
+    }
+    t.sys.typed = answers(1); // and no answer from the login service
+    t.run("passwd");
+    assert_eq!(std::mem::take(&mut t.sys.asked_and_worked), [false; 5]);
+    t.sys.answers = [(Status::Confirmed, 0), (Status::PasswordSet, 0)].into();
+    t.sys.typed = answers(3);
+    t.out("passwd; echo more");
+    assert_eq!(t.sys.asked_and_worked, [true]);
 }
 
 #[test]

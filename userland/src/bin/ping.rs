@@ -20,7 +20,7 @@ fn put_u64(mut v: u64) {
             break;
         }
     }
-    write(1, &b[i..]);
+    print_bytes(&b[i..]);
 }
 
 fn put_ip(ip: [u8; 4]) {
@@ -51,6 +51,7 @@ fn fail(msg: &str, code: i64) -> ! {
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text._start")]
 pub extern "C" fn _start() -> ! {
+    stdio::attach();
     let mut info = [0u8; NET_INFO_LEN];
     match net_info(&mut info) {
         0 => {}

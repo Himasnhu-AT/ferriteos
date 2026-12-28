@@ -820,7 +820,12 @@ fn without_console() -> bool {
     let mut b = [0u8; 8];
     console_read(&mut b, 0) == EPERM
         && console_cap(false) == EPERM
-        && (0..64).all(|h| matches!(stream_read(h, &mut b, 0), -9 | -1))
+        && (0..64).all(|h| is_terminal(h) || matches!(stream_read(h, &mut b, 0), -9 | -1))
+}
+
+/// A terminal is not the console, whatever program shows it there.
+fn is_terminal(h: u64) -> bool {
+    tty::settings(h).is_ok()
 }
 
 /// The service registry, which the kernel gives the `kernel` mode of this program.
@@ -1304,7 +1309,7 @@ fn without_output() -> bool {
     write(1, text) == EPERM
         && write(2, text) == EPERM
         && console_cap(true) == EPERM
-        && (0..64).all(|h| matches!(stream_write(h, text, 0), -9 | -1))
+        && (0..64).all(|h| is_terminal(h) || matches!(stream_write(h, text, 0), -9 | -1))
 }
 
 /// What a forked child of this process finds: the child ends with [HELD] if `holds` does. With an exec
@@ -1405,8 +1410,9 @@ fn console_messages() {
         let (Ok((none, unused)), Ok((r, w))) = (pipe(), pipe()) else {
             fail(286, "no pipe")
         };
-        // handle 0 is no file service, 1 is an empty input and 2 what the program prints to
-        let caps = [(unused, R_SEND), (none, R_RECV), (w, R_SEND | R_GRANT)];
+        // handle 0 is no file service; a program has its messages in 2 and the shell its terminal in 1
+        let out = R_SEND | R_GRANT;
+        let caps = [(unused, R_SEND), (w, out), (w, out)];
         let pid = spawn_caps_user(name, args, &caps, UID);
         for c in [none, unused, w] {
             cap_close(c);
@@ -1587,6 +1593,7 @@ pub fn audit_quiet() -> ! {
 /// Mode `no-login-service`, run from a session's shell: what the shell starts has no way to the login
 /// service, which the shell itself has. Nor can it ask the kernel about other users' processes.
 pub fn no_login_service() -> ! {
+    stdio::attach();
     let mut m = [0u8; authproto::MAX_MSG];
     let request = authproto::Request::DeleteUser { user: "root" };
     let n = request.encode(&mut m).unwrap_or(0);
@@ -1604,6 +1611,7 @@ pub fn no_login_service() -> ! {
 /// and a program it starts must both be refused console input. Exits with [HELD] if they are, and
 /// says so unless it was given a second argument.
 pub fn no_console(quiet: bool) -> ! {
+    stdio::attach();
     let ok = without_console()
         && spawn_args("sandbox-probe", &["no-console-child"], NO_CAP, 0) >= 0
         && reap() == HELD as i64;

@@ -6,6 +6,9 @@
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
+mod keys;
+pub use keys::{KEYS, Keys, RESET};
+
 pub mod iflag {
     pub const INLCR: u32 = 0o100;
     pub const IGNCR: u32 = 0o200;
@@ -112,6 +115,18 @@ impl Termios {
             local: word(12) & lflag::ALL,
             keys,
         }
+    }
+
+    /// These settings for a program that edits a line itself: every key reaches it at once and as it was
+    /// typed, and none is shown or sends a signal. Output is not changed.
+    pub fn for_line_editor(mut self) -> Termios {
+        use iflag::{ICRNL, IGNCR, INLCR, IXON};
+        use lflag::{ECHO, ECHONL, ICANON, IEXTEN, ISIG};
+        self.input &= !(ICRNL | INLCR | IGNCR | IXON);
+        self.local &= !(ICANON | ECHO | ECHONL | ISIG | IEXTEN);
+        self.keys[cc::VMIN] = 1;
+        self.keys[cc::VTIME] = 0;
+        self
     }
 
     pub fn encode(&self) -> [u8; Self::SIZE] {

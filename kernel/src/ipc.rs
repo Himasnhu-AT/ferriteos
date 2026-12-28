@@ -617,13 +617,15 @@ fn serve_locked(ep: &Arc<Ep>, e: &mut Endpoint, me: u32) -> Option<bool> {
 
 /// Takes back what [serve] has just done, for a thread that does not come to receive after all. Its end
 /// would otherwise count as the end of a server, and an answer to another thread at this endpoint would
-/// be refused.
+/// be refused. An earlier receive still counts: its entry is what tells a sender that the thread has ended.
 pub fn serves_no_more(ep: &EpRef, me: u32) {
     let d = sched::irq_save();
     let mut e = ep.ep.lock();
     if !e.served {
         e.servers.retain(|&s| s != me);
-        sched::forget_serving(&ep.ep);
+        if !e.lookers.contains(&me) {
+            sched::forget_serving(&ep.ep);
+        }
     }
     drop(e);
     sched::irq_restore(d);

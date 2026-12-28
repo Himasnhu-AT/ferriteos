@@ -109,8 +109,9 @@ pub const SYS_FILTER: u64 = 33;
 /// image (at most spawnargs::MAX_IMAGE bytes), a2/a3 = a spawnargs blob whose first string is the
 /// absolute path of the program (it becomes the process name) and whose remaining strings are the
 /// arguments the program receives, a4 = capability to give the child as
-/// handle 0 (or -1), a5 = rights mask in its low 8 bits and [SPAWN_NO_NET]. The child is what
-/// SYS_SPAWN would start for the same caller: same policy, uid, quotas and confinement.
+/// handle 0 (or -1), a5 = rights mask in its low 8 bits and [SPAWN_NO_NET], [SPAWN_DISCARD] and
+/// [SPAWN_LIST]. The child is what SYS_SPAWN would start for the same caller: same policy, uid, quotas
+/// and confinement.
 pub const SYS_SPAWN_IMAGE: u64 = 35;
 /// a0 = the address (when bit 8 of a2 asks for exactly it; else 0), a1 = length in bytes, a2 =
 /// protection (bit 0 read, 1 write, 2 execute) | [MAP_FIXED] | [MAP_SHARED], a3 = a shared-memory
@@ -202,6 +203,10 @@ pub const SYS_PEER_DEAD: u64 = 52;
 /// or the group to join, which a spawn looks for again (EPERM: it is gone). Children that fork makes
 /// start in the caller's.
 ///
+/// The only groups to join are those that have a child of the caller, alive or not waited for, and never
+/// that of the session's first process. A process that runs a program of its own (it was spawned, or called
+/// exec) can start a group and join none; a forked one can join its brothers.
+///
 /// ESRCH: no such process, or not one the caller may name; EACCES: the child runs a program of its
 /// own already; EPERM: another session's process or group, or the first process of a session.
 pub const SYS_PROCESS_GROUP: u64 = 120;
@@ -226,8 +231,10 @@ pub const SYS_TTY_OPEN: u64 = 123;
 /// numbers and structures of Linux on aarch64: TCGETS, TCSETS, TCSETSW, TCSETSF, TCFLSH, TIOCGWINSZ,
 /// TIOCSWINSZ, TIOCSCTTY, TIOCNOTTY, TIOCGPGRP, TIOCSPGRP and TIOCGSID. Every handle can look,
 /// changing something takes the right to control, and TIOCSCTTY that to send and to receive as well; a
-/// system process cannot make it. ENOTTY: no terminal, not that of the caller's session, or
-/// another request.
+/// system process cannot make it. ENOTTY: no terminal, another request, or, for TIOCGPGRP, TIOCGSID and
+/// TIOCNOTTY, not the terminal of the caller's session. EIO: changing something while another session has
+/// the terminal, or from the background by a process that cannot be stopped for it. EUSERS: TIOCSPGRP, and the
+/// terminal is lent through 16 groups, one inside the other, already.
 pub const SYS_TTY_CONTROL: u64 = 124;
 
 // the numbers the filter rules are written in
@@ -339,6 +346,9 @@ pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// of the buffer that are private anonymous `mmap` memory are given back (they read as zeros), so a
 /// program does not count twice against the job that starts it.
 pub const SPAWN_DISCARD: u64 = 1 << 33;
+/// SYS_SPAWN_IMAGE: a4 is the address of a list of capabilities as SYS_SPAWN_CAPS takes it, and the low
+/// 8 bits of a5 are its length: the child's handles 0, 1, 2, ...
+pub const SPAWN_LIST: u64 = 1 << 34;
 /// Most bytes one socket send or receive call moves.
 const SOCK_IO_MAX: u64 = 64 * 1024;
 
@@ -398,6 +408,8 @@ const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
 pub const EMFILE: u64 = (-24i64) as u64;
 const EMSGSIZE: u64 = (-90i64) as u64;
+/// The terminal is lent from shell to shell as often as it can be ([tty::LENDERS]).
+pub const EUSERS: u64 = (-87i64) as u64;
 /// Writing to a pipe nobody reads.
 const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.
@@ -507,13 +519,35 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
     }
 }
 
+/// The capabilities of a list of `count` pairs of (handle, rights mask) at `ptr`, as a child gets them.
+fn granted(ptr: u64, count: u64) -> Result<alloc::vec::Vec<Cap>, u64> {
+    if count > MAX_SPAWN_CAPS {
+        return Err(E2BIG);
+    }
+    if count == 0 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    let list = user_read(ptr, count * 16).ok_or(EFAULT)?;
+    let word = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("8 bytes"));
+    list.chunks_exact(16)
+        .map(|pair| {
+            let mask = u8::try_from(word(&pair[8..])).map_err(|_| EINVAL)?;
+            let cap = cap_of(word(&pair[..8])).ok_or(EBADF)?;
+            if cap.rights & ipc::R_GRANT == 0 {
+                return Err(EPERM);
+            }
+            cap.derive(mask, None).map_err(|_| EPERM)
+        })
+        .collect()
+}
+
 /// SYS_SPAWN_IMAGE (see the constant). A caller that may not start a program as things are is told
 /// so before the image is copied; otherwise the image is copied before anything looks at it: the caller's
 /// memory can be shared with a process that changes it on another CPU.
 fn spawn_image(f: &Frame) -> u64 {
     let (ptr, len, args_ptr, args_len, handle, a5) =
         (f.x[0], f.x[1], f.x[2], f.x[3], f.x[4], f.x[5]);
-    if a5 & !(0xff | SPAWN_NO_NET | SPAWN_DISCARD) != 0 {
+    if a5 & !(0xff | SPAWN_NO_NET | SPAWN_DISCARD | SPAWN_LIST) != 0 {
         return EINVAL;
     }
     if len > spawnargs::MAX_IMAGE as u64 || args_len > spawnargs::MAX_BYTES as u64 {
@@ -528,7 +562,12 @@ fn spawn_image(f: &Frame) -> u64 {
     else {
         return EINVAL;
     };
-    let caps: alloc::vec::Vec<Cap> = if handle == NONE {
+    let caps: alloc::vec::Vec<Cap> = if a5 & SPAWN_LIST != 0 {
+        match granted(handle, a5 & 0xff) {
+            Ok(c) => c,
+            Err(e) => return e,
+        }
+    } else if handle == NONE {
         alloc::vec::Vec::new()
     } else {
         match cap_of(handle) {
@@ -1544,27 +1583,10 @@ fn dispatch(f: &mut Frame) {
             let Some(image) = crate::proc::find_program(name) else {
                 return f.x[0] = ENOENT;
             };
-            let mut caps = alloc::vec::Vec::new();
-            if count > 0 {
-                let Some(list) = user_read(ptr, count * 16) else {
-                    return f.x[0] = EFAULT;
-                };
-                for pair in list.chunks_exact(16) {
-                    let h = u64::from_le_bytes(pair[..8].try_into().expect("8 bytes"));
-                    let mask = u64::from_le_bytes(pair[8..].try_into().expect("8 bytes"));
-                    let Ok(mask) = u8::try_from(mask) else {
-                        return f.x[0] = EINVAL;
-                    };
-                    match cap_of(h) {
-                        Some(c) if c.rights & ipc::R_GRANT != 0 => match c.derive(mask, None) {
-                            Ok(d) => caps.push(d),
-                            Err(_) => return f.x[0] = EPERM,
-                        },
-                        Some(_) => return f.x[0] = EPERM,
-                        None => return f.x[0] = EBADF,
-                    }
-                }
-            }
+            let caps = match granted(ptr, count) {
+                Ok(c) => c,
+                Err(e) => return f.x[0] = e,
+            };
             // SYS_SPAWN_CAPS has no argument left for SPAWN_NO_NET: its child has network access only
             // when the spawner has it, is not confined, and the program is not a utility (see
             // child_net_ok)

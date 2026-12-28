@@ -65,15 +65,28 @@ pub enum Refused {
     NotPermitted,
 }
 
-/// May `caller` put `target` into `group`? `exists`: the group has a process, or one that has ended and
-/// was not waited for, in the caller's session. `running`: the target has a program of its own (it was
-/// spawned, or called exec).
+/// May a process of `own` (its group) and `session` be put into another existing `group`, or start its
+/// children there? `kin`: whoever decides it is in that group, or has a child there that is alive or that it
+/// has not waited for.
+///
+/// Stricter than POSIX, where every group of the session will do. The groups decide who reads the keys: what
+/// an earlier command left running could join the job in the foreground, or the shell, and read the next
+/// password. For the same reason nobody comes to the first process of the session, which is the shell of
+/// a terminal, not even a child of it that was elsewhere.
+pub fn may_join(own: u32, session: u32, group: u32, kin: bool) -> bool {
+    group == own || (kin && group != session)
+}
+
+/// May `caller` put `target` into `group`? `running`: the target has a program of its own (it was spawned, or
+/// called exec); such a process can start a group, and join none. `kin`: `group`, in the caller's session, has
+/// the one that arranges the job or a child of it, see [may_join]; that is the caller, or, for a forked
+/// process that places itself before it calls exec, its parent.
 pub fn may_set_group(
     caller: &Process,
     target: &Process,
     running: bool,
     group: u32,
-    exists: bool,
+    kin: bool,
 ) -> Result<(), Refused> {
     if target.id != caller.id {
         if target.parent != Some(caller.id) {
@@ -86,11 +99,61 @@ pub fn may_set_group(
             return Err(Refused::Running);
         }
     }
+    let joins = may_join(target.group, target.session, group, kin && !running);
     // the first process of a session keeps the session's first group
-    if target.session == target.id || !(group == target.id || exists) {
+    if target.session == target.id || !(group == target.id || joins) {
         return Err(Refused::NotPermitted);
     }
     Ok(())
+}
+
+/// Is the process `id` in `group` of `session`, or a child of it that is alive or, in `ended`, that it has
+/// not waited for (the first process of a pipeline may be done before the last one starts)?
+pub fn is_kin(
+    id: u32,
+    group: u32,
+    session: u32,
+    mut live: impl Iterator<Item = Process>,
+    mut ended: impl Iterator<Item = Process>,
+) -> bool {
+    let there = |p: &Process| p.group == group && p.session == session;
+    live.any(|p| there(&p) && (p.id == id || p.parent == Some(id)))
+        || ended.any(|p| there(&p) && p.parent == Some(id))
+}
+
+/// While `p` is a forked copy that has not called exec (not `running`): the group of the process it is a
+/// copy of, if that one is alive and in the same session.
+pub fn parents_group(
+    p: &Process,
+    running: bool,
+    mut live: impl Iterator<Item = Process>,
+) -> Option<u32> {
+    live.find(|q| !running && Some(q.id) == p.parent && q.session == p.session)
+        .map(|q| q.group)
+}
+
+/// [may_set_group] among these processes. Ok(true): `target`, which runs a program of its own, starts a
+/// group with that.
+///
+/// A forked process places itself once, from its parent's group: a copy of a shell that was left running
+/// would otherwise get into the shell's next job.
+pub fn set_group(
+    caller: &Process,
+    target: &Process,
+    running: bool,
+    group: u32,
+    live: impl Iterator<Item = Process> + Clone,
+    ended: impl Iterator<Item = Process>,
+) -> Result<bool, Refused> {
+    let arranges = if target.id == caller.id && !running {
+        let copied = parents_group(target, running, live.clone());
+        target.parent.filter(|_| copied == Some(target.group))
+    } else {
+        Some(caller.id)
+    };
+    let kin = arranges.is_some_and(|id| is_kin(id, group, caller.session, live, ended));
+    may_set_group(caller, target, running, group, kin)?;
+    Ok(running && group != target.group)
 }
 
 /// May a process start a session? Not while a group is named after it (`group_exists`): the new
@@ -112,7 +175,7 @@ pub enum ChildGroup {
     Parents,
     /// Each child starts one.
     New,
-    /// This one, which was in the session of the process when it was named.
+    /// This one, which the process could join its children to when it was named ([may_join]).
     Join(u32),
 }
 
@@ -278,22 +341,21 @@ mod tests {
     #[test]
     fn whose_group_may_be_set() {
         let child = p(14, 10, 10, 10);
-        let set =
-            |c: &Process, t: &Process, running, g, exists| may_set_group(c, t, running, g, exists);
-        // a forked child: into a group of its own, or one of the session
-        assert_eq!(set(&SHELL, &child, false, 14, false), Ok(()));
-        assert_eq!(set(&SHELL, &child, false, 11, true), Ok(()));
-        // the child itself, whatever it runs
-        assert_eq!(set(&child, &child, true, 14, false), Ok(()));
-        // a group that is not there, or not in this session
-        for running in [false, true] {
-            assert_eq!(
-                set(&child, &child, running, 77, false),
-                Err(Refused::NotPermitted)
-            );
+        let set = |c: &Process, t: &Process, running, g, kin| may_set_group(c, t, running, g, kin);
+        const NO: Result<(), Refused> = Err(Refused::NotPermitted);
+        // a forked child: into a group of its own, or the one of its brothers, by itself or by its parent
+        for by in [&SHELL, &child] {
+            assert_eq!(set(by, &child, false, 14, false), Ok(()));
+            assert_eq!(set(by, &child, false, 11, true), Ok(()));
+            assert_eq!(set(by, &child, false, 11, false), NO);
         }
-        // once it runs its own program its parent cannot move it
+        // once it runs its own program its parent cannot move it, and it can only start a group
         assert_eq!(set(&SHELL, &child, true, 14, false), Err(Refused::Running));
+        assert_eq!(set(&child, &child, true, 14, false), Ok(()));
+        assert_eq!(set(&child, &child, true, 10, false), Ok(()), "stays");
+        for kin in [false, true] {
+            assert_eq!(set(&child, &child, true, 11, kin), NO);
+        }
         // a grandchild, a parent, a stranger
         assert_eq!(
             set(&SHELL, &JOB[2], false, 13, false),
@@ -301,14 +363,58 @@ mod tests {
         );
         assert_eq!(set(&child, &SHELL, false, 10, true), Err(Refused::NotYours));
         // a child in another session, and the first process of a session
+        assert_eq!(set(&LOGIN, &SHELL, false, 10, true), NO);
+        assert_eq!(set(&SHELL, &SHELL, true, 11, true), NO);
+    }
+
+    #[test]
+    fn a_forked_process_places_itself_once() {
+        // two copies of the shell, not placed yet, and the shell's job
+        let (a, b) = (p(14, 10, 10, 10), p(15, 10, 10, 10));
+        let live = [LOGIN, SHELL, JOB[0], a, b];
+        let set = |t: &Process, running, group, live: &[Process], ended: &[Process]| {
+            let (live, ended) = (live.iter().copied(), ended.iter().copied());
+            set_group(t, t, running, group, live, ended)
+        };
+        const NO: Result<bool, Refused> = Err(Refused::NotPermitted);
+        assert_eq!(set(&a, false, 14, &live, &[]), Ok(false));
+        assert_eq!(set(&a, false, 11, &live, &[]), Ok(false));
+        assert_eq!(set(&a, false, 15, &live, &[]), NO, "nobody is there");
+        assert_eq!(set(&a, true, 14, &live, &[]), Ok(true), "a program");
+        // the first one of the pipeline has ended, and the shell has not waited for it
         assert_eq!(
-            set(&LOGIN, &SHELL, false, 10, true),
-            Err(Refused::NotPermitted)
+            set(&b, false, 14, &live[..3], &[p(14, 10, 14, 10)]),
+            Ok(false)
         );
-        assert_eq!(
-            set(&SHELL, &SHELL, true, 11, true),
-            Err(Refused::NotPermitted)
-        );
+        // in a group of its own it stays there, whatever the shell starts later
+        let placed = Process { group: 14, ..a };
+        for (group, want) in [(14, Ok(false)), (11, NO), (15, NO), (10, NO)] {
+            let live = [SHELL, JOB[0], placed, Process { group: 15, ..b }];
+            assert_eq!(set(&placed, false, group, &live, &[]), want, "{group}");
+        }
+        // nobody arranges anything for a copy whose shell has ended
+        assert_eq!(set(&a, false, 11, &live[2..], &[SHELL]), NO);
+    }
+
+    #[test]
+    fn what_a_command_left_running_cannot_get_to_the_keys() {
+        // a job that ended but for 13, whose parent is gone, or is another one that stayed
+        for parent in [None, Some(12)] {
+            let left = Process { parent, ..JOB[2] };
+            for running in [false, true] {
+                // the shell's group, and that of the next job
+                for group in [10, 21] {
+                    let r = may_set_group(&left, &left, running, group, false);
+                    assert_eq!(r, Err(Refused::NotPermitted));
+                }
+            }
+            for group in [10, 21] {
+                assert!(!may_join(left.group, left.session, group, false));
+            }
+        }
+        // the shell's group is closed to its own children too, once they have left it
+        assert!(!may_join(11, 10, 10, true));
+        assert!(may_join(10, 10, 10, false));
     }
 
     #[test]

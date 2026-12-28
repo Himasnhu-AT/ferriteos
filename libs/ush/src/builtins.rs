@@ -1,9 +1,12 @@
 //! The built-ins: commands that change the shell itself or need its process table. They print to
 //! the console, or into the `$(...)`, pipeline or file their output goes to.
 use crate::path::resolve;
-use crate::{E, ENOMEM, ESRCH, Procs, ReadErr, SCRIPT_MAX, Shell, errmsg, read_all, status_of};
+use crate::{
+    E, EINTR, ENOMEM, ESRCH, INTERRUPTED, Procs, Program, ReadErr, SCRIPT_MAX, Shell, errmsg,
+    read_all, status_of,
+};
 use alloc::{format, string::String, vec::Vec};
-use fsproto::wire::{EACCES, EINVAL, EISDIR, ENOTDIR, O_READ};
+use fsproto::wire::{EACCES, EISDIR, ENOTDIR, O_READ};
 
 pub(crate) const BUILTINS: &[&str] = &[
     "cd", "exit", "wait", "jobs", "help", "id", "sh", "run", "bg", "set", "unset", "useradd",
@@ -24,7 +27,8 @@ const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset use
     programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
     syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME ${NAME} $? $! $(COMMANDS) and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
-    not supported: exported variables, job suspension, 2> and & after a built-in, | and > after run, bg, useradd, userdel and passwd\n";
+    not supported: exported variables, job suspension, 2> and & after a built-in, | and > after useradd, userdel and passwd;\n\
+    bg NAME is run NAME &\n";
 
 pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[String]) -> i32 {
     match name {
@@ -35,16 +39,12 @@ pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[Str
         "help" => no_args(sys, "help", args, |sys| sh.say(sys, HELP)),
         "id" => id(sh, sys, args),
         "sh" => script(sh, sys, args),
-        "run" => run_program(sh, sys, args),
-        "bg" => bg(sh, sys, args),
         "set" => no_args(sys, "set", args, |sys| {
             let text: String = sh.vars.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
             sh.say(sys, &text);
         }),
         "unset" => unset(sh, sys, args),
-        "useradd" => crate::accounts::useradd(sh, sys, args),
-        "userdel" => crate::accounts::userdel(sh, sys, args),
-        "passwd" => crate::accounts::passwd(sh, sys, args),
+        _ if changes_accounts(name) => crate::accounts::run(sh, sys, name, args),
         _ => {
             Shell::err(sys, name, "not a built-in");
             127
@@ -174,6 +174,9 @@ fn wait<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
             let pids = sh.children.clone();
             for p in pids {
                 if let Err(e) = sh.wait_for(sys, p) {
+                    if e == EINTR {
+                        return INTERRUPTED;
+                    }
                     Shell::err(sys, "wait", &format!("{p}: {}", errmsg(e)));
                     return 1;
                 }
@@ -195,6 +198,7 @@ fn wait<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
             );
             127
         }
+        Err(EINTR) => INTERRUPTED,
         Err(e) => {
             Shell::err(sys, "wait", &format!("{pid}: {}", errmsg(e)));
             1
@@ -261,78 +265,61 @@ fn script<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     status
 }
 
-/// Starts a program of the kernel's built-in set that is not a utility (it talks to the console
-/// itself and gets no stage header).
-fn spawn_raw<P: Procs>(sh: &mut Shell, sys: &mut P, who: &str, args: &[String]) -> Option<u64> {
+/// Is this something that `who`, `run` or `bg`, can start, as far as can be told from the words?
+pub(crate) fn check_run(who: &str, args: &[String]) -> Result<(), String> {
     let Some((name, prog_args)) = args.split_first() else {
-        Shell::err(sys, who, "usage: NAME [ARG...]");
-        return None;
+        return Err("usage: NAME [ARG...]".into());
     };
     if utilspec::is_utility(name) {
-        Shell::err(
-            sys,
-            who,
-            &format!("{name} is a utility: start it by its name, not with {who}"),
-        );
-        return None;
+        return Err(format!(
+            "{name} is a utility: start it by its name, not with {who}"
+        ));
     }
     let refs: Vec<&str> = prog_args.iter().map(String::as_str).collect();
     let mut blob = alloc::vec![0u8; spawnargs::MAX_BYTES];
-    if let Err(e) = spawnargs::encode(&refs, &mut blob) {
-        let why = match e {
-            spawnargs::ArgsError::TooMany => {
-                format!("too many arguments (at most {})", spawnargs::MAX_ARGS)
-            }
-            spawnargs::ArgsError::TooLong | spawnargs::ArgsError::NoSpace => format!(
-                "arguments too long (at most {} bytes in all, counting one per argument)",
-                spawnargs::MAX_BYTES
-            ),
-            // no environment is encoded here; the arms are for the arguments only
+    match spawnargs::encode(&refs, &mut blob) {
+        Ok(_) => Ok(()),
+        Err(spawnargs::ArgsError::TooMany) => Err(format!(
+            "too many arguments (at most {})",
+            spawnargs::MAX_ARGS
+        )),
+        Err(spawnargs::ArgsError::TooLong | spawnargs::ArgsError::NoSpace) => Err(format!(
+            "arguments too long (at most {} bytes in all, counting one per argument)",
+            spawnargs::MAX_BYTES
+        )),
+        // no environment is encoded here; the arms are for the arguments only
+        Err(
             spawnargs::ArgsError::BadString
             | spawnargs::ArgsError::Unterminated
             | spawnargs::ArgsError::TooManyEnv
-            | spawnargs::ArgsError::BadEnv => "invalid argument".into(),
-        };
-        Shell::err(sys, who, &why);
-        return None;
-    }
-    if name.contains('/') {
-        return match spawn_file(sh, sys, name, prog_args) {
-            Ok(pid) => {
-                sh.children.push(pid);
-                Some(pid)
-            }
-            Err(why) => {
-                Shell::err(sys, who, &format!("{name}: {why}"));
-                None
-            }
-        };
-    }
-    match sys.spawn(name, prog_args) {
-        Ok(pid) => {
-            sh.children.push(pid);
-            Some(pid)
-        }
-        Err(fsproto::wire::ENOENT) => {
-            Shell::err(sys, who, &format!("{name}: no such program"));
-            None
-        }
-        Err(e) => {
-            Shell::err(sys, who, &format!("{name}: {}", errmsg(e)));
-            None
-        }
+            | spawnargs::ArgsError::BadEnv,
+        ) => Err("invalid argument".into()),
     }
 }
 
-/// Starts the executable file `name`. Whether the file may be read is the file service's decision;
+/// The program that the words after `run` name, which passed [check_run], and its arguments as
+/// [Procs::start_program] takes them.
+pub(crate) fn load<P: Procs>(
+    sh: &Shell,
+    sys: &mut P,
+    args: &[String],
+) -> Result<(Program, Vec<String>), String> {
+    let (name, prog_args) = (&args[0], &args[1..]);
+    if !name.contains('/') {
+        return Ok((Program::Named(name.clone()), prog_args.to_vec()));
+    }
+    load_file(sh, sys, name, prog_args).map_err(|why| format!("{name}: {why}"))
+}
+
+/// Reads the executable file `name`. Whether the file may be read is the file service's decision;
 /// the execute bit is checked here, against the owner and mode it reports (the service does not
 /// tell a session its supplementary groups, so only the primary group counts).
-fn spawn_file<P: Procs>(
+fn load_file<P: Procs>(
     sh: &Shell,
     sys: &mut P,
     name: &str,
     prog_args: &[String],
-) -> Result<u64, String> {
+) -> Result<(Program, Vec<String>), String> {
     let fail = |e: E| String::from(errmsg(e));
     let path = resolve(&sh.cwd, name).map_err(fail)?;
     let mut argv = Vec::with_capacity(prog_args.len() + 1);
@@ -397,32 +384,5 @@ fn spawn_file<P: Procs>(
     let closed = sys.close(f);
     read?;
     closed.map_err(fail)?;
-    match sys.spawn_image(image, &argv) {
-        Ok(pid) => Ok(pid),
-        Err(EINVAL) => Err("not a program this system can run".into()),
-        Err(e) => Err(fail(e)),
-    }
-}
-
-fn run_program<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
-    let Some(pid) = spawn_raw(sh, sys, "run", args) else {
-        return 2;
-    };
-    match sh.wait_for(sys, pid) {
-        Ok(code) => status_of(code),
-        Err(e) => {
-            Shell::err(sys, "run", &format!("waiting for {pid}: {}", errmsg(e)));
-            1
-        }
-    }
-}
-
-fn bg<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
-    let Some(pid) = spawn_raw(sh, sys, "bg", args) else {
-        return 2;
-    };
-    sh.last_bg = Some(pid);
-    sh.jobs.push((pid, args[0].clone()));
-    sh.say(sys, &format!("[{pid}] {}\n", args[0]));
-    0
+    Ok((Program::File(image), argv))
 }

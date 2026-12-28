@@ -9,7 +9,7 @@
 //! It checks no passwords itself: a sign-in at the desktop (`Auth`) is put to authd, the same
 //! service and the same /etc/shadow as the text login, and a granted one comes back as
 //! file-service sessions that authd bound to the user's identity. On `Start` the daemon starts
-//! `sh -t HOME` with one of them and two pipes for the terminal, and relays: keystrokes to the
+//! `sh -t HOME` with one of them and a terminal, whose master side it keeps, and relays: keystrokes to the
 //! shell, the shell's output to the desktop. The desktop's file manager and editor send file
 //! requests that the daemon carries out in the other session of the same user. The shell runs as
 //! the user's uid and heads a job of its own. On `Stop`, on a new `Start` and when the shell ends,
@@ -28,13 +28,14 @@ use authd::userdb::UserDb;
 use authproto::{AUTHD_BADGE, AUTHD_GID, AUTHD_UID, BOOT_MSG, MAX_MSG, Reply, Request, Status};
 use deskproto::files::{Files, Ident, UserFs};
 use deskproto::session::{Drained, PUMP_BUDGET, drain};
-use deskproto::typed::{Typed, wipe};
+use deskproto::typed::wipe;
 use deskproto::{
     AuthReply, Framer, FromDeskd, FsRep, MAX_USERS, Message, SetupReply, ToDeskd, chunks,
 };
 use fsproto::wire::*;
 use linked_list_allocator::LockedHeap;
 use userland::fs::{Control, Fs, FsError};
+use userland::tty::{Keys, Winsize};
 use userland::*;
 
 const HEAP_SIZE: usize = 1024 * 1024;
@@ -193,11 +194,10 @@ struct Session {
     fs_cap: u64,
     /// What the desktop's file requests are served with.
     files: Files,
-    /// Handle of the pipe the shell reads, and of the one it prints to.
-    to_shell: u64,
-    from_shell: u64,
-    /// Keystrokes the pipe did not take yet.
-    pending: Typed,
+    /// The desktop's side of the session's terminal.
+    term: u64,
+    /// Keystrokes that the terminal did not take yet.
+    keys: Keys,
 }
 
 struct Daemon {
@@ -218,6 +218,8 @@ struct Daemon {
     users: Vec<String>,
     grant: Option<Grant>,
     session: Option<Session>,
+    /// The columns and rows of the Terminal window.
+    size: (u16, u16),
 }
 
 /// Starts the file service on `ep` and connects to its control channel. With `disk` the files are
@@ -484,6 +486,7 @@ impl Daemon {
             users,
             grant: None,
             session: None,
+            size: (80, 24),
         }
     }
 
@@ -630,10 +633,10 @@ impl Daemon {
             undo();
             return fail("cannot open the user's file-service session");
         };
-        let (Ok((in_r, in_w)), Ok((out_r, out_w))) = (pipe(), pipe()) else {
+        let Ok((term, slave)) = tty::open_session(self.size.0, self.size.1) else {
             fs.close();
             undo();
-            return fail("cannot create the terminal pipes");
+            return fail("cannot make the terminal");
         };
         // the shell's own way to the login service: its badge says which session asks, and it is not
         // for passing on
@@ -641,12 +644,11 @@ impl Daemon {
         let shell = spawn_caps_user(
             "sh",
             &["-t", &home],
-            // the shell passes its stream capabilities on to the programs it starts, so it needs the
-            // right to grant them (as the shell of a console session has for the console, from login)
+            // the shell passes its terminal on to the programs it starts, so it needs the right to
+            // grant it, as the shell of a console session does
             &[
                 (theirs, R_SEND),
-                (in_r, R_RECV | R_GRANT),
-                (out_w, R_SEND | R_GRANT),
+                (slave, R_SEND | R_RECV | R_GRANT | R_CONTROL),
                 // an error is no handle, and then there is no shell either
                 (accounts as u64, R_SEND),
             ],
@@ -655,14 +657,10 @@ impl Daemon {
         if accounts >= 0 {
             cap_close(accounts as u64);
         }
-        // the shell has its own copies now: ours must go, or the pipes never report end of file
-        for c in [in_r, out_w] {
-            cap_close(c);
-        }
+        // the shell has its own copy now: ours must go, or the terminal never reports the end
+        cap_close(slave);
         if shell < 0 {
-            for c in [in_w, out_r] {
-                cap_close(c);
-            }
+            cap_close(term);
             fs.close();
             undo();
             return fail("cannot start the shell");
@@ -675,24 +673,22 @@ impl Daemon {
             fs,
             fs_cap: mine,
             files: Files::new(&home, uid),
-            to_shell: in_w,
-            from_shell: out_r,
-            pending: Typed::new(),
+            term,
+            keys: Keys::default(),
         });
         send(&FromDeskd::Started { session: id });
     }
 
     /// Drops everything a finished session held and revokes its identity at the file service.
     fn teardown(&self, s: Session) {
-        cap_close(s.to_shell);
-        cap_close(s.from_shell);
+        cap_close(s.term);
         s.fs.close();
         cap_close(s.fs_cap);
         logout(self.authd, s.login);
     }
 
     /// Ends the session, if there is one: the shell and everything it started are killed, the
-    /// shell is collected, its pipes and identity are dropped.
+    /// shell is collected, its terminal and identity are dropped.
     fn end(&mut self) {
         let Some(s) = self.session.take() else { return };
         // the shell heads the session's job. An error means nothing of the job is left to kill;
@@ -732,9 +728,21 @@ impl Daemon {
             ToDeskd::Input(mut b) => {
                 // without a session this was typed at one that has just ended
                 if let Some(s) = &mut self.session {
-                    s.pending.push(&b);
+                    // a line that there was no room for is dropped, as when a terminal rings its bell
+                    let _ = s.keys.typed(&b);
                 }
-                wipe(&mut b);
+                wipe(&mut b); // it may be a password
+            }
+            ToDeskd::Size { columns, rows } => {
+                self.size = (columns, rows);
+                if let Some(s) = &self.session {
+                    let size = Winsize {
+                        rows,
+                        columns,
+                        ..Winsize::default()
+                    };
+                    let _ = tty::set_size(s.term, size);
+                }
             }
             // the shell may have ended by itself while the request was on its way
             ToDeskd::Stop => {
@@ -755,8 +763,8 @@ impl Daemon {
         }
     }
 
-    /// Moves keystrokes into the shell's pipe and a bounded amount of its output out; reports the
-    /// shell's end. True if more output is waiting.
+    /// Moves keystrokes into the terminal and a bounded amount of output out of it, neither of which
+    /// waits for the other; reports the shell's end. True if more output is waiting.
     fn pump(&mut self) -> bool {
         if self.session.is_none() {
             let (p, _) = wait_timeout(0);
@@ -766,14 +774,9 @@ impl Daemon {
         let Some(s) = &mut self.session else {
             return false;
         };
-        while !s.pending.is_empty() {
-            let n = stream_write(s.to_shell, s.pending.as_slice(), 0);
-            if n <= 0 {
-                break; // full (the shell is busy) or gone: try again next tick
-            }
-            s.pending.take(n as usize);
-        }
-        let (id, out) = (s.id, s.from_shell);
+        let (id, out) = (s.id, s.term);
+        // what does not fit (no program reads) or has nobody to go to is offered again next tick
+        s.keys.offer(|k| stream_write(out, k, 0).max(0) as usize);
         let forward = |bytes: &[u8]| {
             for c in chunks(bytes) {
                 send(&FromDeskd::Output {

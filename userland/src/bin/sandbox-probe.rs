@@ -14,6 +14,8 @@ use userland::*;
 mod authority;
 #[path = "probe/lending.rs"]
 mod lending;
+#[path = "probe/session.rs"]
+mod session;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -55,6 +57,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("kernel"), slow) => kernel(slow == Some("slow")),
         (Some("no-console"), quiet) => authority::no_console(quiet.is_some()),
         (Some("no-console-child"), _) => authority::no_console_child(),
+        (Some("terminal"), _) => session::terminal(),
+        (Some("flood"), _) => session::flood(),
+        (Some("deaf"), _) => session::deaf(),
+        (Some("gives-away"), _) => session::gives_away(),
         (Some("audit-flood"), _) => authority::audit_flood(),
         (Some("audit-memory"), _) => authority::audit_memory(),
         (Some("audit-frame"), _) => authority::audit_frame(),

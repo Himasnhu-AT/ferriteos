@@ -124,7 +124,7 @@ fn start(link: &mut deskd::Link, session: u32) {
 fn command(link: &mut deskd::Link, line: &str) -> String {
     send(link, &ToDeskd::Input(format!("{line}\n").into_bytes()));
     let mut seen = Vec::new();
-    until(link, 60_000, line, &mut seen, |s| {
+    until(link, PATIENCE_MS, line, &mut seen, |s| {
         text(s).contains('\n') && at_prompt(&text(s))
     });
     text(&seen)
@@ -143,6 +143,42 @@ fn all_gone(link: &mut deskd::Link, name: &str) -> bool {
         sched::kill(id);
     }
     gone
+}
+
+#[cfg(feature = "dev-accounts")]
+/// Runs `line`, types `keys` as soon as it has printed `printed` bytes, and then ^C: the prompt must come
+/// back with the status of an interrupted program, and the rest of the line must not run.
+fn interrupt(
+    link: &mut deskd::Link,
+    line: &'static str,
+    printed: usize,
+    keys: &[u8],
+    checks: &mut Checks,
+) {
+    send(
+        link,
+        &ToDeskd::Input(format!("{line}; echo not-reached\n").into_bytes()),
+    );
+    let mut seen = Vec::new();
+    until(link, PATIENCE_MS, line, &mut seen, |s| {
+        text(s)
+            .split_once('\n')
+            .is_some_and(|(_, out)| out.len() >= printed)
+    });
+    for part in keys.chunks(256) {
+        send(link, &ToDeskd::Input(part.to_vec()));
+    }
+    let mut seen = Vec::new();
+    send(link, &ToDeskd::Input(alloc::vec![3]));
+    until(link, PATIENCE_MS, "the prompt after ^C", &mut seen, |s| {
+        at_prompt(&text(s))
+    });
+    let after = text(&seen) + &command(link, "echo status=$?");
+    checks.expect(
+        after.contains("status=130") && !after.contains("not-reached"),
+        line,
+    );
+    checks.expect(all_gone(link, "sandbox-probe"), "^C ends the program");
 }
 
 #[cfg(feature = "dev-accounts")]
@@ -759,9 +795,38 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         "a program started from the desktop's shell cannot write to the serial console",
     );
 
+    // the session has a terminal, of the size of the window, and a program can do no more with it than
+    // it should; the shell reads the next lines although the program left the terminal in a bad state
+    send(
+        link,
+        &ToDeskd::Size {
+            columns: 71,
+            rows: 19,
+        },
+    );
+    let out = command(link, "run sandbox-probe terminal");
+    checks.expect(
+        out.contains("sandbox-probe: the terminal of a session OK, 71 by 19\n"),
+        "the terminal of the session",
+    );
+    // ^C ends a program that prints without end, and one that never reads while its input is full
+    interrupt(link, "run sandbox-probe flood", 64 * 1024, b"", &mut checks);
+    let line = "0123456789\n".repeat(1000);
+    let deaf = "run sandbox-probe deaf";
+    interrupt(link, deaf, 20, line.as_bytes(), &mut checks);
+    // a program is a part of a pipeline like any other
+    let out = command(
+        link,
+        "run sandbox-probe flood | head -n 2 | wc -l; echo $(run hello)",
+    );
+    checks.expect(
+        out.lines().any(|l| l.trim() == "2") && out.contains("\nhello"),
+        "programs in pipelines",
+    );
+
     // the shell can reach the login service, nothing it starts can, and a user gets nowhere there
     checks.expect(
-        sched::rights_of(shells[0].0, 3) == Some(crate::ipc::R_SEND),
+        sched::rights_of(shells[0].0, 2) == Some(crate::ipc::R_SEND),
         "the shell may only send to the login service, and not pass that on",
     );
     command(link, "run sandbox-probe no-login-service");
@@ -920,5 +985,5 @@ fn scenario(link: &mut deskd::Link, accounts: FromDeskd) -> &'static str {
         checks.0.len(),
         checks.0
     );
-    "sign-in through authd, EL0 shell on pipes as alice, file requests, identity, output flood, logout and exit kill the job, restart, stop"
+    "sign-in through authd, EL0 shell on a terminal as alice, ^C, file requests, identity, output flood, logout and exit kill the job, restart, stop"
 }

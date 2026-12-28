@@ -32,6 +32,8 @@ pub struct Desktop {
     persistent: bool,
     /// The session at the daemon, and which of the daemon's messages are about it.
     gate: Gate,
+    /// The size of the Terminal, in columns and rows, that the daemon was told last.
+    term_size: (u16, u16),
     mods: Mods,
 }
 
@@ -111,6 +113,7 @@ impl Desktop {
             daemon_ready: false,
             persistent: false,
             gate: Gate::new(),
+            term_size: (0, 0),
             mods: Mods::default(),
         }
     }
@@ -392,12 +395,9 @@ impl Desktop {
         let bytes: Vec<u8> = match key {
             Key::Enter => alloc::vec![b'\n'],
             Key::Backspace => alloc::vec![0x7f],
+            // the control characters, as every keyboard has them: what they do is up to the terminal
             Key::Char(c) if self.mods.ctrl => match c.to_ascii_lowercase() {
-                // the line editor's control keys: interrupt, end of file, kill line, kill word
-                'c' => alloc::vec![0x03],
-                'd' => alloc::vec![0x04],
-                'u' => alloc::vec![0x15],
-                'w' => alloc::vec![0x17],
+                c @ ('a'..='z' | '\\') => alloc::vec![c as u8 & 0x1f],
                 _ => return,
             },
             Key::Char(c) => {
@@ -409,9 +409,24 @@ impl Desktop {
         self.send_daemon(&ToDeskd::Input(bytes));
     }
 
+    /// Tells the daemon how much the Terminal shows, if that has changed.
+    fn send_term_size(&mut self) {
+        let (_, _, columns, rows) = self.desk.term_grid();
+        let short = |n| u16::try_from(n).unwrap_or(u16::MAX);
+        let size = (short(columns), short(rows));
+        if self.gate.live() && size != self.term_size {
+            self.term_size = size;
+            self.send_daemon(&ToDeskd::Size {
+                columns: size.0,
+                rows: size.1,
+            });
+        }
+    }
+
     /// Acts on what the desktop reported: sessions starting and ending, power requests.
     fn react(&mut self) {
         self.send_fs_requests();
+        self.send_term_size();
         for ev in self.desk.take_events() {
             match ev {
                 deskui::Event::LoggedIn { name, cred } => self.start_session(&name, cred),
@@ -463,6 +478,9 @@ impl Desktop {
             return;
         }
         self.gate.begin(session);
+        // a daemon that was started again has not been told yet
+        self.term_size = (0, 0);
+        self.send_term_size();
         self.send_daemon(&ToDeskd::Start { session });
     }
 

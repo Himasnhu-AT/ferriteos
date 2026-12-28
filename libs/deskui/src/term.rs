@@ -96,7 +96,8 @@ impl TermBuf {
             '\r' => self.col = 0,
             '\u{8}' => self.col = self.col.saturating_sub(1),
             '\t' => {
-                for _ in 0..4 - self.col % 4 {
+                // as the terminal behind it counts, which erases a tab with as many backspaces
+                for _ in 0..8 - self.col % 8 {
                     self.put(' ', cols);
                 }
             }

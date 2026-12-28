@@ -1,15 +1,26 @@
 //! Console input: the kernel's receive ring and the classification of PL011 data-register words.
 //!
 //! The UART is drained by the timer interrupt into a small ring; a reader (the console-read system
-//! call) takes bytes out. Nothing is lost silently: when the ring is full the newest byte is dropped
-//! and a "lost" flag is set, and a byte the UART itself flagged as damaged (framing, parity, break,
-//! overrun) is dropped and sets the same flag. The next read reports the loss once (instead of
-//! returning data), so the line editor can throw away the line it was building.
+//! call) takes bytes out. Nothing is lost silently: when the ring is full the newest byte is dropped,
+//! and so is one that the UART itself flagged as damaged (framing, parity, break, overrun). The ring keeps
+//! a mark where bytes are missing. A read ends there and the next one reports the loss (instead of
+//! returning data), so whoever reads can throw away the line that has the gap, and no other.
+//!
+//! The keys that send signals are never dropped: a ^C must end a program however much was pasted before.
+//! A byte that was read, which may be one of a password, is overwritten.
 #![no_std]
 #![forbid(unsafe_code)]
 
 /// Bytes the ring holds: more than the longest line the shell accepts, so a line pasted at once fits.
 pub const RING_SIZE: usize = 2048;
+/// Behind a full ring there is room for each of the keys that send signals once, with a mark before, between
+/// and behind them.
+const LATE: usize = 2 * SIGNALS.len() + 1;
+const CELLS: usize = RING_SIZE + LATE;
+/// ^C, ^Z and ^\.
+const SIGNALS: [u8; 3] = [0x03, 0x1a, 0x1c];
+/// A cell of the ring that is no byte: here some are missing.
+const LOST: u16 = 0x100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxError {
@@ -35,10 +46,10 @@ pub fn classify(dr: u32) -> Result<u8, RxError> {
 }
 
 pub struct RxRing {
-    buf: [u8; RING_SIZE],
+    /// Bytes and [LOST] marks.
+    cells: [u16; CELLS],
     head: usize,
     len: usize,
-    lost: bool,
 }
 
 impl Default for RxRing {
@@ -50,50 +61,82 @@ impl Default for RxRing {
 impl RxRing {
     pub const fn new() -> RxRing {
         RxRing {
-            buf: [0; RING_SIZE],
+            cells: [0; CELLS],
             head: 0,
             len: 0,
-            lost: false,
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
+    /// Nothing to read and no loss to report.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Queues a byte. When full the byte is dropped, the lost flag is set and false is returned.
+    fn cell(&self, i: usize) -> u16 {
+        self.cells[(self.head + i) % CELLS]
+    }
+
+    fn put(&mut self, cell: u16) {
+        self.cells[(self.head + self.len) % CELLS] = cell;
+        self.len += 1;
+    }
+
+    fn take(&mut self) -> u16 {
+        let cell = core::mem::take(&mut self.cells[self.head]);
+        self.head = (self.head + 1) % CELLS;
+        self.len -= 1;
+        cell
+    }
+
+    /// Queues a byte. When the ring is full it is dropped, which leaves a mark, and false is returned. A key
+    /// that sends a signal is queued all the same, unless the same one waits behind the last other byte.
     pub fn push(&mut self, b: u8) -> bool {
-        if self.len == RING_SIZE {
-            self.lost = true;
+        if self.len < RING_SIZE {
+            self.put(b.into());
+            return true;
+        }
+        let late = |cell: u16| cell == LOST || SIGNALS.iter().any(|&s| u16::from(s) == cell);
+        let waits = || {
+            let last = (0..self.len).rev().map(|i| self.cell(i));
+            last.take_while(|&c| late(c)).any(|c| c == u16::from(b))
+        };
+        if !SIGNALS.contains(&b) {
+            self.note_lost();
             return false;
         }
-        self.buf[(self.head + self.len) % RING_SIZE] = b;
-        self.len += 1;
+        if !waits() {
+            self.put(b.into());
+        }
         true
     }
 
     /// Records bytes the hardware reported as damaged or that were lost elsewhere.
     pub fn note_lost(&mut self) {
-        self.lost = true;
-    }
-
-    /// True once after any loss since the last call.
-    pub fn take_lost(&mut self) -> bool {
-        core::mem::take(&mut self.lost)
-    }
-
-    /// Moves up to out.len() bytes, oldest first, into out; returns how many.
-    pub fn read(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.len);
-        for o in out.iter_mut().take(n) {
-            *o = self.buf[self.head];
-            self.head = (self.head + 1) % RING_SIZE;
+        if self.len == 0 || self.cell(self.len - 1) != LOST {
+            self.put(LOST);
         }
-        self.len -= n;
+    }
+
+    /// Are bytes missing before the next one? True once for each gap.
+    pub fn take_lost(&mut self) -> bool {
+        let lost = self.len > 0 && self.cell(0) == LOST;
+        if lost {
+            self.take();
+        }
+        lost
+    }
+
+    /// Moves up to out.len() bytes, oldest first, into out, but none from behind a gap; returns how many.
+    pub fn read(&mut self, out: &mut [u8]) -> usize {
+        let mut n = 0;
+        while n < out.len() && self.len > 0 {
+            let Ok(b) = u8::try_from(self.cell(0)) else {
+                break;
+            };
+            out[n] = b;
+            n += 1;
+            self.take();
+        }
         n
     }
 
@@ -136,24 +179,90 @@ mod tests {
         let mut r = RxRing::new();
         r.push(1);
         assert_eq!(r.read(&mut []), 0);
-        assert_eq!(r.len(), 1);
+        assert!(!r.is_empty());
+    }
+
+    /// Everything that can be read, with '?' for a gap.
+    fn all(r: &mut RxRing) -> Vec<u8> {
+        let mut got = Vec::new();
+        while !r.is_empty() {
+            if r.take_lost() {
+                got.push(b'?');
+            }
+            let mut out = [0u8; 100];
+            let n = r.read(&mut out);
+            got.extend(&out[..n]);
+        }
+        got
     }
 
     #[test]
-    fn overflow_drops_the_newest_and_reports_once() {
+    fn overflow_drops_the_newest_and_is_reported_where_it_happened() {
         let mut r = RxRing::new();
         for i in 0..RING_SIZE {
             assert!(r.push(i as u8));
         }
         assert!(!r.push(0xaa));
         assert!(!r.push(0xbb));
-        assert_eq!(r.len(), RING_SIZE);
-        assert!(r.take_lost());
-        assert!(!r.take_lost(), "reported once");
-        let mut out = [0u8; RING_SIZE];
+        assert!(!r.take_lost(), "the bytes before the gap come first");
+        let mut out = [0u8; RING_SIZE + 1];
         assert_eq!(r.read(&mut out), RING_SIZE);
         let want: Vec<u8> = (0..RING_SIZE).map(|i| i as u8).collect();
-        assert_eq!(out.to_vec(), want, "the old bytes are intact");
+        assert_eq!(out[..RING_SIZE].to_vec(), want, "the old bytes are intact");
+        assert_eq!(r.read(&mut out), 0);
+        assert!(r.push(b'n'));
+        assert_eq!(r.read(&mut out), 0, "read across a gap");
+        assert!(r.take_lost());
+        assert!(!r.take_lost(), "reported once");
+        assert_eq!(all(&mut r), b"n");
+    }
+
+    #[test]
+    fn a_signal_is_kept_however_full_the_ring_is() {
+        let mut r = RxRing::new();
+        let paste = [b'0'; 3 * RING_SIZE];
+        let full = [&paste[..RING_SIZE], b"?"].concat();
+        for b in paste {
+            r.push(b);
+        }
+        assert!(r.push(0x03));
+        assert_eq!(all(&mut r), [&full[..], b"\x03"].concat());
+        // in their order, each once, and what is lost between or behind them shows
+        for _ in 0..3 {
+            for b in [&paste[..], b"\x1a\x03\x03more\x1a\x1c\x03more"].concat() {
+                r.push(b);
+            }
+        }
+        assert_eq!(all(&mut r), [&full[..], b"\x1a\x03?\x1c?"].concat());
+        // one that was read makes room for the next
+        for b in paste {
+            r.push(b);
+        }
+        for _ in 0..5 {
+            assert!(r.push(0x03));
+            let mut one = [0u8; 1];
+            assert_eq!(r.read(&mut one), 1);
+        }
+        assert!(all(&mut r).starts_with(&[&full[5..], b"\x03"].concat()));
+    }
+
+    #[test]
+    fn there_is_room_for_whatever_comes() {
+        let mut r = RxRing::new();
+        let mut x = 1u32;
+        for _ in 0..200_000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            match x >> 16 & 15 {
+                0..=2 => drop(r.push(SIGNALS[(x >> 20) as usize % 3])),
+                3 => r.note_lost(),
+                4 => drop(r.read(&mut [0; 3])),
+                5 => drop(r.take_lost()),
+                _ => drop(r.push(b'x')),
+            }
+            assert!(r.len <= CELLS);
+        }
+        all(&mut r);
+        assert!(r.cells.iter().all(|&c| c == 0), "what was read is left");
     }
 
     #[test]
@@ -185,8 +294,8 @@ mod tests {
         }
         let mut one = [0u8; 1];
         assert_eq!(r.read(&mut one), 1);
-        assert!(r.push(2));
-        assert!(!r.push(3));
+        assert!(r.push(b'2'));
+        assert!(!r.push(b'3'));
     }
 
     #[test]
@@ -207,9 +316,6 @@ mod tests {
         r.feed_dr(b'a' as u32);
         r.feed_dr(0x100 | b'b' as u32);
         r.feed_dr(b'c' as u32);
-        assert!(r.take_lost());
-        let mut out = [0u8; 4];
-        assert_eq!(r.read(&mut out), 2);
-        assert_eq!(&out[..2], b"ac");
+        assert_eq!(all(&mut r), b"a?c");
     }
 }
