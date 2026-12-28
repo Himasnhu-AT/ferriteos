@@ -271,7 +271,7 @@ feeder() {
   await 'stopped sandbox-probe'
   await '$ ' && feed 'fg\n'
   await 'flood flood' && feed '\003'
-  await '$ ' && feed 'sleep 4; echo not-reached\n'
+  await '$ ' && feed 'sleep 4000; echo not-reached\n'
   sleep 1
   feed '\032'
   await '$ ' && feed 'echo after-z=$?; bg; wait; echo bg-status=$?\n'
