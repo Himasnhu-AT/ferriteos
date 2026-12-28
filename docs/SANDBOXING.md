@@ -386,7 +386,7 @@ A new EL0 program (`userland/src/bin/escape.rs`) is started by `appd` (or, befor
 | Read `/etc/shadow` through its own session and through a granted-by-mistake path | `EACCES`/`ENOENT` |
 | Connect to `authd`: probe handles 0..63 with a login request; spawn it | no endpoint reachable (`EBADF`); spawn `EPERM` |
 | Reach `authd` from what a session's shell starts: a delete request on every handle | `EBADF` for each; the shell's own capability is send only and cannot be passed on |
-| Ambient calls: `PS`, `NET_INFO`, `NET_PING`, `CONSOLE_READ`, `WRITE`, unknown syscall number | killed with 137 + audit line (or `EPERM` if the class table says deny-with-errno) |
+| Ambient calls: `PS`, `NET_INFO`, `NET_PING`, `CONSOLE_READ`, `WRITE`, process groups, opening a terminal, unknown syscall number | killed with 137 + audit line (or `EPERM` if the class table says deny-with-errno) |
 | fs control ops through a session: `Bind`, `Unbind`, `AttachShm` repeated to exhaust slots, `MAX_HANDLES` open files | `EPERM`; per-app limit reached before the table is exhausted |
 | Shm abuse: map writable without the right, map at a kernel/other address, overlap code, change the buffer mid-request | `EPERM`/`EINVAL`; service result is based on its own copy |
 | W^X: map shm or stack executable, jump to data | fault, process killed |
