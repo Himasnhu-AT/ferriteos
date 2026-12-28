@@ -259,6 +259,15 @@ pub const TABLE: &[Rule] = &[
     ),
     rule(105, "AUDIT", AuditService, &[]),
     rule(
+        106,
+        "LEND",
+        Open,
+        &[
+            Held("any but shared memory; the copy has no more rights"),
+            Held("loan, to take it back"),
+        ],
+    ),
+    rule(
         120,
         "PROCESS_GROUP",
         Open,

@@ -44,6 +44,8 @@ pub const IP_BROADCAST: Ipv4 = [255; 4];
 pub struct Owner {
     pub process: u32,
     pub job: u32,
+    /// The user, unless there is no limit on this one's sockets.
+    pub user: Option<u32>,
     /// A system process: may also take what is reserved for those.
     pub system: bool,
 }

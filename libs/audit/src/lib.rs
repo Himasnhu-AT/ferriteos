@@ -47,18 +47,21 @@ pub enum Kind {
     /// The process was ended for what it did in user mode; `detail` is the address if that was an access
     /// its memory does not allow, else 0.
     Fault = 8,
+    /// The process or its job has all the kernel objects it may have; `detail` says which (the number of
+    /// `sandbox::quota::Refused`).
+    Objects = 9,
     /// The last process of a job ended, and `skipped` of its refusals are in no record yet; `detail` is
     /// the number of their kind.
-    Rest = 9,
+    Rest = 10,
 }
 
 impl Kind {
     /// They are numbered from 1 up.
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
     pub const ALL: [Kind; Kind::COUNT] = {
         use Kind::*;
         [
-            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Rest,
+            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Objects, Rest,
         ]
     };
 
@@ -76,6 +79,7 @@ impl Kind {
             Kind::Rate => "send-rate",
             Kind::Kill => "kill-denied",
             Kind::Fault => "fault",
+            Kind::Objects => "object-quota",
             Kind::Rest => "not-shown",
         }
     }
@@ -398,7 +402,7 @@ mod tests {
             b[34] = kind;
             match Event::decode(&b) {
                 Some(e) => {
-                    assert!((1..=9).contains(&kind) && e.kind as u8 == kind);
+                    assert!((1..=Kind::COUNT as u8).contains(&kind) && e.kind as u8 == kind);
                     assert_eq!(e.encode(), b);
                     assert_eq!(
                         Event {
@@ -408,7 +412,7 @@ mod tests {
                         event(9)
                     );
                 }
-                None => assert!(!(1..=9).contains(&kind)),
+                None => assert!(!(1..=Kind::COUNT as u8).contains(&kind)),
             }
         }
         let b = event(9).encode();

@@ -29,17 +29,27 @@ fn resolve(name: &str, cap_ms: u64) -> Result<net::dns::Answer, Error> {
     }
 }
 
-/// Runs embedded programs and waits until `exits` more of them (counting the children they spawn)
-/// have exited with status 0 and none faulted.
+/// Runs embedded programs and waits until they have ended, and `exits` programs (counting the children
+/// they spawn) have exited with status 0 and none faulted.
 fn run_programs(progs: &[(&str, &[&str])], exits: u32, within_ms: u64) {
     let ok = crate::syscall::EXITS_OK.load(Ordering::Relaxed);
     let faults = crate::syscall::USER_FAULTS.load(Ordering::Relaxed);
-    for (name, args) in progs {
-        crate::proc::spawn_program_args(name, args).unwrap_or_else(|e| panic!("spawn {name}: {e}"));
-    }
+    let started: alloc::vec::Vec<u32> = progs
+        .iter()
+        .map(|(name, args)| {
+            crate::proc::spawn_program_args(name, args)
+                .unwrap_or_else(|e| panic!("spawn {name}: {e}"))
+        })
+        .collect();
+    // with fewer `exits` than there are, the count alone would be reached before the end
+    let running = || {
+        sched::snapshot()
+            .iter()
+            .any(|t| started.contains(&t.0) && t.2 != sched::State::Dead)
+    };
     let t0 = uptime_ms();
     while uptime_ms() < t0 + within_ms
-        && crate::syscall::EXITS_OK.load(Ordering::Relaxed) < ok + exits
+        && (running() || crate::syscall::EXITS_OK.load(Ordering::Relaxed) < ok + exits)
     {
         crate::irq::wait();
     }
@@ -126,6 +136,18 @@ fn tcp_selftest() {
         crate::irq::wait();
     }
     assert_eq!(live_sockets(), 0, "socket capabilities leaked by the crowd");
+    // the parent; for TCP a user's four programs, one more of theirs and one of another user; for UDP
+    // three programs and the same two
+    run_programs(&[("netcheck", &["neighbours"])], 12, 60_000);
+    let t2 = uptime_ms();
+    while uptime_ms() < t2 + 2000 && live_sockets() != 0 {
+        crate::irq::wait();
+    }
+    assert_eq!(
+        live_sockets(),
+        0,
+        "socket capabilities leaked by a user's programs"
+    );
     // the parent, a program with three forks and one with a single fork
     run_programs(&[("netcheck", &["shares"])], 7, 60_000);
     let t3 = uptime_ms();

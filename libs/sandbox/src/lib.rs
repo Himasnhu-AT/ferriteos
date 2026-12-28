@@ -11,7 +11,10 @@
 //! - an unprivileged process may be at most [MAX_SPAWN_DEPTH] spawns below a system process, its job
 //!   (the process it descends from that a system process started, with all its descendants) may hold
 //!   at most [MAX_JOB_PROCS] live processes, and unprivileged spawns stop [SYSTEM_RESERVE] slots
-//!   before the global process limit so system services can always still start.
+//!   before the global process limit so system services can always still start;
+//! - all jobs of one user together may hold at most [MAX_USER_PROCS] processes and [MAX_USER_THREADS]
+//!   threads, so that nobody signed in several times can keep the others from starting anything. Root
+//!   is not held to it: it can end whatever is in the way.
 #![no_std]
 #![forbid(unsafe_code)]
 /// Privilege order: a class can only start processes of its own or a lower class.
@@ -50,13 +53,42 @@ pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "lo
 pub const MAX_JOB_PROCS: usize = 32;
 /// Live processes and threads together that one job may hold (the limit on new threads).
 pub const MAX_JOB_THREADS: usize = 512;
-/// Terminals one unprivileged job may have, and all of these jobs together.
+/// Live unprivileged processes one user other than root may have in all jobs together: three full jobs, a
+/// quarter less than the kernel has room for.
+pub const MAX_USER_PROCS: usize = 96;
+/// Live processes and threads together that one user other than root may have (the limit on new threads).
+pub const MAX_USER_THREADS: usize = 640;
+/// Terminals one unprivileged job may have, one user other than root in all jobs, and all of these jobs
+/// together.
 pub const MAX_JOB_TERMINALS: usize = 16;
+pub const MAX_USER_TERMINALS: usize = 48;
 pub const MAX_TERMINALS: usize = 64;
 /// Spawns an unprivileged process may be below the system process that started its job.
 pub const MAX_SPAWN_DEPTH: u8 = 4;
 /// Process slots that unprivileged spawns can never take.
 pub const SYSTEM_RESERVE: usize = 16;
+
+/// Why there is no further terminal for a job.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NoTerminal {
+    /// The job has [MAX_JOB_TERMINALS].
+    JobFull,
+    /// Its user has [MAX_USER_TERMINALS], or there are [MAX_TERMINALS].
+    NoneLeft,
+}
+
+/// May the unprivileged job `job` of `uid` make a terminal? `held` has the (job, uid) of each that exists.
+pub fn terminal_check(held: &[(u32, u32)], job: u32, uid: u32) -> Result<(), NoTerminal> {
+    let count = |f: &dyn Fn(&(u32, u32)) -> bool| held.iter().filter(|h| f(h)).count();
+    if count(&|h| h.0 == job) >= MAX_JOB_TERMINALS {
+        return Err(NoTerminal::JobFull);
+    }
+    let user_full = uid != 0 && count(&|h| h.1 == uid) >= MAX_USER_TERMINALS;
+    if user_full || held.len() >= MAX_TERMINALS {
+        return Err(NoTerminal::NoneLeft);
+    }
+    Ok(())
+}
 
 /// True if only system processes may start `program` (exact name match, no normalisation).
 pub fn is_system_program(program: &str) -> bool {
@@ -90,6 +122,8 @@ pub struct Load {
     pub max_total: usize,
     /// Live processes in the parent's job (ignored when the parent is a system process).
     pub job_live: usize,
+    /// Live unprivileged processes of the user the child will run as.
+    pub user_live: usize,
 }
 
 /// Why a spawn is refused.
@@ -107,6 +141,13 @@ pub enum Deny {
     SetUid = 4,
     /// The uid asked for is not an account id ([NO_UID]).
     BadUid = 5,
+    /// The user the child would run as already has [MAX_USER_PROCS] processes.
+    UserFull = 6,
+}
+
+impl Deny {
+    /// They are numbered from 0 up.
+    pub const COUNT: usize = 7;
 }
 
 impl core::fmt::Display for Deny {
@@ -118,6 +159,7 @@ impl core::fmt::Display for Deny {
             Deny::Reserve => "system reserve",
             Deny::SetUid => "only a system process may choose the uid of a child",
             Deny::BadUid => "not a valid uid",
+            Deny::UserFull => "user process limit",
         })
     }
 }
@@ -184,14 +226,14 @@ fn spawn_check_inner(
     if parent.class != Class::System && load.job_live >= MAX_JOB_PROCS {
         return Err(Deny::JobFull);
     }
+    let uid = uid.unwrap_or(parent.uid);
+    if uid != 0 && load.user_live >= MAX_USER_PROCS {
+        return Err(Deny::UserFull);
+    }
     if load.total >= load.max_total.saturating_sub(SYSTEM_RESERVE) {
         return Err(Deny::Reserve);
     }
-    Ok(Identity {
-        class,
-        uid: uid.unwrap_or(parent.uid),
-        depth,
-    })
+    Ok(Identity { class, uid, depth })
 }
 
 /// May `viewer` see `target` in the process list? A system process sees every process; any other

@@ -1348,6 +1348,10 @@ fn audit_test(fs: &Fs, auth_ep: u64) {
     arrives(fs, &["denied", "uid=10002", "call=60"]);
     arrives(fs, &["denied", "uid=10002", "call=105"]);
     arrives(fs, &["kill-denied", "uid=10002", "call=121"]); // SYS_KILL_GROUP
+    // the one kind that the escape suite does not run into
+    let hoarder = start_refused("hoarder", 10_007, &[]);
+    check(wait_for(hoarder, "a hoarder") == HELD, "hoarder");
+    arrives(fs, &["object-quota", "uid=10007", "program=sandbox-probe"]);
     check(
         wait_timeout(0).0 == ETIMEDOUT,
         "the flood of the audit log was over too early",

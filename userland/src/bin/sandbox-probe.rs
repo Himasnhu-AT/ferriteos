@@ -14,6 +14,8 @@ use userland::*;
 mod authority;
 #[path = "probe/session.rs"]
 mod session;
+#[path = "probe/lending.rs"]
+mod lending;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
@@ -81,6 +83,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         (Some("provider-threads"), _) => authority::provider_threads(),
         (Some("provider-refused"), _) => authority::provider_refused(),
         (Some("impostor"), _) => authority::impostor(),
+        (Some("borrower"), what) => lending::borrower(what.unwrap_or("")),
+        (Some("passer"), _) => lending::passer(),
+        (Some("hoarder"), _) => lending::hoarder(),
+        (Some("hoarders"), _) => lending::hoarders(),
         (Some("panic"), _) => authority::panics(),
         (Some("console-holder"), _) => authority::console_holder(),
         (Some("ps-own"), _) => authority::ps_own(),
@@ -319,6 +325,7 @@ fn kernel(slow: bool) -> ! {
     el0_state();
     long_write();
     authority::run();
+    lending::run();
     uprintln!("sandbox-probe: kernel primitives OK");
     exit(0)
 }
@@ -1097,6 +1104,39 @@ fn relay() -> ! {
     }
 }
 
+/// A request ends in time also when a signal the client handles comes again and again before the service
+/// has taken it.
+fn signals_do_not_lengthen_a_request() {
+    use fsproto::wire::CALL_TIMEOUT_MS;
+    use userland::fs::{Fs, FsError};
+    // nobody ever receives here
+    let ep = ep_create();
+    if ep < 0 || sigaction(SIGUSR1, on_signal as *const () as usize, 0) < 0 {
+        fail(394, "no endpoint or no signal handler");
+    }
+    let client = fork();
+    if client == 0 {
+        let late = Err(FsError(ETIMEDOUT as i32));
+        exit(u64::from(Fs::connect(ep as u64).map(|_| ()) != late))
+    }
+    if client < 0 || sigaction(SIGUSR1, SIG_DFL, 0) < 0 {
+        fail(394, "cannot start a client");
+    }
+    // a request has twice [CALL_TIMEOUT_MS] at most; the rest is for a machine that is slow
+    let end = uptime_ms() + 6 * CALL_TIMEOUT_MS;
+    loop {
+        match wait_for(client, 0, 50) {
+            Ok((_, ChildEvent::Ended(0))) => break,
+            Err(ETIMEDOUT) if uptime_ms() < end => {
+                kill_signal(client, SIGUSR1);
+            }
+            Err(ETIMEDOUT) => fail(394, "signals keep a request going"),
+            _ => fail(394, "a request that got signals did not time out"),
+        }
+    }
+    cap_close(ep as u64);
+}
+
 /// What a client sees of a file service that answers too late: the one request fails and the next
 /// ones work, with the files that are open, unless the service gave the session up in between. Then
 /// a file of the old session is not taken for one of the new.
@@ -1371,6 +1411,7 @@ fn file_session_after_an_abandoned_answer(slow: bool) {
     }
     if slow {
         file_service_that_answers_late(through as u64);
+        signals_do_not_lengthen_a_request();
         print("sandbox-probe: late answers of the file service OK\n");
     }
     drop(control);

@@ -9,6 +9,7 @@ fn owner(process: u32, job: u32) -> Owner {
     Owner {
         process,
         job,
+        user: None,
         system: false,
     }
 }
@@ -16,6 +17,7 @@ fn owner(process: u32, job: u32) -> Owner {
 const SYSTEM: Owner = Owner {
     process: 1,
     job: 1,
+    user: None,
     system: true,
 };
 
@@ -24,6 +26,7 @@ fn limited(per_process: usize, per_job: usize, system_reserve: usize) -> Config 
         msl_ms: 500,
         per_process,
         per_job,
+        per_user: usize::MAX,
         system_reserve,
         ..Config::default()
     }
@@ -126,6 +129,42 @@ fn loopback_keeps_up_with_a_table_full_of_connections() {
         assert!(buf[..700] == [!(i as u8); 700]);
     }
     assert_eq!(t.stats().lo_dropped, 0);
+}
+
+#[test]
+fn a_user_is_limited_over_all_jobs_and_makes_room_only_among_its_own() {
+    let cfg = Config {
+        per_user: 4,
+        ..limited(3, 3, 0)
+    };
+    let of = |job: u32, user| Owner {
+        user,
+        ..owner(job, job)
+    };
+    let (alice, bob) = (Some(1000), Some(1001));
+    let mut d = duo(cfg, 16);
+    let first: Vec<_> = (0..3)
+        .map(|_| d.b.open_for(of(7, alice)).unwrap())
+        .collect();
+    d.b.open_for(of(8, alice)).unwrap();
+    // neither job is at its limit but the first, and the user is
+    assert_eq!(d.b.open_for(of(8, alice)), Err(Error::SocketQuota));
+    assert_eq!(d.b.open_for(of(9, alice)), Err(Error::SocketQuota));
+    assert!(!d.b.closing(of(9, alice)));
+    // another user, and one without a limit, do not notice
+    let l = listener(&mut d.b, of(10, bob), 80, 4);
+    for job in 20..25 {
+        d.b.open_for(of(job, None)).unwrap();
+    }
+    // a connection does not get around it by being accepted
+    knock(&mut d, 80);
+    d.run(30);
+    assert_eq!(d.b.accept_for(l, of(8, alice)), Err(Error::SocketQuota));
+    assert!(d.b.status(l).unwrap().acceptable, "it goes on waiting");
+    // one of its own goes, in whichever job, and there is room for one
+    d.b.close(first[0], d.now).unwrap();
+    d.b.accept_for(l, of(8, alice)).unwrap();
+    assert_eq!(d.b.open_for(of(8, alice)), Err(Error::SocketQuota));
 }
 
 #[test]
@@ -242,6 +281,7 @@ fn accepting_from_a_system_process_does_not_get_around_the_reserve() {
     let other_system = Owner {
         process: 2,
         job: 2,
+        user: None,
         system: true,
     };
     d.b.accept_for(l, other_system).unwrap();

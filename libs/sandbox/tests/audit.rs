@@ -21,7 +21,8 @@ fn reasons(kind: Kind) -> Vec<u64> {
         // of a filter also every number that is no call
         Kind::Filtered => (0..=128).collect(),
         Kind::Denied | Kind::Memory => calls.chain([0]).collect(),
-        Kind::Spawn => (0..=5).collect(),
+        Kind::Spawn => (0..sandbox::Deny::COUNT as u64).collect(),
+        Kind::Objects => named(&["EP_CREATE", "PIPE", "LEND"]),
         Kind::Rate => named(&["SEND", "CALL"]),
         Kind::Kill => named(&["KILL", "KILL_JOB", "KILL_GROUP"]),
         // not in a call

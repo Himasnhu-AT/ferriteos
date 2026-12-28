@@ -693,17 +693,25 @@ fn signals_during_a_request() -> ! {
 /// A thread that receives on as many endpoints as it may learns that before its request is out.
 fn no_place() -> ! {
     const ENOMEM: i64 = -12;
+    const LOT: usize = 50;
     let mut b = [0u8; 256];
     let mut full = false;
-    // more endpoints than handles: a child keeps each lot
+    // more endpoints than one process may have made, or have handles for: children make and keep them
+    let (from_child, _) = server();
     for _ in 0..8 {
-        let lot = [(); 50].map(|_| ep_create());
-        check(lot.iter().all(|&h| h >= 0), "no endpoint");
-        full = lot
-            .iter()
-            .any(|&h| recv_timeout(h as u64, &mut b, 0).0 == ENOMEM);
-        child(naps);
-        for h in lot {
+        child(|| {
+            for _ in 0..LOT {
+                let h = ep_create();
+                check(h >= 0, "no endpoint");
+                let r = send_timeout(EPS[0].load(SeqCst), b"mine", h as u64, SOON);
+                check(r == 0, "an endpoint was not handed on");
+            }
+            naps()
+        });
+        for _ in 0..LOT {
+            let (n, h) = recv_timeout(from_child, &mut b, SOON);
+            check(n == 4 && h >= 0, "no endpoint from a child");
+            full |= recv_timeout(h as u64, &mut b, 0).0 == ENOMEM;
             cap_close(h as u64);
         }
         if full {

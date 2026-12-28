@@ -14,6 +14,7 @@ fn owner(process: u32, job: u32) -> Owner {
     Owner {
         process,
         job,
+        user: None,
         system: false,
     }
 }
@@ -21,6 +22,7 @@ fn owner(process: u32, job: u32) -> Owner {
 const SYSTEM: Owner = Owner {
     process: 1,
     job: 1,
+    user: None,
     system: true,
 };
 

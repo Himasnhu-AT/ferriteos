@@ -8,6 +8,7 @@
 //! "broken pipe" exactly when every reader is gone. Closing happens in [End]'s Drop, which takes
 //! the scheduler lock to wake the peer: a capability must therefore never be dropped while the
 //! scheduler lock is held (the capability table hands capabilities back instead of dropping them).
+use crate::ipc::ObjectCharge;
 use crate::sched;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -34,6 +35,7 @@ struct State {
 
 struct Shared {
     state: Mutex<State>,
+    _charge: ObjectCharge,
 }
 
 impl Drop for Shared {
@@ -75,13 +77,14 @@ impl Drop for End {
 }
 
 /// Creates a pipe; returns (read end, write end).
-pub fn create() -> Option<(Arc<End>, Arc<End>)> {
+pub fn create(charge: ObjectCharge) -> Option<(Arc<End>, Arc<End>)> {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             pipe: Pipe::new(CAPACITY)?,
             readers: WaitList::default(),
             writers: WaitList::default(),
         }),
+        _charge: charge,
     });
     LIVE_PIPES.fetch_add(1, Ordering::Relaxed);
     Some((
@@ -125,7 +128,8 @@ fn read_masked(
     loop {
         // a reader whose process is stopped takes nothing: what is in the pipe then is for another one, as
         // the next line typed is for the shell. The call is made again when it continues.
-        if sched::stopping() {
+        // Nor does one whose capability was taken back, whatever has come for others since.
+        if sched::stopping() || sched::taken_back() {
             s.readers.remove(me);
             return Err(PipeError::Killed);
         }
@@ -234,6 +238,11 @@ fn write_masked(
 ) -> Result<usize, PipeError> {
     let mut s = end.shared.state.lock();
     loop {
+        // as for a reader: the room that is there now is not for this one
+        if sched::taken_back() {
+            s.writers.remove(me);
+            return Err(PipeError::Killed);
+        }
         match s.pipe.write(data) {
             WriteOutcome::Wrote(n) => {
                 let r = s.readers.take_all();

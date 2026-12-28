@@ -57,6 +57,17 @@ pub const SYS_BLK_FLUSH: u64 = 63;
 /// is none or another operation, EFAULT if the name cannot be read, ENOMEM if there is no place for the
 /// name or the caller's job provides as many services as it may, EMFILE if the caller's table is full.
 pub const SYS_SERVICE: u64 = 104;
+/// Lends a capability and takes it back. a0 = the operation. 0 lends: a1 = the capability, a2 = the
+/// rights of the copy, a3 = the badge to stamp or NONE, as for SYS_CAP_DERIVE; returns the copy in x0
+/// and in x1 a capability to take it back with. 1 takes back: a1 = that capability. From then on the copy
+/// and whatever was made from it (copies, a narrower registry, connections accepted from a listener) are
+/// closed handles wherever they are, a call that waits with one ends with EBADF, and a message that
+/// carries one arrives without it. Doing it again changes nothing; closing the capability in x1 instead
+/// makes the loan a gift. EBADF if a1 is no capability (no loan, for 1), EPERM for a right it lacks or a
+/// badge it cannot get, EMFILE without two free handles, ENOMEM if the caller or its job has too many
+/// kernel objects, EINVAL for another operation, for shared memory (it stays mapped where it was
+/// mapped, so it could not be taken back) and for more than loans::MAX_DEPTH loans under each other.
+pub const SYS_LEND: u64 = 106;
 /// Takes records of what was refused (see libs/audit), oldest first. a0 = buffer, a1 = its size in
 /// bytes (room for 1 to [AUDIT_MAX] records), a2 = the longest time to wait for one in milliseconds
 /// (FOREVER = no limit). Returns how many records it wrote, and in x1 how many were lost since the last
@@ -208,7 +219,8 @@ pub const SYS_KILL_GROUP: u64 = 121;
 /// wait for it. Returns what SYS_RECV_REPLY does. Once the request is taken, the answer is taken too
 /// or the time is up before anything else happens to the process: it stops then, and its signal
 /// handlers run then. Between two calls it would leave the server waiting. Only what ends the process
-/// ends the wait. EINTR: a handler ran before the request was taken, which is withdrawn.
+/// ends the wait, or taking back one of the capabilities (SYS_LEND: EBADF, and the server may have the
+/// request). EINTR: a handler ran before the request was taken, which is withdrawn.
 pub const SYS_CALL: u64 = 122;
 /// Makes a terminal of a0 columns and a1 rows (0 = not known). Returns the master side in x0, for
 /// whoever shows it and types, and the slave side in x1, for the programs of a session. Bytes are moved
@@ -324,6 +336,7 @@ const _: () = {
         SYS_BLK_FLUSH,
         SYS_SERVICE,
         SYS_AUDIT,
+        SYS_LEND,
     );
 };
 
@@ -355,8 +368,9 @@ pub static WATCHED_OK: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 #[cfg(feature = "selftest")]
 pub static USER_FAULTS: AtomicU32 = AtomicU32::new(0);
 #[cfg(feature = "selftest")]
-/// Spawns the sandbox policy refused, by reason (system program, depth, job size, reserve).
-pub static SPAWN_DENIALS: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+/// Spawns the sandbox policy refused, by reason ([sandbox::Deny]).
+pub static SPAWN_DENIALS: [AtomicU32; sandbox::Deny::COUNT] =
+    [const { AtomicU32::new(0) }; sandbox::Deny::COUNT];
 #[cfg(feature = "selftest")]
 /// Process images and shared-memory objects the job quota refused.
 pub static QUOTA_DENIALS: AtomicU32 = AtomicU32::new(0);
@@ -654,7 +668,15 @@ fn blk_open() -> Result<crate::virtio_blk::Claim, u64> {
 
 /// Looks up a capability of the calling process.
 fn cap_of(h: u64) -> Option<Cap> {
-    sched::with_process(|t| t.caps.get(h).cloned())
+    sched::held(|caps| caps.get(h))
+}
+
+/// The charge for a new endpoint, pipe or loan, or the error number: too many of them.
+fn charge_object(call: u64) -> Result<ipc::ObjectCharge, u64> {
+    sched::charge_object().map_err(|why| {
+        crate::audit::record(Kind::Objects, call, why as u64);
+        ENOMEM
+    })
 }
 
 /// The calling process's address space. Only the process itself locks it, so work on it (copies of
@@ -737,6 +759,60 @@ fn child_net_ok(name: &str, withheld: bool) -> bool {
     net_allowed() && !confined() && !utilspec::is_utility(name) && !withheld
 }
 
+/// SYS_LEND (see the constant).
+fn lend(f: &mut Frame) -> u64 {
+    let (op, a1, a2, a3) = (f.x[0], f.x[1], f.x[2], f.x[3]);
+    match op {
+        0 => {
+            let Some(c) = cap_of(a1) else {
+                return EBADF;
+            };
+            if matches!(c.obj, Obj::Shm(_)) {
+                return EINVAL;
+            }
+            if a2 & !u64::from(c.rights) != 0 {
+                return EPERM;
+            }
+            let badge = if a3 == NONE { None } else { Some(a3) };
+            let Ok(mut copy) = c.derive(a2 as u8, badge) else {
+                return EPERM;
+            };
+            let charge = match charge_object(SYS_LEND) {
+                Ok(c) => c,
+                Err(e) => return e,
+            };
+            let Ok(loan) = ipc::Loan::new(copy.loan.as_deref(), charge) else {
+                return EINVAL;
+            };
+            copy.loan = Some(loan.clone());
+            let end = Cap::new(Obj::Loan(loan), ipc::R_GRANT);
+            // what is not stored stays in here and is dropped outside the scheduler lock
+            let mut pair = Some((copy, end));
+            match sched::with_process(|t| t.caps.insert_both(&mut pair)) {
+                Some((copy, end)) => {
+                    f.x[1] = end;
+                    copy
+                }
+                // what it was made from was taken back
+                None if pair.is_some_and(|(copy, _)| copy.is_dead()) => EBADF,
+                None => EMFILE,
+            }
+        }
+        1 => {
+            let Some(Cap {
+                obj: Obj::Loan(loan),
+                ..
+            }) = cap_of(a1)
+            else {
+                return EBADF;
+            };
+            sched::end_loan(&loan);
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
 /// The socket behind a handle, if the capability is a socket with the rights `need`.
 fn sock_cap(h: u64, need: u8) -> Result<alloc::sync::Arc<crate::netdev::SockHandle>, u64> {
     match cap_of(h) {
@@ -757,33 +833,28 @@ fn sock_cap(h: u64, need: u8) -> Result<alloc::sync::Arc<crate::netdev::SockHand
 
 /// A capability for a new socket, with every socket right that is also in `limit`.
 fn socket_cap(s: alloc::sync::Arc<crate::netdev::SockHandle>, limit: u8) -> Cap {
-    Cap {
-        obj: Obj::Socket(s),
-        rights: (ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT) & limit,
-        badge: 0,
+    let all = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONNECT;
+    Cap::new(Obj::Socket(s), all & limit)
+}
+
+/// Stores a capability: its handle, `full` if there is no place, EBADF if it was taken back meanwhile
+/// (what it was made from is then a closed handle too).
+fn store_cap(c: Cap, full: u64) -> u64 {
+    // one that is not stored comes back and is dropped here, outside the scheduler lock
+    match sched::with_process(|t| t.caps.insert(c)) {
+        Ok(h) => h,
+        Err(c) if c.is_dead() => EBADF,
+        Err(_) => full,
     }
 }
 
 fn add_cap(c: Cap) -> u64 {
-    // a full table hands the capability back; it is dropped here, outside the scheduler lock
-    match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(h) => h,
-        Err(c) => {
-            drop(c);
-            ENOMEM
-        }
-    }
+    store_cap(c, ENOMEM)
 }
 
 /// Like [add_cap], but a full table is EMFILE.
 fn add_cap_emfile(c: Cap) -> u64 {
-    match sched::with_process(|t| t.caps.insert(c)) {
-        Ok(h) => h,
-        Err(c) => {
-            drop(c);
-            EMFILE
-        }
-    }
+    store_cap(c, EMFILE)
 }
 
 /// SYS_SERVICE (see the constant).
@@ -798,6 +869,7 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
     let Some(Cap {
         obj: Obj::Registry(scope),
         rights,
+        loan,
         ..
     }) = cap_of(registry)
     else {
@@ -835,13 +907,19 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
             if cap.rights & provider != provider {
                 return EPERM;
             }
+            // the registry keeps what is offered for as long as the provider lives, whoever wants it back
+            if cap.loan.is_some() {
+                return EINVAL;
+            }
             let Ok(offer) = cap.derive(ipc::R_SEND, None) else {
                 return EPERM;
             };
             let class = sched::with_process(|t| t.ident.class);
-            match crate::service::register(&scope, class, name, offer) {
+            let gone = || loan.as_ref().is_some_and(|l| l.is_over());
+            match crate::service::register(&scope, class, name, offer, gone) {
                 Ok(()) => 0,
-                Err(why) => {
+                Err(None) => EBADF,
+                Err(Some(why)) => {
                     if why == Refused::Reserved {
                         report(format_args!(
                             "sandbox: pid {} (class {class:?}) may not register the service {}",
@@ -854,14 +932,13 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
             }
         }
         1 => match crate::service::connect(&scope, &name, rights & ipc::R_GRANT != 0) {
-            Ok(cap) => add_cap_emfile(cap),
+            Ok(cap) => add_cap_emfile(Cap { loan, ..cap }),
             Err(why) => refused(why),
         },
         _ => match scope.narrowed(name) {
             Some(scope) => add_cap_emfile(Cap {
-                obj: Obj::Registry(scope),
-                rights,
-                badge: 0,
+                loan,
+                ..Cap::new(Obj::Registry(scope), rights)
             }),
             None => EPERM,
         },
@@ -894,6 +971,7 @@ fn send_message(call: u64, ep: u64, ptr: u64, len: u64, xfer: u64, timeout: u64)
         obj: Obj::Endpoint(ep),
         rights,
         badge,
+        ..
     }) = cap_of(ep)
     else {
         return EBADF;
@@ -993,9 +1071,9 @@ fn receive_message(
     if !user_write(buf, &data) {
         return EFAULT; // the buffer was unmapped while we slept (cannot happen yet)
     }
-    f.x[1] = match cap {
-        Some(c) => add_cap(c),
-        None => NONE,
+    f.x[1] = match cap.map(add_cap) {
+        None | Some(EBADF) => NONE, // also if it was taken back on the way
+        Some(h) => h,
     };
     f.x[2] = badge;
     data.len() as u64
@@ -1152,15 +1230,15 @@ fn dispatch(f: &mut Frame) {
             }
             // console output is never ambient: the caller must hold it. What is confined never does
             // and writes only to the streams it was given
-            if sched::with_process(|t| t.caps.console_output(ipc::R_SEND).is_none()) {
+            let Some(out) = sched::held(|caps| caps.console_output(ipc::R_SEND)) else {
                 return f.x[0] = EPERM;
-            }
+            };
             let (len, _io) = crate::mm::heap::io_len(len);
             match user_read(ptr, len) {
-                Some(d) => {
-                    crate::console::write_bytes(&d);
-                    len
-                }
+                Some(d) => match crate::console::write_bytes(&d, || out.is_dead()) {
+                    0 if out.is_dead() => EPERM, // taken back meanwhile
+                    n => n as u64,
+                },
                 None => EFAULT,
             }
         }
@@ -1197,7 +1275,11 @@ fn dispatch(f: &mut Frame) {
             }
             u64::from(ipc::peer_is_dead(&ep))
         }
-        SYS_EP_CREATE => add_cap(Cap::new_endpoint()),
+        SYS_EP_CREATE => match charge_object(call) {
+            Ok(charge) => add_cap(Cap::new_endpoint(charge)),
+            Err(e) => e,
+        },
+        SYS_LEND => lend(f),
         SYS_SEND => send_message(SYS_SEND, a0, a1, a2, a3, f.x[4]),
         // a0 = endpoint, a1/a2 = buffer; returns length in x0, received capability handle (or -1) in
         // x1 and the badge of the capability the sender used in x2
@@ -1237,11 +1319,10 @@ fn dispatch(f: &mut Frame) {
             let (meter, reserve) =
                 sched::with_current(|t| (t.meter.clone(), t.ident.class != sandbox::Class::System));
             match Shm::new(a0 as usize, &meter, reserve) {
-                Ok(s) => add_cap(Cap {
-                    obj: Obj::Shm(Arc::new(s)),
-                    rights: ipc::R_MAP | ipc::R_WRITE | ipc::R_GRANT,
-                    badge: 0,
-                }),
+                Ok(s) => add_cap(Cap::new(
+                    Obj::Shm(Arc::new(s)),
+                    ipc::R_MAP | ipc::R_WRITE | ipc::R_GRANT,
+                )),
                 Err(crate::mm::uspace::ShmError::Quota(r)) => {
                     #[cfg(feature = "selftest")]
                     QUOTA_DENIALS.fetch_add(1, Ordering::Relaxed);
@@ -1337,8 +1418,9 @@ fn dispatch(f: &mut Frame) {
         SYS_FORK => fork_current(f),
         SYS_EXEC => exec_current(f),
         SYS_CAP_CLOSE => {
-            // the capability is dropped here, after the scheduler lock is released
-            if sched::with_process(|t| t.caps.remove(a0)).is_some() {
+            // the capability is dropped here, after the scheduler lock is released. One that was taken back
+            // names nothing from that moment on, also while it is still on its way out of this table
+            if sched::with_process(|t| t.caps.remove(a0)).is_some_and(|c| !c.is_dead()) {
                 0
             } else {
                 EBADF
@@ -1369,7 +1451,7 @@ fn dispatch(f: &mut Frame) {
             }
             // console input is never ambient: the caller must hold a capability for it (the login
             // and its session's shell do). A utility reads it only as a stream it was given.
-            if confined() || sched::with_process(|t| t.caps.console_input(ipc::R_RECV).is_none()) {
+            if confined() || sched::held(|caps| caps.console_input(ipc::R_RECV)).is_none() {
                 return f.x[0] = EPERM;
             }
             // The whole buffer must be writable before anything is taken from the input: a byte
@@ -1523,21 +1605,25 @@ fn dispatch(f: &mut Frame) {
             if sched::with_process(|t| t.caps.free_slots()) < 2 {
                 return f.x[0] = EMFILE;
             }
-            let Some((r, w)) = crate::pipe::create() else {
+            let charge = match charge_object(call) {
+                Ok(c) => c,
+                Err(e) => return f.x[0] = e,
+            };
+            let Some((r, w)) = crate::pipe::create(charge) else {
                 return f.x[0] = ENOMEM;
             };
-            let rh = add_cap_emfile(Cap {
-                obj: Obj::Pipe(r),
-                rights: ipc::R_RECV | ipc::R_GRANT,
-                badge: 0,
-            });
-            let wh = add_cap_emfile(Cap {
-                obj: Obj::Pipe(w),
-                rights: ipc::R_SEND | ipc::R_GRANT,
-                badge: 0,
-            });
-            f.x[1] = wh;
-            rh
+            let r = Cap::new(Obj::Pipe(r), ipc::R_RECV | ipc::R_GRANT);
+            let w = Cap::new(Obj::Pipe(w), ipc::R_SEND | ipc::R_GRANT);
+            // if another thread took the last place they stay in here and are dropped outside the
+            // scheduler lock
+            let mut pair = Some((r, w));
+            match sched::with_process(|t| t.caps.insert_both(&mut pair)) {
+                Some((r, w)) => {
+                    f.x[1] = w;
+                    r
+                }
+                None => EMFILE,
+            }
         }
         SYS_TTY_OPEN => {
             let (Ok(columns), Ok(rows)) = (u16::try_from(a0), u16::try_from(a1)) else {
@@ -1550,15 +1636,17 @@ fn dispatch(f: &mut Frame) {
                 Ok(pair) => pair,
                 Err(e) => return f.x[0] = e,
             };
-            let [mh, sh] = [master, slave].map(|end| {
-                add_cap_emfile(Cap {
-                    obj: Obj::Tty(end),
-                    rights: ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONTROL,
-                    badge: 0,
-                })
-            });
-            f.x[1] = sh;
-            mh
+            let all = ipc::R_SEND | ipc::R_RECV | ipc::R_GRANT | ipc::R_CONTROL;
+            let side = |end| Cap::new(Obj::Tty(end), all);
+            // as for a pipe
+            let mut pair = Some((side(master), side(slave)));
+            match sched::with_process(|t| t.caps.insert_both(&mut pair)) {
+                Some((master, slave)) => {
+                    f.x[1] = slave;
+                    master
+                }
+                None => EMFILE,
+            }
         }
         SYS_TTY_CONTROL => match cap_of(a0) {
             Some(Cap {
@@ -1580,8 +1668,8 @@ fn dispatch(f: &mut Frame) {
             }
             let (input, output) = (ipc::R_RECV | ipc::R_GRANT, ipc::R_SEND | ipc::R_GRANT);
             let held = match a0 {
-                0 => sched::with_process(|t| t.caps.console_input(input).cloned()),
-                1 => sched::with_process(|t| t.caps.console_output(output).cloned()),
+                0 => sched::held(|caps| caps.console_input(input)),
+                1 => sched::held(|caps| caps.console_output(output)),
                 _ => return f.x[0] = EINVAL,
             };
             match held {
@@ -1627,8 +1715,10 @@ fn dispatch(f: &mut Frame) {
                 Obj::Tty(_) if data.is_empty() => 0,
                 Obj::Tty(end) => end.write(&data, deadline).map_or_else(|e| e, |n| n as u64),
                 Obj::Console(ipc::Console::Out) => {
-                    crate::console::write_bytes(&data);
-                    a2
+                    match crate::console::write_bytes(&data, || cap.is_dead()) {
+                        0 if cap.is_dead() => EBADF, // taken back meanwhile
+                        n => n as u64,
+                    }
                 }
                 _ => EBADF,
             };
@@ -2058,8 +2148,11 @@ fn dispatch(f: &mut Frame) {
                 Ok(s) => s,
                 Err(e) => return f.x[0] = e,
             };
-            // the connection's socket gets no right the listener capability does not have
-            let rights = cap_of(a0).map_or(0, |c| c.rights);
+            // the connection's socket gets no right the listener capability does not have, and if that was
+            // lent goes back with it
+            let Some(listener) = cap_of(a0) else {
+                return f.x[0] = EBADF; // closed by another thread just now
+            };
             if !sched::with_process(|t| t.caps.has_free()) {
                 return f.x[0] = ENOMEM;
             }
@@ -2071,7 +2164,10 @@ fn dispatch(f: &mut Frame) {
                 Ok((c, (ip, port))) => {
                     f.x[1] = u64::from(u32::from_be_bytes(ip));
                     f.x[2] = u64::from(port);
-                    add_cap(socket_cap(c, rights))
+                    add_cap(Cap {
+                        loan: listener.loan,
+                        ..socket_cap(c, listener.rights)
+                    })
                 }
                 Err(e) => e as u64,
             }
@@ -2580,6 +2676,12 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     if ec == 0x15 {
         let (call, a0) = (f.x[8], f.x[0]);
         dispatch(f);
+        // the wait of a call ends early for a signal, which is EINTR, and for a capability that was taken
+        // back, which has been a closed handle since. SYS_CALL makes a missing answer of both
+        let ended = f.x[0] == EINTR || call == SYS_CALL && f.x[0] == ETIMEDOUT;
+        if sched::done_with_caps() && ended {
+            f.x[0] = EBADF;
+        }
         audit_refusal(call, a0, f.x[0]);
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;

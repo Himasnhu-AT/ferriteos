@@ -131,6 +131,8 @@ pub struct Config {
     pub per_process: usize,
     /// Sockets the processes of one job may have in the table at once.
     pub per_job: usize,
+    /// Sockets one user may have in the table at once, over all jobs.
+    pub per_user: usize,
     /// Free sockets that only system processes may take.
     pub system_reserve: usize,
 }
@@ -152,6 +154,7 @@ impl Default for Config {
             retry_ms: 10,
             per_process: usize::MAX,
             per_job: usize::MAX,
+            per_user: usize::MAX,
             system_reserve: 0,
         }
     }
@@ -526,12 +529,13 @@ impl Tcp {
         &self.cfg
     }
 
-    /// The job of `owner` has a socket that was closed and is not finished: an owner at a limit may
-    /// have room when it is.
+    /// The job or the user of `owner` has a socket that was closed and is not finished: an owner at a
+    /// limit may have room when it is.
     pub fn closing(&self, owner: Owner) -> bool {
-        self.socks
-            .iter()
-            .any(|s| s.used && s.orphan && s.owner.job == owner.job)
+        self.socks.iter().any(|s| {
+            let same_user = owner.user.is_some() && s.owner.user == owner.user;
+            s.used && s.orphan && (s.owner.job == owner.job || same_user)
+        })
     }
 
     /// Sockets currently allocated (including connections that are closing).
@@ -618,6 +622,7 @@ impl Tcp {
     fn check_quota(&mut self, owner: Owner, had: Option<Owner>) -> Result<(), Error> {
         let of_process = |s: &Sock| s.used && s.owner.process == owner.process;
         let of_job = |s: &Sock| s.used && s.owner.job == owner.job;
+        let of_user = |s: &Sock| s.used && s.owner.user == owner.user;
         if had.is_none_or(|h| h.process != owner.process) {
             while self.socks.iter().filter(|s| of_process(s)).count() >= self.cfg.per_process {
                 if !self.evict(of_process) {
@@ -628,6 +633,13 @@ impl Tcp {
         if had.is_none_or(|h| h.job != owner.job) {
             while self.socks.iter().filter(|s| of_job(s)).count() >= self.cfg.per_job {
                 if !self.evict(of_job) {
+                    return Err(Error::SocketQuota);
+                }
+            }
+        }
+        if owner.user.is_some() && had.is_none_or(|h| h.user != owner.user) {
+            while self.socks.iter().filter(|s| of_user(s)).count() >= self.cfg.per_user {
+                if !self.evict(of_user) {
                     return Err(Error::SocketQuota);
                 }
             }
