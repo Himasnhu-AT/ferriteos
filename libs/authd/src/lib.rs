@@ -18,4 +18,5 @@ pub mod lockout;
 pub mod patience;
 pub mod phc;
 pub mod sysfs;
+pub mod units;
 pub mod userdb;

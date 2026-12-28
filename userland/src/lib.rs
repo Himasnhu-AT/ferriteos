@@ -99,6 +99,8 @@ pub const R_WRITE: u64 = 16;
 pub const R_CONNECT: u64 = 32;
 /// Terminal right: change settings, size and foreground group, throw away input, take it for a session.
 pub const R_CONTROL: u64 = 64;
+/// May be handed over in a message, once: it arrives without this right and without [R_GRANT].
+pub const R_HAND: u64 = 128;
 /// Rights-mask bit of spawn: the child gets no network access (it cannot create sockets).
 pub const SPAWN_NO_NET: u64 = 1 << 32;
 /// Mask bit of spawn_image: give back the buffer's pages once the kernel has its copy.
@@ -1313,7 +1315,12 @@ pub fn cap_derive_badged(h: u64, mask: u64, badge: u64) -> i64 {
 /// Lends a capability: a copy with the rights `mask` to give away, and the handle to take it back with
 /// ([loan_end]).
 pub fn cap_lend(h: u64, mask: u64) -> Result<(u64, u64), i64> {
-    match syscall_ret3(SYS_LEND, [0, h, mask, NO_CAP]) {
+    cap_lend_badged(h, mask, NO_CAP)
+}
+
+/// [cap_lend], and the copy gets a badge.
+pub fn cap_lend_badged(h: u64, mask: u64, badge: u64) -> Result<(u64, u64), i64> {
+    match syscall_ret3(SYS_LEND, [0, h, mask, badge]) {
         (copy, end, _) if copy >= 0 => Ok((copy as u64, end)),
         (e, ..) => Err(e),
     }

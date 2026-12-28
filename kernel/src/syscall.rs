@@ -736,7 +736,7 @@ fn lend(f: &mut Frame) -> u64 {
             if matches!(c.obj, Obj::Shm(_)) {
                 return EINVAL;
             }
-            if a2 & !u64::from(c.rights) != 0 {
+            if !c.allows(a2) {
                 return EPERM;
             }
             let badge = if a3 == NONE { None } else { Some(a3) };
@@ -959,8 +959,10 @@ fn send_message(call: u64, ep: u64, ptr: u64, len: u64, xfer: u64, timeout: u64)
         None
     } else {
         match cap_of(xfer) {
-            Some(c) if c.rights & ipc::R_GRANT != 0 => Some(c),
-            Some(_) => return EPERM,
+            Some(c) => match c.handed_over() {
+                None => return EPERM,
+                handed => handed,
+            },
             None => return EBADF,
         }
     };
@@ -1412,7 +1414,7 @@ fn dispatch(f: &mut Frame) {
             let Some(c) = cap_of(a0) else {
                 return f.x[0] = EBADF;
             };
-            if a1 & !u64::from(c.rights) != 0 {
+            if !c.allows(a1) {
                 return f.x[0] = EPERM;
             }
             let badge = if a2 == NONE { None } else { Some(a2) };

@@ -189,6 +189,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "units"
+version = "0.1.0"
+dependencies = [
+ "deskproto",
+]
+
+[[package]]
 name = "userland"
 version = "0.1.0"
 dependencies = [
@@ -206,6 +213,7 @@ dependencies = [
  "spawnargs",
  "termios",
  "tls",
+ "units",
 ]
 
 [[package]]

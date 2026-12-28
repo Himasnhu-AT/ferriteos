@@ -24,6 +24,14 @@ pub const AUTHD_UID: u32 = 50;
 pub const AUTHD_GID: u32 = 50;
 /// The file-service badge authd's own session uses.
 pub const AUTHD_BADGE: u64 = 0x4155_5448_4400_0001;
+/// The service manager's identity at the file service, with which it reads the files that describe units.
+/// It has no name in the account files: nobody can sign in as it, and no unit can run as it.
+pub const SVCD_UID: u32 = 52;
+pub const SVCD_GID: u32 = 52;
+/// The badge the service manager's requests come with.
+pub const MANAGER_BADGE: u64 = 0x5356_4344_0000_0001;
+/// The name under which whoever starts the login service offers the service manager a way to it.
+pub const MANAGER_SERVICE: &str = "svcd";
 /// Badges for login sessions are allocated upwards from here, never reused.
 pub const SESSION_BADGE_BASE: u64 = 0x4c4f_4749_4e00_0000;
 
@@ -79,21 +87,66 @@ pub enum Request<'a> {
     /// The `index`th account. Answered with [Status::Account] or, past the end,
     /// [Status::NoSuchUser].
     Account { index: u32 },
+    /// A way to the service manager. Only over a session's capability, and only root's. Answered with
+    /// [Status::ManagerHere] and a capability that is good for sending until the session asks again or
+    /// ends, and cannot be passed on, or with [Status::NoManager].
+    Manager,
+    /// The service manager says that it is there. The capability that comes with this is for its own
+    /// requests from root's sessions; the answer, [Status::ManagerHere], is sent there too. The only
+    /// capability that sends there without a badge is the login service's.
+    Manage,
+    /// A file-service session for the service manager itself, as [SVCD_UID]. Answered like an accepted
+    /// login; the one it had before is over.
+    ManagerFiles,
+    /// A file-service session for the unit `unit`, which runs as `user`. No password is asked for: the
+    /// login service grants it only if root has listed the account for that. Answered like an accepted login.
+    UnitSession { unit: &'a str, user: &'a str },
+    /// Ends the session of a unit. Answered with [Status::LoggedOut].
+    EndUnit { session: u64 },
+}
+
+/// Who a request comes from, by the badge of the capability it came over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    /// A program that starts sessions: its capability has no badge.
+    Starter,
+    /// The service manager.
+    Manager,
+    /// The programs of a login session: the badge is its id.
+    Session,
+}
+
+impl Asker {
+    pub fn of_badge(badge: u64) -> Asker {
+        match badge {
+            0 => Asker::Starter,
+            MANAGER_BADGE => Asker::Manager,
+            _ => Asker::Session,
+        }
+    }
 }
 
 impl Request<'_> {
-    /// Whether this is a request for the programs of a login session. They hold a capability whose
-    /// badge is the session's id, so the login service knows who asks. Every other request is for the
-    /// programs that start sessions, whose capability has no badge.
-    pub fn from_session(&self) -> bool {
-        matches!(
-            self,
+    /// Whose request this is. From anybody else it is refused.
+    pub fn asker(&self) -> Asker {
+        match self {
             Request::AddUser { .. }
-                | Request::DeleteUser { .. }
-                | Request::Confirm { .. }
-                | Request::Withdraw
-                | Request::SetPassword { .. }
-        )
+            | Request::DeleteUser { .. }
+            | Request::Confirm { .. }
+            | Request::Withdraw
+            | Request::SetPassword { .. }
+            | Request::Manager => Asker::Session,
+            Request::Manage
+            | Request::ManagerFiles
+            | Request::UnitSession { .. }
+            | Request::EndUnit { .. } => Asker::Manager,
+            Request::Login { .. }
+            | Request::Logout { .. }
+            | Request::Setup
+            | Request::SetFirst { .. }
+            | Request::Share { .. }
+            | Request::Account { .. } => Asker::Starter,
+        }
     }
 }
 
@@ -108,6 +161,11 @@ const OP_ACCOUNT: u8 = 21;
 const OP_CONFIRM: u8 = 22;
 const OP_SET_PASSWORD: u8 = 23;
 const OP_WITHDRAW: u8 = 24;
+const OP_MANAGER: u8 = 25;
+const OP_MANAGE: u8 = 26;
+const OP_MANAGER_FILES: u8 = 27;
+const OP_UNIT_SESSION: u8 = 28;
+const OP_END_UNIT: u8 = 29;
 
 fn put(out: &mut [u8], n: &mut usize, b: &[u8]) -> Result<(), WireError> {
     let end = n.checked_add(b.len()).ok_or(WireError::NoSpace)?;
@@ -194,12 +252,27 @@ impl<'a> Request<'a> {
                 put(out, &mut n, &[password.len() as u8])?;
                 put(out, &mut n, password)?;
             }
-            Request::Logout { session } => {
-                put(out, &mut n, &[OP_LOGOUT])?;
+            Request::UnitSession { unit, user } => {
+                put(out, &mut n, &[OP_UNIT_SESSION])?;
+                for s in [unit, user] {
+                    text_ok(s, MAX_USER)?;
+                    put(out, &mut n, &[s.len() as u8])?;
+                    put(out, &mut n, s.as_bytes())?;
+                }
+            }
+            Request::Logout { session } | Request::EndUnit { session } => {
+                let op = match self {
+                    Request::Logout { .. } => OP_LOGOUT,
+                    _ => OP_END_UNIT,
+                };
+                put(out, &mut n, &[op])?;
                 put(out, &mut n, &session.to_le_bytes())?;
             }
             Request::Setup => put(out, &mut n, &[OP_SETUP])?,
             Request::Withdraw => put(out, &mut n, &[OP_WITHDRAW])?,
+            Request::Manager => put(out, &mut n, &[OP_MANAGER])?,
+            Request::Manage => put(out, &mut n, &[OP_MANAGE])?,
+            Request::ManagerFiles => put(out, &mut n, &[OP_MANAGER_FILES])?,
             Request::SetFirst { password } => {
                 if password.len() > MAX_PASSWORD {
                     return Err(WireError::TooLong);
@@ -246,6 +319,14 @@ impl<'a> Request<'a> {
             OP_LOGOUT => Request::Logout { session: i.u64()? },
             OP_SETUP => Request::Setup,
             OP_WITHDRAW => Request::Withdraw,
+            OP_MANAGER => Request::Manager,
+            OP_MANAGE => Request::Manage,
+            OP_MANAGER_FILES => Request::ManagerFiles,
+            OP_UNIT_SESSION => Request::UnitSession {
+                unit: i.user()?,
+                user: i.user()?,
+            },
+            OP_END_UNIT => Request::EndUnit { session: i.u64()? },
             OP_SET_FIRST => {
                 let pl = i.u8()? as usize;
                 if pl > MAX_PASSWORD {
@@ -322,6 +403,17 @@ pub enum Status {
     ConfirmFirst = 47,
     /// The new password counts. ([Status::AccountUnfinished] if it is not in all files yet.)
     PasswordSet = 48,
+    /// The account runs a unit of the service manager's, which the reply names (see [Reply::runs_unit]).
+    RunsUnit = 49,
+    /// The service manager can be reached: see [Request::Manager] and [Request::Manage].
+    ManagerHere = 50,
+    NoManager = 51,
+    /// Root has not listed the account for units.
+    NotListed = 52,
+    /// The list of accounts for units is not a plain file that only root can change, or has a mistake.
+    BadList = 53,
+    /// As many units have a session as there may be.
+    UnitsFull = 54,
 }
 
 impl Status {
@@ -355,14 +447,20 @@ impl Status {
             46 => Status::WrongPassword,
             47 => Status::ConfirmFirst,
             48 => Status::PasswordSet,
+            49 => Status::RunsUnit,
+            50 => Status::ManagerHere,
+            51 => Status::NoManager,
+            52 => Status::NotListed,
+            53 => Status::BadList,
+            54 => Status::UnitsFull,
             _ => return None,
         })
     }
 }
 
 /// A reply. [value] is the session id for Ok, the wait in milliseconds for Locked, the uid for
-/// AccountDone and AccountUnfinished, and zero for every other status but Account (see [Reply::account]); [home] is only
-/// present for Ok.
+/// AccountDone and AccountUnfinished, and zero for every other status but Account (see [Reply::account]);
+/// [home] is only present for Ok, Account and RunsUnit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reply<'a> {
     pub status: Status,
@@ -406,6 +504,11 @@ impl<'a> Reply<'a> {
         )
     }
 
+    /// The account cannot be deleted because this unit runs as it.
+    pub fn runs_unit(unit: &'a str) -> Result<Reply<'a>, WireError> {
+        Reply::new(Status::RunsUnit, 0, unit)
+    }
+
     /// What [Reply::account] was made of.
     pub fn as_account(&self) -> Option<(&'a str, u32, bool)> {
         (self.status == Status::Account).then_some((
@@ -430,6 +533,7 @@ impl<'a> Reply<'a> {
             Status::Account => {
                 self.value >> 1 < u64::from(u32::MAX) && (1..=MAX_USER).contains(&self.home.len())
             }
+            Status::RunsUnit => self.value == 0 && (1..=MAX_USER).contains(&self.home.len()),
             _ => self.value == 0 && self.home.is_empty(),
         };
         if ok { Ok(()) } else { Err(WireError::BadReply) }
@@ -593,13 +697,13 @@ mod tests {
         assert!(Reply::account("x", u32::MAX, true).is_err());
         assert!(Reply::new(Status::AccountDone, 0, "").is_err());
         assert!(Reply::new(Status::AccountUnfinished, 0, "").is_err());
-        for s in 32..=48 {
+        for s in 32..=54 {
             assert_eq!(Status::from_u8(s).unwrap() as u8, s);
         }
     }
 
     #[test]
-    fn only_account_changes_are_for_sessions() {
+    fn each_request_is_for_one_kind_of_asker() {
         let password = b"";
         let user = "root";
         for r in [
@@ -610,13 +714,61 @@ mod tests {
             Request::Share { session: 1 },
             Request::Account { index: 0 },
         ] {
-            assert!(!r.from_session(), "{r:?}");
+            assert_eq!(r.asker(), Asker::Starter, "{r:?}");
         }
-        assert!(Request::AddUser { user, password }.from_session());
-        assert!(Request::DeleteUser { user }.from_session());
-        assert!(Request::Confirm { user, password }.from_session());
-        assert!(Request::Withdraw.from_session());
-        assert!(Request::SetPassword { user, password }.from_session());
+        for r in [
+            Request::AddUser { user, password },
+            Request::DeleteUser { user },
+            Request::Confirm { user, password },
+            Request::Withdraw,
+            Request::SetPassword { user, password },
+            Request::Manager,
+        ] {
+            assert_eq!(r.asker(), Asker::Session, "{r:?}");
+        }
+        for r in [
+            Request::Manage,
+            Request::ManagerFiles,
+            Request::UnitSession { unit: "web", user },
+            Request::EndUnit { session: 1 },
+        ] {
+            assert_eq!(r.asker(), Asker::Manager, "{r:?}");
+            assert_eq!(rt(r), r);
+        }
+        assert_eq!(rt(Request::Manager), Request::Manager);
+        assert_eq!(Asker::of_badge(0), Asker::Starter);
+        assert_eq!(Asker::of_badge(MANAGER_BADGE), Asker::Manager);
+        for session in [SESSION_BADGE_BASE, SESSION_BADGE_BASE + (1 << 32)] {
+            assert_eq!(Asker::of_badge(session), Asker::Session);
+        }
+        const { assert!(MANAGER_BADGE > SESSION_BADGE_BASE + (1 << 40)) };
+    }
+
+    #[test]
+    fn a_unit_session_names_the_unit_and_the_account() {
+        let mut b = [0u8; MAX_MSG];
+        let long = "u".repeat(MAX_USER);
+        let r = Request::UnitSession {
+            unit: &long,
+            user: &long,
+        };
+        let n = r.encode(&mut b).unwrap();
+        assert_eq!(Request::decode(&b[..n]), Ok(r));
+        for cut in 0..n {
+            assert!(Request::decode(&b[..cut]).is_err(), "cut at {cut}");
+        }
+        assert_eq!(Request::decode(&b[..n + 1]), Err(WireError::Trailing));
+        let too_long = "u".repeat(MAX_USER + 1);
+        let r = Request::UnitSession {
+            unit: "web",
+            user: &too_long,
+        };
+        assert_eq!(r.encode(&mut b), Err(WireError::TooLong));
+        let n = Reply::runs_unit("web").unwrap().encode(&mut b).unwrap();
+        let r = Reply::decode(&b[..n]).unwrap();
+        assert_eq!((r.status, r.home), (Status::RunsUnit, "web"));
+        assert!(Reply::runs_unit("").is_err());
+        assert!(Reply::new(Status::NotListed, 0, "alice").is_err());
     }
 
     #[test]

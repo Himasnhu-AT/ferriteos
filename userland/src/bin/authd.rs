@@ -23,6 +23,13 @@
 //!   alone gives nobody free guesses. That is good for one attempt to change it, and Withdraw gives it back.
 //!   Root can give anybody else a new one.
 //! - Account: the accounts one by one, for the desktop's login screen.
+//! - ManagerFiles / UnitSession / EndUnit: sessions for the service manager, which asks over a capability
+//!   of its own: one that reads the files of units, and one for each unit that runs, as the account the unit
+//!   names. There is no password in such a request, so this service reads the list of accounts that root
+//!   has allowed for each (`authd::units`). Such a session is no login: nothing that is asked over a
+//!   session's capability comes from one, and it has no part in the counting of failed sign-ins.
+//! - Manage / Manager: the service manager leaves a capability to itself here, and a live session of
+//!   root's is lent it, with the session's id as its badge, until it asks again or ends.
 //! - Setup / SetFirst: while no account has a password at all, the first one can be set for root
 //!   (see `authd::firstboot`). This is how a system without built-in passwords is first entered.
 //!
@@ -49,9 +56,11 @@ use authd::firstboot::{self, Refused};
 use authd::patience::Patience;
 use authd::phc::{NEW_SALT_LEN, PasswordHash};
 use authd::sysfs::{LOCKOUT, SHADOW, Stored, settled, swap_shadow};
+use authd::units::{Listed, Unusable, only_roots};
 use authd::userdb::{AddError, DeleteError, PasswordError, UserDb};
 use authproto::{
-    AUTHD_BADGE, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, Status,
+    AUTHD_BADGE, Asker, BOOT_MSG, MAX_HOME, MAX_MSG, Reply, Request, SESSION_BADGE_BASE, SVCD_GID,
+    SVCD_UID, Status,
 };
 use core::cell::Cell;
 use linked_list_allocator::LockedHeap;
@@ -64,7 +73,7 @@ const SCRATCH_LIMIT_BLOCKS: usize = Params::DEFAULT.blocks();
 const _: () = assert!(PARAMS.blocks() <= SCRATCH_LIMIT_BLOCKS);
 /// The scratch memory, and 2 MiB for the database.
 const HEAP_SIZE: usize = SCRATCH_LIMIT_BLOCKS * size_of::<Block>() + 2 * 1024 * 1024;
-/// Sessions that can be open at once (the file service has fewer slots than this anyway).
+/// Sessions of people that can be open at once, those shared from them included.
 const MAX_LIVE: usize = 8;
 /// How long to wait for a system program to take a reply before treating it as gone.
 const REPLY_TIMEOUT_MS: u64 = 2000;
@@ -208,6 +217,17 @@ struct Live {
     home: String,
     /// Whether the session has just said its own password.
     confirmed: Confirmation,
+    /// The unit it is for; None for a session of somebody who signed in.
+    unit: Option<String>,
+    /// What takes back the way to the service manager that the session was lent.
+    lent: Option<u64>,
+}
+
+impl Live {
+    /// The session of somebody who signed in, as opposed to one shared from it or one of a unit.
+    fn is_login(&self) -> bool {
+        self.owner.is_none() && self.unit.is_none()
+    }
 }
 
 struct Service {
@@ -230,6 +250,10 @@ struct Service {
     live: Vec<Live>,
     /// For all sessions that are over.
     patience: Patience,
+    /// The way to the service manager, if it has said that it is there.
+    manager: Option<u64>,
+    /// The file-service session of the service manager.
+    manager_files: Option<u64>,
     /// It is not known what the account files hold: the service stops once it has said so.
     lost: bool,
 }
@@ -381,7 +405,7 @@ impl Service {
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         }
-        self.grant(ep, *cred, user, home, None);
+        self.grant(ep, *cred, user, home, None, None);
     }
 
     /// Binds a new badge to `cred` and replies with the capability for it.
@@ -392,12 +416,32 @@ impl Service {
         user: &str,
         home: String,
         owner: Option<u64>,
+        unit: Option<&str>,
     ) {
-        if self.live.len() >= MAX_LIVE {
+        let others = self.live.iter().filter(|l| l.unit.is_none()).count();
+        if unit.is_none() && others >= MAX_LIVE {
             print("authd: cannot start a session (too many sessions)\n");
             reply(ep, Status::Failed, 0, "", NO_CAP);
             return;
         }
+        if let Some(badge) = self.bind_and_send(ep, &cred, &home) {
+            self.live.push(Live {
+                badge,
+                patience: Patience::default(),
+                owner,
+                cred,
+                user: user.into(),
+                home,
+                confirmed: Confirmation::default(),
+                unit: unit.map(String::from),
+                lent: None,
+            });
+        }
+    }
+
+    /// Binds a new badge to `cred` and replies with the capability for it. Returns the badge if the client
+    /// has it; if not it is said why, and there is no such session.
+    fn bind_and_send(&mut self, ep: &Client, cred: &perm::Cred, home: &str) -> Option<u64> {
         let badge = self.next_badge;
         let Some(next) = badge.checked_add(1) else {
             die(5, "session badges exhausted");
@@ -411,7 +455,7 @@ impl Service {
                 fsproto::wire::status_msg(e.0)
             ));
             reply(ep, Status::Failed, 0, "", NO_CAP);
-            return;
+            return None;
         }
         self.next_badge = next;
         let cap = cap_derive_badged(self.root, R_SEND | R_GRANT, badge);
@@ -419,44 +463,38 @@ impl Service {
             print("authd: cannot mint the session capability\n");
             let _ = self.control.unbind(badge);
             reply(ep, Status::Failed, 0, "", NO_CAP);
-            return;
+            return None;
         }
-        let sent = reply_granted(ep, badge, cred.uid(), &home, cap as u64);
+        let sent = reply_granted(ep, badge, cred.uid(), home, cap as u64);
         cap_close(cap as u64);
-        if sent {
-            self.live.push(Live {
-                badge,
-                patience: Patience::default(),
-                owner,
-                cred,
-                user: user.into(),
-                home,
-                confirmed: Confirmation::default(),
-            });
-        } else {
+        if !sent {
             // the client went away: do not leave a usable identity behind
             let _ = self.control.unbind(badge);
         }
+        sent.then_some(badge)
     }
 
     fn share(&mut self, ep: &Client, session: u64) {
         let Some(l) = self
             .live
             .iter()
-            .find(|l| l.badge == session && l.owner.is_none())
+            .find(|l| l.badge == session && l.is_login())
         else {
             reply(ep, Status::BadRequest, 0, "", NO_CAP);
             return;
         };
         let (cred, user, home) = (l.cred, l.user.clone(), l.home.clone());
-        self.grant(ep, cred, &user, home, Some(session));
+        self.grant(ep, cred, &user, home, Some(session), None);
     }
 
-    fn logout(&mut self, ep: &Client, session: u64) {
-        if !self.live.iter().any(|l| l.badge == session) {
+    /// Ends the session `session`, one of a unit's or another one.
+    fn end(&mut self, ep: &Client, session: u64, of_unit: bool) {
+        let known = |l: &Live| l.badge == session && l.unit.is_some() == of_unit;
+        if !self.live.iter().any(known) {
             reply(ep, Status::BadRequest, 0, "", NO_CAP);
             return;
         }
+        self.take_back(session);
         let ending: Vec<u64> = self
             .live
             .iter()
@@ -482,6 +520,126 @@ impl Service {
             Status::LoggedOut
         };
         reply(ep, status, 0, "", NO_CAP);
+    }
+
+    /// Ends what the session was lent.
+    fn take_back(&mut self, session: u64) {
+        let live = self.live.iter_mut().find(|l| l.badge == session);
+        if let Some(loan) = live.and_then(|l| l.lent.take()) {
+            loan_end(loan);
+            cap_close(loan);
+        }
+    }
+
+    /// The service manager is there, and answers at `ep`.
+    fn manage(&mut self, ep: &Client) {
+        let to = cap_derive(ep.ep, R_SEND | R_GRANT);
+        if to < 0 || !reply(ep, Status::ManagerHere, 0, "", NO_CAP) {
+            print("authd: the service manager gave no capability to pass on\n");
+            if to >= 0 {
+                cap_close(to as u64);
+            }
+            return;
+        }
+        if let Some(old) = self.manager.replace(to as u64) {
+            cap_close(old);
+        }
+    }
+
+    /// Lends the session `asker` the way to the service manager, if it is one of root's.
+    fn lend_manager(&mut self, ep: &Client, asker: u64) {
+        if !self.is_root(asker) {
+            reply(ep, Status::Denied, 0, "", NO_CAP);
+            return;
+        }
+        self.take_back(asker);
+        if let Some(gone) = self.manager.take_if(|m| peer_dead(*m) != 0) {
+            cap_close(gone);
+        }
+        // the session's programs cannot pass it on, and nobody but the manager can receive with it
+        let lent = self
+            .manager
+            .and_then(|m| cap_lend_badged(m, R_SEND | R_HAND, asker).ok());
+        let Some((cap, loan)) = lent else {
+            reply(ep, Status::NoManager, 0, "", NO_CAP);
+            return;
+        };
+        reply(ep, Status::ManagerHere, 0, "", cap);
+        cap_close(cap);
+        // taken back later also if the answer did not arrive
+        if let Some(l) = self.live.iter_mut().find(|l| l.badge == asker) {
+            l.lent = Some(loan);
+        }
+    }
+
+    /// A session for the service manager's own files.
+    fn manager_files(&mut self, ep: &Client) {
+        if let Some(old) = self.manager_files.take()
+            && let Err(e) = self.control.unbind(old)
+        {
+            print(&alloc::format!(
+                "authd: unbind failed: {}\n",
+                fsproto::wire::status_msg(e.0)
+            ));
+        }
+        let Ok(cred) = perm::Cred::new(SVCD_UID, SVCD_GID, &[]) else {
+            reply(ep, Status::Failed, 0, "", NO_CAP);
+            return;
+        };
+        self.manager_files = self.bind_and_send(ep, &cred, "/");
+    }
+
+    /// A session for a unit, as an account that root has listed for that.
+    fn unit_session(&mut self, ep: &Client, unit: &str, user: &str) {
+        if self.live.iter().filter(|l| l.unit.is_some()).count() >= authd::units::MAX_SESSIONS {
+            reply(ep, Status::UnitsFull, 0, "", NO_CAP);
+            return;
+        }
+        let listed = self.listed(user);
+        match authd::units::account(self.auth.db(), user, listed) {
+            Ok((cred, home)) if units::valid_name(unit) && home.len() <= MAX_HOME => {
+                self.grant(ep, cred, user, home, None, Some(unit));
+            }
+            Ok(_) => {
+                reply(ep, Status::Failed, 0, "", NO_CAP);
+            }
+            Err(status) => {
+                reply(ep, status, 0, "", NO_CAP);
+            }
+        }
+    }
+
+    /// Whether root has listed `user` for units. The file is read each time: taking a name out counts from
+    /// the next start on. Without the file nobody is listed.
+    fn listed(&mut self, user: &str) -> Listed {
+        use units::accounts::{FILE, MAX_BYTES, listed};
+        let text = settled(&mut self.fs, &mut self.in_doubt, reattach, |fs| {
+            let file = match fs.open(FILE, fsproto::wire::O_READ) {
+                Err(e) if e.0 == fsproto::wire::ENOENT => return Ok(Some(Vec::new())),
+                r => r.map_err(|e| e.0)?,
+            };
+            let st = file.stat().map_err(|e| e.0)?;
+            let (_, uid) = file.ident().map_err(|e| e.0)?;
+            if !only_roots(st.kind, false, st.mode, uid) {
+                return Ok(None);
+            }
+            let mut text = vec![0; MAX_BYTES + 1];
+            let n = file.read(0, &mut text).map_err(|e| e.0)?;
+            text.truncate(n);
+            Ok(Some(text))
+        });
+        let why: String = match text {
+            Ok(Some(text)) => match listed(&text, user) {
+                Ok(yes) => return Ok(yes),
+                Err(e) => alloc::format!("line {}: {:?}", e.line, e.kind),
+            },
+            Ok(None) => "it is not a plain file that only root can change".into(),
+            Err(e) => fsproto::wire::status_msg(e).into(),
+        };
+        print(&alloc::format!(
+            "authd: {FILE} is of no use, no unit is started: {why}\n"
+        ));
+        Err(Unusable)
     }
 
     fn setup(&mut self, ep: &Client) {
@@ -555,8 +713,7 @@ impl Service {
 
     /// Answers a request to change the accounts that came from the session `asker`.
     fn change(&mut self, ep: &Client, asker: u64, what: &str, user: &str, password: Option<&[u8]>) {
-        let is_root = |l: &Live| l.badge == asker && l.owner.is_none() && l.cred.uid() == 0;
-        let done = if !self.live.iter().any(is_root) {
+        let done = if !self.is_root(asker) {
             Err(Status::Denied)
         } else if let Some(password) = password {
             self.add_user(user, password)
@@ -575,6 +732,14 @@ impl Service {
                 };
                 reply(ep, status, u64::from(uid), "", NO_CAP);
             }
+            Err(Status::RunsUnit) => {
+                let runs = |l: &&Live| l.user == user && l.unit.is_some();
+                let unit = self.live.iter().find(runs).and_then(|l| l.unit.as_deref());
+                match unit.map(Reply::runs_unit) {
+                    Some(Ok(r)) => send_reply(ep, &r, NO_CAP),
+                    _ => reply(ep, Status::SignedIn, 0, "", NO_CAP),
+                };
+            }
             Err(status) => {
                 reply(ep, status, 0, "", NO_CAP);
             }
@@ -582,11 +747,17 @@ impl Service {
         self.stop_if_lost();
     }
 
+    /// Whether the capability with this badge is that of a live session of root's.
+    fn is_root(&self, asker: u64) -> bool {
+        let root = |l: &Live| l.badge == asker && l.is_login() && l.cred.uid() == 0;
+        self.live.iter().any(root)
+    }
+
     /// The login session that asks over a capability with this badge.
     fn session(&mut self, asker: u64) -> Option<&mut Live> {
         self.live
             .iter_mut()
-            .find(|l| l.badge == asker && l.owner.is_none())
+            .find(|l| l.badge == asker && l.is_login())
     }
 
     fn confirm(&mut self, ep: &Client, asker: u64, user: &str, password: &[u8]) {
@@ -740,6 +911,13 @@ impl Service {
             .user(name)
             .map(|u| u.uid)
             .ok_or(Status::NoSuchUser)?;
+        if self
+            .live
+            .iter()
+            .any(|l| l.cred.uid() == uid && l.unit.is_some())
+        {
+            return Err(Status::RunsUnit);
+        }
         // a session, or programs of one that has ended
         if self.live.iter().any(|l| l.cred.uid() == uid) || processes_of(uid) != 0 {
             return Err(Status::SignedIn);
@@ -1011,6 +1189,8 @@ pub extern "C" fn _start() -> ! {
         next_badge: SESSION_BADGE_BASE,
         live: Vec::new(),
         patience: Patience::default(),
+        manager: None,
+        manager_files: None,
         lost: false,
     };
     print("authd: serving\n");
@@ -1027,8 +1207,8 @@ pub extern "C" fn _start() -> ! {
         let client = svc.client(cap as u64, badge);
         let ep = &client;
         match Request::decode(&buf[..n as usize]) {
-            // a session's capability is good for a session's requests and for nothing else
-            Ok(req) if req.from_session() != (badge != 0) => {
+            // each capability is good for the requests of whoever it was given to and for nothing else
+            Ok(req) if req.asker() != Asker::of_badge(badge) => {
                 reply(ep, Status::BadRequest, 0, "", NO_CAP);
             }
             Ok(Request::AddUser { user, password }) => {
@@ -1042,7 +1222,12 @@ pub extern "C" fn _start() -> ! {
             }
             Ok(Request::Account { index }) => svc.account(ep, index),
             Ok(Request::Login { user, password }) => svc.login(ep, user, password),
-            Ok(Request::Logout { session }) => svc.logout(ep, session),
+            Ok(Request::Logout { session }) => svc.end(ep, session, false),
+            Ok(Request::Manager) => svc.lend_manager(ep, badge),
+            Ok(Request::Manage) => svc.manage(ep),
+            Ok(Request::ManagerFiles) => svc.manager_files(ep),
+            Ok(Request::UnitSession { unit, user }) => svc.unit_session(ep, unit, user),
+            Ok(Request::EndUnit { session }) => svc.end(ep, session, true),
             Ok(Request::Share { session }) => svc.share(ep, session),
             Ok(Request::Setup) => svc.setup(ep),
             Ok(Request::SetFirst { password }) => svc.set_first(ep, password),

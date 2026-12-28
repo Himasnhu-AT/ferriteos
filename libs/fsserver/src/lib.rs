@@ -21,10 +21,11 @@ mod policy;
 pub use outbox::{Outbox, Sent};
 pub use policy::{APP_ID_MIN, BindPolicy, Confine};
 
-pub const MAX_SESSIONS: usize = 16;
+/// Room for everybody who can sign in at once, the services, and the units of the service manager.
+pub const MAX_SESSIONS: usize = 24;
 pub const MAX_HANDLES: usize = 16;
 /// Badges that can be bound to a user at once.
-pub const MAX_BINDINGS: usize = 32;
+pub const MAX_BINDINGS: usize = 40;
 /// Delegated badges start here, far above any badge a login or service hands out by hand.
 pub const DELEGATE_BASE: u64 = 1 << 48;
 /// Sessions one application can have besides its own (each is one it delegated, for a child).

@@ -38,6 +38,9 @@ pub const R_CONNECT: u8 = 32;
 /// Terminal capability: change its settings, its size and its foreground group, throw away what waits, and
 /// take it for a session. A handle for output alone has it not.
 pub const R_CONTROL: u8 = 64;
+/// May be handed over in a message, and arrives without this right and without [R_GRANT]: who gets it cannot
+/// pass it on. A copy can have it if what it is made from may be given away or handed over.
+pub const R_HAND: u8 = 128;
 
 pub const MAX_MSG: usize = 256;
 const MAX_CAPS: usize = 64;
@@ -352,6 +355,24 @@ impl Cap {
             loan: None,
         }
     }
+    /// Whether a copy with the rights `mask` may be made of it.
+    pub fn allows(&self, mask: u64) -> bool {
+        let hand = if self.rights & R_GRANT != 0 {
+            R_HAND
+        } else {
+            0
+        };
+        mask & !u64::from(self.rights | hand) == 0
+    }
+    /// What arrives when it is sent in a message; None if it may not be sent.
+    pub fn handed_over(mut self) -> Option<Cap> {
+        if self.rights & R_HAND != 0 {
+            self.rights &= !(R_HAND | R_GRANT);
+        } else if self.rights & R_GRANT == 0 {
+            return None;
+        }
+        Some(self)
+    }
     /// A copy with at most the given rights (never more than this capability has) and, if requested,
     /// a badge. A badge can be set only once: an already badged capability cannot be re-badged.
     pub fn derive(&self, mask: u8, badge: Option<u64>) -> Result<Cap, BadgeError> {
@@ -361,7 +382,11 @@ impl Cap {
             Some(0) => return Err(BadgeError::Zero),
             Some(b) => b,
         };
-        let rights = self.rights & mask;
+        let rights = if self.allows(R_HAND.into()) {
+            (self.rights | R_HAND) & mask
+        } else {
+            self.rights & mask
+        };
         let obj = match &self.obj {
             Obj::Endpoint(r) => Obj::Endpoint(EpRef::new(r.ep.clone(), rights & R_SEND != 0)),
             o => o.clone(),
