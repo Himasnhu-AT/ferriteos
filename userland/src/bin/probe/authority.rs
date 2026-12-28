@@ -227,10 +227,6 @@ fn fuzz_reset(held: &mut Held) {
     while wait_timeout(0).0 >= 0 {}
 }
 
-/// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
-/// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
-/// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
-/// program's own data to write to.
 /// SYS_CALL with somebody at the other end, who answers with noise too: only then its second half runs.
 fn fuzz_answered_calls(rng: &mut Rng) {
     let (ask, reply) = (ep_create() as u64, ep_create() as u64);
@@ -295,6 +291,10 @@ fn fuzz_answers(rng: &mut Rng, ask: u64, reply: u64) -> ! {
     }
 }
 
+/// Mode `fuzz`: pseudo-random system call numbers and arguments, from an unprivileged process. The
+/// arguments are shaped only so that the run stays bounded and quiet: no call waits, this process
+/// does not end or narrow itself, nothing is printed, and the kernel is given no address of this
+/// program's own data to write to.
 pub fn fuzz() -> ! {
     let h = shm_create(SCRATCH_PAGES);
     if h < 0 || shm_map(h as u64, SCRATCH) != 0 {
