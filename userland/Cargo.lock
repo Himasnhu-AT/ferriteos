@@ -53,6 +53,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "elf"
+version = "0.1.0"
+
+[[package]]
 name = "ffs"
 version = "0.1.0"
 
@@ -146,6 +150,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 name = "sh"
 version = "0.1.0"
 dependencies = [
+ "elf",
  "fsproto",
  "lineedit",
  "linked_list_allocator",

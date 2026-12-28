@@ -23,6 +23,7 @@ use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::{PipeConsole, SysConsole};
 use userland::fs::{File, Fs};
 use userland::*;
+use fsproto::wire::{EBUSY, ENOENT};
 use ush::{E, EFAULT, Procs, Res, Shell, Sys};
 use utilspec::{In, Out, Stage};
 
@@ -109,6 +110,9 @@ struct UserSys<'a> {
     con_out: u64,
     /// Delegated file-service sessions of running utilities: (pid, badge), revoked when the pid is collected.
     sessions: Vec<(u64, u64)>,
+    /// Those of Linux programs. Such a session ends with the last process that shares it, which need
+    /// not be the one the shell started: only one that was never used is left to the shell.
+    shared: Vec<(u64, u64)>,
 }
 
 fn code(e: userland::fs::FsError) -> E {
@@ -136,11 +140,23 @@ impl<'a> UserSys<'a> {
             con_in: if i < 0 { NO_CAP } else { i as u64 },
             con_out: o as u64,
             sessions: Vec::new(),
+            shared: Vec::new(),
         }
     }
 
     /// Ends the file-service session delegated to the utility with this pid, if it had one.
     fn release(&mut self, pid: u64) {
+        if let Some(i) = self.shared.iter().position(|s| s.0 == pid) {
+            let (_, badge) = self.shared.remove(i);
+            match self.fs.revoke_idle(badge).map_err(code) {
+                // it ended with the program, or has processes that go on
+                Ok(()) | Err(ENOENT | EBUSY) => {}
+                Err(e) => say(&alloc::format!(
+                    "sh: cannot release the session of {pid}: {}\n",
+                    ush::errmsg(e)
+                )),
+            }
+        }
         if let Some(i) = self.sessions.iter().position(|s| s.0 == pid) {
             let (_, badge) = self.sessions.remove(i);
             if let Err(e) = self.fs.revoke(badge) {
@@ -265,9 +281,27 @@ impl<'a> Procs for UserSys<'a> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         status(spawn_args(name, &refs, NO_CAP, 0))
     }
-    fn spawn_image(&mut self, mut image: Vec<u8>, argv: &[String]) -> Res<u64> {
+    fn spawn_image(&mut self, mut image: Vec<u8>, argv: &[String], cwd: &str) -> Res<u64> {
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        status(userland::spawn_image_discard(&mut image, &refs, NO_CAP, 0))
+        if !elf::is_linux(&image) {
+            return status(userland::spawn_image_discard(
+                &mut image,
+                &refs,
+                &[],
+                NO_CAP,
+                0,
+            ));
+        }
+        let (cap, badge) = self.fs.delegate().map_err(code)?;
+        let pwd = alloc::format!("PWD={cwd}");
+        let pid = userland::spawn_image_discard(&mut image, &refs, &[&pwd], cap, R_SEND);
+        cap_close(cap); // the program has its own copy now
+        if pid < 0 {
+            let _ = self.fs.revoke(badge);
+        } else {
+            self.shared.push((pid as u64, badge));
+        }
+        status(pid)
     }
     fn wait_any(&mut self) -> Res<(u64, i64)> {
         let (pid, code) = wait();

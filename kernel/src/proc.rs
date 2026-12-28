@@ -176,6 +176,11 @@ pub extern "C" fn user_main(_arg: usize) {
         // a forked process continues where its parent was; the registers are copied out of the heap
         // because this function never returns
         let ctx = *ctx;
+        if ctx.set_tid != 0 {
+            let id = 500 + sched::with_current(|t| t.id);
+            // as on Linux a bad address is the program's own loss
+            let _ = crate::syscall::user_write(ctx.set_tid, &id.to_le_bytes());
+        }
         sched::fp_load(&ctx.fp);
         // SAFETY: the address space is active; ctx holds the registers of a thread that was running
         // in this (copied) space, with SPSR as the hardware saved it; ktop is this thread's kernel stack top.
@@ -335,7 +340,12 @@ pub enum Program<'a> {
 
 /// Checks an ELF file against the layout the processes of its system have (see [elf::abi]).
 pub fn parse_image(data: &[u8]) -> Result<Program<'_>, SpawnError> {
-    let (base, end) = (USER_BASE as u64, crate::mm::uspace::USER_END as u64);
+    let (base, end) = elf::FERRITE_WINDOW;
+    const {
+        // programs that start others go by the same rule
+        assert!(USER_BASE as u64 == elf::FERRITE_WINDOW.0);
+        assert!(crate::mm::uspace::USER_END as u64 == elf::FERRITE_WINDOW.1);
+    }
     let stack_bottom = STACK_TOP - STACK_PAGES * 4096;
     match elf::abi(data, base, end).map_err(SpawnError::Elf)? {
         elf::Abi::Ferrite => elf::parse(data, base, stack_bottom as u64).map(Program::Ferrite),

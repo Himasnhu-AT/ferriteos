@@ -40,8 +40,14 @@ pub const IOV_MAX: u64 = 1024;
 /// Bytes of a `struct robust_list_head`.
 pub const ROBUST_LIST_HEAD: u64 = 24;
 
+/// Bytes of a `struct rusage`.
+pub const RUSAGE: usize = 144;
+
 /// File type bits of a mode.
 pub const S_IFCHR: u32 = 0o020000;
+pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
 
 /// Flags of newfstatat.
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;

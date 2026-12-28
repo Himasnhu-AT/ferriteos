@@ -10,6 +10,7 @@
 #![allow(clippy::result_large_err)]
 
 extern crate alloc;
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec;
 use fsproto::wire::*;
@@ -97,7 +98,19 @@ struct Handle {
     /// The advisory lock taken through this handle: it goes when the handle does, however that is.
     lock: Option<Lock>,
     ino: Ino,
+    /// What it was opened for: the access bits of [Request::Open], or none for a node that is only
+    /// named; O_READ on a directory is for listing it.
     flags: u32,
+    /// The file id of a directory. An open directory is not held with [Vfs::pin], which would keep
+    /// others from removing it: whether it is still the one that was opened is checked at each use.
+    dir: Option<u64>,
+}
+
+/// Where relative paths start: a handle, and the path of its directory when names last changed.
+struct Start {
+    handle: u32,
+    path: Result<String, Reply>,
+    name_changes: u64,
 }
 
 /// What a control channel bound a badge to.
@@ -119,6 +132,8 @@ struct Session {
     handles: [Option<Handle>; MAX_HANDLES],
     /// Where this session's last ReadDir ended.
     listing: Option<Listing>,
+    /// Set by [Request::From].
+    from: [Option<Start>; 2],
 }
 
 /// The entry a ReadDir answered with. While no directory entry has changed since, the next index
@@ -178,15 +193,6 @@ fn string_reply(s: &str, buf: &mut dyn Buf) -> Result<Reply, Reply> {
     }
     buf.copy_in(0, s.as_bytes());
     Ok(Reply::in_buffer(s.len()))
-}
-
-/// Paths must be absolute: the server has no working directory (clients keep their own).
-fn abs(path: &str) -> Result<&str, Reply> {
-    if path.starts_with('/') {
-        Ok(path)
-    } else {
-        Err(Reply::err(EINVAL))
-    }
 }
 
 impl Server {
@@ -258,6 +264,7 @@ impl Server {
             root,
             handles: [None; MAX_HANDLES],
             listing: None,
+            from: [None, None],
         });
         Ok(i)
     }
@@ -410,6 +417,15 @@ impl Server {
         self.unbind(child)
     }
 
+    /// [Server::revoke] for a delegate that has no session: EBUSY if it has one.
+    pub fn revoke_idle(&mut self, caller: u64, child: u64) -> Result<(), i32> {
+        let used = self.slot(child).is_some();
+        match self.delegated.iter().find(|(c, _)| *c == child) {
+            Some((_, parent)) if *parent == caller && used => Err(EBUSY),
+            _ => self.revoke(caller, child),
+        }
+    }
+
     pub fn bound(&self, badge: u64) -> Option<&Cred> {
         self.binding(badge).map(|b| &b.cred)
     }
@@ -512,7 +528,7 @@ impl Server {
             && let Some(s) = self.sessions[i].take()
         {
             for h in s.handles.into_iter().flatten() {
-                self.vfs.unpin(h.ino);
+                self.let_go(h);
             }
         }
     }
@@ -553,6 +569,13 @@ impl Server {
         }
     }
 
+    /// Gives up what a handle held.
+    fn let_go(&mut self, h: Handle) {
+        if h.dir.is_none() {
+            self.vfs.unpin(h.ino);
+        }
+    }
+
     fn handle_of(&self, slot: usize, h: u32, need: u32) -> Result<Handle, Reply> {
         let s = self.sessions[slot].as_ref().ok_or(Reply::err(EPROTO))?;
         let h = s
@@ -564,7 +587,56 @@ impl Server {
         if h.flags & need != need {
             return Err(Reply::err(EBADF)); // opened without the access this call needs
         }
+        if h.dir.is_some() && self.vfs.file_id(h.ino).ok() != h.dir {
+            return Err(Reply::err(ENOENT)); // the directory has been removed
+        }
         Ok(h)
+    }
+
+    /// The directory behind a handle, and its path as a request of the session would have it.
+    fn dir_path(&self, slot: usize, handle: u32) -> Result<String, Reply> {
+        let h = self.handle_of(slot, handle, 0)?;
+        if h.dir.is_none() {
+            return Err(Reply::err(ENOTDIR));
+        }
+        let root = self.vfs.confinement_root();
+        let mut path = self.vfs.dir_path(h.ino, root.unwrap_or(0)).map_err(fail)?;
+        match root {
+            // relative to the root, so without the '/' at the start
+            Some(_) if !path.is_empty() => drop(path.remove(0)),
+            Some(_) => {}
+            None if path.is_empty() => path.push('/'),
+            None => {}
+        }
+        Ok(path)
+    }
+
+    /// Looks the directories of [Request::From] up again if any name in the tree has changed.
+    fn refresh_starts(&mut self, slot: usize) {
+        let now = self.vfs.name_changes();
+        for i in 0..2 {
+            let stale = self
+                .sessions
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .and_then(|s| s.from[i].as_ref())
+                .filter(|f| f.name_changes != now)
+                .map(|f| f.handle);
+            if let Some(handle) = stale {
+                let start = self.start(slot, handle);
+                if let Some(s) = self.sessions[slot].as_mut() {
+                    s.from[i] = Some(start);
+                }
+            }
+        }
+    }
+
+    fn start(&self, slot: usize, handle: u32) -> Start {
+        Start {
+            handle,
+            path: self.dir_path(slot, handle),
+            name_changes: self.vfs.name_changes(),
+        }
     }
 
     /// Executes one request for the session at slot. Attach requests are not handled here (they
@@ -586,6 +658,7 @@ impl Server {
             },
             None => None,
         };
+        self.refresh_starts(slot);
         let out = self.exec(slot, req, buf);
         if let Some(t) = saved {
             self.vfs.leave_confinement(t);
@@ -604,7 +677,12 @@ impl Server {
             }
             Request::Detach => match self.badge_of(slot) {
                 Some(badge) => {
-                    self.close_session(badge);
+                    if self.delegated.iter().any(|(c, _)| *c == badge) {
+                        // it is bound, or it would have no session
+                        let _ = self.unbind(badge);
+                    } else {
+                        self.close_session(badge);
+                    }
                     true
                 }
                 None => false,
@@ -613,16 +691,33 @@ impl Server {
         }
     }
 
-    /// The path of a request as the Vfs is asked for it: absolute for an ordinary session (the
-    /// server has no working directory), as it came for a confined one, where the Vfs itself
-    /// refuses an absolute path (EINVAL) and anything that would leave the root (EACCES).
-    fn path_arg<'p>(&self, slot: usize, path: &'p str) -> Result<&'p str, Reply> {
-        let confined = self
-            .sessions
-            .get(slot)
-            .and_then(|s| s.as_ref())
-            .is_some_and(|s| s.root.is_some());
-        if confined { Ok(path) } else { abs(path) }
+    /// The path of a request as the Vfs is asked for it. An absolute one is taken as it came: the
+    /// Vfs itself refuses it for a confined session (EINVAL), and anything that would leave the root
+    /// (EACCES). A relative one starts in the directory the session chose ([Request::From]);
+    /// without one it is EINVAL, or for a confined session starts at its root.
+    fn path_arg<'p>(&self, slot: usize, path: &'p str) -> Result<Cow<'p, str>, Reply> {
+        self.path_from(slot, 0, path)
+    }
+
+    /// [Server::path_arg] for the second path of a request that has two.
+    fn second_arg<'p>(&self, slot: usize, path: &'p str) -> Result<Cow<'p, str>, Reply> {
+        self.path_from(slot, 1, path)
+    }
+
+    fn path_from<'p>(&self, slot: usize, i: usize, path: &'p str) -> Result<Cow<'p, str>, Reply> {
+        let s = self.sessions.get(slot).and_then(|s| s.as_ref());
+        let start = s.and_then(|s| s.from[i].as_ref());
+        match start {
+            _ if path.starts_with('/') => Ok(path.into()),
+            None if s.is_some_and(|s| s.root.is_some()) => Ok(path.into()),
+            None => Err(Reply::err(EINVAL)),
+            // no name at all is not the directory itself
+            Some(_) if path.is_empty() => Err(Reply::err(ENOENT)),
+            Some(start) => match start.path.as_ref().map_err(|r| *r)?.as_str() {
+                "" => Ok(path.into()),
+                dir => Ok(alloc::format!("{dir}/{path}").into()),
+            },
+        }
     }
 
     /// Inode numbers are handed out from one counter for the whole tree, so a confined session
@@ -645,10 +740,10 @@ impl Server {
     ) -> Result<Reply, Reply> {
         let cred = self.cred_of(slot)?;
         // the source loses its name and gives up its contents, the target is written
-        self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
+        self.parent_for_removal(&cred, &self.path_arg(slot, from)?)?;
         let src = self
             .vfs
-            .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
+            .resolve_as(&cred, "/", &self.path_arg(slot, from)?, false)
             .map_err(fail)?;
         self.vfs.check_access(&cred, src, Access::R).map_err(fail)?;
         // only a file of the caller's own: contents that somebody else can still change are not
@@ -658,7 +753,7 @@ impl Server {
         }
         let target = self
             .vfs
-            .resolve_as(&cred, "/", self.path_arg(slot, to)?, true)
+            .resolve_as(&cred, "/", &self.second_arg(slot, to)?, true)
             .map_err(fail)?;
         let node = self.vfs.node(target).map_err(fail)?;
         if matches!(node.kind, Kind::Dir { .. }) {
@@ -673,7 +768,7 @@ impl Server {
             return Err(Reply::err(ESTALE));
         }
         self.vfs
-            .replace_from("/", self.path_arg(slot, from)?, target)
+            .replace_from("/", &self.path_arg(slot, from)?, target)
             .map_err(fail)?;
         Ok(Reply::new(OK, 0, 0))
     }
@@ -688,7 +783,73 @@ impl Server {
                 Err(Reply::err(EPERM))
             }
             // these carry a capability or end a session's link; only the server program does them
-            Request::Delegate | Request::Revoke { .. } => Err(Reply::err(EPROTO)),
+            Request::Delegate | Request::Revoke { .. } | Request::RevokeIdle { .. } => {
+                Err(Reply::err(EPROTO))
+            }
+            Request::OpenNode { path, follow, list } => {
+                let path = self.path_arg(slot, path)?;
+                self.open_node(slot, &path, follow, list)
+            }
+            Request::From { first, second } => {
+                let mut from = [None, None];
+                for (slot_of, handle) in from.iter_mut().zip([first, second]) {
+                    if handle != NO_HANDLE {
+                        let start = self.start(slot, handle);
+                        // one that is gone is still a place to start from, where nothing is found
+                        if let Err(r) = &start.path
+                            && r.status != ENOENT
+                        {
+                            return Err(*r);
+                        }
+                        *slot_of = Some(start);
+                    }
+                }
+                if let Some(s) = self.sessions[slot].as_mut() {
+                    s.from = from;
+                }
+                Ok(Reply::new(OK, 0, 0))
+            }
+            Request::Path { handle } => string_reply(&self.dir_path(slot, handle)?, buf),
+            Request::Attr { path, follow } => {
+                let cred = self.cred_of(slot)?;
+                let path = self.path_arg(slot, path)?;
+                let ino = self
+                    .vfs
+                    .resolve_as(&cred, "/", &path, follow)
+                    .map_err(fail)?;
+                self.attr_reply(ino, buf)
+            }
+            Request::Fattr { handle } => {
+                let ino = self.handle_of(slot, handle, 0)?.ino;
+                self.attr_reply(ino, buf)
+            }
+            Request::List { handle, after } => self.list(slot, handle, after, buf),
+            Request::SetAttr {
+                handle,
+                mode,
+                uid,
+                gid,
+                mtime,
+            } => {
+                let ino = self.handle_of(slot, handle, 0)?.ino;
+                let owner = |uid| (uid != NO_ID).then_some(uid);
+                self.set_attr(
+                    slot,
+                    ino,
+                    (mode != NO_MODE).then_some(mode),
+                    (owner(uid), owner(gid)),
+                    (mtime != NO_TIME).then_some(mtime),
+                )
+            }
+            Request::Access { handle, want } => {
+                let cred = self.cred_of(slot)?;
+                let ino = self.handle_of(slot, handle, 0)?.ino;
+                let bits = [(4, Access::R), (2, Access::W), (1, Access::X)];
+                let bits = bits.into_iter().filter(|(bit, _)| want & bit != 0);
+                let want = bits.fold(Access::NONE, |all, (_, a)| all.union(a));
+                self.vfs.check_access(&cred, ino, want).map_err(fail)?;
+                Ok(Reply::new(OK, 0, 0))
+            }
             // these are not answered ([Server::notice])
             Request::Forget { .. } | Request::Detach => Err(Reply::err(EPROTO)),
             Request::Whoami => {
@@ -720,7 +881,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 let st = self.vfs.stat_ino(ino).map_err(fail)?;
                 Ok(Reply::new(OK, st.uid as u64, st.gid as u64))
@@ -729,7 +890,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.chmod_as(&cred, ino, mode).map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
@@ -738,7 +899,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 let keep = |v: u32| (v != NO_ID).then_some(v);
                 self.vfs
@@ -746,13 +907,20 @@ impl Server {
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
-            Request::Open { flags, path } => self.open(slot, flags, self.path_arg(slot, path)?),
+            Request::Open { flags, path } => {
+                let path = self.path_arg(slot, path)?;
+                self.open(slot, flags, &path)
+            }
             Request::Close { handle } => {
-                let h = self.handle_of(slot, handle, 0)?;
-                if let Some(s) = self.sessions[slot].as_mut() {
-                    s.handles[handle as usize] = None;
-                }
-                self.vfs.unpin(h.ino);
+                // also of a directory that has been removed: only the number has to be right
+                let h = self.sessions[slot].as_mut().and_then(|s| {
+                    let h = s.handles.get_mut(handle as usize)?.take()?;
+                    for from in &mut s.from {
+                        from.take_if(|f| f.handle == handle);
+                    }
+                    Some(h)
+                });
+                self.let_go(h.ok_or(Reply::err(EBADF))?);
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Read {
@@ -789,7 +957,8 @@ impl Server {
                     usize::try_from(offset).map_err(|_| Reply::err(EINVAL))?
                 };
                 let n = self.vfs.write_at(h.ino, off, &tmp).map_err(fail)?;
-                Ok(Reply::new(OK, n as u64, 0))
+                // where it ended: a client that appends does not know where it began
+                Ok(Reply::new(OK, n as u64, (off + n) as u64))
             }
             Request::Replace { handle, len } => {
                 let h = self.handle_of(slot, handle, O_WRITE)?;
@@ -819,7 +988,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 let st = self.vfs.stat_ino(ino).map_err(fail)?;
                 let id = self.vfs.file_id(ino).map_err(fail)?;
@@ -839,7 +1008,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 Ok(self.stat_reply(ino)?)
             }
@@ -847,7 +1016,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, false)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, false)
                     .map_err(fail)?;
                 Ok(self.stat_reply(ino)?)
             }
@@ -855,7 +1024,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, false)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, false)
                     .map_err(fail)?;
                 let Kind::Symlink(target) = &self.vfs.node(ino).map_err(fail)?.kind else {
                     return Err(Reply::err(EINVAL));
@@ -875,8 +1044,8 @@ impl Server {
                     return Err(Reply::err(EPERM));
                 }
                 let cred = self.cred_of(slot)?;
-                self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
-                let path = self.path_arg(slot, path)?;
+                self.parent_for_change(&cred, &self.path_arg(slot, path)?)?;
+                let path = &*self.path_arg(slot, path)?;
                 self.vfs
                     .symlink_owned(target, "/", path, cred.uid(), cred.gid())
                     .map_err(fail)?;
@@ -889,7 +1058,7 @@ impl Server {
             Request::Unlock { handle } => self.set_lock(slot, handle, None),
             Request::Touch { path } => {
                 let cred = self.cred_of(slot)?;
-                let path = self.path_arg(slot, path)?;
+                let path = &*self.path_arg(slot, path)?;
                 let ino = self.vfs.resolve_as(&cred, "/", path, true).map_err(fail)?;
                 if cred.uid() != self.vfs.node(ino).map_err(fail)?.uid {
                     self.vfs.check_access(&cred, ino, Access::W).map_err(fail)?;
@@ -897,42 +1066,35 @@ impl Server {
                 self.vfs.touch_ino(ino).map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
-            Request::Mkdir { path } => {
-                let cred = self.cred_of(slot)?;
-                self.parent_for_change(&cred, self.path_arg(slot, path)?)?;
-                let path = self.path_arg(slot, path)?;
-                self.vfs
-                    .mkdir_owned("/", path, 0o755, cred.uid(), cred.gid())
-                    .map_err(fail)?;
-                Ok(Reply::new(OK, 0, 0))
-            }
+            Request::Mkdir { path } => self.mkdir(slot, path, 0o755),
+            Request::MkdirMode { path, mode } => self.mkdir(slot, path, mode),
             Request::Unlink { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_removal(&cred, self.path_arg(slot, path)?)?;
+                self.parent_for_removal(&cred, &self.path_arg(slot, path)?)?;
                 self.vfs
-                    .unlink("/", self.path_arg(slot, path)?)
+                    .unlink("/", &self.path_arg(slot, path)?)
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Rmdir { path } => {
                 let cred = self.cred_of(slot)?;
-                self.parent_for_removal(&cred, self.path_arg(slot, path)?)?;
+                self.parent_for_removal(&cred, &self.path_arg(slot, path)?)?;
                 self.vfs
-                    .rmdir("/", self.path_arg(slot, path)?)
+                    .rmdir("/", &self.path_arg(slot, path)?)
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
             Request::Rename { from, to } | Request::RenameNew { from, to } => {
                 let cred = self.cred_of(slot)?;
                 let (from_parent, from_name) =
-                    self.parent_for_removal(&cred, self.path_arg(slot, from)?)?;
+                    self.parent_for_removal(&cred, &self.path_arg(slot, from)?)?;
                 let (to_parent, to_name) =
-                    self.parent_for_removal(&cred, self.path_arg(slot, to)?)?;
+                    self.parent_for_removal(&cred, &self.second_arg(slot, to)?)?;
                 if from_parent != to_parent {
                     // moving a directory to another parent rewrites its ".." entry: needs write on it
                     let src = self
                         .vfs
-                        .resolve_as(&cred, "/", self.path_arg(slot, from)?, false)
+                        .resolve_as(&cred, "/", &self.path_arg(slot, from)?, false)
                         .map_err(fail)?;
                     if matches!(self.vfs.node(src).map_err(fail)?.kind, Kind::Dir { .. }) {
                         self.vfs.check_access(&cred, src, Access::W).map_err(fail)?;
@@ -950,7 +1112,11 @@ impl Server {
                 }
                 self.check_rename_depth((from_parent, &from_name), (to_parent, &to_name))?;
                 self.vfs
-                    .rename("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
+                    .rename(
+                        "/",
+                        &self.path_arg(slot, from)?,
+                        &self.second_arg(slot, to)?,
+                    )
                     .map_err(fail)?;
                 Ok(Reply::new(OK, 0, 0))
             }
@@ -958,7 +1124,7 @@ impl Server {
                 let cred = self.cred_of(slot)?;
                 let ino = self
                     .vfs
-                    .resolve_as(&cred, "/", self.path_arg(slot, path)?, true)
+                    .resolve_as(&cred, "/", &self.path_arg(slot, path)?, true)
                     .map_err(fail)?;
                 self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
                 self.read_dir(slot, ino, index, buf)
@@ -991,7 +1157,10 @@ impl Server {
     }
 
     fn set_lock(&mut self, slot: usize, handle: u32, lock: Option<Lock>) -> Result<Reply, Reply> {
-        self.handle_of(slot, handle, 0)?;
+        let h = self.handle_of(slot, handle, 0)?;
+        if h.dir.is_some() || h.flags & (O_READ | O_WRITE) == 0 {
+            return Err(Reply::err(EBADF)); // only named: a lock takes the right to use the file
+        }
         if let Some(want) = lock
             && !self
                 .lock_holders(slot, handle, want == Lock::Exclusive)
@@ -1016,7 +1185,7 @@ impl Server {
         let confined = self.vfs.confinement_root().is_some();
         let found = self
             .path_arg(slot, from)
-            .and_then(|p| self.vfs.resolve_as(&cred, "/", p, false).map_err(fail));
+            .and_then(|p| self.vfs.resolve_as(&cred, "/", &p, false).map_err(fail));
         let src = match found {
             // confined: a source that cannot be named beneath the root is a file outside it
             Err(r) if confined && (r.status == EACCES || r.status == EINVAL) => {
@@ -1036,9 +1205,13 @@ impl Server {
                 return Err(Reply::err(EPERM));
             }
         }
-        self.parent_for_change(&cred, self.path_arg(slot, to)?)?;
+        self.parent_for_change(&cred, &self.second_arg(slot, to)?)?;
         self.vfs
-            .link("/", self.path_arg(slot, from)?, self.path_arg(slot, to)?)
+            .link(
+                "/",
+                &self.path_arg(slot, from)?,
+                &self.second_arg(slot, to)?,
+            )
             .map_err(fail)?;
         Ok(Reply::new(OK, 0, 0))
     }
@@ -1123,19 +1296,18 @@ impl Server {
         if flags & O_TRUNC != 0 && flags & O_WRITE == 0 {
             return Err(Reply::err(EINVAL));
         }
-        let free = self.sessions[slot]
-            .as_ref()
-            .and_then(|s| s.handles.iter().position(|h| h.is_none()))
-            .ok_or(Reply::err(EMFILE))?;
+        let free = self.free_handle(slot)?;
         let cred = self.cred_of(slot)?;
         // O_EXCL asks about the name itself: a symbolic link is something that exists, wherever it
         // leads and whether or not it leads anywhere
-        let follow = flags & O_EXCL == 0;
+        let new = flags & O_EXCL != 0;
+        let follow = !new && flags & O_NOFOLLOW == 0;
+        let mut created = false;
         let ino = match self.vfs.resolve_as(&cred, "/", path, follow) {
-            Ok(_) if !follow => return Err(Reply::err(EEXIST)),
+            Ok(_) if new => return Err(Reply::err(EEXIST)),
             Ok(i) => i,
             Err(Errno::NoEnt) if flags & O_CREATE != 0 => {
-                let mode = if flags & O_PRIVATE != 0 { 0o600 } else { 0o644 };
+                created = true;
                 // the name can be there all the same, as a symbolic link to nothing: then the file
                 // it leads to is made, by the rules of the directory that one goes into
                 let (parent, name) = if self.vfs.resolve_as(&cred, "/", path, false).is_ok() {
@@ -1151,13 +1323,15 @@ impl Server {
                     self.parent_for_change(&cred, path)?
                 };
                 self.vfs
-                    .create_file_at(parent, &name, mode, cred.uid(), cred.gid())
+                    .create_file_at(parent, &name, mode_of(flags), cred.uid(), cred.gid())
                     .map_err(fail)?
             }
             Err(e) => return Err(fail(e)),
         };
-        if matches!(self.vfs.node(ino).map_err(fail)?.kind, Kind::Dir { .. }) {
-            return Err(Reply::err(EISDIR));
+        match self.vfs.node(ino).map_err(fail)?.kind {
+            Kind::Dir { .. } => return Err(Reply::err(EISDIR)),
+            Kind::Symlink(_) => return Err(Reply::err(ELOOP)), // only with O_NOFOLLOW
+            Kind::File(_) | Kind::Stored(_) => {}
         }
         // permissions are checked once, here; the handle then carries the granted access
         let mut want = Access::NONE;
@@ -1167,7 +1341,10 @@ impl Server {
         if flags & O_WRITE != 0 {
             want = want.union(Access::W);
         }
-        self.vfs.check_access(&cred, ino, want).map_err(fail)?;
+        // whoever makes a file has it open as they asked, whatever its mode says to later opens
+        if !created {
+            self.vfs.check_access(&cred, ino, want).map_err(fail)?;
+        }
         // a handle for writing is refused here rather than at its first write
         if flags & O_WRITE != 0 && self.vfs.read_only() {
             return Err(Reply::err(EROFS));
@@ -1181,9 +1358,171 @@ impl Server {
                 lock: None,
                 ino,
                 flags,
+                dir: None,
             });
         }
         Ok(Reply::new(OK, free as u64, 0))
+    }
+
+    fn free_handle(&self, slot: usize) -> Result<usize, Reply> {
+        self.sessions[slot]
+            .as_ref()
+            .and_then(|s| s.handles.iter().position(|h| h.is_none()))
+            .ok_or(Reply::err(EMFILE))
+    }
+
+    fn open_node(
+        &mut self,
+        slot: usize,
+        path: &str,
+        follow: bool,
+        list: bool,
+    ) -> Result<Reply, Reply> {
+        let free = self.free_handle(slot)?;
+        let cred = self.cred_of(slot)?;
+        let ino = self
+            .vfs
+            .resolve_as(&cred, "/", path, follow)
+            .map_err(fail)?;
+        let dir = match self.vfs.node(ino).map_err(fail)?.kind {
+            Kind::Dir { .. } => Some(self.vfs.file_id(ino).map_err(fail)?),
+            _ if list => return Err(Reply::err(ENOTDIR)),
+            _ => None,
+        };
+        if list {
+            self.vfs.check_access(&cred, ino, Access::R).map_err(fail)?;
+        }
+        if dir.is_none() {
+            self.vfs.pin(ino).map_err(fail)?;
+        }
+        if let Some(s) = self.sessions[slot].as_mut() {
+            s.handles[free] = Some(Handle {
+                lock: None,
+                ino,
+                flags: if list { O_READ } else { 0 },
+                dir,
+            });
+        }
+        Ok(Reply::new(OK, free as u64, 0))
+    }
+
+    fn mkdir(&mut self, slot: usize, path: &str, mode: u16) -> Result<Reply, Reply> {
+        if mode & !perm::MODE_MASK != 0 {
+            return Err(Reply::err(EINVAL));
+        }
+        let cred = self.cred_of(slot)?;
+        let path = &*self.path_arg(slot, path)?;
+        self.parent_for_change(&cred, path)?;
+        self.vfs
+            .mkdir_owned("/", path, mode, cred.uid(), cred.gid())
+            .map_err(fail)?;
+        Ok(Reply::new(OK, 0, 0))
+    }
+
+    /// [Request::SetAttr]: everything is checked before anything changes.
+    fn set_attr(
+        &mut self,
+        slot: usize,
+        ino: Ino,
+        mode: Option<u16>,
+        (uid, gid): (Option<u32>, Option<u32>),
+        mtime: Option<u64>,
+    ) -> Result<Reply, Reply> {
+        let cred = self.cred_of(slot)?;
+        let node = self.vfs.node(ino).map_err(fail)?;
+        let old = (node.mode, node.uid, node.gid);
+        if mtime.is_some() && !cred.is_root() && cred.uid() != old.1 {
+            if mtime != Some(NOW) {
+                return Err(Reply::err(EPERM));
+            }
+            self.vfs.check_access(&cred, ino, Access::W).map_err(fail)?;
+        }
+        if let Some(mode) = mode {
+            self.vfs.chmod_as(&cred, ino, mode).map_err(fail)?;
+        }
+        if uid.is_some() || gid.is_some() {
+            // the mode is changed first, while the caller is still the owner
+            if let Err(e) = self.vfs.chown_as(&cred, ino, uid, gid) {
+                if mode.is_some() {
+                    self.vfs.chmod_as(&cred, ino, old.0).map_err(fail)?;
+                }
+                return Err(fail(e));
+            }
+        }
+        match mtime {
+            None => {}
+            Some(NOW) => self.vfs.touch_ino(ino).map_err(fail)?,
+            Some(at) => self.vfs.set_mtime(ino, at).map_err(fail)?,
+        }
+        Ok(Reply::new(OK, 0, 0))
+    }
+
+    /// The file id as this session may see it (see [Server::unconfined]).
+    fn shown_id(&self, ino: Ino) -> Result<u64, Reply> {
+        if self.vfs.confinement_root().is_some() {
+            return Ok(0);
+        }
+        self.vfs.file_id(ino).map_err(fail)
+    }
+
+    fn attr_reply(&self, ino: Ino, buf: &mut dyn Buf) -> Result<Reply, Reply> {
+        let st = self.vfs.stat_ino(ino).map_err(fail)?;
+        let attr = Attr {
+            id: self.shown_id(ino)?,
+            size: st.size as u64,
+            mtime: st.mtime,
+            ctime: st.ctime,
+            uid: st.uid,
+            gid: st.gid,
+            nlink: st.nlink,
+            mode: st.mode,
+            kind: st.kind as u8,
+        };
+        if buf.len() < Attr::BYTES {
+            return Err(Reply::err(EINVAL));
+        }
+        buf.copy_in(0, &attr.to_bytes());
+        Ok(Reply::new(OK, Attr::BYTES as u64, 0))
+    }
+
+    fn list(
+        &mut self,
+        slot: usize,
+        handle: u32,
+        after: &str,
+        buf: &mut dyn Buf,
+    ) -> Result<Reply, Reply> {
+        let h = self.handle_of(slot, handle, O_READ)?;
+        if h.dir.is_none() {
+            return Err(Reply::err(ENOTDIR));
+        }
+        let mut next = match after {
+            "" => self.vfs.entry_at(h.ino, 0),
+            after => self.vfs.entry_after(h.ino, after),
+        }
+        .map_err(fail)?;
+        if next.is_none() {
+            return Ok(Reply::err(END));
+        }
+        let mut out = vec![0; buf.len()];
+        let mut n = 0;
+        while let Some(name) = next {
+            let ino = self.vfs.entry_ino(h.ino, name).map_err(fail)?;
+            let ino = ino.ok_or(Reply::err(EIO))?;
+            let entry = Entry {
+                id: self.shown_id(ino)?,
+                kind: self.vfs.stat_ino(ino).map_err(fail)?.kind as u8,
+                name,
+            };
+            match entry.encode(&mut out[n..]) {
+                Ok(len) => n += len,
+                Err(WireError::NoSpace) if n > 0 => break,
+                Err(_) => return Err(Reply::err(EINVAL)), // a buffer too small for one name
+            }
+            next = self.vfs.entry_after(h.ino, name).map_err(fail)?;
+        }
+        buf.copy_in(0, &out[..n]);
+        Ok(Reply::new(OK, n as u64, 0))
     }
 
     fn stat_reply(&self, ino: Ino) -> Result<Reply, Reply> {

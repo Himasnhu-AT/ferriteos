@@ -61,7 +61,10 @@ fn create_write_read_stat() {
     let mut t = T::new();
     assert_eq!(t.call(A, Request::Mkdir { path: "/d" }).status, OK);
     let h = t.open(A, "/d/f", O_READ | O_WRITE | O_CREATE);
-    assert_eq!(t.put(A, h, 0, b"hello world").a, 11);
+    let put = t.put(A, h, 0, b"hello world");
+    assert_eq!((put.a, put.b), (11, 11), "how much, and where it ended");
+    let end = t.open(A, "/d/f", O_WRITE | O_APPEND);
+    assert_eq!(t.put(A, end, 0, b"").b, 11);
     assert_eq!(t.get(A, h, 6, 100), b"world");
     assert_eq!(t.get(A, h, 11, 10), b"", "EOF");
     let st = StatInfo::from_reply(&t.call(A, Request::Fstat { handle: h }));
@@ -483,7 +486,7 @@ fn random_request_sequences_never_panic() {
             next() % 100_000
         };
         let len = (next() % (BUF_SIZE as u64 + 100)) as u32;
-        let req = match next() % 12 {
+        let req = match next() % 21 {
             0 => Request::Open {
                 flags: (next() % 64) as u32,
                 path: p,
@@ -509,6 +512,40 @@ fn random_request_sequences_never_panic() {
             8 => Request::Unlink { path: p },
             9 => Request::Rmdir { path: p },
             10 => Request::Rename { from: p, to: q },
+            11 => Request::OpenNode {
+                path: p,
+                follow: next() % 2 == 0,
+                list: next() % 2 == 0,
+            },
+            12 => Request::From {
+                first: h,
+                second: (next() % 20) as u32,
+            },
+            13 => Request::Path { handle: h },
+            14 => Request::Attr {
+                path: p,
+                follow: next() % 2 == 0,
+            },
+            15 => Request::Fattr { handle: h },
+            17 => Request::SetAttr {
+                handle: h,
+                mode: (next() % 0o1000) as u16,
+                uid: NO_ID,
+                gid: (next() % 3) as u32,
+                mtime: off,
+            },
+            18 => Request::Access {
+                handle: h,
+                want: (next() % 8) as u8,
+            },
+            19 => Request::MkdirMode {
+                path: p,
+                mode: (next() % 0o2000) as u16,
+            },
+            16 => Request::List {
+                handle: h,
+                after: ["", "a", "zz"][(next() % 3) as usize],
+            },
             _ => Request::ReadDir {
                 path: p,
                 index: (next() % 5) as u32,

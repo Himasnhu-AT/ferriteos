@@ -199,7 +199,7 @@ pub fn deliver(f: &mut Frame, restart: Option<u64>) {
             if IGNORED_BY_DEFAULT >> sig & 1 == 0 {
                 // exit_process does not return, so nothing may be left to drop: the space would leak
                 drop(space);
-                sched::exit_process(128 + sig)
+                sched::exit_process(sched::End::Signal(sig))
             }
         }
         _ => {
@@ -214,7 +214,7 @@ pub fn deliver(f: &mut Frame, restart: Option<u64>) {
                     "user fault in pid {}: no room on the stack for a signal frame - process killed",
                     500 + sched::current_pid()
                 );
-                sched::exit_process(sched::EXIT_FAULT)
+                sched::exit_process(sched::End::FAULT)
             }
         }
     }

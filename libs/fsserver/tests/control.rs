@@ -797,12 +797,32 @@ fn a_client_that_leaves_lets_go_of_its_files_and_its_slot() {
 }
 
 #[test]
-fn a_delegate_that_leaves_can_still_be_revoked() {
+fn a_delegate_that_leaves_is_forgotten() {
     let mut t = world();
     let child = t.s.delegate(ALICE).unwrap();
     let slot = t.s.session_for(child).unwrap();
     assert!(t.s.notice(slot, Request::Detach));
-    assert_eq!(t.s.revoke(ALICE, child), Ok(()));
+    assert_eq!(t.s.session_for(child), Err(EACCES));
+    assert!(t.s.delegates_of(ALICE).is_empty());
+    assert_eq!(t.s.revoke(ALICE, child), Err(ENOENT));
+}
+
+#[test]
+fn a_delegate_in_use_is_not_idle() {
+    let mut t = world();
+    let child = t.s.delegate(ALICE).unwrap();
+    assert_eq!(t.s.revoke_idle(BOB, child), Err(EPERM));
+    assert_eq!(t.s.revoke_idle(ALICE, child), Ok(()), "never used");
+    assert_eq!(t.s.revoke_idle(ALICE, child), Err(ENOENT));
+    let child = t.s.delegate(ALICE).unwrap();
+    assert_eq!(t.call(child, Request::Whoami).status, OK);
+    assert_eq!(t.s.revoke_idle(ALICE, child), Err(EBUSY));
+    assert_eq!(
+        t.s.revoke_idle(BOB, child),
+        Err(EPERM),
+        "whether it is in use is not told"
+    );
+    assert_eq!(t.call(child, Request::Whoami).status, OK, "it goes on");
 }
 
 #[test]

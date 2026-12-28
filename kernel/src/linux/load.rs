@@ -101,7 +101,7 @@ pub fn build(
         .map(|(name, value)| alloc::format!("{name}={value}"))
         .collect();
     let env: Vec<&[u8]> = env.iter().map(|e| e.as_bytes()).collect();
-    let start = stack::initial(
+    let stack = stack::initial(
         STACK_TOP as u64,
         START_BYTES as u64,
         &stack::Start {
@@ -116,15 +116,25 @@ pub fn build(
         },
     )
     .map_err(|_| SpawnError::BadArguments)?;
-    if !space.write(start.sp as usize, &start.bytes) {
+    if !space.write(stack.sp as usize, &stack.bytes) {
         return Err(SpawnError::NoMemory);
     }
-    space.linux = Some(Process::new(heap));
+    let cmdline: Vec<u8> = argv
+        .iter()
+        .flat_map(|a| [*a, b"\0"])
+        .flatten()
+        .copied()
+        .collect();
+    let start = block
+        .env()
+        .find(|(name, _)| *name == "PWD")
+        .map(|(_, dir)| dir);
+    space.linux = Some(Process::new(heap, name, &cmdline, start));
     let pages = space.owned_pages();
     Ok(Image {
         space,
         entry: p.elf.entry as usize,
-        sp: start.sp as usize,
+        sp: stack.sp as usize,
         // every register is 0 at the start: x0 would be a function to call at exit
         args: (0, 0),
         pages,

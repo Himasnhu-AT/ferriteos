@@ -1178,6 +1178,31 @@ impl Vfs {
         Ok(len)
     }
 
+    /// The path of directory `dir` from directory `top` as the tree has it, a '/' before every
+    /// component: "" for `top` itself. A directory that is not below `top` is Access.
+    pub fn dir_path(&self, dir: Ino, top: Ino) -> Res<String> {
+        let mut names: Vec<&str> = Vec::new();
+        let mut cur = dir;
+        while cur != top {
+            let Kind::Dir { parent, .. } = &self.node(cur)?.kind else {
+                return Err(Errno::NotDir);
+            };
+            if *parent == cur {
+                return Err(Errno::Access);
+            }
+            let mut entries = self.entries(*parent)?.iter();
+            let (name, _) = entries.find(|(_, i)| **i == cur).ok_or(Errno::NoEnt)?;
+            names.push(name);
+            cur = *parent;
+        }
+        let mut path = String::new();
+        for name in names.iter().rev() {
+            path.push('/');
+            path.push_str(name);
+        }
+        Ok(path)
+    }
+
     /// Length of the longest path to anything below directory `dir`, counted from it with a '/'
     /// before every component: 0 for an empty directory.
     pub fn longest_path_below(&self, dir: Ino) -> Res<usize> {
@@ -1618,6 +1643,16 @@ impl Vfs {
         let now = self.now;
         self.writable()?;
         self.node_mut(ino)?.mtime = now;
+        Ok(())
+    }
+
+    /// Sets the modification time of `ino`. The caller has decided that this is allowed.
+    pub fn set_mtime(&mut self, ino: Ino, mtime: u64) -> Res<()> {
+        let now = self.now;
+        self.writable()?;
+        let n = self.node_mut(ino)?;
+        n.mtime = mtime;
+        n.ctime = now;
         Ok(())
     }
 

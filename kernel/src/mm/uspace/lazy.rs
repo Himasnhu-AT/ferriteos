@@ -727,7 +727,10 @@ impl AddrSpace {
         child.pins.try_reserve(self.pins.len()).ok()?;
         child.pins.extend(self.pins.iter().cloned());
         child.sig = self.sig;
-        child.linux = self.linux.clone();
+        child.linux = match &self.linux {
+            Some(linux) => Some(linux.fork()?),
+            None => None,
+        };
         let mut ok = true;
         'walk: for i1 in 0..512usize {
             // SAFETY: l1 is a table frame owned by this space.

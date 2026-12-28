@@ -7,6 +7,8 @@
 mod confined;
 #[path = "control.rs"]
 mod control;
+#[path = "nodes.rs"]
+mod nodes;
 #[path = "owners.rs"]
 mod owners;
 #[path = "perms.rs"]

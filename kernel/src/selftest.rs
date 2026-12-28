@@ -698,8 +698,9 @@ fn confined_verdict(name: &str) {
 /// confined.
 fn linux_selftest() {
     let slots = mm::kstack::free_slots();
-    // the probe and its user half; the Linux programs and the other children end with 42
-    run_probe("linux-probe", 2, "Linux programs");
+    // the probe, its user half and the half with files; the Linux programs, which end with 42, have
+    // children of their own, and one of those that is left behind ends with 0
+    run_probe("linux-probe", 4, "Linux programs");
     let frames = mm::frame::free_count();
     confined_verdict("linux-probe");
     settle();
@@ -709,7 +710,7 @@ fn linux_selftest() {
         "a Linux program leaked frames or kernel stacks"
     );
     println!(
-        "selftest: Linux programs OK (fixed and position independent, start state, memory, errors, hostile files, filter, confinement, quota, exec, no leaks)"
+        "selftest: Linux programs OK (fixed and position independent, start state, memory, errors, hostile files, filter, confinement, quota, exec, files, sharing a session, no leaks)"
     );
 }
 

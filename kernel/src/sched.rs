@@ -153,6 +153,8 @@ pub struct UserCtx {
     pub sp_el0: u64,
     pub tpidr_el0: u64,
     pub fp: FpState,
+    /// Where the new process writes its Linux id before it goes on, or 0.
+    pub set_tid: u64,
 }
 
 /// Saves the live FP/SIMD registers of the calling user thread (the kernel never changes them, so
@@ -223,7 +225,7 @@ pub struct Thread {
     /// The alternate signal stack of this thread: (lowest address, size), (0, 0) = none.
     pub sig_stack: (u64, u64),
     /// The exit status the whole process ends with, set when one of its other threads ends it.
-    group_code: Option<u64>,
+    group_end: Option<End>,
     pub user_entry: usize,
     pub user_sp: usize,
     /// Address and length of the argument block passed in x0/x1 at entry (0, 0 = none).
@@ -247,7 +249,7 @@ pub struct Thread {
     pub deadline: Option<u64>,
     /// Process that spawned this one (it can collect the exit status with wait()).
     pub parent: Option<u32>,
-    pub exit_code: u64,
+    end: End,
     pub mailbox: Option<crate::ipc::Msg>,
     /// Endpoints this thread has received on; they learn of its exit (see [crate::ipc]).
     pub serving: Vec<alloc::sync::Weak<crate::ipc::Ep>>,
@@ -306,7 +308,7 @@ impl Thread {
             sig_direct: 0,
             sig_blocked: 0,
             sig_stack: (0, 0),
-            group_code: None,
+            group_end: None,
             user_entry: 0,
             user_sp: 0,
             user_args: (0, 0),
@@ -319,7 +321,7 @@ impl Thread {
             killed: false,
             deadline: None,
             parent: None,
-            exit_code: 0,
+            end: End::Exit(0),
             mailbox: None,
             serving: Vec::new(),
             ident,
@@ -388,12 +390,31 @@ struct Sched {
 struct ExitRec {
     parent: u32,
     child: u32,
-    code: u64,
+    end: End,
 }
 
-/// Exit codes the kernel reports for processes it ended itself.
-pub const EXIT_KILLED: u64 = 137;
-pub const EXIT_FAULT: u64 = 139;
+/// How a process or thread ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum End {
+    /// By itself, with this status.
+    Exit(u64),
+    /// By the kernel, for this signal.
+    Signal(u64),
+}
+
+impl End {
+    pub const KILLED: End = End::Signal(crate::signal::SIGKILL);
+    /// An access its memory does not allow.
+    pub const FAULT: End = End::Signal(crate::signal::SIGSEGV);
+
+    /// The exit status a Ferrite parent sees: 128 and the signal's number for what the kernel ended.
+    pub fn status(self) -> u64 {
+        match self {
+            End::Exit(code) => code,
+            End::Signal(sig) => 128 + sig,
+        }
+    }
+}
 
 impl Sched {
     /// Index of the thread the calling CPU runs. IRQs must be masked (the thread cannot move).
@@ -416,7 +437,6 @@ static IDLE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPU
 /// Timer ticks CPU i spent running something other than its idle thread.
 static BUSY_TICKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
-#[cfg(feature = "selftest")]
 /// Timer ticks CPU `cpu` spent running real threads (not idle).
 pub fn busy_ticks(cpu: usize) -> u64 {
     BUSY_TICKS[cpu].load(Ordering::Relaxed)
@@ -1088,7 +1108,7 @@ fn reschedule() {
     // [preempt_point]. In the first case this IRQ frame holds no locks or Arcs and the thread can
     // be torn down here; in the second the syscall below it unwinds first.
     if killed_user() && !with_current(|t| t.preemptible) {
-        exit_current(EXIT_KILLED);
+        exit_current(End::KILLED);
     }
 }
 
@@ -1205,7 +1225,7 @@ extern "C" fn thread_exit() -> ! {
         );
         let t = &s.threads[c];
         let (me, parent) = (t.id, t.parent);
-        let code = t.group_code.unwrap_or(t.exit_code);
+        let end = t.group_end.unwrap_or(t.end);
         // the end of a process is the end of its threads: they are told to die like a killed process
         if !s.threads[c].is_thread {
             group_cpus = mark_group(&mut s, me);
@@ -1238,7 +1258,7 @@ extern "C" fn thread_exit() -> ! {
             s.exits.push(ExitRec {
                 parent: p,
                 child: me,
-                code,
+                end,
             });
             ended_child = Some(p);
         }
@@ -1422,8 +1442,8 @@ pub fn space_of(pid: u32) -> Option<Arc<Mutex<AddrSpace>>> {
     })
 }
 
-/// Ends the calling process with `code`, whichever of its threads asks.
-pub fn exit_process(code: u64) -> ! {
+/// Ends the calling process, whichever of its threads asks.
+pub fn exit_process(end: End) -> ! {
     let cpus = without_irq(|| {
         let mut s = SCHED.lock();
         let c = s.current();
@@ -1432,7 +1452,7 @@ pub fn exit_process(code: u64) -> ! {
         let now = crate::irq::ticks();
         let t = &mut s.threads[l];
         if l != c && t.state != State::Dead && !t.killed {
-            t.group_code = Some(code);
+            t.group_end = Some(end);
             t.killed = true;
             match t.state {
                 State::Blocked | State::Sleeping(_) => t.wake_up(now),
@@ -1443,7 +1463,7 @@ pub fn exit_process(code: u64) -> ! {
         cpus
     });
     notify_cpus(cpus);
-    exit_current(code)
+    exit_current(end)
 }
 
 /// Makes the calling thread the only thread of its process, for exec: it takes over the first
@@ -1618,6 +1638,52 @@ pub fn user_snapshot() -> Vec<(u32, String, State, u64)> {
     })
 }
 
+/// What the calling process may know about another one.
+pub struct Seen {
+    pub id: u32,
+    /// Its parent, if that one may be seen too.
+    pub parent: Option<u32>,
+    pub uid: u32,
+    pub name: String,
+    pub state: State,
+    /// CPU time of all its threads, and how many they are.
+    pub ticks: u64,
+    pub threads: u32,
+    pub space: Arc<Mutex<AddrSpace>>,
+}
+
+/// The live user processes the calling process may see (as [user_snapshot]), or the one with this id.
+pub fn visible(id: Option<u32>) -> Vec<Seen> {
+    without_irq(|| {
+        let s = SCHED.lock();
+        let viewer = s.threads[s.current()].ident;
+        let shown = |t: &Thread| {
+            t.state != State::Dead && !t.is_thread && sandbox::may_see(&viewer, &t.ident)
+        };
+        s.threads
+            .iter()
+            .filter(|t| id.is_none_or(|id| t.id == id) && shown(t))
+            .filter_map(|t| {
+                let threads = s.threads.iter().filter(|o| o.tgid == t.id);
+                let threads = threads.filter(|o| o.state != State::Dead);
+                Some(Seen {
+                    id: t.id,
+                    parent: t.parent.filter(|p| {
+                        let parent = s.threads.iter().find(|o| o.id == *p);
+                        parent.is_some_and(|p| p.space.is_some() && shown(p))
+                    }),
+                    uid: t.ident.uid,
+                    name: t.name.clone(),
+                    state: t.state,
+                    ticks: threads.clone().map(|o| o.ticks).sum(),
+                    threads: threads.count() as u32,
+                    space: t.space.clone()?,
+                })
+            })
+            .collect()
+    })
+}
+
 #[cfg(all(feature = "selftest", feature = "dev-accounts"))]
 /// (id, uid) of the live user processes named `name`, for the boot self-tests.
 pub fn live_named(name: &str) -> Vec<(u32, u32)> {
@@ -1755,9 +1821,9 @@ pub fn with_current<R>(f: impl FnOnce(&mut Thread) -> R) -> R {
     })
 }
 
-/// Terminates the calling thread/process with an exit status the parent can collect.
-pub fn exit_current(code: u64) -> ! {
-    with_current(|t| t.exit_code = code);
+/// Terminates the calling thread/process, in a way the parent can learn.
+pub fn exit_current(end: End) -> ! {
+    with_current(|t| t.end = end);
     thread_exit()
 }
 
@@ -1830,19 +1896,29 @@ pub enum WaitError {
 
 /// Blocks until a child of the calling process exits; returns (child id, exit status).
 pub fn wait_child(deadline: Option<u64>) -> Result<(u32, u64), WaitError> {
+    wait_child_of(None, deadline).map(|(child, end)| (child, end.status()))
+}
+
+/// [wait_child] for the child with this id, or any, with how it ended.
+pub fn wait_child_of(child: Option<u32>, deadline: Option<u64>) -> Result<(u32, End), WaitError> {
+    let wanted = |id| child.is_none_or(|c| c == id);
     let d = irq_save();
     let r = loop {
         let mut s = SCHED.lock();
         let c = s.current();
         let me = s.threads[c].tgid;
-        if let Some(i) = s.exits.iter().position(|e| e.parent == me) {
+        if let Some(i) = s
+            .exits
+            .iter()
+            .position(|e| e.parent == me && wanted(e.child))
+        {
             let e = s.exits.remove(i);
-            break Ok((e.child, e.code));
+            break Ok((e.child, e.end));
         }
         if !s
             .threads
             .iter()
-            .any(|t| t.parent == Some(me) && t.state != State::Dead)
+            .any(|t| t.parent == Some(me) && t.state != State::Dead && wanted(t.id))
         {
             break Err(WaitError::NoChild);
         }
@@ -1885,6 +1961,17 @@ pub fn set_blocked(deadline: Option<u64>) -> bool {
         }
         true
     })
+}
+
+/// [set_blocked] for a wait that signals do not end, only a wake-up, the deadline or a kill: a signal
+/// that is waiting is run when the call returns.
+pub fn set_blocked_through_signals(deadline: Option<u64>) {
+    with_current(|t| {
+        if t.may_wait() {
+            t.state = State::Blocked;
+            t.deadline = deadline;
+        }
+    });
 }
 
 /// Sleeps until the next timer tick, also when the calling thread has been killed. For waits that

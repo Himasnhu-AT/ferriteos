@@ -631,6 +631,18 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
                     Err(e) => Reply::err(e),
                 }
             }
+            Request::RevokeIdle { badge: child } => {
+                if cap >= 0 {
+                    cap_close(cap as u64);
+                }
+                if link.reply < 0 {
+                    continue;
+                }
+                match server.revoke_idle(badge, child) {
+                    Ok(()) => Reply::new(OK, 0, 0),
+                    Err(e) => Reply::err(e),
+                }
+            }
             Request::AttachReply => {
                 if cap < 0 {
                     continue; // nothing to answer on

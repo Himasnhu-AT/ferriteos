@@ -30,6 +30,8 @@ struct TestSys {
     spawned: Vec<(String, Vec<String>)>,
     /// every start of a program file: its bytes and arguments
     images: Vec<(Vec<u8>, Vec<String>)>,
+    /// and the directory it was started in
+    started_in: Vec<String>,
     /// every utility start: name, arguments, stage header
     started: Vec<(String, Vec<String>, Stage)>,
     /// utilities that cannot be started (start_util fails with this error)
@@ -58,6 +60,7 @@ impl TestSys {
             ident: Some((1000, 100)),
             spawned: Vec::new(),
             images: Vec::new(),
+            started_in: Vec::new(),
             started: Vec::new(),
             refuse: None,
         }
@@ -254,7 +257,7 @@ impl Procs for TestSys {
         self.next_pid += 1;
         Ok(pid)
     }
-    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String]) -> Res<u64> {
+    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String], cwd: &str) -> Res<u64> {
         // what the kernel does with bytes that are not an executable
         if !image.starts_with(b"\x7fELF") {
             return Err(EINVAL);
@@ -262,6 +265,7 @@ impl Procs for TestSys {
         let pid = self.next_pid;
         self.next_pid += 1;
         self.images.push((image.to_vec(), argv.to_vec()));
+        self.started_in.push(cwd.to_string());
         self.exited.push_back((pid, 7));
         Ok(pid)
     }
@@ -1035,6 +1039,7 @@ fn run_starts_an_executable_file() {
     t.out("cd /bin");
     assert_eq!(t.run("run ./prog").0, 7);
     assert_eq!(t.sys.images.pop().unwrap().1, ["/bin/prog"]);
+    assert_eq!(t.sys.started_in, ["/", "/bin"]);
     assert!(t.sys.spawned.is_empty());
 
     // the execute bit of the caller's class counts, not just any of them

@@ -126,6 +126,8 @@ pub struct Endpoint {
     last_looker: Option<u32>,
     /// Some thread has taken a message from this endpoint, or died while serving it.
     served: bool,
+    /// For the endpoint of an [Inbox]: a place for one message, which is there while the inbox is.
+    inbox: Option<Option<Msg>>,
 }
 
 /// Gives back the memory of a queue that has emptied to less than a quarter: endpoints are many, and
@@ -200,6 +202,7 @@ impl Endpoint {
             lookers: Vec::new(),
             last_looker: None,
             served: false,
+            inbox: None,
         }
     }
 }
@@ -382,13 +385,38 @@ pub enum IpcError {
 /// Blocks until a receiver has taken the message (rendezvous).
 pub fn send(ep: &EpRef, me: u32, msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
     let d = sched::irq_save();
-    let r = send_masked(&ep.ep, me, msg, deadline);
+    let r = send_masked(&ep.ep, me, msg, deadline, true);
     sched::irq_restore(d);
     r
 }
 
-fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
+/// [send] for a call that signals do not interrupt; a kill does.
+pub fn send_through_signals(ep: &EpRef, msg: Msg, deadline: Option<u64>) -> Result<(), IpcError> {
+    let me = sched::with_current(|t| t.id);
+    let d = sched::irq_save();
+    let r = send_masked(&ep.ep, me, msg, deadline, false);
+    sched::irq_restore(d);
+    r
+}
+
+fn send_masked(
+    ep: &Arc<Ep>,
+    me: u32,
+    mut msg: Msg,
+    deadline: Option<u64>,
+    // whether a signal ends the wait
+    signals: bool,
+) -> Result<(), IpcError> {
     let mut e = ep.lock();
+    if let Some(place) = &mut e.inbox {
+        // it takes one message without anybody waiting
+        let before = place.replace(msg);
+        let waiting: Vec<u32> = e.receivers.iter().copied().collect();
+        drop(e);
+        drop(before);
+        waiting.into_iter().for_each(sched::wake);
+        return Ok(());
+    }
     // hand over directly if a receiver is already waiting (skipping receivers that are gone)
     while let Some(r) = e.receivers.pop_front() {
         trim(&mut e.receivers);
@@ -407,13 +435,18 @@ fn send_masked(ep: &Arc<Ep>, me: u32, mut msg: Msg, deadline: Option<u64>) -> Re
     }
     e.senders.push_back(Sender { id: me, msg });
     loop {
-        sched::set_blocked(deadline); // under the endpoint lock: no wake-up can be lost
+        // under the endpoint lock: no wake-up can be lost
+        if signals {
+            sched::set_blocked(deadline);
+        } else {
+            sched::set_blocked_through_signals(deadline);
+        }
         drop(e);
         sched::block();
         e = ep.lock();
         match e.senders.iter().position(|s| s.id == me) {
             None => return Ok(()), // a receiver took the message
-            Some(i) if sched::interrupted() => {
+            Some(i) if sched::killed_user() || signals && sched::signal_pending() => {
                 let undelivered = e.take_sender(i);
                 drop(e);
                 drop(undelivered);
@@ -520,5 +553,110 @@ fn give_up(e: &mut Endpoint, me: u32) {
     e.forget_receiver(me);
     if !e.served {
         e.servers.retain(|&s| s != me);
+    }
+}
+
+/// Sends a message without waiting for it to be taken: for a caller that cannot wait, because its
+/// process is ending. It waits in the endpoint's queue like that of a blocked sender, and is dropped
+/// if the service is dead. Every message costs kernel heap until it is taken, so the caller bounds how
+/// many there can be.
+pub fn post(ep: &EpRef, mut msg: Msg) {
+    let d = sched::irq_save();
+    let mut e = ep.ep.lock();
+    while let Some(r) = e.receivers.pop_front() {
+        trim(&mut e.receivers);
+        match sched::deliver(r, msg) {
+            Ok(()) => {
+                e.served = true;
+                drop(e);
+                return sched::irq_restore(d);
+            }
+            Err(back) => msg = back,
+        }
+    }
+    if e.peer_dead() {
+        drop(e);
+        drop(msg);
+    } else {
+        e.senders.push_back(Sender { id: NOBODY, msg });
+    }
+    sched::irq_restore(d);
+}
+
+/// The sender of a [post]ed message: no thread has this id, so waking it does nothing.
+const NOBODY: u32 = u32::MAX;
+
+/// An endpoint of the kernel's own for the answers of a service. Unlike one that a thread receives on,
+/// it does not belong to that thread: it takes an answer while nobody waits for it, and the end of a
+/// thread that waited does not make it look dead to the service. The service sees it dead when the
+/// inbox is dropped.
+pub struct Inbox(Arc<Ep>);
+
+impl Inbox {
+    /// The inbox, and the capability to send to it.
+    pub fn new() -> (Inbox, Cap) {
+        let cap = Cap::new_endpoint();
+        let Obj::Endpoint(r) = &cap.obj else {
+            unreachable!("a new endpoint is an endpoint");
+        };
+        let ep = r.ep.clone();
+        let d = sched::irq_save();
+        ep.lock().inbox = Some(None);
+        sched::irq_restore(d);
+        let cap = Cap {
+            obj: cap.obj,
+            rights: R_SEND,
+            badge: 0,
+        };
+        (Inbox(ep), cap)
+    }
+
+    /// Waits for a message. Signals do not end the wait, a kill does. PeerDead: no capability is left
+    /// that could send one.
+    pub fn take(&self, deadline: Option<u64>) -> Result<Msg, IpcError> {
+        let me = sched::with_current(|t| t.id);
+        let d = sched::irq_save();
+        self.0.reply_waiters.fetch_add(1, Ordering::SeqCst);
+        let r = loop {
+            let mut e = self.0.lock();
+            if let Some(m) = e.inbox.as_mut().and_then(Option::take) {
+                e.forget_receiver(me);
+                break Ok(m);
+            }
+            let end = if sched::killed_user() {
+                Some(IpcError::Killed)
+            } else if self.0.send_refs.load(Ordering::SeqCst) == 0 {
+                Some(IpcError::PeerDead)
+            } else {
+                sched::deadline_passed(deadline).then_some(IpcError::Timeout)
+            };
+            if let Some(end) = end {
+                e.forget_receiver(me);
+                break Err(end);
+            }
+            if !e.receivers.contains(&me) {
+                e.receivers.push_back(me);
+            }
+            sched::set_blocked_through_signals(deadline); // under the lock: no wake-up can be lost
+            drop(e);
+            sched::block();
+        };
+        self.0.reply_waiters.fetch_sub(1, Ordering::SeqCst);
+        sched::irq_restore(d);
+        r
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        let d = sched::irq_save();
+        let left = {
+            let mut e = self.0.lock();
+            // served by nobody any more
+            e.served = true;
+            e.inbox.take()
+        };
+        drop(left);
+        sched::irq_restore(d);
     }
 }

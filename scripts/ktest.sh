@@ -206,6 +206,9 @@ feeder() {
   # a Linux program from the filesystem, started like any other
   await '$ ' && feed "run /bin/linuxprog hello from-the-shell 'two words'\n"
   await '$ ' && feed 'echo linux-status=$?\n'
+  # which has the user's files, and starts in the shell's directory
+  await '$ ' && feed 'run /bin/linuxprog here\n'
+  await '$ ' && feed 'cat from-linux; rm from-linux\n'
   # a program under a path of more than 200 characters
   await '$ ' && feed "mkdir $far; cp /bin/diskprog $far/prog; run $far/prog far\n"
   # a program of over 3 MiB: the shell reads all of it and the kernel starts it
@@ -410,6 +413,8 @@ sh_line "disk-status=7"
 sh_line "diskprog: running as uid 1000 class 2, arguments [far]"
 sh_line "linuxprog: hello from Linux, arguments [from-the-shell] [two words]"
 sh_line "linux-status=42"
+sh_line "linuxprog: started in /home/alice"
+sh_line "written by a Linux program"
 sh_line "run: /bin/noexec: permission denied (not executable)"
 sh_line "run: /bin/garbage: not a program this system can run"
 if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
@@ -480,6 +485,7 @@ echo "$out" | grep -q "selftest: confinement OK"
 echo "$out" | grep -q "exec-probe: programs from memory OK"
 echo "$out" | grep -q "selftest: programs from memory OK"
 echo "$out" | grep -q "linux-probe: Linux programs OK"
+echo "$out" | grep -q "linux-probe: Linux programs with files OK"
 echo "$out" | grep -q "selftest: Linux programs OK"
 sh_line "linuxprog: hello from Linux, arguments [fixed]"
 sh_line "linuxprog: hello from Linux, arguments [position] [independent code]"

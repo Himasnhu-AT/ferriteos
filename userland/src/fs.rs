@@ -158,6 +158,11 @@ impl Fs {
         self.call(Request::Revoke { badge }).map(|_| ())
     }
 
+    /// Ends a session made by [Fs::delegate] if nobody uses it (EBUSY).
+    pub fn revoke_idle(&self, badge: u64) -> Res<()> {
+        self.call(Request::RevokeIdle { badge }).map(|_| ())
+    }
+
     /// Takes back an open file that was given up with [File::into_handle].
     pub fn file(&self, handle: u32) -> File<'_> {
         File {

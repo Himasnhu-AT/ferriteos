@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 userland = { path = "..", version = "0.1.0" }
+elf = { path = "../../libs/elf", version = "0.1.0" }
 fsproto = { path = "../../libs/fsproto", version = "0.1.0" }
 psinfo = { path = "../../libs/psinfo", version = "0.1.0" }
 ush = { path = "../../libs/ush", version = "0.1.0" }

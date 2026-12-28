@@ -83,6 +83,41 @@ impl Shm {
     }
 }
 
+/// Copies between the kernel and shared memory, from its start. A process that has the memory mapped
+/// can write to it at the same time, so every word is accessed once and what is read has to be
+/// checked in the copy. Both panic if the memory is smaller than the copy.
+impl Shm {
+    fn word(&self, i: usize) -> *mut u64 {
+        let frame = self.frames[i / (PAGE / 8)];
+        (phys_to_virt(frame) as *mut u64).wrapping_add(i % (PAGE / 8))
+    }
+
+    pub fn copy_in(&self, from: &[u8]) {
+        for (i, bytes) in from.chunks(8).enumerate() {
+            let at = self.word(i);
+            match bytes.try_into() {
+                // SAFETY: `word` is aligned and inside a frame that this object owns; the kernel
+                // never makes a Rust reference to it, and the volatile access is one store.
+                Ok(word) => unsafe { at.write_volatile(u64::from_ne_bytes(word)) },
+                Err(_) => {
+                    for (k, b) in bytes.iter().enumerate() {
+                        // SAFETY: as above; k is below 8.
+                        unsafe { at.cast::<u8>().add(k).write_volatile(*b) };
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn copy_out(&self, to: &mut [u8]) {
+        for (i, bytes) in to.chunks_mut(8).enumerate() {
+            // SAFETY: as in copy_in; the volatile access is one load.
+            let word = unsafe { self.word(i).read_volatile() }.to_ne_bytes();
+            bytes.copy_from_slice(&word[..bytes.len()]);
+        }
+    }
+}
+
 impl Drop for Shm {
     fn drop(&mut self) {
         LIVE_SHM.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
@@ -303,6 +338,13 @@ impl AddrSpace {
     /// Frames this space owns: image, stack and page tables (what a job is charged for the process).
     pub fn owned_pages(&self) -> usize {
         self.owned.len()
+    }
+
+    /// Pages of address space in use, whether there is memory behind them yet or not.
+    pub fn mapped_pages(&self) -> usize {
+        let lazy: usize = self.regions.iter().map(|r| (r.end - r.start) / PAGE).sum();
+        // the image of a Ferrite program is no region
+        lazy.max(self.owned.len())
     }
 
     /// Maps a shared-memory object at va (inside the SHM window). Fails if any page is already mapped.

@@ -962,7 +962,7 @@ fn dispatch(f: &mut Frame) {
         }
         SYS_THREAD => thread_call(f),
         SYS_FUTEX => futex_call(f),
-        SYS_FORK => fork_current(f),
+        SYS_FORK => fork_process(f, 0, 0),
         SYS_EXEC => exec_current(f),
         SYS_CAP_CLOSE => {
             // the capability is dropped here, after the scheduler lock is released
@@ -1717,7 +1717,7 @@ pub(crate) fn exit(status: u64) -> ! {
     if status == 0 && WATCHED.load(Ordering::Relaxed) == current_id() {
         WATCHED_OK.store(true, Ordering::Relaxed);
     }
-    sched::exit_process(status)
+    sched::exit_process(sched::End::Exit(status))
 }
 
 fn spawn_fail_errno(name: &str, why: sched::SpawnFail) -> u64 {
@@ -1774,7 +1774,7 @@ fn thread_call(f: &Frame) -> u64 {
             if !sched::with_current(|t| t.is_thread) {
                 return EINVAL;
             }
-            sched::exit_current(0)
+            sched::exit_current(sched::End::Exit(0))
         }
         2 => 500 + current_id() as u64,
         // a1 = a thread of this process, a2 = the signal (1..31, not SIGKILL or SIGSTOP)
@@ -1826,7 +1826,10 @@ fn futex_call(f: &Frame) -> u64 {
 
 /// SYS_FORK (see the constant). The child goes through the same checks as a spawn: the spawn policy,
 /// the job's limits, and its memory is charged to the job like a new image.
-fn fork_current(f: &Frame) -> u64 {
+///
+/// For Linux programs, `set_tid` and `clear_tid` are addresses in the child's memory: its id is
+/// written to the first before it runs, and the second is cleared when it ends. 0 is neither.
+pub(crate) fn fork_process(f: &Frame, set_tid: u64, clear_tid: u64) -> u64 {
     let name = sched::with_current(|t| t.name.clone());
     if let Err(why) = sched::spawn_precheck(&name, sched::Origin::Process) {
         return spawn_fail_errno(&name, why);
@@ -1844,6 +1847,7 @@ fn fork_current(f: &Frame) -> u64 {
         sp_el0: 0,
         tpidr_el0: 0,
         fp: sched::FpState::ZERO,
+        set_tid,
     });
     ctx.x.copy_from_slice(&f.x);
     ctx.x[0] = 0;
@@ -1863,6 +1867,7 @@ fn fork_current(f: &Frame) -> u64 {
             image_pages: pages,
             ctx: Some(ctx),
             table: Some(table),
+            clear_tid,
             ..Default::default()
         },
         alloc::vec::Vec::new(),
@@ -2006,7 +2011,7 @@ extern "C" fn lower_irq_tail(f: *mut Frame) {
     // SAFETY: the vector stub passes a pointer to the register frame it just saved on this stack.
     let f = unsafe { &mut *f };
     if sched::killed_user() {
-        sched::exit_current(sched::EXIT_KILLED);
+        sched::exit_current(sched::End::KILLED);
     }
     signal::deliver(f, None);
 }
@@ -2043,7 +2048,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
         dispatch(f);
         // a process killed while it waited exits here, with its kernel stack fully unwound
         if sched::killed_user() {
-            sched::exit_current(sched::EXIT_KILLED);
+            sched::exit_current(sched::End::KILLED);
         }
         // a futex wait without a timeout as well (one with a timeout would start it afresh)
         let again = restartable(call) || call == SYS_FUTEX && a0 == 0 && f.x[3] == u64::MAX;
@@ -2058,7 +2063,7 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     unsafe { core::arch::asm!("mrs {}, far_el1", out(reg) far, options(nomem, nostack)) };
     if resolve_fault(ec, esr, far) {
         if sched::killed_user() {
-            sched::exit_current(sched::EXIT_KILLED);
+            sched::exit_current(sched::End::KILLED);
         }
         signal::deliver(f, None);
         return;
@@ -2078,5 +2083,5 @@ extern "C" fn lower_sync_handler(f: *mut Frame) {
     );
     #[cfg(feature = "selftest")]
     USER_FAULTS.fetch_add(1, Ordering::Relaxed);
-    sched::exit_process(sched::EXIT_FAULT)
+    sched::exit_process(sched::End::FAULT)
 }

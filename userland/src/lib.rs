@@ -967,8 +967,23 @@ pub fn spawn_image(image: &[u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
 /// [spawn_image] for an image the caller has no more use for: the whole pages of it that are `mmap`
 /// memory are given back as the program is started (see SPAWN_DISCARD in the kernel), and read as
 /// zeros afterwards, so the image and the program made from it are not both charged to the job.
-pub fn spawn_image_discard(image: &mut [u8], argv: &[&str], cap: u64, mask: u64) -> i64 {
-    spawn_image(image, argv, cap, mask | SPAWN_DISCARD)
+/// `env` are the environment variables, each NAME=VALUE.
+pub fn spawn_image_discard(
+    image: &mut [u8],
+    argv: &[&str],
+    env: &[&str],
+    cap: u64,
+    mask: u64,
+) -> i64 {
+    let mut blob = [0u8; spawnargs::MAX_BYTES];
+    match spawnargs::encode_env(argv, env, &mut blob) {
+        Ok(n) => {
+            let (at, len) = (image.as_ptr() as u64, image.len() as u64);
+            spawn_image_raw(at, len, &blob[..n], cap, mask | SPAWN_DISCARD)
+        }
+        Err(spawnargs::ArgsError::TooLong | spawnargs::ArgsError::TooMany) => -7, // E2BIG
+        Err(_) => -22,                                                            // EINVAL
+    }
 }
 
 /// [spawn_image] with the image's pointer and length and the argument blob exactly as given (for

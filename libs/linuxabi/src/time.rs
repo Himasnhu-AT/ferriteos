@@ -59,13 +59,41 @@ fn pair(a: u64, b: u64) -> [u8; 16] {
     out
 }
 
-/// The nanoseconds a program's `struct timespec` says; more than fit (584 years) are as many as fit.
-pub fn from_timespec(b: &[u8; 16]) -> Result<u64, Errno> {
-    let [a, b] = [0, 8].map(|i| {
+/// A time in a call to utimensat.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stamp {
+    Now,
+    /// Leave the time as it is.
+    Leave,
+    /// Seconds since 1970: files are not dated more finely.
+    At(u64),
+}
+
+/// Reads a `struct timespec` of utimensat, whose nanoseconds can also be one of two orders.
+pub fn from_utime(b: &[u8; 16]) -> Result<Stamp, Errno> {
+    const UTIME_NOW: u64 = 0x3fff_ffff;
+    const UTIME_OMIT: u64 = 0x3fff_fffe;
+    let [secs, ns] = words(b);
+    match ns {
+        UTIME_NOW => Ok(Stamp::Now),
+        UTIME_OMIT => Ok(Stamp::Leave),
+        // a file cannot be older than 1970 here
+        _ if ns >= NSEC || secs > i64::MAX as u64 => Err(EINVAL),
+        _ => Ok(Stamp::At(secs)),
+    }
+}
+
+fn words(b: &[u8; 16]) -> [u64; 2] {
+    [0, 8].map(|i| {
         let mut w = [0; 8];
         w.copy_from_slice(&b[i..i + 8]);
         u64::from_le_bytes(w)
-    });
+    })
+}
+
+/// The nanoseconds a program's `struct timespec` says; more than fit (584 years) are as many as fit.
+pub fn from_timespec(b: &[u8; 16]) -> Result<u64, Errno> {
+    let [a, b] = words(b);
     // both are signed; a negative one is a huge one here
     if a > i64::MAX as u64 || b >= NSEC {
         return Err(EINVAL);
@@ -169,5 +197,14 @@ mod tests {
         let mut w = WallClock::new();
         w.now(9, 0);
         assert_eq!(w.now(9, 3 * NSEC), 10 * NSEC - 1);
+    }
+
+    #[test]
+    fn file_times_can_be_now_or_left_alone() {
+        assert_eq!(from_utime(&pair(0, 0x3fff_ffff)), Ok(Stamp::Now));
+        assert_eq!(from_utime(&pair(u64::MAX, 0x3fff_fffe)), Ok(Stamp::Leave));
+        assert_eq!(from_utime(&pair(77, 999_999_999)), Ok(Stamp::At(77)));
+        assert_eq!(from_utime(&pair(u64::MAX, 0)), Err(EINVAL));
+        assert_eq!(from_utime(&pair(1, NSEC)), Err(EINVAL));
     }
 }

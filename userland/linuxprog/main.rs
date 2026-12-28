@@ -11,6 +11,8 @@
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+mod files;
+
 const CLOSE: u64 = 57;
 const READ: u64 = 63;
 const WRITE: u64 = 64;
@@ -273,6 +275,16 @@ extern "C" fn start(sp: u64, x0: u64, base: u64) -> ! {
         b"memory" => memory(),
         b"calls" => calls(&s),
         b"unknown" => unknown(),
+        b"files" => files::files(&s),
+        b"no-files" => files::no_files(),
+        b"nowhere" => files::nowhere(),
+        b"here" => files::here(),
+        b"special" => files::special(&s),
+        b"forks" => files::forks(),
+        b"leave" => files::leave(),
+        b"endless" => files::endless(),
+        b"share" => files::share(),
+        b"refused" => files::refused_files(&s),
         b"no-write" => {
             // no message can come out if this fails: the status says it
             let line = b"linuxprog: FAILED: this may not be printed\n";
@@ -716,7 +728,7 @@ fn calls(s: &Start) {
     check(stat_at(empty, 0x1000) == 0, "newfstatat of a descriptor");
     check(stat_at(empty, 0) == ENOENT, "newfstatat of an empty path");
     check(stat_at(empty, 1) == EINVAL, "newfstatat with a bad flag");
-    check(stat_at(name, 0) == ENOSYS, "newfstatat of a path");
+    check(stat_at(name, 0) == ENOENT, "newfstatat without files");
     check(sys3(IOCTL, 1, 0x5401, at(&stat)) == ENOTTY, "ioctl");
     check(
         sys3(IOCTL, 7, 0x5401, at(&stat)) == EBADF,

@@ -36,7 +36,36 @@ pub const O_EXCL: u32 = 32;
 /// A file this open creates gets mode 0600 instead of 0644: nobody else can open it before its
 /// creator has decided who may read it. No effect on a file that exists.
 pub const O_PRIVATE: u32 = 64;
-const O_ALL: u32 = 127;
+/// A symbolic link in the last place is not followed: ELOOP.
+pub const O_NOFOLLOW: u32 = 128;
+/// A file this open creates gets the permission bits that [create_mode] put into the flags.
+const O_MODE: u32 = 256;
+const MODE_SHIFT: u32 = 16;
+const O_ALL: u32 = 511 | 0o777 << MODE_SHIFT;
+
+/// The flags of an open that creates a file with these permission bits.
+pub const fn create_mode(mode: u16) -> u32 {
+    O_CREATE | O_MODE | (mode as u32 & 0o777) << MODE_SHIFT
+}
+
+/// The permission bits a file created by an open with these flags gets.
+pub const fn mode_of(flags: u32) -> u16 {
+    if flags & O_MODE != 0 {
+        (flags >> MODE_SHIFT) as u16 & 0o777
+    } else if flags & O_PRIVATE != 0 {
+        0o600
+    } else {
+        0o644
+    }
+}
+
+/// Bits that do not exist, or permission bits without the flag that says they are there.
+const fn bad_open_flags(flags: u32) -> bool {
+    flags & !O_ALL != 0 || flags & O_MODE == 0 && flags >> MODE_SHIFT != 0
+}
+
+/// In place of a handle in [Request::From]: none.
+pub const NO_HANDLE: u32 = u32::MAX;
 
 pub const OK: i32 = 0;
 /// ReadDir: no entry at that index.
@@ -338,9 +367,203 @@ pub enum Request<'a> {
         handle: u32,
     },
     /// Ends the session of whoever sends it, without an answer: its handles are closed and its reply
-    /// endpoint and buffer let go. The badge stays bound until whoever bound or delegated it is done
-    /// with it.
+    /// endpoint and buffer let go. A delegated badge is forgotten with it; one that was bound stays
+    /// bound until whoever did that is done with it.
     Detach,
+    /// [Request::Revoke] for a delegate that nobody uses (EBUSY if it has a session). For a program
+    /// whose processes share a session that ends with the last of them: whoever delegated it cannot
+    /// know when that is, but can clean up when the program ended without ever asking for a file.
+    RevokeIdle {
+        badge: u64,
+    },
+    /// Opens a name without reading or writing what it names, which can be anything: a directory
+    /// too, or with `follow` false a symbolic link. The handle works for [Request::Fattr],
+    /// [Request::Path] and [Request::From], and with `list`, which needs a directory that the caller
+    /// may read, for [Request::List]. A directory can be removed while it is open: ENOENT from then
+    /// on.
+    OpenNode {
+        path: &'a str,
+        follow: bool,
+        list: bool,
+    },
+    /// Sets the directories that relative paths of the session's later requests start in, by their
+    /// handles: `first` for the path of a request or the first of two, `second` for the second of
+    /// two. [NO_HANDLE] is none, as at the start: then a relative path is EINVAL. (For a confined
+    /// session it starts in the directory the session is confined to.) Closing the handle ends it.
+    From {
+        first: u32,
+        second: u32,
+    },
+    /// The path of an open directory as it is now, in a reply like [Request::Readlink]'s; for a
+    /// confined session as it would write it, and "" for the directory it is confined to.
+    Path {
+        handle: u32,
+    },
+    /// Everything about a file. The reply's a = [Attr::BYTES], which are in the transfer buffer.
+    Attr {
+        path: &'a str,
+        follow: bool,
+    },
+    /// [Request::Attr] of the file behind a handle.
+    Fattr {
+        handle: u32,
+    },
+    /// The entries of an open directory whose names come after `after` ("" for all), as many as
+    /// fit the transfer buffer. Reply: a = bytes there, for [Entries], or status END if there are
+    /// none. Entries that come and go between two requests do not disturb the others.
+    List {
+        handle: u32,
+        after: &'a str,
+    },
+    /// Changes attributes of the file behind a handle, whatever the handle was opened for, under the
+    /// rules of [Request::Chmod], [Request::Chown] and [Request::Touch]. [NO_MODE], [NO_ID] and
+    /// [NO_TIME] leave one as it is. The modification time is in seconds since the epoch; only the
+    /// owner and root set one, and [NOW] needs write access or ownership. Nothing changes if any part
+    /// is refused.
+    SetAttr {
+        handle: u32,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        mtime: u64,
+    },
+    /// May the session's user read (4), write (2) and execute or search (1) what the handle names?
+    /// `want` is the sum, 0 to 7. EACCES if not.
+    Access {
+        handle: u32,
+        want: u8,
+    },
+    /// [Request::Mkdir] with the permission bits of the new directory.
+    MkdirMode {
+        path: &'a str,
+        mode: u16,
+    },
+}
+
+/// In [Request::SetAttr]: leave the mode.
+pub const NO_MODE: u16 = u16::MAX;
+/// In [Request::SetAttr]: leave the modification time.
+pub const NO_TIME: u64 = u64::MAX;
+/// In [Request::SetAttr]: the time it is now.
+pub const NOW: u64 = u64::MAX - 1;
+
+/// What [Request::Attr] answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attr {
+    /// See [Request::Ident]. 0 for a confined session, which must not see it.
+    pub id: u64,
+    pub size: u64,
+    /// When the contents last changed, in seconds since the Unix epoch (UTC).
+    pub mtime: u64,
+    /// When anything about it last changed.
+    pub ctime: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub mode: u16,
+    /// b'-' file, b'd' directory, b'l' symlink
+    pub kind: u8,
+}
+
+impl Attr {
+    pub const BYTES: usize = 4 * 8 + 3 * 4 + 2 + 1;
+
+    pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+        let mut out = [0; Self::BYTES];
+        let words = [self.id, self.size, self.mtime, self.ctime];
+        let (head, rest) = out.split_at_mut(32);
+        for (o, w) in head.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *o = w.to_le_bytes();
+        }
+        let halves = [self.uid, self.gid, self.nlink];
+        for (o, w) in rest.as_chunks_mut::<4>().0.iter_mut().zip(halves) {
+            *o = w.to_le_bytes();
+        }
+        rest[12..14].copy_from_slice(&self.mode.to_le_bytes());
+        rest[14] = self.kind;
+        out
+    }
+
+    pub fn from_bytes(b: &[u8; Self::BYTES]) -> Attr {
+        let (head, rest) = b.split_at(32);
+        let w = |i: usize| u64::from_le_bytes(head.as_chunks::<8>().0[i]);
+        let h = |i: usize| u32::from_le_bytes(rest.as_chunks::<4>().0[i]);
+        Attr {
+            id: w(0),
+            size: w(1),
+            mtime: w(2),
+            ctime: w(3),
+            uid: h(0),
+            gid: h(1),
+            nlink: h(2),
+            mode: u16::from_le_bytes([rest[12], rest[13]]),
+            kind: rest[14],
+        }
+    }
+}
+
+/// One entry of a [Request::List].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Entry<'a> {
+    /// As in [Attr::id].
+    pub id: u64,
+    /// As in [Attr::kind].
+    pub kind: u8,
+    pub name: &'a str,
+}
+
+impl Entry<'_> {
+    /// The bytes of an entry with a name this long: id, kind, length of the name, name.
+    pub const fn bytes(name: usize) -> usize {
+        10 + name
+    }
+
+    /// Writes the entry to the start of `out` and says how long it is; NoSpace if it does not fit.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, WireError> {
+        let len = u8::try_from(self.name.len()).map_err(|_| WireError::TooLong)?;
+        let n = Self::bytes(self.name.len());
+        let out = out.get_mut(..n).ok_or(WireError::NoSpace)?;
+        out[..8].copy_from_slice(&self.id.to_le_bytes());
+        out[8] = self.kind;
+        out[9] = len;
+        out[10..].copy_from_slice(self.name.as_bytes());
+        Ok(n)
+    }
+}
+
+/// The entries in the answer to a [Request::List]. An error ends them: the bytes are not what a file
+/// service writes.
+pub struct Entries<'a>(pub &'a [u8]);
+
+impl<'a> Iterator for Entries<'a> {
+    type Item = Result<Entry<'a>, WireError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let r = entry(self.0);
+        self.0 = match r {
+            Ok((_, rest)) => rest,
+            Err(_) => &[],
+        };
+        Some(r.map(|(e, _)| e))
+    }
+}
+
+fn entry(b: &[u8]) -> Result<(Entry<'_>, &[u8]), WireError> {
+    let (id, rest) = b.split_first_chunk::<8>().ok_or(WireError::Truncated)?;
+    let (&[kind, len], rest) = rest.split_first_chunk().ok_or(WireError::Truncated)?;
+    let (name, rest) = rest
+        .split_at_checked(usize::from(len))
+        .ok_or(WireError::Truncated)?;
+    let name = core::str::from_utf8(name).map_err(|_| WireError::BadString)?;
+    // what no entry of a directory is called: such a name would lead somewhere else
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
+        return Err(WireError::BadString);
+    }
+    let id = u64::from_le_bytes(*id);
+    Ok((Entry { id, kind, name }, rest))
 }
 
 impl Request<'_> {
@@ -370,12 +593,21 @@ impl Request<'_> {
             | Request::Symlink { .. }
             | Request::Link { .. }
             | Request::Touch { .. }
+            | Request::SetAttr { .. }
+            | Request::MkdirMode { .. }
             | Request::Chown { .. } => true,
             Request::AttachReply
             | Request::AttachShm { .. }
             | Request::Close { .. }
             | Request::Forget { .. }
             | Request::Detach
+            | Request::OpenNode { .. }
+            | Request::From { .. }
+            | Request::Path { .. }
+            | Request::Attr { .. }
+            | Request::Fattr { .. }
+            | Request::List { .. }
+            | Request::Access { .. }
             | Request::Read { .. }
             | Request::Fstat { .. }
             | Request::Stat { .. }
@@ -393,6 +625,7 @@ impl Request<'_> {
             | Request::BindConfined { .. }
             | Request::Unbind { .. }
             | Request::Delegate
+            | Request::RevokeIdle { .. }
             | Request::Revoke { .. } => false,
         }
     }
@@ -437,6 +670,16 @@ const OP_LOCK: u8 = 35;
 const OP_UNLOCK: u8 = 36;
 const OP_FORGET: u8 = 37;
 const OP_DETACH: u8 = 38;
+const OP_OPEN_NODE: u8 = 39;
+const OP_FROM: u8 = 40;
+const OP_PATH: u8 = 41;
+const OP_ATTR: u8 = 42;
+const OP_FATTR: u8 = 43;
+const OP_LIST: u8 = 44;
+const OP_SET_ATTR: u8 = 45;
+const OP_ACCESS: u8 = 46;
+const OP_MKDIR_MODE: u8 = 47;
+const OP_REVOKE_IDLE: u8 = 48;
 // the largest request: two inline paths and the identity
 const _: () = assert!(1 + 8 + 4 + 2 * (1 + INLINE_MAX) <= MAX_MSG);
 
@@ -557,6 +800,16 @@ impl<'a> In<'a> {
         check_str(s)?;
         Ok(s)
     }
+    fn u16(&mut self) -> Result<u16, WireError> {
+        Ok(u16::from_le_bytes([self.u8()?, self.u8()?]))
+    }
+    fn flag(&mut self) -> Result<bool, WireError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(WireError::BadFlags),
+        }
+    }
     fn done(&self) -> Result<(), WireError> {
         if self.n == self.buf.len() {
             Ok(())
@@ -643,7 +896,7 @@ impl<'a> Request<'a> {
                 o.put(&pages.to_le_bytes())?;
             }
             Request::Open { flags, path } => {
-                if flags & !O_ALL != 0 {
+                if bad_open_flags(flags) {
                     return Err(WireError::BadFlags);
                 }
                 o.put(&[OP_OPEN])?;
@@ -818,11 +1071,67 @@ impl<'a> Request<'a> {
                 o.put(&[OP_REVOKE])?;
                 o.put(&badge.to_le_bytes())?;
             }
+            Request::RevokeIdle { badge } => {
+                o.put(&[OP_REVOKE_IDLE])?;
+                o.put(&badge.to_le_bytes())?;
+            }
             Request::Forget { handle } => {
                 o.put(&[OP_FORGET])?;
                 o.put(&handle.to_le_bytes())?;
             }
             Request::Detach => o.put(&[OP_DETACH])?,
+            Request::OpenNode { path, follow, list } => {
+                o.put(&[OP_OPEN_NODE, u8::from(follow), u8::from(list)])?;
+                o.str(path)?;
+            }
+            Request::From { first, second } => {
+                o.put(&[OP_FROM])?;
+                o.put(&first.to_le_bytes())?;
+                o.put(&second.to_le_bytes())?;
+            }
+            Request::Path { handle } => {
+                o.put(&[OP_PATH])?;
+                o.put(&handle.to_le_bytes())?;
+            }
+            Request::Attr { path, follow } => {
+                o.put(&[OP_ATTR, u8::from(follow)])?;
+                o.str(path)?;
+            }
+            Request::Fattr { handle } => {
+                o.put(&[OP_FATTR])?;
+                o.put(&handle.to_le_bytes())?;
+            }
+            Request::List { handle, after } => {
+                o.put(&[OP_LIST])?;
+                o.put(&handle.to_le_bytes())?;
+                o.str(after)?;
+            }
+            Request::SetAttr {
+                handle,
+                mode,
+                uid,
+                gid,
+                mtime,
+            } => {
+                o.put(&[OP_SET_ATTR])?;
+                o.put(&handle.to_le_bytes())?;
+                o.put(&mode.to_le_bytes())?;
+                o.put(&uid.to_le_bytes())?;
+                o.put(&gid.to_le_bytes())?;
+                o.put(&mtime.to_le_bytes())?;
+            }
+            Request::Access { handle, want } => {
+                if want > 7 {
+                    return Err(WireError::BadFlags);
+                }
+                o.put(&[OP_ACCESS, want])?;
+                o.put(&handle.to_le_bytes())?;
+            }
+            Request::MkdirMode { path, mode } => {
+                o.put(&[OP_MKDIR_MODE])?;
+                o.put(&mode.to_le_bytes())?;
+                o.str(path)?;
+            }
         }
         Ok(())
     }
@@ -871,7 +1180,7 @@ impl<'a> Request<'a> {
             OP_ATTACH_SHM => Request::AttachShm { pages: i.u32()? },
             OP_OPEN => {
                 let flags = i.u32()?;
-                if flags & !O_ALL != 0 {
+                if bad_open_flags(flags) {
                     return Err(WireError::BadFlags);
                 }
                 Request::Open {
@@ -939,11 +1248,7 @@ impl<'a> Request<'a> {
             OP_TOUCH => Request::Touch { path: i.str()? },
             OP_LOCK => Request::Lock {
                 handle: i.u32()?,
-                exclusive: match i.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(WireError::BadFlags),
-                },
+                exclusive: i.flag()?,
             },
             OP_UNLOCK => Request::Unlock { handle: i.u32()? },
             OP_READDIR => {
@@ -954,7 +1259,7 @@ impl<'a> Request<'a> {
                 }
             }
             OP_CHMOD => {
-                let mode = u16::from_le_bytes([i.u8()?, i.u8()?]);
+                let mode = i.u16()?;
                 Request::Chmod {
                     mode,
                     path: i.str()?,
@@ -995,8 +1300,49 @@ impl<'a> Request<'a> {
             OP_UNBIND => Request::Unbind { badge: i.u64()? },
             OP_DELEGATE => Request::Delegate,
             OP_REVOKE => Request::Revoke { badge: i.u64()? },
+            OP_REVOKE_IDLE => Request::RevokeIdle { badge: i.u64()? },
             OP_FORGET => Request::Forget { handle: i.u32()? },
             OP_DETACH => Request::Detach,
+            OP_OPEN_NODE => Request::OpenNode {
+                follow: i.flag()?,
+                list: i.flag()?,
+                path: i.str()?,
+            },
+            OP_FROM => Request::From {
+                first: i.u32()?,
+                second: i.u32()?,
+            },
+            OP_PATH => Request::Path { handle: i.u32()? },
+            OP_ATTR => Request::Attr {
+                follow: i.flag()?,
+                path: i.str()?,
+            },
+            OP_FATTR => Request::Fattr { handle: i.u32()? },
+            OP_LIST => Request::List {
+                handle: i.u32()?,
+                after: i.str()?,
+            },
+            OP_SET_ATTR => Request::SetAttr {
+                handle: i.u32()?,
+                mode: i.u16()?,
+                uid: i.u32()?,
+                gid: i.u32()?,
+                mtime: i.u64()?,
+            },
+            OP_ACCESS => {
+                let want = i.u8()?;
+                if want > 7 {
+                    return Err(WireError::BadFlags);
+                }
+                Request::Access {
+                    want,
+                    handle: i.u32()?,
+                }
+            }
+            OP_MKDIR_MODE => Request::MkdirMode {
+                mode: i.u16()?,
+                path: i.str()?,
+            },
             _ => return Err(WireError::BadOp),
         };
         i.done()?;
@@ -1160,7 +1506,7 @@ mod tests {
     extern crate std;
     use super::*;
 
-    fn all() -> [Request<'static>; 46] {
+    fn all() -> [Request<'static>; 56] {
         [
             Request::ReplaceFromIf {
                 from: "/tmp/new",
@@ -1265,9 +1611,41 @@ mod tests {
             Request::Unbind { badge: 9 },
             Request::Delegate,
             Request::Forget { handle: 7 },
+            Request::OpenNode {
+                path: "d",
+                follow: true,
+                list: false,
+            },
+            Request::From {
+                first: 1,
+                second: NO_HANDLE,
+            },
+            Request::Path { handle: 2 },
+            Request::Attr {
+                path: "/l",
+                follow: false,
+            },
+            Request::Fattr { handle: 0 },
+            Request::SetAttr {
+                handle: 5,
+                mode: NO_MODE,
+                uid: 1000,
+                gid: NO_ID,
+                mtime: NOW,
+            },
+            Request::Access { handle: 6, want: 7 },
+            Request::MkdirMode {
+                path: "/d",
+                mode: 0o700,
+            },
+            Request::List {
+                handle: 4,
+                after: "",
+            },
             Request::Detach,
             Request::Revoke { badge: 1 << 40 },
             Request::Revoke { badge: u64::MAX },
+            Request::RevokeIdle { badge: 1 << 40 },
             Request::Chmod { path: "/", mode: 0 },
             Request::BindConfined {
                 badge: 1 << 50,
@@ -1458,7 +1836,7 @@ mod tests {
         let mut b = [0u8; MAX_MSG];
         assert_eq!(
             Request::Open {
-                flags: 128,
+                flags: 512,
                 path: "/"
             }
             .encode(&mut b)
@@ -1466,7 +1844,24 @@ mod tests {
             Some(WireError::BadFlags)
         );
         assert_eq!(
-            Request::decode(&[OP_OPEN, 128, 0, 0, 0, 1, b'/']).err(),
+            Request::decode(&[OP_OPEN, 0, 2, 0, 0, 1, b'/']).err(),
+            Some(WireError::BadFlags)
+        );
+        // permission bits without the flag that says so, and bits that are not permissions
+        assert_eq!(
+            Request::decode(&[OP_OPEN, 4, 0, 1, 0, 1, b'/']).err(),
+            Some(WireError::BadFlags)
+        );
+        assert_eq!(
+            Request::decode(&[OP_OPEN, 4, 1, 0, 2, 1, b'/']).err(),
+            Some(WireError::BadFlags)
+        );
+        assert_eq!(
+            Request::decode(&[OP_ACCESS, 8, 0, 0, 0, 0]).err(),
+            Some(WireError::BadFlags)
+        );
+        assert_eq!(
+            Request::decode(&[OP_OPEN_NODE, 2, 0, 1, b'/']).err(),
             Some(WireError::BadFlags)
         );
     }
@@ -1698,5 +2093,81 @@ mod tests {
         );
         assert!(!Request::Stat { path: "/a" }.mutates());
         assert!(!Request::Close { handle: 1 }.mutates());
+    }
+
+    #[test]
+    fn the_mode_of_a_new_file_is_in_the_flags() {
+        assert_eq!(mode_of(O_CREATE), 0o644);
+        assert_eq!(mode_of(O_CREATE | O_PRIVATE), 0o600);
+        for mode in [0, 0o400, 0o777] {
+            assert_eq!(mode_of(create_mode(mode)), mode);
+            assert!(!bad_open_flags(create_mode(mode)));
+        }
+        // the bits above the permissions are not carried: setuid and the like do not exist here
+        assert_eq!(mode_of(create_mode(0o4755)), 0o755);
+    }
+
+    #[test]
+    fn attributes_round_trip() {
+        let a = Attr {
+            id: u64::MAX,
+            size: 1,
+            mtime: 2,
+            ctime: 3 << 40,
+            uid: 4,
+            gid: u32::MAX - 1,
+            nlink: 6,
+            mode: 0o777,
+            kind: b'l',
+        };
+        assert_eq!(Attr::from_bytes(&a.to_bytes()), a);
+    }
+
+    #[test]
+    fn entries_round_trip_and_garbage_ends_them() {
+        let longest = "n".repeat(MAX_NAME);
+        let entries = [
+            Entry {
+                id: 1,
+                kind: b'-',
+                name: "a",
+            },
+            Entry {
+                id: u64::MAX,
+                kind: b'd',
+                name: &longest,
+            },
+        ];
+        let mut b = [0u8; 300];
+        let mut n = 0;
+        for e in &entries {
+            n += e.encode(&mut b[n..]).unwrap();
+        }
+        assert_eq!(n, Entry::bytes(1) + Entry::bytes(MAX_NAME));
+        let read: Result<std::vec::Vec<_>, _> = Entries(&b[..n]).collect();
+        assert_eq!(read.unwrap(), entries);
+        assert_eq!(entries[1].encode(&mut b[..264]), Err(WireError::NoSpace));
+        // cut anywhere, the last one is an error and nothing follows it
+        for cut in (1..n).filter(|c| *c != Entry::bytes(1)) {
+            let read: std::vec::Vec<_> = Entries(&b[..cut]).collect();
+            assert_eq!(
+                read.last().copied(),
+                Some(Err(WireError::Truncated)),
+                "{cut}"
+            );
+        }
+        for bad in ["", ".", "..", "a/b", "/", "a\0"] {
+            let e = Entry {
+                id: 1,
+                kind: b'-',
+                name: bad,
+            };
+            let n = e.encode(&mut b).unwrap();
+            assert_eq!(
+                Entries(&b[..n]).next(),
+                Some(Err(WireError::BadString)),
+                "{bad:?}"
+            );
+        }
     }
 }

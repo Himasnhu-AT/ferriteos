@@ -148,8 +148,8 @@ pub trait Procs: Sys {
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64>;
     /// Starts the executable `image` (the bytes of a program file) as a process of its own.
     /// `argv[0]` is the file's absolute path; the program receives the arguments after it. Returns
-    /// its pid.
-    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String]) -> Res<u64>;
+    /// its pid. A Linux program gets the files of the shell's user and starts in the directory `cwd`.
+    fn spawn_image(&mut self, image: Vec<u8>, argv: &[String], cwd: &str) -> Res<u64>;
     /// Waits for any child: (pid, exit status). ECHILD when there is none.
     fn wait_any(&mut self) -> Res<(u64, i64)>;
     /// Like [Procs::wait_any] but never blocks: None if no child has exited yet (or there is none).

@@ -14,14 +14,17 @@ use crate::mm::uspace::{
 use crate::sched;
 use crate::syscall::{self, Frame, user_read, user_write};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use files::{Change as Attributes, Files};
 use linuxabi::calls::{Call, Needs, Seen, ferrite};
 use linuxabi::errno::*;
 use linuxabi::mem::{Change, Heap, Place};
 use linuxabi::time::{self, Clock, NSEC};
 use linuxabi::{layout, mem};
 
+mod files;
+mod here;
 pub mod load;
+mod session;
 
 /// The addresses a program can use, for the rules in [linuxabi::mem].
 const AREA: (u64, u64) = (USER_LO as u64, USER_HI as u64);
@@ -33,24 +36,40 @@ const TICK_NS: u64 = NSEC / crate::irq::HZ;
 const LIMITS: layout::Limits = layout::Limits {
     stack: load::STACK_BYTES as u64,
     processes: sandbox::MAX_JOB_PROCS as u64,
-    files: 3,
+    files: files::MAX_FILES as u64,
 };
 
 type Ret = Result<u64, Errno>;
 
 /// What a process has because it runs a Linux program. It lives in the address space: a program that
 /// is executed in its place leaves it behind.
-#[derive(Clone)]
 pub struct Process {
     heap: Heap,
-    /// Which of the descriptors 0 to 2 are open, as bits. 1 and 2 are the console, for output, with
-    /// the authority of Ferrite's WRITE; 0 is closed, because nothing gives the process an input.
-    open: u8,
+    files: Files,
+    /// The arguments it was started with, each with a NUL at its end.
+    cmdline: Arc<[u8]>,
+    /// The absolute path of the program.
+    exe: Arc<str>,
 }
 
 impl Process {
-    fn new(heap: Heap) -> Process {
-        Process { heap, open: 0b110 }
+    fn new(heap: Heap, exe: &str, cmdline: &[u8], start: Option<&str>) -> Process {
+        Process {
+            heap,
+            files: Files::new(start),
+            cmdline: cmdline.into(),
+            exe: exe.into(),
+        }
+    }
+
+    /// The state of a forked process. None: no memory.
+    pub fn fork(&self) -> Option<Process> {
+        Some(Process {
+            heap: self.heap,
+            files: self.files.fork()?,
+            cmdline: self.cmdline.clone(),
+            exe: self.exe.clone(),
+        })
     }
 }
 
@@ -93,14 +112,53 @@ fn may(call: u64) -> Result<(), Errno> {
 fn run(call: Call, f: &Frame) -> Ret {
     let x = &f.x;
     match call {
-        Call::Ioctl => opened(x[0]).and(Err(ENOTTY)),
-        Call::Close => close(x[0]),
-        // nothing that can be open is open for reading
-        Call::Read | Call::Readv => Err(EBADF),
-        Call::Write => write(x[0], x[1], x[2]),
-        Call::Writev => writev(x[0], x[1], x[2]),
-        Call::Newfstatat => newfstatat(x[0], x[1], x[2], x[3]),
-        Call::Fstat => fstat(x[0], x[1]),
+        Call::Getcwd => files::getcwd(x[0], x[1]),
+        Call::Dup => files::dup(x[0], 0, false),
+        Call::Dup3 => files::dup3(x[0], x[1], x[2]),
+        Call::Fcntl => files::fcntl(x[0], x[1], x[2]),
+        Call::Ioctl => files::opened(x[0]).and(Err(ENOTTY)),
+        Call::Mkdirat => files::mkdirat(x[0], x[1], x[2]),
+        Call::Unlinkat => files::unlinkat(x[0], x[1], x[2]),
+        Call::Symlinkat => files::symlinkat(x[0], x[1], x[2]),
+        Call::Linkat => files::linkat(x[0], x[1], x[2], x[3], x[4]),
+        Call::Renameat => files::renameat2(x[0], x[1], x[2], x[3], 0),
+        Call::Renameat2 => files::renameat2(x[0], x[1], x[2], x[3], x[4]),
+        Call::Ftruncate => files::ftruncate(x[0], x[1]),
+        Call::Faccessat => files::faccessat(x[0], x[1], x[2]),
+        Call::Chdir => files::chdir(x[0]),
+        Call::Fchdir => files::fchdir(x[0]),
+        Call::Fchmod => files::change(x[0], mode_change(x[1])),
+        Call::Fchmodat => files::change_at(x[0], x[1], true, false, mode_change(x[2])),
+        Call::Fchown => files::change(x[0], owner_change(x[1], x[2])),
+        Call::Fchownat => {
+            let (follow, empty) = at_flags(x[4])?;
+            files::change_at(x[0], x[1], follow, empty, owner_change(x[2], x[3]))
+        }
+        Call::Utimensat => {
+            let (follow, empty) = at_flags(x[3])?;
+            // without a path it is about the descriptor
+            files::change_at(x[0], x[1], follow, empty || x[1] == 0, time_change(x[2])?)
+        }
+        Call::Openat => files::openat(x[0], x[1], x[2], x[3]),
+        Call::Close => files::close(x[0]),
+        Call::Getdents64 => files::getdents64(x[0], x[1], x[2]),
+        Call::Lseek => files::lseek(x[0], x[1], x[2]),
+        Call::Read => files::read(x[0], x[1], x[2]),
+        Call::Write => files::write(x[0], x[1], x[2]),
+        Call::Readv => files::readv(x[0], x[1], x[2]),
+        Call::Writev => files::writev(x[0], x[1], x[2]),
+        Call::Pread64 => files::pread(x[0], x[1], x[2], x[3]),
+        Call::Pwrite64 => files::pwrite(x[0], x[1], x[2], x[3]),
+        Call::Readlinkat => files::readlinkat(x[0], x[1], x[2], x[3]),
+        Call::Newfstatat => files::newfstatat(x[0], x[1], x[2], x[3]),
+        Call::Fstat => files::fstat(x[0], x[1]),
+        Call::Sync => Ok(0),
+        Call::Fsync | Call::Fdatasync => files::fsync(x[0]),
+        Call::Umask => files::umask(x[0]),
+        Call::Getgid | Call::Getegid => files::gid().map(u64::from),
+        Call::Clone => clone(f),
+        Call::Kill => kill(x[0], x[1]),
+        Call::Wait4 => wait4(x[0], x[1], x[2], x[3]),
         // a process has one thread
         Call::Exit | Call::ExitGroup => syscall::exit(x[0] & 0xff),
         Call::SetTidAddress => Ok(500
@@ -194,103 +252,134 @@ fn put_opt(at: u64, bytes: &[u8]) -> Ret {
     if at == 0 { Ok(0) } else { put(at, bytes) }
 }
 
-// ---- descriptors
+// ---- attributes
 
-/// Is this an open descriptor? They are ints: the upper half of the register means nothing.
-fn opened(fd: u64) -> Result<(), Errno> {
-    let fd = fd as u32;
-    in_process(|p| {
-        if fd < 8 && p.open & 1 << fd != 0 {
-            Ok(())
-        } else {
-            Err(EBADF)
+fn mode_change(mode: u64) -> Attributes {
+    Attributes {
+        // the bits above the permissions do not exist here, and are refused where they are asked for
+        mode: Some(mode as u16 & 0o7777),
+        ..Attributes::NOTHING
+    }
+}
+
+fn owner_change(uid: u64, gid: u64) -> Attributes {
+    // -1 leaves an id as it is, as it does for the file service
+    Attributes {
+        uid: uid as u32,
+        gid: gid as u32,
+        ..Attributes::NOTHING
+    }
+}
+
+/// The new modification time. When a file was last read is not kept.
+fn time_change(at: u64) -> Result<Attributes, Errno> {
+    let mtime = if at == 0 {
+        Some(fsproto::wire::NOW)
+    } else {
+        let times = user_read(at, 32).ok_or(EFAULT)?;
+        let modified = times[16..].try_into().map_err(|_| EFAULT)?;
+        match time::from_utime(modified)? {
+            time::Stamp::Now => Some(fsproto::wire::NOW),
+            time::Stamp::Leave => None,
+            time::Stamp::At(secs) => Some(secs),
         }
-    })
-}
-
-fn close(fd: u64) -> Ret {
-    opened(fd)?;
-    in_process(|p| {
-        p.open &= !(1 << fd as u32);
-        Ok(0)
-    })
-}
-
-/// May the process write to `fd`, which is the console?
-fn writable(fd: u64) -> Result<(), Errno> {
-    opened(fd)?;
-    // a confined process writes only to what it was given
-    if syscall::confined() {
-        return Err(EPERM);
-    }
-    Ok(())
-}
-
-fn write(fd: u64, at: u64, len: u64) -> Ret {
-    writable(fd)?;
-    let (len, _io) = crate::mm::heap::io_len(len.min(IO_MAX));
-    let data = user_read(at, len).ok_or(EFAULT)?;
-    crate::console::write_bytes(&data);
-    Ok(len)
-}
-
-fn writev(fd: u64, at: u64, count: u64) -> Ret {
-    writable(fd)?;
-    if count > layout::IOV_MAX {
-        return Err(EINVAL);
-    }
-    let list = user_read(at, count * layout::IOVEC as u64).ok_or(EFAULT)?;
-    let word = |b: &[u8]| b.iter().rev().fold(0u64, |w, b| w << 8 | u64::from(*b));
-    let list = list.chunks_exact(layout::IOVEC);
-    let list: Vec<(u64, u64)> = list.map(|e| (word(&e[..8]), word(&e[8..]))).collect();
-    // the lengths are signed, and so is their sum
-    let total = list.iter().try_fold(0u64, |sum, (_, len)| {
-        sum.checked_add(*len).filter(|s| *s <= i64::MAX as u64)
-    });
-    let (room, _io) = crate::mm::heap::io_len(total.ok_or(EINVAL)?.min(IO_MAX));
-    let mut data = Vec::new();
-    for (at, len) in list {
-        let len = len.min(room - data.len() as u64);
-        match user_read(at, len) {
-            Some(part) => data.extend_from_slice(&part),
-            // what lies before the bad part is written, and the count says how much that was
-            None if data.is_empty() => return Err(EFAULT),
-            None => break,
-        }
-    }
-    crate::console::write_bytes(&data);
-    Ok(data.len() as u64)
-}
-
-fn fstat(fd: u64, at: u64) -> Ret {
-    opened(fd)?;
-    let console = layout::Stat {
-        dev: 5,
-        ino: 1,
-        mode: layout::S_IFCHR | 0o620,
-        nlink: 1,
-        rdev: layout::makedev(5, 1),
-        blksize: 4096,
-        ..Default::default()
     };
-    put(at, &console.encode())
+    Ok(Attributes {
+        mtime,
+        ..Attributes::NOTHING
+    })
 }
 
-/// Only the form that names an open descriptor (which is how C libraries spell fstat); there are no
-/// files yet that a path could name.
-fn newfstatat(fd: u64, path: u64, at: u64, flags: u64) -> Ret {
-    let known = layout::AT_EMPTY_PATH | layout::AT_NO_AUTOMOUNT | layout::AT_SYMLINK_NOFOLLOW;
-    if flags & !known != 0 {
+/// The flags of fchownat and utimensat: whether a link at the end is followed, and whether an empty
+/// path stands for the descriptor.
+fn at_flags(flags: u64) -> Result<(bool, bool), Errno> {
+    if flags & !(layout::AT_SYMLINK_NOFOLLOW | layout::AT_EMPTY_PATH) != 0 {
         return Err(EINVAL);
     }
-    let first = user_read(path, 1).ok_or(EFAULT)?;
-    if first != [0] {
-        return Err(ENOSYS);
+    let has = |f| flags & f != 0;
+    Ok((
+        !has(layout::AT_SYMLINK_NOFOLLOW),
+        has(layout::AT_EMPTY_PATH),
+    ))
+}
+
+// ---- processes
+
+/// A copy of the process, as fork makes it. The other things clone can make are not here.
+fn clone(f: &Frame) -> Ret {
+    let x = &f.x;
+    let ids = linuxabi::process::fork_flags(x[0], x[1])?;
+    files::prepare()?;
+    let child = syscall::fork_process(
+        f,
+        if ids.set_child { x[4] } else { 0 },
+        if ids.clear_child { x[4] } else { 0 },
+    );
+    if let Some(e) = Errno::of_ret(child) {
+        return Err(e);
     }
-    if flags & layout::AT_EMPTY_PATH == 0 {
-        return Err(ENOENT);
+    if ids.set_parent {
+        // as on Linux the child exists whether this can be written or not
+        let _ = put(x[2], &(child as u32).to_le_bytes());
     }
-    fstat(fd, at)
+    Ok(child)
+}
+
+/// Sends a signal to a process that Ferrite's rules let the caller end: itself or its child.
+fn kill(pid: u64, sig: u64) -> Ret {
+    // groups of processes come with the terminal
+    let pid = u32::try_from(pid as i32).ok().filter(|p| *p != 0);
+    let pid = pid.ok_or(EINVAL)?;
+    let sig = u64::from(sig as u32);
+    if sig >= crate::signal::NSIG as u64 {
+        return Err(EINVAL);
+    }
+    let id = pid.checked_sub(500).ok_or(ESRCH)?;
+    let me = sched::current_pid();
+    if !sched::may_signal(me, id) {
+        // whether there is one that may not be ended is told only to those who may see it
+        let there = may(ferrite::PS).is_ok() && !sched::visible(Some(id)).is_empty();
+        return Err(if there { EPERM } else { ESRCH });
+    }
+    match sig {
+        0 => {}
+        crate::signal::SIGKILL if id == me => sched::exit_process(sched::End::KILLED),
+        crate::signal::SIGKILL => {
+            if !sched::kill_child(me, id) {
+                return Err(ESRCH); // it has ended meanwhile
+            }
+        }
+        // there is nothing that would let it go on
+        crate::signal::SIGSTOP => return Err(EINVAL),
+        _ => crate::signal::raise(id, sig),
+    }
+    Ok(0)
+}
+
+fn wait4(pid: u64, status: u64, options: u64, usage: u64) -> Ret {
+    let (child, poll) = linuxabi::process::wait_for(pid, options)?;
+    let me = 500 + sched::current_pid();
+    let child = match child {
+        // a process is a group of its own, and its children are not in it
+        Some(pid) if pid == me => return Err(ECHILD),
+        Some(pid) => Some(pid.checked_sub(500).ok_or(ECHILD)?),
+        None => None,
+    };
+    let deadline = poll.then_some(0);
+    match sched::wait_child_of(child, deadline) {
+        Ok((id, end)) => {
+            let word = match end {
+                sched::End::Exit(code) => linuxabi::process::exited(code),
+                sched::End::Signal(sig) => linuxabi::process::ended_by(sig),
+            };
+            put_opt(status, &word.to_le_bytes())?;
+            put_opt(usage, &[0; layout::RUSAGE])?;
+            Ok(500 + u64::from(id))
+        }
+        Err(sched::WaitError::NoChild) => Err(ECHILD),
+        Err(sched::WaitError::Killed) => Err(EINTR),
+        Err(sched::WaitError::Timeout) => Ok(0),
+    }
 }
 
 // ---- memory
@@ -326,8 +415,8 @@ fn mmap(x: &[u64; 31]) -> Ret {
     may(ferrite::MMAP)?;
     let m = mem::mmap((x[0], x[1], x[2], x[3], x[5]), AREA)?;
     if !m.anonymous {
-        // the console cannot be mapped, and nothing else can be open
-        return opened(x[4]).and(Err(ENODEV));
+        // files cannot be mapped yet
+        return files::opened(x[4]).and(Err(ENODEV));
     }
     let pages = m.pages as usize;
     let backing = if m.shared {

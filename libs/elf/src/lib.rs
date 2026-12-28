@@ -163,6 +163,14 @@ pub fn abi(data: &[u8], lo: u64, hi: u64) -> Result<Abi, Error> {
     Err(Error::NoSegments)
 }
 
+/// The window Ferrite programs are linked into: [start, end).
+pub const FERRITE_WINDOW: (u64, u64) = (0x1_0000_0000, 0x1_4000_0000);
+
+/// Whether the system would start this file as a Linux program (or refuse it as one).
+pub fn is_linux(data: &[u8]) -> bool {
+    abi(data, FERRITE_WINDOW.0, FERRITE_WINDOW.1) == Ok(Abi::Linux)
+}
+
 /// Parses and validates a Ferrite executable. All loadable segments must lie inside [lo, hi).
 pub fn parse(data: &[u8], lo: u64, hi: u64) -> Result<Elf<'_>, Error> {
     let h = header(data)?;
