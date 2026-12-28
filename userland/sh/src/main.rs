@@ -281,10 +281,16 @@ impl<'a> Procs for UserSys<'a> {
             None => Err(fsproto::wire::ENOSYS),
         }
     }
-    fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
+    fn change_account(&mut self, req: &authproto::Request) -> Res<ush::LoginAnswer> {
         // only the shell of a session has a way to the login service, and only that has a terminal
         match self.terminal {
             Some(_) => accounts::change(req),
+            None => Err(fsproto::wire::ENOSYS),
+        }
+    }
+    fn service_manager(&mut self, req: &units::wire::Request) -> Res<Vec<u8>> {
+        match self.terminal {
+            Some(_) => accounts::manage(req),
             None => Err(fsproto::wire::ENOSYS),
         }
     }

@@ -543,3 +543,64 @@ fn random_events_never_break_the_rules() {
         assert_eq!(runs, vec![false; n]);
     }
 }
+
+#[test]
+fn a_start_that_was_refused_is_not_tried_again() {
+    let mut m = three();
+    let vfsd = at(&m, "vfsd");
+    m.stop(vfsd);
+    let all = todo(&mut m, 0);
+    assert_eq!(all.len(), 1, "the last one first: {all:?}");
+    let (mut m, _) = units(&[("a", &[]), ("b", &["a"])]);
+    let (a, b) = (at(&m, "a"), at(&m, "b"));
+    assert_eq!(m.next(0), Some(Action::Start(a)));
+    m.refused(a);
+    assert_eq!(m.state(a), State::Failed(Failure::Once(None)));
+    assert_eq!((m.next(1 << 40), m.wake_at()), (None, None));
+    assert_eq!(m.waits_for(b), Some(a));
+    // until somebody asks for it
+    m.start(a);
+    assert_eq!(todo(&mut m, 5), ["start a", "start b"]);
+}
+
+#[test]
+fn a_start_that_was_put_off_does_not_count_against_the_unit() {
+    let (mut m, _) = units(&[("a", &[])]);
+    let mut now = 0;
+    for _ in 0..10 * DELAYS_MS.len() {
+        assert_eq!(todo(&mut m, now), ["start a"]);
+        m.postpone(0, now + 2000);
+        assert_eq!(m.state(0), State::Pausing(now + 2000));
+        assert_eq!(m.next(now + 1999), None);
+        now += 2000;
+    }
+    // one that is not being started is not put off either
+    m.stop(0);
+    m.postpone(0, now + 1);
+    m.refused(0);
+    assert!(m.all_down() && m.next(1 << 40).is_none());
+}
+
+#[test]
+fn units_that_are_the_same_go_on_when_the_files_are_read_again() {
+    let list = |b: &str| {
+        let all = vec![
+            ("a".into(), unit(&[], "")),
+            ("b".into(), unit(&[], b)),
+            ("c".into(), unit(&[], "")),
+        ];
+        Manager::new(all).0
+    };
+    let mut old = list("");
+    assert_eq!(todo(&mut old, 0), ["start a", "start b", "start c"]);
+    let c = at(&old, "c");
+    old.stop(c);
+    assert_eq!(todo(&mut old, 1), ["ask c"]);
+    old.ended(c, 0, 2);
+    // nothing but the one that has changed is started
+    let mut new = list("ready = told\n");
+    new.go_on_from(old);
+    assert_eq!(todo(&mut new, 3), ["start b"]);
+    assert_eq!(new.state(at(&new, "a")), State::Up);
+    assert!(!new.wanted(at(&new, "c")));
+}

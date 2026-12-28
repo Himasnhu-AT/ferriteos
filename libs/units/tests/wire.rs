@@ -1,5 +1,5 @@
 //! The messages between `svc` and the service manager.
-use units::wire::{MAX_MSG, MAX_WHY, Reply, Request, Shown, WireError};
+use units::wire::{MAX_MSG, MAX_WHY, Reply, Request, Shown, Told, WireError};
 
 #[test]
 fn everything_comes_back_as_it_was_said() {
@@ -92,4 +92,21 @@ fn every_state_has_its_own_word() {
     words.sort_unstable();
     words.dedup();
     assert_eq!(words.len(), 10);
+}
+
+#[test]
+fn what_a_unit_tells_comes_back_as_it_was_said() {
+    let mut b = [0; MAX_MSG];
+    let long = "w".repeat(MAX_WHY);
+    for t in [Told::Ready, Told::NotRun { why: &long }] {
+        let n = t.encode(&mut b).unwrap();
+        assert_eq!(Told::decode(&b[..n]), Ok(t));
+        assert_eq!(Told::decode(&b[..n + 1]), Err(WireError::Trailing));
+        assert!(Told::decode(&b[..n - 1]).is_err());
+    }
+    for op in (0..=255).filter(|op| ![1, 2].contains(op)) {
+        assert_eq!(Told::decode(&[op]), Err(WireError::BadOp));
+    }
+    // it goes to root's terminal
+    assert_eq!(Told::decode(&[2, 1, 27]), Err(WireError::BadText));
 }

@@ -159,6 +159,7 @@ dependencies = [
  "lineedit",
  "linked_list_allocator",
  "psinfo",
+ "units",
  "userland",
  "ush",
  "utilspec",
@@ -227,6 +228,7 @@ dependencies = [
  "perm",
  "psinfo",
  "spawnargs",
+ "units",
  "utilspec",
  "vfs",
 ]

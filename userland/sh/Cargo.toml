@@ -12,6 +12,7 @@ authproto = { path = "../../libs/authproto", version = "0.1.0" }
 userland = { path = "..", version = "0.1.0" }
 fsproto = { path = "../../libs/fsproto", version = "0.1.0" }
 psinfo = { path = "../../libs/psinfo", version = "0.1.0" }
+units = { path = "../../libs/units", version = "0.1.0" }
 ush = { path = "../../libs/ush", version = "0.1.0" }
 utilspec = { path = "../../libs/utilspec", version = "0.1.0" }
 lineedit = { path = "../../libs/lineedit", version = "0.1.0" }

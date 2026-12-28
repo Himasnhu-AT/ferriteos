@@ -78,6 +78,8 @@ struct TestSys {
     typed: VecDeque<Res<Option<String>>>,
     /// what the login service answers, and what it was asked
     login: Option<(authproto::Status, u64)>,
+    /// what the service manager has, or why it cannot be asked
+    units: Res<Vec<(&'static str, units::wire::Shown, &'static str)>>,
     /// what it answers before that, one after the other
     answers: VecDeque<(authproto::Status, u64)>,
     asked: Vec<String>,
@@ -119,6 +121,7 @@ impl TestSys {
             refuse: None,
             typed: Default::default(),
             login: None,
+            units: Err(ENOSYS),
             answers: Default::default(),
             asked: Vec::new(),
             blocked: Vec::new(),
@@ -329,9 +332,46 @@ impl Procs for TestSys {
         self.console(b"\n");
         self.typed.pop_front().expect("nothing more was typed")
     }
-    fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
+    fn change_account(&mut self, req: &authproto::Request) -> Res<ush::LoginAnswer> {
         self.asked.push(format!("{req:?}"));
-        self.answers.pop_front().or(self.login).ok_or(ENOSYS)
+        let (status, value) = self.answers.pop_front().or(self.login).ok_or(ENOSYS)?;
+        let runs = status == authproto::Status::RunsUnit;
+        let unit = String::from(if runs { "web" } else { "" });
+        Ok(ush::LoginAnswer {
+            status,
+            value,
+            unit,
+        })
+    }
+    fn service_manager(&mut self, req: &units::wire::Request) -> Res<Vec<u8>> {
+        self.asked.push(format!("{req:?}"));
+        let units = self.units.as_ref().map_err(|e| *e)?;
+        let r = match *req {
+            units::wire::Request::Unit { index } => match units.get(index as usize) {
+                Some((name, shown, why)) => units::wire::Reply::Unit {
+                    name,
+                    shown: *shown,
+                    why,
+                },
+                None => units::wire::Reply::NoSuchUnit,
+            },
+            units::wire::Request::Start { name: "alices" } => units::wire::Reply::Refused {
+                why: "alice is not in /etc/unit-accounts",
+            },
+            units::wire::Request::Reload => units::wire::Reply::Done,
+            units::wire::Request::Start { name }
+            | units::wire::Request::Stop { name }
+            | units::wire::Request::Restart { name } => {
+                if units.iter().any(|u| u.0 == name) {
+                    units::wire::Reply::Done
+                } else {
+                    units::wire::Reply::NoSuchUnit
+                }
+            }
+        };
+        let mut b = [0; units::wire::MAX_MSG];
+        let n = r.encode(&mut b).unwrap();
+        Ok(b[..n].to_vec())
     }
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
         let pid = self.next_pid;
@@ -2961,4 +3001,78 @@ fn accounts_are_changed_at_the_terminal_only() {
     t.sys.typed = ["correct horse"; 2].map(|l| Ok(Some(l.to_string()))).into();
     assert!(t.out("sh /add.sh").contains("carol can sign in now"));
     assert_eq!(t.sys.asked.len(), 1);
+}
+
+#[test]
+fn svc_shows_the_units_and_starts_and_stops_them() {
+    use units::wire::{Request, Shown};
+    let mut t = T::new();
+    t.sys.units = Ok(vec![
+        ("authd", Shown::System, "part of the system"),
+        ("web", Shown::Running, "pid 512, as alice"),
+        ("alices", Shown::Stopped, ""),
+    ]);
+    let all = "authd   system    part of the system\n\
+               web     running   pid 512, as alice\n\
+               alices  stopped\n";
+    assert_eq!(t.out("svc"), all);
+    assert_eq!(t.out("svc status"), all);
+    let web = "web  running   pid 512, as alice\n";
+    assert_eq!(t.out("svc status web"), web);
+    t.fails("svc status nothing", 1, "nothing: no such unit");
+    // what it does next is shown after what was asked
+    for (line, request) in [
+        ("svc start web", Request::Start { name: "web" }),
+        ("svc stop web", Request::Stop { name: "web" }),
+        ("svc restart web", Request::Restart { name: "web" }),
+    ] {
+        t.sys.asked.clear();
+        assert_eq!(t.out(line), web);
+        assert_eq!(t.sys.asked[0], format!("{request:?}"));
+    }
+    assert!(t.out("svc reload").contains("read again"));
+    t.fails("svc start alices", 1, "alice is not in /etc/unit-accounts");
+    t.fails("svc stop nothing", 1, "nothing: no such unit");
+    // neither a wrong command nor a name no unit can have gets as far as the service manager
+    t.sys.asked.clear();
+    for line in [
+        "svc start",
+        "svc stop web alices",
+        "svc reload web",
+        "svc web",
+    ] {
+        t.fails(line, 2, "usage: svc");
+    }
+    t.fails("svc start ../web", 1, "not a name for a unit");
+    for line in [
+        "svc | cat",
+        "svc status > /out",
+        "svc start web &",
+        "echo $(svc)",
+    ] {
+        t.fails(line, 2, "svc");
+    }
+    assert_eq!(t.sys.asked, [""; 0]);
+    for (e, words) in [
+        (fsproto::wire::EPERM, "only root"),
+        (ush::ESRCH, "not running"),
+        (ush::EPIPE, "not running"),
+        (ush::ETIMEDOUT, "does not answer"),
+        (ENOSYS, "no way to the login service"),
+    ] {
+        t.sys.units = Err(e);
+        t.fails("svc", 1, words);
+        t.fails("svc start web", 1, words);
+    }
+}
+
+#[test]
+fn userdel_says_which_service_an_account_runs() {
+    let mut t = T::new();
+    t.sys.login = Some((authproto::Status::RunsUnit, 0));
+    t.fails(
+        "userdel alice",
+        1,
+        "alice: runs the service web; stop that first",
+    );
 }

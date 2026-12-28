@@ -57,6 +57,7 @@ pub mod glob;
 pub mod history;
 pub mod path;
 mod stdio;
+mod svc;
 
 pub use stdio::{Streams, run_util, run_util_id};
 
@@ -159,6 +160,14 @@ pub trait Sys {
     fn sleep_ms(&mut self, ms: u64) -> Res<()>;
 }
 
+/// What the login service answers a session.
+pub struct LoginAnswer {
+    pub status: authproto::Status,
+    pub value: u64,
+    /// The unit that keeps an account from being deleted, for `Status::RunsUnit`.
+    pub unit: String,
+}
+
 /// What the shell needs on top of [Sys]: processes, pipes and the console.
 pub trait Procs: Sys {
     /// Read end of a pipe.
@@ -175,9 +184,14 @@ pub trait Procs: Sys {
     fn hidden_line(&mut self, _prompt: &str) -> Res<Option<String>> {
         Err(ENOSYS)
     }
-    /// Puts a session's request to the login service and returns the status and value of its reply.
-    /// ENOSYS in a shell that was given no way to it.
-    fn change_account(&mut self, _request: &authproto::Request) -> Res<(authproto::Status, u64)> {
+    /// Puts a session's request to the login service. ENOSYS in a shell that was given no way to it.
+    fn change_account(&mut self, _request: &authproto::Request) -> Res<LoginAnswer> {
+        Err(ENOSYS)
+    }
+    /// Puts a request to the service manager and returns the bytes of its reply. ENOSYS in a shell that
+    /// was given no way to the login service, EPERM if the session is not one of root's, ESRCH or EPIPE
+    /// if there is no service manager.
+    fn service_manager(&mut self, _request: &units::wire::Request) -> Res<Vec<u8>> {
         Err(ENOSYS)
     }
     /// Starts a program of the kernel's built-in set with these arguments (already checked against
@@ -741,7 +755,7 @@ impl Shell {
             }
         }
         let name = stages[0].args[0].as_str();
-        let unfit = matches!(name, "run" | "bg") || builtins::changes_accounts(name);
+        let unfit = matches!(name, "run" | "bg") || builtins::asks_login_service(name);
         if self.capture.is_some() && (bg || unfit) {
             let what = if bg { "&" } else { name };
             Self::err(
@@ -1046,7 +1060,10 @@ fn refusal(s: &StageCmd, i: usize, alone: bool, bg: bool) -> Option<&'static str
         "run" | "bg" if apart => {
             Some("cannot be redirected or part of a pipeline (the program prints to the console)")
         }
-        name if apart && builtins::changes_accounts(name) => Some(
+        "svc" if apart => {
+            Some("cannot be redirected or part of a pipeline (it works at the terminal only)")
+        }
+        name if apart && builtins::asks_login_service(name) => Some(
             "cannot be redirected or part of a pipeline (it changes the accounts, and says so at the terminal)",
         ),
         "sh" if i > 0 || has(&[Redir::In]) => Some("cannot read a script's input from elsewhere"),

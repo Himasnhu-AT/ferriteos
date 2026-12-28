@@ -469,6 +469,18 @@ mod tests {
         ));
         e.detail = 300;
         assert!(line(&e).contains(" of=? "));
+        let mut e = Event {
+            kind: Kind::Unit,
+            call: 1,
+            detail: 7,
+            name: name("web"),
+            ..event(508)
+        };
+        assert!(line(&e).ends_with(
+            " unit pid=508 job=507 uid=10000 class=app program=web started by=root session=7"
+        ));
+        (e.call, e.detail, e.skipped) = (0, NOBODY, 3);
+        assert!(line(&e).ends_with(" program=web ended by=svcd skipped=3"));
     }
 
     /// The name is the one thing in a line that the program it is about can choose.

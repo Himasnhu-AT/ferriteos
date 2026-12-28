@@ -12,6 +12,7 @@ fsproto = { path = "../fsproto", version = "0.1.0" }
 perm = { path = "../perm", version = "0.1.0" }
 psinfo = { path = "../psinfo", version = "0.1.0" }
 spawnargs = { path = "../spawnargs", version = "0.1.0" }
+units = { path = "../units", version = "0.1.0" }
 utilspec = { path = "../utilspec", version = "0.1.0" }
 vfs = { path = "../vfs", version = "0.1.0" }
 

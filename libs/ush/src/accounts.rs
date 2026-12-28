@@ -51,10 +51,17 @@ fn change<P: Procs>(sys: &mut P, req: &Request) -> Result<Done, String> {
 }
 
 fn ask<P: Procs>(sys: &mut P, req: &Request) -> Result<(Status, u64), String> {
-    sys.change_account(req).map_err(|e| match e {
+    let r = sys.change_account(req).map_err(|e| match e {
         ENOSYS => String::from("this shell has no way to the login service"),
         e => format!("the login service does not answer: {}", errmsg(e)),
-    })
+    })?;
+    if r.status == Status::RunsUnit {
+        return Err(format!(
+            "runs the service {}; stop that first (svc stop {0})",
+            r.unit
+        ));
+    }
+    Ok((r.status, r.value))
 }
 
 fn refusal(status: Status) -> &'static str {

@@ -297,6 +297,7 @@ dependencies = [
  "perm",
  "psinfo",
  "spawnargs",
+ "units",
  "utilspec",
  "vfs",
 ]
