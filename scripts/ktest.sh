@@ -1107,6 +1107,12 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
     await "Current password: " && feed 'from root\n\003'
     await "passwd: nothing was changed" 90
     await '$ ' && feed 'echo while-checked=$?\n' && await '$ '
+    # the check of the old one takes a few tenths of a second: this comes in the middle, or else at the next
+    # question, and is not shown at either
+    feed 'passwd\n'
+    await "Current password: " && feed 'from root\n' && sleep 0.05 && feed 'typed while checked\n'
+    await "Again: " 90 && feed '\003'
+    await "passwd: nothing was changed" && await '$ '
     feed 'passwd\n'
     await "Current password: " && feed 'from root\n'
     new_password 'battery staple'
@@ -1173,7 +1179,7 @@ if [ "${KTEST_NO_DISK:-0}" != 1 ]; then
   p12() { printf '%s\n' "$clean12" | grep -qxF -- "$1" || { echo "twelfth boot FAILED: missing: $1"; exit 1; }; }
   [ "$(printf '%s\n' "$clean12" | grep -cxF "mine")" -eq 1 ] || { echo "twelfth boot FAILED: the new account's file did not survive, or somebody else read it"; exit 1; }
   p12 "cat: /home/carol/note: permission denied"
-  for pw in 'battery staple' 'other password' 'from root' 'better horse' 'typed too early'; do
+  for pw in 'battery staple' 'other password' 'from root' 'better horse' 'typed too early' 'typed while checked'; do
     ! printf '%s\n' "$clean11$clean12" | grep -qF -- "$pw" || { echo "twelfth boot FAILED: a password appeared in the console output"; exit 1; }
   done
   echo "twelfth boot passed: an account and its changed password outlived the power going off, a deleted one cannot sign in, and root changed its own password"

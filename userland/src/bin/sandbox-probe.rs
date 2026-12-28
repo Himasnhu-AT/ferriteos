@@ -12,10 +12,10 @@ use userland::*;
 
 #[path = "probe/authority.rs"]
 mod authority;
-#[path = "probe/session.rs"]
-mod session;
 #[path = "probe/lending.rs"]
 mod lending;
+#[path = "probe/session.rs"]
+mod session;
 
 const EPERM: i64 = -1;
 const ESRCH: i64 = -3;
