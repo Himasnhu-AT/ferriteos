@@ -569,7 +569,8 @@ sh_re "^($day_before|$(date -u +%Y-%m-%d)) [0-9]{2}:[0-9]{2}:[0-9]{2} UTC\$"
 sh_re '^ +[0-9]+ [rRSBT] +[0-9]+ sh$'
 ! printf '%s\n' "$clean" | grep -qE '^ +[0-9]+ [rRSBT] +[0-9]+ (authd|vfsd|login|login-demo)$' || { echo "boot test FAILED: ps showed a user the system's processes"; exit 1; }
 login_text "login: session ended (status 0)"
-login_text "login: stopped 2 program(s) the session left running"
+# spin, and the stopped program if the hang-up that the end of its shell sends it has not ended it before
+printf '%s\n' "$clean" | grep -qE '^login: stopped [12] program\(s\) the session left running$' || { echo "boot test FAILED: the programs that a session left were not ended"; exit 1; }
 login_text "login-demo: login session OK"
 login_text "selftest: login OK"
 # the desktop Terminal's path without a display: kernel link to deskd, EL0 sh on a terminal as alice, file requests, identity
