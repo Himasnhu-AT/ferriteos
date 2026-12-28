@@ -623,11 +623,16 @@ impl End {
                 let group = id_of(id.into()).ok_or(EINVAL)?;
                 let me = me();
                 let exists = sched::has_group(group);
-                let set = |s: &mut State| Step::Done(s.owner.set_foreground(&me, group, exists));
+                // the newest process is asked for under the lock: no other change comes in between
+                let set = |s: &mut State| {
+                    let newest = sched::newest_id();
+                    Step::Done(s.owner.set_foreground(&me, group, exists, newest))
+                };
                 match self.run(Some(Use::Change), None, |s| Ok(set(s))) {
                     Ok(Ok(())) => Ok(0),
                     Ok(Err(Refused::NotYours)) => Err(ENOTTY),
                     Ok(Err(Refused::NotPermitted)) => Err(EPERM),
+                    Ok(Err(Refused::TooDeep)) => Err(EUSERS),
                     Err(e) => Err(e.code()),
                 }
             }

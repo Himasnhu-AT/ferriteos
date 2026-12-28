@@ -22,6 +22,8 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         HANDLES[1].store(h, SeqCst);
         match what {
             "tries" => tries_everything(),
+            "founds, and tries at the prompt" => tries_with_a_claim(true),
+            "founds, and tries later" => tries_with_a_claim(false),
             _ => founds_its_group(),
         }
         exit(OK)
@@ -34,6 +36,7 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     scenario("the background", background);
     scenario("what a command left running", left_running);
     scenario("a shell that a program starts", inner_shell);
+    scenario("shells inside shells", shells_in_shells);
     scenario("a stop that crosses with the shell", crossing_stop);
     scenario("a stopped reader and the next one", stopped_reader);
     scenario("waits that are cut short", waits);
@@ -55,6 +58,7 @@ const ENOTTY: i64 = -25;
 const EMFILE: i64 = -24;
 const ENOMEM: i64 = -12;
 const EIO: i64 = -5;
+const EUSERS: i64 = -87;
 
 /// The handles of the terminal of a scenario. A process that is forked has the same ones.
 static HANDLES: [AtomicU64; 2] = [const { AtomicU64::new(NO_CAP) }; 2];
@@ -536,6 +540,10 @@ fn tries_everything() {
                 "put itself in the foreground",
             ),
             (tty::set(slave(), &set, When::Now), "changed the settings"),
+            (
+                tty::set_size(slave(), Winsize::default()),
+                "changed the size",
+            ),
             (tty::flush(slave(), 0), "threw the input away"),
             (stream_read(slave(), &mut b, 0), "read the input"),
         ] {
@@ -544,18 +552,60 @@ fn tries_everything() {
     }
 }
 
-/// A command left a process behind, or goes on in the background. It gets nothing of what is typed for the
-/// shell and for the next command, a password for example.
+/// A program that starts a group of its own while its job has the terminal, and has a claim to it for as
+/// long. It tries when the shell has the terminal back, or when the next job has it.
+fn tries_with_a_claim(at_the_prompt: bool) {
+    let was = getpgid(0);
+    check(setpgid(0, 0) == 0, "cannot start a group");
+    let t0 = uptime_ms();
+    loop {
+        let now = tty::foreground(slave());
+        if (now == getsid(0)) == at_the_prompt && now != was {
+            break;
+        }
+        check(uptime_ms() < t0 + SOON, "the terminal goes nowhere");
+        sleep_ms(5);
+    }
+    tries_everything()
+}
+
+/// Commands left processes behind, or go on in the background: copies that have not called exec, of the shell
+/// and of a program; what these start; programs with a group that was founded while they could. They get
+/// nothing of what is typed for the shell and for the next command, a password for example, and cannot
+/// switch the echo on for it.
 fn left_running() -> ! {
     terminal();
+    job(|| {
+        for round in 0..2 {
+            passes(word(2), round, "the shell does not go on");
+            tries_everything();
+            word(4).store(round + 1, SeqCst);
+        }
+        exit(OK)
+    });
     let command = foreground_job(|| {
         until_foreground();
         child(|| {
+            let founders = [
+                child(|| becomes("founds, and tries at the prompt")),
+                child(|| becomes("founds, and tries later")),
+            ];
+            let t0 = uptime_ms();
+            while founders.iter().any(|&f| getpgid(f) != f) {
+                check(uptime_ms() < t0 + SOON, "a group is not founded");
+                sleep_ms(5);
+            }
             word(1).store(1, SeqCst);
-            for round in 0..2 {
+            for (round, founder) in (0..).zip(founders) {
                 passes(word(2), round, "the shell does not go on");
+                let copy = child(|| {
+                    tries_everything();
+                    exit(OK)
+                });
+                expect(copy, 0, ChildEvent::Ended(OK as i64), "a copy of it");
                 let pid = child(|| becomes("tries"));
                 expect(pid, 0, ChildEvent::Ended(OK as i64), "a child of it");
+                expect(founder, 0, ChildEvent::Ended(OK as i64), "a founder");
                 tries_everything();
                 word(3).store(round + 1, SeqCst);
             }
@@ -568,17 +618,77 @@ fn left_running() -> ! {
     back_to_the_shell();
     let pid = job(|| becomes("tries"));
     expect(pid, 0, ChildEvent::Ended(OK as i64), "in the background");
+    types(b"for the ");
     word(2).store(1, SeqCst);
     passes(word(3), 0, "what was left does not run");
-    types(b"for the shell\n");
+    passes(word(4), 0, "a copy of the shell does not run");
+    types(b"shell\n");
     reads(b"for the shell\n", "the shell's line");
+    is_untouched(&Termios::default());
+    shows(b"for the shell\r\n", "the echo of the line");
     word(1).store(0, SeqCst);
-    let next = foreground_job(reads_a_line);
+    let next = foreground_job(reads_without_echo);
     passes(word(1), 0, "the next command does not run");
+    types(b"for the ");
     word(2).store(2, SeqCst);
     passes(word(3), 1, "what was left does not run");
-    types(b"for the job\n");
+    passes(word(4), 1, "a copy of the shell does not run");
+    types(b"job\n");
     expect(next, 0, ChildEvent::Ended(OK as i64), "the next command");
+    shows(b"", "the line was echoed");
+    exit(OK)
+}
+
+/// Nobody has changed the terminal since its settings became `set`.
+fn is_untouched(set: &Termios) {
+    check(tty::settings(slave()) == Ok(*set), "the settings changed");
+    let size = tty::size(slave()).map(|s| (s.rows, s.columns));
+    check(size == Ok((24, 80)), "the size changed");
+}
+
+/// Reads a line as a program that asks for a password does.
+fn reads_without_echo() -> ! {
+    until_foreground();
+    let mut quiet = Termios::default();
+    quiet.local &= !lflag::ECHO;
+    check(
+        tty::set(slave(), &quiet, When::Now) == 0,
+        "cannot switch the echo off",
+    );
+    word(1).store(1, SeqCst);
+    reads(b"for the job\n", "the job read something else");
+    is_untouched(&quiet);
+    exit(OK)
+}
+
+/// Every shell runs one more as its job, up to the 16 groups that a terminal is lent through. The last one
+/// cannot give it to a job and keeps it, and every one gets it back.
+fn shells_in_shells() -> ! {
+    terminal();
+    shell_in_a_shell()
+}
+
+fn shell_in_a_shell() -> ! {
+    until_foreground();
+    let me = getpgid(0);
+    let groups = word(1).fetch_add(1, SeqCst) + 1;
+    if groups == 16 {
+        let pid = job(naps);
+        check(
+            tty::set_foreground(slave(), pid) == EUSERS,
+            "lent through 17 groups",
+        );
+        check(tty::foreground(slave()) == me, "the terminal is gone");
+        send_to(pid, SIGKILL);
+        exit(OK)
+    }
+    let pid = foreground_job(shell_in_a_shell);
+    expect(pid, 0, ChildEvent::Ended(OK as i64), "the shell inside");
+    check(sigaction(SIGTTOU, SIG_IGN, 0) >= 0, "sigaction failed");
+    check(
+        tty::set_foreground(slave(), me) == 0,
+        "cannot take the terminal back",
+    );
     exit(OK)
 }
 

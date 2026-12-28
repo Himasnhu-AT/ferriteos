@@ -214,7 +214,8 @@ pub const SYS_TTY_OPEN: u64 = 123;
 /// changing something takes the right to control, and TIOCSCTTY that to send and to receive as well; a
 /// system process cannot make it. ENOTTY: no terminal, another request, or, for TIOCGPGRP, TIOCGSID and
 /// TIOCNOTTY, not the terminal of the caller's session. EIO: changing something while another session has
-/// the terminal, or from the background by a process that cannot be stopped for it.
+/// the terminal, or from the background by a process that cannot be stopped for it. EUSERS: TIOCSPGRP, and the
+/// terminal is lent through 16 groups, one inside the other, already.
 pub const SYS_TTY_CONTROL: u64 = 124;
 
 // the numbers the filter rules are written in
@@ -385,6 +386,8 @@ const EROFS: u64 = (-30i64) as u64;
 /// The capability table is full.
 pub const EMFILE: u64 = (-24i64) as u64;
 const EMSGSIZE: u64 = (-90i64) as u64;
+/// The terminal is lent from shell to shell as often as it can be ([tty::LENDERS]).
+pub const EUSERS: u64 = (-87i64) as u64;
 /// Writing to a pipe nobody reads.
 const EPIPE: u64 = (-32i64) as u64;
 /// Console input was lost since the last read.

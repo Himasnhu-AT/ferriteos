@@ -83,6 +83,8 @@ pub const ENOMEM: E = -12;
 pub const EFAULT: E = -14;
 pub const EPIPE: E = -32;
 pub const ERANGE: E = -34;
+/// The terminal cannot be lent to one more shell or job inside the others.
+pub const EUSERS: E = -87;
 pub const ETIMEDOUT: E = -110;
 /// A utility that needs the file service was started without a session.
 pub const ENOSESSION: E = -107;
@@ -99,6 +101,7 @@ pub fn errmsg(e: E) -> &'static str {
         EFAULT => "bad address",
         EPIPE => "broken pipe",
         ERANGE => "buffer too small",
+        EUSERS => "too many shells inside each other",
         ETIMEDOUT => "timed out",
         ENOSESSION => "no file-service session",
         -27 => "line too long",

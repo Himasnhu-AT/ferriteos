@@ -29,7 +29,9 @@ use userland::fs::{File, Fs};
 use userland::tty::Termios;
 use userland::*;
 use ush::history::History;
-use ush::{E, EFAULT, INTERRUPTED as ST_INTERRUPTED, Procs, Program, Res, Shell, Stdio, Stream, Sys};
+use ush::{
+    E, EFAULT, INTERRUPTED as ST_INTERRUPTED, Procs, Program, Res, Shell, Stdio, Stream, Sys,
+};
 use utilspec::{In, Out, Stage};
 
 /// Path of the script the shell runs.
@@ -169,8 +171,9 @@ impl Terminal {
 
     /// Gives the terminal to `group`. One of its processes may have been stopped because it used the
     /// terminal before it had it.
-    fn lend(&mut self, group: i64) {
-        if tty::set_foreground(TERM, group) == 0 {
+    fn lend(&mut self, group: i64) -> i64 {
+        let r = tty::set_foreground(TERM, group);
+        if r == 0 {
             self.lent_to = Some(group);
             kill_group(group, SIGCONT);
             // typed after the job had started and before it had the terminal
@@ -178,6 +181,7 @@ impl Terminal {
                 kill_group(group, SIGINT);
             }
         }
+        r
     }
 
     fn take_back(&mut self) {
@@ -240,10 +244,15 @@ impl<'a> UserSys<'a> {
         }
         let pid = start();
         if pid >= 0 && group.is_none() {
-            t.starting = Some((foreground, Some(pid)));
-            if foreground {
-                t.lend(pid);
+            let r = if foreground { t.lend(pid) } else { 0 };
+            if r != 0 {
+                // it would wait for the terminal, and the shell for it
+                say("sh: the terminal cannot be given to the job\n");
+                kill(pid);
+                while wait_for(pid, 0, FOREVER) == Err(errno::EINTR) {}
+                return Err(r as E);
             }
+            t.starting = Some((foreground, Some(pid)));
         }
         status(pid)
     }
