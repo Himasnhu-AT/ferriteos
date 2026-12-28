@@ -1,0 +1,1 @@
+X=$(id | wc -c); echo "a $(cat f; echo b) ${X}" $(echo $(echo c)) > $(echo d)

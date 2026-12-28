@@ -1,9 +1,8 @@
 //! The built-ins: commands that change the shell itself or need its process table. They print to
-//! the console directly (a built-in has no redirects and cannot be part of a pipeline).
+//! the console or into the `$(...)` they are in (a built-in has no redirects and cannot be part of a
+//! pipeline).
 use crate::path::resolve;
-use crate::{
-    E, ENOMEM, ESRCH, Procs, ReadErr, SCRIPT_MAX, Shell, errmsg, read_all, say, status_of,
-};
+use crate::{E, ENOMEM, ESRCH, Procs, ReadErr, SCRIPT_MAX, Shell, errmsg, read_all, status_of};
 use alloc::{format, string::String, vec::Vec};
 use fsproto::wire::{EACCES, EINVAL, EISDIR, ENOTDIR, O_READ};
 
@@ -18,8 +17,8 @@ pub(crate) fn is_builtin(name: &str) -> bool {
 const HELP: &str = "built-ins: cd exit wait jobs help id sh run bg set unset\n\
     programs: echo cat ls cp mv rm mkdir rmdir touch ln readlink pwd stat wc head tail grep ps kill sleep uptime date true false cksum df\n\
     other programs: run NAME [ARG...] for a built-in one, run PATH [ARG...] for an executable file\n\
-    syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME $? $! and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
-    not supported: exported variables, ${NAME}, command substitution, job suspension\n";
+    syntax: ; && || | & < > >> 2> 2>> 2>&1 'quotes' \"quotes\" \\x NAME=value $NAME ${NAME} $? $! $(COMMANDS) and wildcards * ? [a-z] (a pattern that matches nothing is an error, so is an unset variable)\n\
+    not supported: exported variables, job suspension\n";
 
 pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[String]) -> i32 {
     match name {
@@ -27,14 +26,14 @@ pub(crate) fn run<P: Procs>(sh: &mut Shell, sys: &mut P, name: &str, args: &[Str
         "exit" => exit(sh, sys, args),
         "wait" => wait(sh, sys, args),
         "jobs" => jobs(sh, sys, args),
-        "help" => no_args(sys, "help", args, |sys| say(sys, HELP)),
-        "id" => id(sys, args),
+        "help" => no_args(sys, "help", args, |sys| sh.say(sys, HELP)),
+        "id" => id(sh, sys, args),
         "sh" => script(sh, sys, args),
         "run" => run_program(sh, sys, args),
         "bg" => bg(sh, sys, args),
         "set" => no_args(sys, "set", args, |sys| {
             let text: String = sh.vars.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
-            say(sys, &text);
+            sh.say(sys, &text);
         }),
         "unset" => unset(sh, sys, args),
         _ => {
@@ -127,14 +126,14 @@ fn exit<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     code
 }
 
-fn id<P: Procs>(sys: &mut P, args: &[String]) -> i32 {
+fn id<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     if !args.is_empty() {
         Shell::err(sys, "id", "usage: id");
         return 2;
     }
     match sys.whoami() {
         Ok((uid, gid)) => {
-            say(sys, &format!("uid={uid} gid={gid}\n"));
+            sh.say(sys, &format!("uid={uid} gid={gid}\n"));
             0
         }
         Err(e) => {
@@ -213,7 +212,7 @@ fn jobs<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
         }
     }
     sh.jobs = still;
-    say(sys, &out);
+    sh.say(sys, &out);
     0
 }
 
@@ -415,6 +414,6 @@ fn bg<P: Procs>(sh: &mut Shell, sys: &mut P, args: &[String]) -> i32 {
     };
     sh.last_bg = Some(pid);
     sh.jobs.push((pid, args[0].clone()));
-    say(sys, &format!("[{pid}] {}\n", args[0]));
+    sh.say(sys, &format!("[{pid}] {}\n", args[0]));
     0
 }

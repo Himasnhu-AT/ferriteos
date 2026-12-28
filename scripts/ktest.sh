@@ -189,6 +189,7 @@ feeder() {
   await '$ ' && feed 'cat /nonexistent5 2>&1\n'
   await '$ ' && feed 'X=viaconsole\n'
   await '$ ' && feed 'echo $X\n'
+  await '$ ' && feed 'echo "today: $(uptime)"\n'
   await '$ ' && feed "$(printf 'echo %01050d' 0)\n"
   await '$ ' && feed "echo persist-$token > persist-token\n"
   await '$ ' && feed 'stat persist-token\n'
@@ -367,6 +368,15 @@ sh_line "cat: /nonexistent2: no such file or directory"
 sh_line "cat: /nonexistent4: no such file or directory"
 sh_line 'var=varvalue quoted varvalue single $V esc$V'
 sh_line 'sh: $V: variable is not set'
+# command substitution: more than a pipe holds (/big9 is 12288 bytes), an output that is too long, a
+# built-in's output, changes that stay inside, the status of an assignment, the deepest nesting
+sh_line "12288"
+sh_line 'sh: the output of $(...) is longer than 24576 bytes'
+sh_line "subst-status=2"
+sh_line "ls: /subst-no: no such file or directory"
+for l in "varvalues: 9" "uid=0 gid=0 / /home/user" "assign-status=1" "eight deep"; do
+  sh_line "$l"
+done
 sh_line "2"
 # an error that was redirected never reached the console, and each message exists exactly once
 for m in nonexistent2 nonexistent4; do
@@ -399,6 +409,8 @@ sh_line "down-restores-the-draft"
 [ "$(printf '%s\n' "$clean" | grep -cxF "written by alice")" -eq 1 ] || { echo "boot test FAILED: tab completion did not finish the file name"; exit 1; }
 sh_line "cat: /nonexistent5: no such file or directory"
 sh_line "viaconsole"
+# command substitution at the console (the line as typed has a prompt before it)
+sh_re '^today: up [0-9]+ ms$'
 sh_line "made-through-a-link"
 sh_line "copied-onto-a-link"
 login_text "uid=1000 gid=100"
