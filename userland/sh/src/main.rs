@@ -10,20 +10,24 @@
 //! leaves on `exit` or ^D. `sh -t HOME` is the same shell on a terminal: the capabilities are the
 //! file-service session (handle 0), the stream it reads (handle 1) and the stream it prints to
 //! (handle 2), which the utilities it starts get as their standard streams; nothing touches the
-//! serial console. Any other arguments are a usage error.
+//! serial console. Handle 3 of both is the session's way to the login service (see [accounts]). Any other arguments are a usage error.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod accounts;
+
+use accounts::{Ask, Terminal};
 use alloc::{string::String, vec::Vec};
+use core::cell::RefCell;
 use lineedit::{Completer, Done, IoError, LineReader, Matches, Reject};
 use linked_list_allocator::LockedHeap;
 use psinfo::{PsEntry, RECORD_SIZE};
 use userland::console::{PipeConsole, SysConsole};
 use userland::fs::{File, Fs};
 use userland::*;
-use ush::history::History;
+use ush::history::{History, News};
 use ush::{E, EFAULT, Procs, Res, Shell, Sys};
 use utilspec::{In, Out, Stage};
 
@@ -113,6 +117,8 @@ struct UserSys<'a> {
     con_out: u64,
     /// Delegated file-service sessions of running utilities: (pid, badge), revoked when the pid is collected.
     sessions: Vec<(u64, u64)>,
+    /// The terminal of an interactive shell, for questions of the built-ins.
+    terminal: Option<&'a dyn Ask>,
 }
 
 fn code(e: userland::fs::FsError) -> E {
@@ -140,6 +146,7 @@ impl<'a> UserSys<'a> {
             con_in: if i < 0 { NO_CAP } else { i as u64 },
             con_out: o as u64,
             sessions: Vec::new(),
+            terminal: None,
         }
     }
 
@@ -268,6 +275,19 @@ impl<'a> Procs for UserSys<'a> {
     fn whoami(&mut self) -> Res<(u32, u32)> {
         self.fs.whoami().map_err(code)
     }
+    fn hidden_line(&mut self, prompt: &str) -> Res<Option<String>> {
+        match self.terminal {
+            Some(t) => t.hidden_line(prompt),
+            None => Err(fsproto::wire::ENOSYS),
+        }
+    }
+    fn change_account(&mut self, req: &authproto::Request) -> Res<(authproto::Status, u64)> {
+        // only the shell of a session has a way to the login service, and only that has a terminal
+        match self.terminal {
+            Some(_) => accounts::change(req),
+            None => Err(fsproto::wire::ENOSYS),
+        }
+    }
     fn spawn(&mut self, name: &str, args: &[String]) -> Res<u64> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         status(spawn_args(name, &refs, NO_CAP, 0))
@@ -393,32 +413,33 @@ impl Completer for ShellCompleter<'_, '_> {
     }
 }
 
-/// Takes over the lines typed in earlier sessions. None, with a message, if there is no file to keep
-/// them in.
-fn open_history(sys: &mut UserSys, home: &str, uid: u32, rd: &mut LineReader) -> Option<History> {
-    let (history, lines) = match History::open(sys, home, uid) {
-        Ok(h) => h,
-        Err(e) => {
-            history_lost(e);
-            return None;
-        }
-    };
-    let unusable = lines.iter().filter(|l| !rd.add_history(l)).count();
+/// How long the end of a session may be held up by lines that are not in the history file yet.
+const LAST_TRY_MS: u64 = 300;
+
+/// Does what the history asks for: lines of earlier sessions go to the line editor, messages to the user.
+fn history_news(news: News, rd: &mut LineReader) {
+    if let Some(what) = news.say {
+        say(&alloc::format!("sh: {what}\n"));
+    }
+    let unusable = rd.add_older(news.older.iter().map(String::as_str));
     if unusable > 0 {
         say(&alloc::format!(
             "sh: {unusable} line(s) of {} cannot be used\n",
             ush::history::FILE
         ));
     }
-    Some(history)
 }
 
-fn history_lost(e: E) {
-    say(&alloc::format!(
-        "sh: {}: {}; the history is not kept\n",
-        ush::history::FILE,
-        ush::errmsg(e)
-    ));
+/// Ends the session. Whoever signs out does not wait for the file service, but it gets one more chance to
+/// take the lines that are not in the history file yet.
+fn leave(sys: &mut UserSys, history: Option<History>, status: u64) -> ! {
+    if let Some(mut h) = history {
+        sys.fs.hurry(LAST_TRY_MS);
+        if let Some(what) = h.finish(sys).say {
+            say(&alloc::format!("sh: {what}\n"));
+        }
+    }
+    exit(status)
 }
 
 /// The interactive loop over any console; `term` is the terminal's stream handles, if any.
@@ -435,7 +456,12 @@ fn interactive_on<C: lineedit::Console>(
     term: Option<(u64, u64)>,
     con: &mut C,
 ) -> ! {
+    let io = RefCell::new(Terminal {
+        con,
+        rd: LineReader::with_history(MAX_LINE),
+    });
     let mut sys = UserSys::new(fs, term);
+    sys.terminal = Some(&io);
     let mut shell = Shell::new();
     // start in the home directory; if it cannot be entered say so and stay in /
     let quoted = alloc::format!("cd '{home}'");
@@ -453,36 +479,41 @@ fn interactive_on<C: lineedit::Console>(
         }
     };
     let prompt = if uid == 0 { "# " } else { "$ " };
-    let mut rd = LineReader::with_history(MAX_LINE);
     // "/" is what a shell without a home directory is given
     let mut history = match home {
         "/" => None,
-        _ => open_history(&mut sys, home, uid, &mut rd),
+        _ => Some(History::new(home, uid)),
     };
+    if let Some(h) = &mut history {
+        let news = h.start(&mut sys);
+        history_news(news, &mut io.borrow_mut().rd);
+    }
     loop {
         say(prompt);
         let mut completer = ShellCompleter {
             sys: &mut sys,
             cwd: &shell.cwd,
         };
-        match rd.read_line_with(con, true, FOREVER, prompt.as_bytes(), &mut completer) {
+        let (done, line) = {
+            let Terminal { con, rd } = &mut *io.borrow_mut();
+            let done = rd.read_line_with(*con, true, FOREVER, prompt.as_bytes(), &mut completer);
+            (done, String::from(rd.line()))
+        };
+        match done {
             Ok(Done::Line) => {
-                let line = String::from(rd.line());
-                if let Some(h) = &mut history
-                    && let Err(e) = h.add(&mut sys, &line)
-                {
-                    history_lost(e);
-                    history = None;
+                if let Some(h) = &mut history {
+                    let news = h.add(&mut sys, &line);
+                    history_news(news, &mut io.borrow_mut().rd);
                 }
                 shell.run_line(&mut sys, &line);
                 if let Some(code) = shell.exit {
-                    exit(code as u64)
+                    leave(&mut sys, history, code as u64)
                 }
             }
             Ok(Done::Interrupted) => {}
             Ok(Done::Eof) => {
                 say("exit\n");
-                exit(shell.status as u64)
+                leave(&mut sys, history, shell.status as u64)
             }
             Ok(Done::Rejected(r)) => say(match r {
                 Reject::TooLong => "sh: line too long (at most 1000 characters); not run\n",
@@ -491,11 +522,13 @@ fn interactive_on<C: lineedit::Console>(
             }),
             Err(IoError::Lost) => say("\nsh: console input was lost; the line was discarded\n"),
             // the terminal closed its end: the session is over
-            Err(IoError::Other(0)) if term.is_some() => exit(shell.status as u64),
+            Err(IoError::Other(0)) if term.is_some() => {
+                leave(&mut sys, history, shell.status as u64)
+            }
             Err(IoError::Timeout) => {} // cannot happen with FOREVER; the prompt is shown again
             Err(IoError::Other(e)) => {
                 say(&alloc::format!("sh: console read failed ({e})\n"));
-                exit(1)
+                leave(&mut sys, history, 1)
             }
         }
     }

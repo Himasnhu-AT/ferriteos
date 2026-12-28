@@ -1,5 +1,6 @@
 //! The power going out while the system files are being written: the real request handler on the
 //! real disk format, stopped after every request in turn and then booted again from the disk.
+use authd::accounts;
 use authd::argon2::{Params, ZERO_BLOCK};
 use authd::firstboot;
 use authd::lockout::{Policy, Table};
@@ -13,6 +14,7 @@ use std::{cell::RefCell, rc::Rc};
 
 const CAPACITY: usize = 256 * 1024;
 const POWER_OFF: Errno = -32;
+const ETIMEDOUT: Errno = -110;
 
 #[derive(Clone)]
 struct Disk(Rc<RefCell<Vec<[u8; BLOCK_SIZE]>>>);
@@ -47,6 +49,10 @@ struct Machine {
     buf: Vec<u8>,
     budget: usize,
     requests: usize,
+    /// The answer to this request (by number) is lost, and whether the request is carried out.
+    lose: Option<(usize, bool)>,
+    /// That has happened: nothing is answered until the client attaches again.
+    silent: bool,
 }
 
 impl Machine {
@@ -64,18 +70,43 @@ impl Machine {
             buf: vec![0; BUF_SIZE],
             budget: usize::MAX,
             requests: 0,
+            lose: None,
+            silent: false,
         }
     }
 
-    fn call(&mut self, r: Request) -> Result<u64, Errno> {
+    /// Counts a request that is to be carried out; true if nobody will hear of it.
+    fn begin(&mut self) -> Result<bool, Errno> {
+        if self.silent {
+            return Err(ETIMEDOUT);
+        }
         if self.requests == self.budget {
             return Err(POWER_OFF);
         }
+        let lost = self.lose.filter(|(at, _)| *at == self.requests);
         self.requests += 1;
+        self.silent = lost.is_some();
+        match lost {
+            Some((_, false)) => Err(ETIMEDOUT),
+            lost => Ok(lost.is_some()),
+        }
+    }
+
+    /// The client has attached again, and from now on every answer arrives.
+    fn reattach(&mut self) {
+        self.silent = false;
+        self.lose = None;
+    }
+
+    fn call(&mut self, r: Request) -> Result<u64, Errno> {
+        let lost = self.begin()?;
         let slot = self.server.session_for(1).unwrap();
         let reply = self.server.handle(slot, r, &mut self.buf);
         if r.mutates() {
             self.server.vfs_mut().commit().unwrap();
+        }
+        if lost {
+            return Err(ETIMEDOUT);
         }
         if reply.status < 0 {
             Err(reply.status)
@@ -105,11 +136,27 @@ impl Machine {
 }
 
 impl SystemFs for Machine {
+    fn read_all(&mut self, path: &str, buf: &mut [u8]) -> Result<Option<usize>, Errno> {
+        let handle = match self.open(path, O_READ) {
+            Ok(h) => h,
+            Err(ENOENT) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let len = buf.len() as u32;
+        let offset = 0;
+        let n = self.call(Request::Read {
+            handle,
+            offset,
+            len,
+        })? as usize;
+        buf[..n].copy_from_slice(&self.buf[..n]);
+        self.call(Request::Close { handle })?;
+        Ok(Some(n))
+    }
     fn size(&mut self, path: &str) -> Result<Option<u64>, Errno> {
-        if self.requests == self.budget {
-            return Err(POWER_OFF);
+        if self.begin()? {
+            return Err(ETIMEDOUT);
         }
-        self.requests += 1;
         match self.server.vfs().stat("/", path, true) {
             Ok(st) => Ok(Some(st.size as u64)),
             Err(_) => Ok(None),
@@ -411,6 +458,311 @@ fn a_power_cut_while_the_failed_logins_are_stored_leaves_the_old_state_or_the_ne
             }
         }
     }
+}
+
+fn db_of(f: &authd::defaults::Files) -> UserDb {
+    UserDb::parse(&f.passwd, &f.group, &f.shadow).expect("the account files parse")
+}
+
+fn files_of(db: &UserDb) -> authd::defaults::Files {
+    authd::defaults::Files {
+        passwd: db.to_passwd(),
+        group: db.to_group(),
+        shadow: db.to_shadow(),
+    }
+}
+
+/// Adds or deletes an account with the power going out behind every request, and once more behind
+/// every request of the boot that finishes the change. What counts is all of the old accounts or all
+/// of the new ones, at any moment; once the change has been accepted it is the new ones.
+#[test]
+fn a_power_cut_while_accounts_change_leaves_the_old_accounts_or_the_new_ones() {
+    let old = db_of(&files());
+    let mut mem = vec![ZERO_BLOCK; TINY.blocks()];
+    let hash = PasswordHash::create(TINY, b"carols", &[3; 16], &mut mem).unwrap();
+    let (added, id) = old.with_user("carol", 0, hash).unwrap();
+    let deleted = old.without_user("alice").unwrap();
+    let home = Some((String::from("/home/carol"), id));
+    for (new, home, last_id) in [(added, home, id), (deleted, None, 1001)] {
+        let change = accounts::State {
+            last_id,
+            pending: Some(accounts::Change::new(
+                &files(),
+                files_of(&new),
+                home.clone(),
+            )),
+        };
+        for cut in 0.. {
+            let disk = Disk::blank();
+            let mut m = Machine::boot(&disk);
+            install(&mut m).unwrap();
+            m.requests = 0;
+            m.budget = cut;
+            let accepted = accounts::store(&mut m, &change).is_ok();
+            let finished = accepted && accounts::finish(&mut m, &change).is_ok();
+            drop(m);
+            let mut second = 0;
+            loop {
+                let when = format!("cuts behind requests {cut} and {second}");
+                let mut m = Machine::boot(&disk);
+                let (files, state) = accounts::read(&mut m).expect(&when);
+                let now = db_of(&files);
+                let state = state.expect(&when);
+                assert!(now == old || now == new, "{when}");
+                assert!(
+                    !accepted || now == new,
+                    "{when}: an accepted change is lost"
+                );
+                m.requests = 0;
+                m.budget = second;
+                let done = accounts::finish(&mut m, &state).is_ok();
+                drop(m);
+                second += 1;
+                if !done {
+                    continue;
+                }
+                let mut m = Machine::boot(&disk);
+                let now_in_files = authd::defaults::Files {
+                    passwd: m.read("/etc/passwd").unwrap(),
+                    group: m.read("/etc/group").unwrap(),
+                    shadow: m.read("/etc/shadow").unwrap(),
+                };
+                assert_eq!(db_of(&now_in_files), now, "{when}");
+                assert_eq!(accounts::state(&mut m).unwrap().pending, None, "{when}");
+                let made = m.server.vfs().stat("/", "/home/carol", false).ok();
+                if now == new && home.is_some() {
+                    let st = made.expect(&when);
+                    assert_eq!((st.mode, st.uid, st.gid), (0o700, id, id), "{when}");
+                    assert_eq!(accounts::state(&mut m).unwrap().last_id, id);
+                } else {
+                    assert!(made.is_none(), "{when}: a home for nobody");
+                }
+                let st = m.server.vfs().stat("/", "/etc/shadow", false).unwrap();
+                assert_eq!((st.mode, st.uid), (0o600, 50), "{when}");
+                break;
+            }
+            if finished {
+                assert!(cut > 10, "the change took {cut} requests");
+                break;
+            }
+        }
+    }
+}
+
+/// carol is added.
+fn addition() -> accounts::State {
+    let mut mem = vec![ZERO_BLOCK; TINY.blocks()];
+    let hash = PasswordHash::create(TINY, b"carols", &[3; 16], &mut mem).unwrap();
+    let (new, id) = db_of(&files()).with_user("carol", 0, hash).unwrap();
+    let home = Some((String::from("/home/carol"), id));
+    accounts::State {
+        last_id: id,
+        pending: Some(accounts::Change::new(&files(), files_of(&new), home)),
+    }
+}
+
+fn account_files(m: &mut Machine) -> authd::defaults::Files {
+    authd::defaults::Files {
+        passwd: m.read("/etc/passwd").unwrap(),
+        group: m.read("/etc/group").unwrap(),
+        shadow: m.read("/etc/shadow").unwrap(),
+    }
+}
+
+/// A change counts, and before it is in all files somebody edits one of them: nothing is overwritten,
+/// and once the edit is undone the change is finished.
+#[test]
+fn a_file_changed_by_hand_is_not_overwritten_by_an_earlier_change() {
+    let change = addition();
+    let new = change.pending.clone().unwrap().files;
+    for path in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+        // behind every request of the finish: before, between and after the three files
+        for cut in 0.. {
+            let disk = Disk::blank();
+            let mut m = Machine::boot(&disk);
+            install(&mut m).unwrap();
+            accounts::store(&mut m, &change).unwrap();
+            m.requests = 0;
+            m.budget = cut;
+            if accounts::finish(&mut m, &change).is_ok() {
+                assert!(cut > 10);
+                break;
+            }
+            drop(m);
+            let mut m = Machine::boot(&disk);
+            if accounts::state(&mut m).unwrap().pending.is_none() {
+                continue; // finished, and only the answer was missing
+            }
+            let before = m.read(path).unwrap();
+            let mut edited = before.clone();
+            edited.insert_str(0, "eve:");
+            m.replace(path, edited.as_bytes()).unwrap();
+            let files = account_files(&mut m);
+            let got = accounts::finish(&mut m, &change);
+            let Err(accounts::Unfinished::Changed { path: said, .. }) = got else {
+                panic!("{cut}: {got:?}");
+            };
+            assert_eq!(said, path, "{cut}");
+            assert_eq!(account_files(&mut m), files, "{cut}: something was written");
+            // the change counts all the same
+            assert_eq!(accounts::read(&mut m).unwrap().0, new);
+            m.replace(path, before.as_bytes()).unwrap();
+            accounts::finish(&mut m, &change).unwrap();
+            assert_eq!(account_files(&mut m), new);
+        }
+    }
+}
+
+/// An edit by hand that leaves the file valid, or one that does not.
+fn edited(path: &str, text: &str, valid: bool) -> String {
+    let line = |l: &str| match path {
+        _ if !valid => format!("eve:{l}"),
+        "/etc/passwd" => l.replace(":/bin/sh", ":/bin/ush"),
+        "/etc/shadow" if l.starts_with("alice:") => String::from("alice:!"),
+        _ => String::from(l),
+    };
+    let mut s: String = text.lines().map(|l| line(l) + "\n").collect();
+    if valid && path == "/etc/group" {
+        s += "eve:x:2000:\n";
+    }
+    assert_ne!(s, text);
+    s
+}
+
+/// A change and an edit by hand are in each other's way. The advice to drop the change by deleting the
+/// file it waits in is given only where the accounts are whole without it: else nobody could sign in.
+#[test]
+fn a_change_is_said_to_be_droppable_only_if_the_accounts_are_whole_without_it() {
+    let old = files();
+    let deletion = accounts::State {
+        last_id: 0,
+        pending: Some(accounts::Change::new(
+            &old,
+            files_of(&db_of(&old).without_user("bob").unwrap()),
+            None,
+        )),
+    };
+    for (what, change) in [("addition", addition()), ("deletion", deletion)] {
+        // how often the advice was given and withheld: before the first file has the change, and after
+        let mut advice = [0, 0];
+        for path in ["/etc/passwd", "/etc/group", "/etc/shadow"] {
+            for (valid, cut) in (0..60).flat_map(|cut| [(true, cut), (false, cut)]) {
+                let disk = Disk::blank();
+                let mut m = Machine::boot(&disk);
+                install(&mut m).unwrap();
+                accounts::store(&mut m, &change).unwrap();
+                m.requests = 0;
+                m.budget = cut;
+                let _ = accounts::finish(&mut m, &change);
+                drop(m);
+                let mut m = Machine::boot(&disk);
+                if accounts::state(&mut m).unwrap().pending.is_none() {
+                    break;
+                }
+                let begun = account_files(&mut m) != old;
+                let text = edited(path, &m.read(path).unwrap(), valid);
+                m.replace(path, text.as_bytes()).unwrap();
+                let why = accounts::finish(&mut m, &change).unwrap_err();
+                let accounts::Unfinished::Changed { droppable, .. } = why else {
+                    panic!("{what} {cut}: {why:?}");
+                };
+                assert_eq!(why.to_string().contains("delete"), droppable);
+                assert!(why.to_string().contains("Undo that"));
+                assert_eq!(droppable, valid && !begun, "{what} {path} {cut}");
+                advice[usize::from(droppable)] += 1;
+                if droppable {
+                    // as advised, and the next start has all accounts and the edit
+                    m.unlink(accounts::STATE).unwrap();
+                    let (now, _) = accounts::read(&mut m).unwrap();
+                    assert!(UserDb::parse(&now.passwd, &now.group, &now.shadow).is_ok());
+                    assert_eq!(m.read(path), Some(text));
+                }
+            }
+        }
+        assert!(advice[0] > 0 && advice[1] > 0, "{what}: {advice:?}");
+    }
+}
+
+/// The file service does not answer one of the requests in time, whether it has carried it out or not.
+#[test]
+fn a_change_with_a_lost_answer_counts_if_and_only_if_it_is_stored() {
+    let change = addition();
+    let quiet = accounts::State::default();
+    for done in [false, true] {
+        for before in [None, Some(&quiet)] {
+            for at in 0.. {
+                let mut m = Machine::boot(&Disk::blank());
+                install(&mut m).unwrap();
+                if let Some(state) = before {
+                    accounts::store(&mut m, state).unwrap();
+                }
+                m.requests = 0;
+                m.lose = Some((at, done));
+                let got = accounts::commit(&mut m, &change, |m| {
+                    m.reattach();
+                    Some(m.read(accounts::STATE).unwrap_or_default())
+                });
+                // (reading back clears it)
+                let all_answered = m.lose.is_some() && !m.silent;
+                m.reattach();
+                let stored = m.read(accounts::STATE) == Some(change.encode());
+                match got {
+                    sysfs::Stored::Yes => assert!(stored, "{at} {done}"),
+                    sysfs::Stored::No(_) => assert!(!stored, "{at} {done}"),
+                    sysfs::Stored::Unknown(_) => panic!("{at} {done}: it was read back"),
+                }
+                if all_answered {
+                    assert!(stored && at > 1);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_finish_that_fails_is_done_by_the_next_one() {
+    let change = addition();
+    let new = change.pending.clone().unwrap().files;
+    for done in [false, true] {
+        for at in 0.. {
+            let mut m = Machine::boot(&Disk::blank());
+            install(&mut m).unwrap();
+            accounts::store(&mut m, &change).unwrap();
+            m.requests = 0;
+            m.lose = Some((at, done));
+            let first = accounts::finish(&mut m, &change);
+            if m.lose.is_some() && !m.silent {
+                assert_eq!(first, Ok(()));
+                assert!(at > 10);
+                break;
+            }
+            assert!(
+                matches!(first, Err(accounts::Unfinished::Fs(_, ETIMEDOUT))),
+                "{at} {done}: {first:?}"
+            );
+            m.reattach();
+            // until then the change counts all the same
+            assert_eq!(accounts::read(&mut m).unwrap().0, new, "{at} {done}");
+            accounts::finish(&mut m, &change).unwrap();
+            assert_eq!(account_files(&mut m), new, "{at} {done}");
+            assert_eq!(accounts::state(&mut m).unwrap().pending, None);
+            let home = m.server.vfs().stat("/", "/home/carol", false).unwrap();
+            assert_eq!((home.mode, home.uid), (0o700, change.last_id));
+        }
+    }
+}
+
+#[test]
+fn a_state_file_that_is_damaged_does_not_keep_anybody_out() {
+    let disk = Disk::blank();
+    let mut m = Machine::boot(&disk);
+    install(&mut m).unwrap();
+    m.write_new(accounts::STATE, b"ferrite accounts 1\nlast-id x\n")
+        .unwrap();
+    let (found, state) = accounts::read(&mut m).unwrap();
+    assert_eq!(found, files());
+    assert_eq!(state, Err(accounts::Trouble::Malformed));
 }
 
 #[test]

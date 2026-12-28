@@ -117,9 +117,10 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
     if let Some(dev) = disk {
         virtio_blk::install(dev);
     }
+    // before them too: the login scenario adds an account, which takes a random salt
+    entropy::init();
     #[cfg(feature = "selftest")]
     selftest::user_mode();
-    entropy::init();
     #[cfg(feature = "selftest")]
     selftest::network();
     #[cfg(not(feature = "selftest"))]

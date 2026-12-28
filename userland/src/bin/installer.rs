@@ -20,6 +20,7 @@ extern crate alloc;
 #[cfg(feature = "dev-accounts")]
 use alloc::vec;
 use alloc::{string::String, vec::Vec};
+use authd::accounts;
 use authd::defaults::Files;
 use authd::sysfs::{self, InstallError};
 use fsproto::wire::*;
@@ -39,7 +40,7 @@ static mut HEAP: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 /// The account files to install, the home directories they need under /home with their owners, and
 /// what to say about them.
 #[cfg(feature = "dev-accounts")]
-fn accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
+fn first_accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
     use authd::argon2::ZERO_BLOCK;
     use authd::defaults::{self, DEV_PARAMS};
     use authd::phc::PasswordHash;
@@ -68,7 +69,7 @@ fn accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
 }
 
 #[cfg(not(feature = "dev-accounts"))]
-fn accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
+fn first_accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
     (
         authd::firstboot::files(),
         Vec::new(),
@@ -79,6 +80,23 @@ fn accounts() -> (Files, Vec<(&'static str, u32, u32)>, String) {
 fn fail(what: &str, e: FsError) -> ! {
     print(&alloc::format!("installer: {what}: {}\n", status_msg(e.0)));
     exit(1)
+}
+
+/// Carries on with a change of the accounts that the power going out has cut short (authd::accounts).
+/// It counts already, so nobody's sign-in waits for this: what goes wrong is said, and authd tries
+/// again before the next change.
+fn finish_accounts(fs: &mut Fs) {
+    let what = match accounts::state(fs) {
+        Ok(state) if state.pending.is_none() => return,
+        Ok(state) => match accounts::finish(fs, &state) {
+            Ok(()) => String::from("finished a change of the accounts that was cut short"),
+            Err(why) => {
+                alloc::format!("a change of the accounts counts but is not in all files yet: {why}")
+            }
+        },
+        Err(why) => alloc::format!("{} is of no use ({why:?})", accounts::STATE),
+    };
+    print(&alloc::format!("installer: {what}\n"));
 }
 
 #[unsafe(no_mangle)]
@@ -101,10 +119,13 @@ pub extern "C" fn _start() -> ! {
     let mut what = String::new();
     let mut fs = fs;
     let installed = sysfs::install(&mut fs, || {
-        let (files, homes, said) = accounts();
+        let (files, homes, said) = first_accounts();
         what = said;
         (files, homes)
     });
+    if installed.is_ok() {
+        finish_accounts(&mut fs);
+    }
     match installed {
         Ok(true) => {}
         Ok(false) => {

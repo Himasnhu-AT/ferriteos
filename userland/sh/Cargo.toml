@@ -8,6 +8,7 @@ license = "BSD-3-Clause"
 workspace = true
 
 [dependencies]
+authproto = { path = "../../libs/authproto", version = "0.1.0" }
 userland = { path = "..", version = "0.1.0" }
 fsproto = { path = "../../libs/fsproto", version = "0.1.0" }
 psinfo = { path = "../../libs/psinfo", version = "0.1.0" }

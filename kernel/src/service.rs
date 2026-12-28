@@ -18,6 +18,11 @@ fn locked<R>(f: impl FnOnce(&mut Registry<Cap>) -> R) -> R {
     r
 }
 
+/// The boot test's name for a refusal that takes long, so that the provider ends in the middle of it: a
+/// refusal is a matter of microseconds else, and the test would hardly ever meet it.
+#[cfg(feature = "selftest")]
+const SLOWLY_REFUSED: &[u8] = b"probe-slow";
+
 /// Registers `name` for the calling process. Its clients get `offer`, a capability to send on an
 /// endpoint, with the badge it has.
 pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(), Refused> {
@@ -28,6 +33,10 @@ pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(
     // before it can be found, and taken back by [owner_gone]
     crate::ipc::offered(&offer);
     locked(|r| r.register(scope, class, name, owner, offer)).map_err(|(why, offer)| {
+        #[cfg(feature = "selftest")]
+        if name.as_bytes() == SLOWLY_REFUSED {
+            sched::sleep_ms(20);
+        }
         crate::ipc::offer_ends(&offer, false);
         drop(offer);
         why

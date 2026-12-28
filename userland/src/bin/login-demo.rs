@@ -91,21 +91,9 @@ fn connect_control(cap: u64) -> Control {
 fn ask_registered_authd() {
     let authd = service_connect(REGISTRY, "authd");
     check(authd >= 0, "the login service is not found by its name");
-    let reply = ep_create();
-    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
-    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
-    let mut m = [0u8; authproto::MAX_MSG];
-    let n = authproto::Request::Setup
-        .encode(&mut m)
-        .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(authd as u64, &m[..n], tx as u64, 60_000);
-    cap_close(tx as u64);
-    let (n, _) = recv_reply(reply as u64, &mut m, 60_000);
-    check(
-        sent == 0 && n > 0 && authproto::Reply::decode(&m[..n as usize]).is_ok(),
-        "the login service found by its name does not answer",
-    );
-    cap_close(reply as u64);
+    // an answer that decodes is what counts
+    let (_, _, cap) = ask_login_service(authd as u64, &authproto::Request::Setup);
+    check(cap < 0, "the login service gave a capability away");
     cap_close(authd as u64);
 }
 
@@ -807,16 +795,12 @@ fn answered_during_flood(fs: &Fs, auth_ep: u64) {
         slowest < 2_000,
         "the file service was held up by a flood of messages",
     );
-    let denied = ask_authd(
-        auth_ep,
-        authproto::Request::Login {
-            user: "nobody-of-that-name",
-            password: b"guess",
-        },
-        "the login service did not answer during a flood",
-    );
+    let sign_in = authproto::Request::Login {
+        user: "nobody-of-that-name",
+        password: b"guess",
+    };
     check(
-        denied == authproto::Status::Denied,
+        ask_login_service(auth_ep, &sign_in).0 == authproto::Status::Denied,
         "a sign-in during a flood was not judged",
     );
     uprintln!(
@@ -825,7 +809,200 @@ fn answered_during_flood(fs: &Fs, auth_ep: u64) {
 }
 
 #[cfg(feature = "selftest")]
-/// The services are there and answer.
+/// Puts a request to the login service: the status and value of the reply, and the capability that
+/// came with it.
+fn ask_login_service(to: u64, req: &authproto::Request) -> (authproto::Status, u64, i64) {
+    let reply = ep_create();
+    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
+    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = req
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let sent = send_timeout(to, &m[..n], tx as u64, PATIENCE_MS);
+    cap_close(tx as u64);
+    let (n, cap) = recv_reply(reply as u64, &mut m, PATIENCE_MS);
+    cap_close(reply as u64);
+    check(sent == 0 && n > 0, "the login service does not answer");
+    match authproto::Reply::decode(&m[..n as usize]) {
+        Ok(r) => (r.status, r.value, cap),
+        Err(_) => fail("the login service's answer does not decode"),
+    }
+}
+
+#[cfg(all(feature = "selftest", feature = "dev-accounts"))]
+/// Adding and deleting accounts, put to the login service as a session's shell does. Who asks is the
+/// badge of the capability: only a live session of root's gets anywhere, and a session's capability is
+/// good for nothing else.
+fn accounts_test(fs: &Fs, auth_ep: u64) {
+    use authproto::{Request, Status};
+    const NAME: &str = "dana";
+    const HOME: &str = "/home/dana";
+    const PASSWORD: &[u8] = b"selftest only";
+    let status = |to: u64, req: &Request| {
+        let (status, _, cap) = ask_login_service(to, req);
+        if cap >= 0 {
+            cap_close(cap as u64);
+        }
+        status
+    };
+    let expect = |to: u64, req: &Request, want: Status, what: &str| {
+        let got = status(to, req);
+        if got != want {
+            uprintln!("login-demo: {what}: {got:?} and not {want:?}");
+            fail("the login service gave another answer to a request about accounts")
+        }
+    };
+    let sign_in = |user: &str, password: &[u8]| {
+        let (status, session, cap) = ask_login_service(auth_ep, &Request::Login { user, password });
+        check(status == Status::Ok && cap >= 0, "cannot sign in");
+        cap_close(cap as u64);
+        session
+    };
+    let way_of = |session: u64| {
+        let way = cap_derive_badged(auth_ep, R_SEND, session);
+        check(way >= 0, "cannot derive a session's capability");
+        way as u64
+    };
+    let add = Request::AddUser {
+        user: NAME,
+        password: PASSWORD,
+    };
+    let delete = Request::DeleteUser { user: NAME };
+    let sign_in_dana = Request::Login {
+        user: NAME,
+        password: PASSWORD,
+    };
+
+    // the session that was on the console is over, and its badge with it
+    let old = way_of(SESSION_BADGE_BASE);
+    let alice = Request::DeleteUser { user: "alice" };
+    expect(old, &alice, Status::Denied, "a session that is over");
+    let user = sign_in("alice", b"wonderland");
+    let session = sign_in("root", b"ferrite");
+    let (users_way, way) = (way_of(user), way_of(session));
+    expect(users_way, &add, Status::Denied, "another user's session");
+    expect(users_way, &delete, Status::Denied, "another user's session");
+    expect(auth_ep, &add, Status::BadRequest, "no session");
+    for req in [
+        Request::Share { session },
+        Request::Logout { session },
+        Request::Setup,
+        Request::Account { index: 0 },
+        sign_in_dana,
+    ] {
+        expect(way, &req, Status::BadRequest, "a session's capability");
+    }
+
+    // a session that asks and does not come for the answers holds up nobody's sign-in
+    let nobody = ep_create() as u64;
+    let tx = cap_derive(nobody, R_SEND | R_GRANT) as u64;
+    let mut m = [0u8; authproto::MAX_MSG];
+    let n = Request::Account { index: 0 }
+        .encode(&mut m)
+        .unwrap_or_else(|_| fail("cannot encode a request"));
+    let t0 = uptime_ms();
+    for _ in 0..10 {
+        check(
+            send_timeout(users_way, &m[..n], tx, PATIENCE_MS) == 0,
+            "the login service takes no request of a session",
+        );
+    }
+    expect(auth_ep, &sign_in_dana, Status::Denied, "no such account");
+    check(
+        uptime_ms() - t0 < 30_000,
+        "the login service waits for a session that does not take its answers",
+    );
+    cap_close(tx);
+    cap_close(nobody);
+
+    let too_short = Request::AddUser {
+        user: NAME,
+        password: b"seven c",
+    };
+    expect(way, &too_short, Status::TooShort, "a short password");
+    let (done, uid, _) = ask_login_service(way, &add);
+    let added = done != Status::NoEntropy;
+    if added {
+        check(done == Status::AccountDone, "root cannot add an account");
+        let uid = uid as u32;
+        check(
+            fs.stat(HOME).is_ok_and(|st| st.mode == 0o700) && fs.owner(HOME) == Ok((uid, uid)),
+            "the new account's home directory is not its own, or not private",
+        );
+        expect(way, &add, Status::NameTaken, "the same name again");
+        // neither with a session nor with a program that was left running
+        let theirs = sign_in(NAME, PASSWORD);
+        expect(way, &delete, Status::SignedIn, "an account with a session");
+        let logout = Request::Logout { session: theirs };
+        expect(auth_ep, &logout, Status::LoggedOut, "its sign-out");
+        let left = spawn_user("sandbox-probe", &["nap"], NO_CAP, 0, uid);
+        check(left >= 0, "cannot start a program as the new user");
+        expect(way, &delete, Status::SignedIn, "an account with a program");
+        check(
+            kill(left) == 0 && wait().0 == left,
+            "cannot end the new user's program",
+        );
+        // locked when it is deleted: the next account of the name does not inherit that
+        let wrong = Request::Login {
+            user: NAME,
+            password: b"not the password",
+        };
+        for _ in 0..4 {
+            expect(auth_ep, &wrong, Status::Denied, "a wrong password");
+        }
+        expect(auth_ep, &sign_in_dana, Status::Locked, "a locked account");
+        expect(way, &delete, Status::AccountDone, "deleting the account");
+        expect(auth_ep, &sign_in_dana, Status::Denied, "its password");
+        expect(way, &add, Status::HomeTaken, "a name with files left");
+        check(fs.rmdir(HOME).is_ok(), "cannot remove the directory left");
+        let (done, next, _) = ask_login_service(way, &add);
+        check(
+            done == Status::AccountDone && next as u32 > uid,
+            "the name cannot be used again, or got the old uid",
+        );
+        let logout = Request::Logout {
+            session: sign_in(NAME, PASSWORD),
+        };
+        expect(auth_ep, &logout, Status::LoggedOut, "its sign-out");
+        expect(way, &delete, Status::AccountDone, "deleting it again");
+        check(fs.rmdir(HOME).is_ok(), "cannot remove the directory left");
+    }
+    expect(way, &delete, Status::NoSuchUser, "an unknown name");
+    for user in ["root", "authd"] {
+        let system = Request::DeleteUser { user };
+        expect(way, &system, Status::SystemAccount, "a system account");
+    }
+    check(
+        fs.stat("/etc/shadow").is_ok_and(|st| st.mode == 0o600)
+            && fs.owner("/etc/shadow") == Ok((AUTHD_UID, AUTHD_GID))
+            && fs.owner("/etc/passwd") == Ok((0, 0)),
+        "the account files have another owner or mode after a change",
+    );
+    for session in [user, session] {
+        let logout = Request::Logout { session };
+        expect(auth_ep, &logout, Status::LoggedOut, "signing out");
+    }
+    expect(
+        way,
+        &alice,
+        Status::Denied,
+        "root's session once it is over",
+    );
+    for c in [old, users_way, way] {
+        cap_close(c);
+    }
+    if added {
+        uprintln!(
+            "login-demo: accounts are added and deleted by root's session and by nobody else"
+        );
+    } else {
+        uprintln!("login-demo: adding an account SKIPPED: no random number source");
+    }
+}
+
+#[cfg(feature = "selftest")]
+/// The services are there and answer, and the login service holds nothing any more for having answered.
 fn services_alive(fs: &Fs, auth_ep: u64) {
     check(
         wait_timeout(0).0 == ETIMEDOUT,
@@ -835,39 +1012,14 @@ fn services_alive(fs: &Fs, auth_ep: u64) {
         fs.stat("/etc/shadow").is_ok(),
         "the file service does not answer",
     );
-    ask_authd(
-        auth_ep,
-        authproto::Request::Setup,
-        "the login service does not answer",
-    );
-}
-
-#[cfg(feature = "selftest")]
-/// The login service's answer to a request; without one the test fails with `why`. Returns once the
-/// service holds nothing for it any more: it closes the endpoint it answered on after its answer has been
-/// taken, and until then the machine has one endpoint more than before.
-fn ask_authd(auth_ep: u64, r: authproto::Request, why: &str) -> authproto::Status {
-    let reply = ep_create();
-    let tx = cap_derive(reply as u64, R_SEND | R_GRANT);
-    check(reply >= 0 && tx >= 0, "no endpoint for the login service");
-    let mut m = [0u8; authproto::MAX_MSG];
-    let n = r
-        .encode(&mut m)
-        .unwrap_or_else(|_| fail("cannot encode a request"));
-    let sent = send_timeout(auth_ep, &m[..n], tx as u64, PATIENCE_MS);
-    cap_close(tx as u64);
-    let (n, _) = recv_reply(reply as u64, &mut m, PATIENCE_MS);
-    cap_close(reply as u64);
-    check(sent == 0 && n > 0, why);
-    // It takes one message after the other. This one has no endpoint to answer on, so it is dropped, and
-    // it is taken only when the one before it is done with.
+    ask_login_service(auth_ep, &authproto::Request::Setup);
+    // It closes the endpoint it answered on after its answer has been taken: until then the machine has one
+    // endpoint more than before. It takes one message after the other. This one has no endpoint to answer
+    // on, so it is dropped, and it is taken only when the one before it is done with.
     check(
         send_timeout(auth_ep, b"", NO_CAP, PATIENCE_MS) == 0,
         "the login service takes no further message",
     );
-    authproto::Reply::decode(&m[..n as usize])
-        .unwrap_or_else(|_| fail(why))
-        .status
 }
 
 #[cfg(feature = "selftest")]
@@ -1073,6 +1225,8 @@ fn check_scenario(
     if let Some(apps) = apps {
         escape_test(fs, &apps, auth_ep);
     }
+    #[cfg(feature = "dev-accounts")]
+    accounts_test(fs, auth_ep);
     big_program_test(fs);
     file_map_test(fs);
     authd_serves_the_next(auth_ep);
@@ -1183,7 +1337,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
     let login = spawn_caps(
         "login",
         login_args,
-        &[(login_cap as u64, R_SEND), (CONSOLE_IN, R_RECV | R_GRANT)],
+        &[
+            (login_cap as u64, R_SEND | R_GRANT),
+            (CONSOLE_IN, R_RECV | R_GRANT),
+        ],
     );
     cap_close(login_cap as u64);
     cap_close(CONSOLE_IN);

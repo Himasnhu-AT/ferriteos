@@ -1332,6 +1332,12 @@ pub fn job_pages() -> (u64, u64) {
     (used as u64, limit as u64)
 }
 
+/// How many live processes run as `uid` (SYS_SANDBOX_INFO, selector 4). EPERM unless the caller is a
+/// system process.
+pub fn processes_of(uid: u32) -> i64 {
+    syscall(SYS_SANDBOX_INFO, 4, u64::from(uid), 0)
+}
+
 /// The arguments a process was started with: pass the first two arguments of the entry point.
 /// The kernel validated the block before starting the process; it is decoded again here, strictly.
 pub fn args<'a>(ptr: usize, len: usize) -> Result<spawnargs::Args<'a>, spawnargs::ArgsError> {

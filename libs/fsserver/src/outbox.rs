@@ -34,7 +34,7 @@ struct Parked<T> {
 #[derive(Default)]
 pub struct Outbox<T> {
     parked: Vec<Parked<T>>,
-    /// Whose turn it is.
+    /// Whose turn it is: a position in `parked`, or 0.
     next: usize,
     /// The last answer was parked just now, after an attempt that failed.
     fresh: bool,
@@ -98,7 +98,20 @@ impl<T> Outbox<T> {
     /// Takes back what is parked under `key`, if anything (its session is over).
     pub fn take(&mut self, key: usize) -> Option<T> {
         let i = self.parked.iter().position(|p| p.key == key)?;
-        Some(self.parked.remove(i).item)
+        Some(self.remove(i).item)
+    }
+
+    /// Whoever's turn it is keeps it when an answer before theirs goes: else a client that has its answers
+    /// taken back and parks new ones could keep the turn away from another for as long as it likes.
+    fn remove(&mut self, i: usize) -> Parked<T> {
+        if i < self.next {
+            self.next -= 1;
+        }
+        let p = self.parked.remove(i);
+        if self.next >= self.parked.len() {
+            self.next = 0;
+        }
+        p
     }
 
     /// A key in `keys` with nothing parked under it.
@@ -118,15 +131,15 @@ impl<T> Outbox<T> {
             return None;
         }
         let expired = self.parked.iter().position(|p| now >= p.deadline);
-        let i = expired.unwrap_or(self.next % self.parked.len());
+        let i = expired.unwrap_or(self.next);
         match try_send(&self.parked[i].item) {
             Sent::Waiting if expired.is_none() => {
-                self.next = i + 1;
+                // round to the first now, not later: an answer parked meanwhile would come before it
+                self.next = (i + 1) % self.parked.len();
                 None
             }
             outcome => {
-                let p = self.parked.remove(i);
-                self.next = i;
+                let p = self.remove(i);
                 Some((p.key, p.item, outcome == Sent::Taken))
             }
         }
@@ -206,6 +219,73 @@ mod tests {
             });
         }
         assert_eq!(tried, [0, 1, 2, 3, 0, 1, 2, 3]);
+    }
+
+    /// Turns until 'H' is tried while the clients of keys 1 and 2 have their answers taken back and park new
+    /// ones in between, each time the one that `replace` names.
+    fn turns_until_h(parked: &[(usize, char)], replace: impl Fn(usize) -> usize) -> Option<usize> {
+        let mut o = Outbox::new();
+        for (key, item) in parked {
+            o.park(*key, 1000, *item);
+        }
+        for n in 0..50 {
+            let mut tried = ' ';
+            assert!(
+                o.turn(0, |item| {
+                    tried = *item;
+                    Sent::Waiting
+                })
+                .is_none()
+            );
+            if tried == 'H' {
+                return Some(n);
+            }
+            let key = replace(n);
+            assert_eq!(o.take(key), Some('a'));
+            o.park(key, 1000, 'a');
+        }
+        None
+    }
+
+    #[test]
+    fn answers_taken_back_and_parked_anew_do_not_keep_the_turn_from_another() {
+        // one attacker before it, two in alternation, and one that always replaces the last
+        assert_eq!(turns_until_h(&[(1, 'a'), (0, 'H')], |_| 1), Some(1));
+        let two = [(1, 'a'), (0, 'H'), (2, 'a')];
+        assert!(turns_until_h(&two, |n| 1 + n % 2).is_some_and(|n| n < 4));
+        assert!(turns_until_h(&two, |n| 2 - n % 2).is_some_and(|n| n < 4));
+        let mut o = Outbox::new();
+        o.park(0, 1000, 'H');
+        let mut tried = alloc::string::String::new();
+        for _ in 0..3 {
+            o.park(1, 1000, 'a');
+            for _ in 0..2 {
+                o.turn(0, |item| {
+                    tried.push(*item);
+                    Sent::Waiting
+                });
+            }
+            assert_eq!(o.take(1), Some('a'));
+        }
+        assert_eq!(tried, "HaHaHa");
+        // the last is tried, goes, and a new last one comes: the first is next
+        o.park(1, 1000, 'a');
+        o.turn(0, |_| Sent::Waiting);
+        for _ in 0..2 {
+            let mut got = ' ';
+            o.turn(0, |item| {
+                got = *item;
+                Sent::Waiting
+            });
+            assert_eq!(got, 'a');
+            assert_eq!(o.take(1), Some('a'));
+            o.park(1, 1000, 'a');
+            o.turn(0, |item| {
+                got = *item;
+                Sent::Waiting
+            });
+            assert_eq!(got, 'H');
+        }
     }
 
     #[test]

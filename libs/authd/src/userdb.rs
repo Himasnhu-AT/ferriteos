@@ -85,6 +85,33 @@ pub struct UserDb {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NoSuchUser;
 
+/// The user and group ids of people. Those below are the system's, those above belong to applications
+/// (`fsserver::BindPolicy`).
+pub const PEOPLE: core::ops::RangeInclusive<u32> = 1000..=9999;
+
+/// Accounts that can sign in there may be: the login screen has a place for each of them.
+pub const MAX_SIGN_INS: usize = 16;
+
+/// Why an account cannot be added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AddError {
+    BadName,
+    /// There is a user or a group of this name.
+    NameTaken,
+    /// Every id of [PEOPLE] has been given out.
+    NoIdLeft,
+    /// There are [MAX_SIGN_INS] already.
+    TooMany,
+}
+
+/// Why an account cannot be deleted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeleteError {
+    NoSuchUser,
+    /// root, or the account of a service.
+    System,
+}
+
 pub fn valid_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
@@ -321,6 +348,79 @@ impl UserDb {
         Ok(())
     }
 
+    /// The highest id of [PEOPLE] that an account or a group has, or 0. What a deleted account had must be
+    /// remembered: its files keep the group too, which need not have the number of the user.
+    pub fn highest_id(&self) -> u32 {
+        let used = self.users.iter().flat_map(|u| [u.uid, u.gid]);
+        used.chain(self.groups.iter().map(|g| g.gid))
+            .filter(|id| PEOPLE.contains(id))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The database with a new account, in a group of its own with the same name and number. The id is
+    /// above every one in use and above `last_id`, the highest that was ever given out: files of a
+    /// deleted account must not become somebody else's. Returns the id too.
+    pub fn with_user(
+        &self,
+        name: &str,
+        last_id: u32,
+        hash: PasswordHash,
+    ) -> Result<(UserDb, u32), AddError> {
+        if !valid_name(name) {
+            return Err(AddError::BadName);
+        }
+        if self.user(name).is_some() || self.group(name).is_some() {
+            return Err(AddError::NameTaken);
+        }
+        if self.users.iter().filter(|u| u.hash.is_some()).count() >= MAX_SIGN_INS {
+            return Err(AddError::TooMany);
+        }
+        let id = self
+            .highest_id()
+            .max(last_id)
+            .saturating_add(1)
+            .max(*PEOPLE.start());
+        if !PEOPLE.contains(&id) {
+            return Err(AddError::NoIdLeft);
+        }
+        let mut db = self.clone();
+        db.groups.push(Group {
+            name: name.to_string(),
+            gid: id,
+            members: Vec::new(),
+        });
+        db.users.push(User {
+            name: name.to_string(),
+            uid: id,
+            gid: id,
+            comment: String::new(),
+            home: alloc::format!("/home/{name}"),
+            shell: "/bin/sh".to_string(),
+            hash: Some(hash),
+        });
+        Ok((db, id))
+    }
+
+    /// The database without this account: also not as a member of any group, and without the group
+    /// that was made for it.
+    pub fn without_user(&self, name: &str) -> Result<UserDb, DeleteError> {
+        let user = self.user(name).ok_or(DeleteError::NoSuchUser)?;
+        if !PEOPLE.contains(&user.uid) {
+            return Err(DeleteError::System);
+        }
+        let gid = user.gid;
+        let mut db = self.clone();
+        db.users.retain(|u| u.name != name);
+        for g in &mut db.groups {
+            g.members.retain(|m| m != name);
+        }
+        let shared = db.users.iter().any(|u| u.gid == gid);
+        db.groups
+            .retain(|g| g.name != name || g.gid != gid || shared || !g.members.is_empty());
+        Ok(db)
+    }
+
     /// The credentials a login as this user carries: primary gid plus every group listing the user
     /// as a member. More than perm::MAX_GROUPS is an error rather than a truncated identity.
     pub fn credentials(&self, name: &str) -> Option<Result<Cred, CredError>> {
@@ -378,6 +478,83 @@ mod tests {
         assert_eq!(db.to_passwd(), PW);
         assert_eq!(db.to_group(), GR);
         assert_eq!(db.to_shadow(), s);
+    }
+
+    fn reparsed(db: &UserDb) -> UserDb {
+        parse(&db.to_passwd(), &db.to_group(), &db.to_shadow()).unwrap()
+    }
+
+    #[test]
+    fn an_account_is_added_and_deleted_and_its_id_is_not_used_again() {
+        let db = parse(PW, GR, &shadow()).unwrap();
+        let new = || PasswordHash::parse(&hash(b"c")).unwrap();
+        let (with, id) = db.with_user("carol", 0, new()).unwrap();
+        assert_eq!(id, 1002, "above every id in use");
+        assert_eq!(reparsed(&with), with);
+        let c = with.credentials("carol").unwrap().unwrap();
+        assert_eq!((c.uid(), c.gid(), c.supplementary().len()), (id, id, 0));
+        assert_eq!(with.user("carol").unwrap().home, "/home/carol");
+        let without = with.without_user("carol").unwrap();
+        assert_eq!(without, db, "nothing of the account is left");
+        assert_eq!(without.with_user("dave", id, new()).unwrap().1, id + 1);
+        // the group of a deleted account can have a higher number than any user, also one shared with it
+        let high = parse(
+            "root:x:0:0::/root:/bin/sh\nann:x:1000:1700::/home/ann:/bin/sh\n",
+            "root:x:0:\nann:x:1700:\n",
+            &alloc::format!("root:!\nann:{}\n", hash(b"a")),
+        )
+        .unwrap();
+        assert_eq!(high.highest_id(), 1700);
+        let none = high.without_user("ann").unwrap();
+        assert_eq!(none.highest_id(), 0);
+        assert_eq!(
+            none.with_user("dave", high.highest_id(), new()).unwrap().1,
+            1701
+        );
+        // names and ids that cannot be given
+        for name in ["alice", "wheel"] {
+            assert_eq!(db.with_user(name, 0, new()), Err(AddError::NameTaken));
+        }
+        for name in ["", "Carol", "a:b", "a/b", "..", "a\nb"] {
+            assert_eq!(db.with_user(name, 0, new()), Err(AddError::BadName));
+        }
+        assert_eq!(db.with_user("dave", 9998, new()).unwrap().1, 9999);
+        assert_eq!(db.with_user("dave", 9999, new()), Err(AddError::NoIdLeft));
+        // as many as the login screen has places for; those without a password take none
+        let mut full = db.clone();
+        for n in 0..MAX_SIGN_INS {
+            match full.with_user(&alloc::format!("u{n}"), 0, new()) {
+                Ok((next, _)) => full = next,
+                Err(e) => assert_eq!(e, AddError::TooMany),
+            }
+        }
+        let can = |db: &UserDb| db.users().iter().filter(|u| u.hash.is_some()).count();
+        assert_eq!(can(&full), MAX_SIGN_INS);
+        assert_eq!(full.with_user("dave", 0, new()), Err(AddError::TooMany));
+        let room = full.without_user("u0").unwrap();
+        assert!(room.with_user("dave", 0, new()).is_ok());
+        // the first person of a system without any
+        let bare = parse("root:x:0:0::/root:/bin/sh\n", "root:x:0:\n", "root:!\n").unwrap();
+        assert_eq!(bare.with_user("ann", 0, new()).unwrap().1, 1000);
+    }
+
+    #[test]
+    fn deleting_an_account_leaves_a_database_that_parses() {
+        let db = parse(PW, GR, &shadow()).unwrap();
+        // alice is a member of two groups, one of which is her primary one and bob's
+        let left = db.without_user("alice").unwrap();
+        assert_eq!(reparsed(&left), left);
+        assert_eq!(left.group("wheel").unwrap().members.len(), 0);
+        assert_eq!(left.group("users").unwrap().members, ["bob"]);
+        // a group somebody else is in stays, whatever its name
+        let gr = "root:x:0:\nusers:x:100:\nbob:x:1001:alice\n";
+        let pw = PW.replace("bob:x:1001:100", "bob:x:1001:1001");
+        let db = parse(&pw, gr, &shadow()).unwrap();
+        let left = db.without_user("bob").unwrap();
+        assert_eq!(reparsed(&left), left);
+        assert_eq!(left.group("bob").unwrap().members, ["alice"]);
+        assert_eq!(db.without_user("root"), Err(DeleteError::System));
+        assert_eq!(db.without_user("carol"), Err(DeleteError::NoSuchUser));
     }
 
     #[test]
