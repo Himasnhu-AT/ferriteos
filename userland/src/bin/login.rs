@@ -209,13 +209,14 @@ fn parse_args(ptr: usize, len: usize) -> u64 {
 }
 
 /// Ends what the shell `pid` left running: it headed the session's job, which still holds its
-/// background programs and whatever they started. Returns how many there were, once all are gone: while one
+/// background programs and whatever they started. Returns how many it ended, once all are gone: while one
 /// is left it could read what the next user types.
 fn end_job(pid: i64) -> i64 {
     let n = kill_job(pid);
-    if n <= 0 {
-        return 0;
+    if n < 0 {
+        return 0; // nobody is left
     }
+    // 0: those that are left were ended before, and may not be gone yet
     // a kill only marks a process: wait until the job is empty
     let (t0, mut said) = (uptime_ms(), false);
     while kill_job(pid) >= 0 {
@@ -247,9 +248,13 @@ fn converse(master: u64, pid: i64) -> Result<i64, i64> {
             }
             n if n < 0 => return Err(n),
             n => {
-                if !keys.typed(&b[..n as usize]) {
+                let typed = &mut b[..n as usize];
+                if !keys.typed(typed) {
                     write(1, b"\x07");
                 }
+                // it may be a password
+                typed.fill(0);
+                core::hint::black_box(&b);
             }
         }
         // what the terminal does not take now is offered again

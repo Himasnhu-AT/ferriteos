@@ -685,12 +685,13 @@ impl Daemon {
                 send(&FromDeskd::Setup { id, reply });
             }
             ToDeskd::Start { session } => self.start(session),
-            ToDeskd::Input(b) => {
+            ToDeskd::Input(mut b) => {
                 // without a session this was typed at one that has just ended
                 if let Some(s) = &mut self.session {
                     // a line that there was no room for is dropped, as when a terminal rings its bell
                     let _ = s.keys.typed(&b);
                 }
+                wipe(&mut b); // it may be a password
             }
             ToDeskd::Size { columns, rows } => {
                 self.size = (columns, rows);
