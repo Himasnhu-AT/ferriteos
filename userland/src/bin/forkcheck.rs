@@ -331,15 +331,22 @@ fn bomb() -> ! {
         let (pid, _) = wait();
         check(pid > 0, 43, "wait failed");
     }
-    fork_again(44);
+    fork_again(44, n);
     exit(0)
 }
 
-/// Can start a child, for a process whose job or user was at a limit until it waited for its children.
-fn fork_again(code: u64) {
+/// Can start a child, for a process whose job or user was at a limit until it waited for its `waited`
+/// children.
+fn fork_again(code: u64, waited: usize) {
     let pid = fork();
     if pid == 0 {
         exit(1) // the boot test counts the processes that end with 0
+    }
+    if pid < 0 {
+        uprintln!(
+            "forkcheck: pid {} waited for {waited} children, and fork says {pid}",
+            getpid()
+        );
     }
     check(
         pid > 0,
@@ -419,7 +426,7 @@ fn holder(i: usize) -> ! {
     // the limits do not count them any more, from the moment the parent knows that they have ended. One
     // that was late and found every place taken has nothing to give back: the others may still have it all
     if n > 0 {
-        fork_again(56);
+        fork_again(56, n);
     }
     exit(0)
 }
