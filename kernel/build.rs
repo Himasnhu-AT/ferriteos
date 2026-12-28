@@ -38,6 +38,8 @@ fn main() {
         "installer",
         "authd",
         "auditd",
+        "svcd",
+        "unitrun",
         "login",
         "login-demo",
         "deskd",

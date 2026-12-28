@@ -19,8 +19,14 @@ pub const RESERVED_SERVICES: &[&str] = &[
     "init",
     "kernel",
     "netd",
+    "svcd",
     "vfsd",
 ];
+
+/// Reserved names that only a system process can connect to as well, whatever it was handed: what is
+/// offered under them is meant for one part of the system. `svcd` is the service manager's way to the login
+/// service, over which that one gives out sessions without a password.
+pub const PRIVATE_SERVICES: &[&str] = &["svcd"];
 
 /// Services registered at once. As many places as there are reserved names are kept for those, so that a
 /// system service that starts again always finds one, whatever applications have registered.
@@ -60,6 +66,12 @@ impl Name {
         &self.bytes[..self.len]
     }
 
+    pub fn is_private(&self) -> bool {
+        PRIVATE_SERVICES
+            .iter()
+            .any(|p| p.as_bytes() == self.as_bytes())
+    }
+
     pub fn is_reserved(&self) -> bool {
         RESERVED_SERVICES
             .iter()
@@ -93,7 +105,7 @@ impl Scope {
 pub enum Refused {
     /// The capability is for another name.
     Scope,
-    /// The name is reserved and the caller is not a system process.
+    /// The name is reserved (to connect: private) and the caller is not a system process.
     Reserved,
     /// A live process provides a service of this name.
     Taken,
@@ -178,10 +190,13 @@ impl<T> Registry<T> {
         Ok(())
     }
 
-    /// What the provider of `name` offers.
-    pub fn find(&self, scope: &Scope, name: &Name) -> Result<&T, Refused> {
+    /// What the provider of `name` offers to a caller of this class.
+    pub fn find(&self, scope: &Scope, class: Class, name: &Name) -> Result<&T, Refused> {
         if !scope.covers(name) {
             return Err(Refused::Scope);
+        }
+        if name.is_private() && class != Class::System {
+            return Err(Refused::Reserved);
         }
         self.entry(name).map(|e| &e.offer).ok_or(Refused::Unknown)
     }

@@ -43,7 +43,7 @@ const PART_OF_THE_SYSTEM: &str =
 const LOOK_MS: u64 = 1000;
 /// The same while a unit starts, runs or stops: how late its end is noticed at most.
 const TICK_MS: u64 = 100;
-/// When a unit that found no room for a session tries again.
+/// When a unit that got no session, through no fault of its own, tries again.
 const ROOM_MS: u64 = 2000;
 /// How long the login service has to take a request, and to answer (it may be hashing a password).
 const SEND_MS: u64 = 10_000;
@@ -191,9 +191,13 @@ struct Service {
     units: Units,
 }
 
-/// Reads a file that is root's word (see [only_roots]).
+/// Reads a file that is root's word (see [only_roots]) and not a link to one. Only root can put another in
+/// its place between the two looks, because the directory is root's.
 fn roots_file(fs: &Fs, path: &str, most: usize) -> Result<Vec<u8>, String> {
     let said = |FsError(e)| String::from(status_msg(e));
+    if fs.lstat(path).map_err(said)?.kind != b'-' {
+        return Err("not a plain file".into());
+    }
     let file = fs.open(path, O_READ).map_err(said)?;
     let st = file.stat().map_err(said)?;
     let (_, uid) = file.ident().map_err(said)?;
@@ -368,10 +372,18 @@ impl Service {
                 return;
             }
             Answer::Refused(status) => refusal(status, &user),
-            Answer::Failed => ("the login service does not answer".into(), false),
+            Answer::Failed => {
+                // no fault of the unit's
+                self.units.note(&name).why = "the login service does not answer".into();
+                self.units.list.postpone(i, now + ROOM_MS);
+                return;
+            }
         };
         uprintln!("svcd: {name} was not started: {why}");
-        self.units.note(&name).why = why;
+        let note = self.units.note(&name);
+        note.why = why;
+        // the next try is nobody's request
+        note.by = None;
         if for_good {
             self.units.list.refused(i);
         } else {
@@ -447,10 +459,14 @@ impl Service {
             let run = self.units.runs.swap_remove(at);
             kill_job(pid);
             self.end_session(run.session);
-            let by = self.units.note(&run.name).by.take();
+            let by = self.units.note(&run.name).by;
             unit_record(false, &run.name, pid, run.uid, by);
             if let Some(i) = self.units.list.find(&run.name) {
                 self.units.list.ended(i, status as u64, now);
+                // whoever asked for a restart asked for the start that comes now, too
+                if !self.units.list.wanted(i) {
+                    self.units.note(&run.name).by = None;
+                }
                 if let State::Failed(_) | State::Pausing(_) = self.units.list.state(i) {
                     let note = self.units.note(&run.name);
                     if note.why.is_empty() {
@@ -525,7 +541,14 @@ impl Service {
             let bad = self.units.bad.iter().find(|(n, _)| n == name);
             return Err(bad.map_or(String::new(), |(_, why)| why.clone()));
         };
-        self.units.note(name).by = Some(by);
+        let running = self.units.runs.iter().any(|r| r.name == name);
+        let note = self.units.note(name);
+        match r {
+            // it does so already
+            Request::Start { .. } if running => {}
+            Request::Stop { .. } if !running => note.by = None,
+            _ => note.by = Some(by),
+        }
         match r {
             Request::Start { .. } => self.units.list.start(i),
             Request::Stop { .. } => self.units.list.stop(i),
@@ -650,8 +673,9 @@ fn own_files(authd: u64) -> Option<(Fs, u64)> {
     }
 }
 
-/// Works with the login service `authd` until it has gone. False: it could not be worked with.
-fn work(authd: u64) -> bool {
+/// Works with the login service `authd` until it has gone. False: it could not be worked with. `stopped` has
+/// the units that root stopped while there was another login service, and gets those of this one.
+fn work(authd: u64, stopped: &mut Vec<String>) -> bool {
     let ep = ep_create();
     if ep < 0 {
         return false;
@@ -686,7 +710,19 @@ fn work(authd: u64) -> bool {
         }
         Err(why) => uprintln!("svcd: no units: {why}"),
     }
+    let list = &mut service.units.list;
+    for name in stopped.drain(..) {
+        if let Some(i) = list.find(&name) {
+            list.stop(i);
+        }
+    }
     service.serve();
+    let list = &service.units.list;
+    let by_root = |i: &usize| {
+        let ended = matches!(list.state(*i), State::Down | State::Stopping { .. });
+        ended && !list.wanted(*i)
+    };
+    stopped.extend((0..list.len()).filter(by_root).map(|i| list.name(i).into()));
     service.kill_all();
     service.files.close();
     cap_close(cap);
@@ -701,10 +737,11 @@ pub extern "C" fn _start() -> ! {
     unsafe { ALLOC.lock().init((&raw mut HEAP).cast::<u8>(), HEAP_SIZE) };
     // said once for each login service that cannot be worked with
     let mut said = false;
+    let mut stopped = Vec::new();
     loop {
         let authd = service_connect(REGISTRY, MANAGER_SERVICE);
         if authd >= 0 {
-            let worked = work(authd as u64);
+            let worked = work(authd as u64, &mut stopped);
             cap_close(authd as u64);
             if !worked && !said {
                 uprintln!("svcd: the login service cannot be worked with; trying again");

@@ -53,15 +53,22 @@ pub enum Kind {
     /// The last process of a job ended, and `skipped` of its refusals are in no record yet; `detail` is
     /// the number of their kind.
     Rest = 10,
+    /// The process of a unit was started (`call` is 1) or has ended (0): `pid` and `uid` are its, `name` is
+    /// the unit's. `detail` is the login session, always one of root's, that asked for that, or [NOBODY] if
+    /// the service manager did it on its own.
+    Unit = 11,
 }
+
+/// See [Kind::Unit].
+pub const NOBODY: u64 = u64::MAX;
 
 impl Kind {
     /// They are numbered from 1 up.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
     pub const ALL: [Kind; Kind::COUNT] = {
         use Kind::*;
         [
-            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Objects, Rest,
+            Boot, Denied, Filtered, Spawn, Memory, Rate, Kill, Fault, Objects, Rest, Unit,
         ]
     };
 
@@ -81,6 +88,7 @@ impl Kind {
             Kind::Fault => "fault",
             Kind::Objects => "object-quota",
             Kind::Rest => "not-shown",
+            Kind::Unit => "unit",
         }
     }
 }
@@ -195,6 +203,12 @@ impl fmt::Display for Line<'_> {
         if e.kind == Kind::Rest {
             let of = u8::try_from(e.detail).ok().and_then(Kind::from_u8);
             write!(f, " of={}", of.map_or("?", Kind::word))?;
+        } else if e.kind == Kind::Unit {
+            f.write_str(if e.call == 1 { " started" } else { " ended" })?;
+            match e.detail {
+                NOBODY => f.write_str(" by=svcd")?,
+                session => write!(f, " by=root session={session}")?,
+            }
         } else {
             write!(f, " call={} detail={:#x}", e.call, e.detail)?;
         }

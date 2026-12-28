@@ -492,6 +492,8 @@ pub static PROGRAMS: &[(&str, &[u8])] = programs!(
     "installer",
     "authd",
     "auditd",
+    "svcd",
+    "unitrun",
     "login",
     "login-demo",
     "deskd",

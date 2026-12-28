@@ -1714,6 +1714,10 @@ pub extern "C" fn _start(ptr: usize, len: usize) -> ! {
         service_register(REGISTRY, "authd", auth_ep) == 0,
         "cannot register the login service",
     );
+    check(
+        offer_to_manager(REGISTRY, auth_ep),
+        "cannot offer the login service to the service manager",
+    );
     #[cfg(feature = "selftest")]
     ask_registered_authd();
 

@@ -45,6 +45,7 @@ pub const RESERVED_SERVICES: &[&str] = &[
     "init",
     "kernel",
     "netd",
+    "svcd",
     "vfsd",
 ];
 

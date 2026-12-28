@@ -48,7 +48,23 @@ impl Class {
 pub const NO_UID: u32 = u32::MAX;
 
 /// Programs only a system process may start (the trusted computing base of the login path).
-pub const SYSTEM_PROGRAMS: &[&str] = &["authd", "vfsd", "init", "installer", "login", "auditd"];
+pub const SYSTEM_PROGRAMS: &[&str] = &[
+    "authd",
+    "vfsd",
+    "init",
+    "installer",
+    "login",
+    "auditd",
+    SERVICE_MANAGER,
+];
+/// The program that runs what the files of units describe. It is a system process, because only those may
+/// choose the uid of a child, but it reads what others wrote, so this is all it may start (see
+/// [manager_may_start]).
+pub const SERVICE_MANAGER: &str = "svcd";
+/// What the service manager starts units with.
+pub const UNIT_LAUNCHER: &str = "unitrun";
+/// The ids of people's accounts, which are the ones a unit can run as.
+pub const PEOPLE: core::ops::RangeInclusive<u32> = 1000..=9999;
 /// Live processes one job may hold, including its root.
 pub const MAX_JOB_PROCS: usize = 32;
 /// Live processes and threads together that one job may hold (the limit on new threads).
@@ -145,11 +161,13 @@ pub enum Deny {
     BadUid = 5,
     /// The user the child would run as already has [MAX_USER_PROCS] processes.
     UserFull = 6,
+    /// The service manager asked for something else than a unit that runs as a person's account.
+    Manager = 7,
 }
 
 impl Deny {
     /// They are numbered from 0 up.
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 8;
 }
 
 impl core::fmt::Display for Deny {
@@ -162,6 +180,7 @@ impl core::fmt::Display for Deny {
             Deny::SetUid => "only a system process may choose the uid of a child",
             Deny::BadUid => "not a valid uid",
             Deny::UserFull => "user process limit",
+            Deny::Manager => "the service manager starts units only, as a person's account",
         })
     }
 }
@@ -194,6 +213,15 @@ pub fn spawn_check_as(
         return Err(Deny::SystemProgram);
     }
     spawn_check_inner(parent, program, load, Some(uid))
+}
+
+/// May the service manager start `program`, as `uid` if it chooses one? Never a system program, never
+/// root or a service's account, and no copy of itself, which would not be held to this.
+pub fn manager_may_start(program: &str, uid: Option<u32>) -> Result<(), Deny> {
+    match uid {
+        Some(uid) if program == UNIT_LAUNCHER && PEOPLE.contains(&uid) => Ok(()),
+        _ => Err(Deny::Manager),
+    }
 }
 
 /// Does a child get the console output of its parent, who may pass it on, without being handed it? Not

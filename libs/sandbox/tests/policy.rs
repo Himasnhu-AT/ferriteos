@@ -355,3 +355,27 @@ fn a_utility_ends_only_its_own_users_unprivileged_siblings() {
     assert!(!may_end_sibling(&utility, &id(Class::System, 1000)));
     assert!(!may_end_sibling(&id(Class::Session, 0), &Identity::KERNEL));
 }
+
+#[test]
+fn the_service_manager_starts_units_as_people_and_nothing_else() {
+    assert!(
+        SYSTEM_PROGRAMS.contains(&SERVICE_MANAGER) && !SYSTEM_PROGRAMS.contains(&UNIT_LAUNCHER)
+    );
+    for uid in [1000, 1001, 9999] {
+        assert_eq!(manager_may_start(UNIT_LAUNCHER, Some(uid)), Ok(()));
+        for program in ["sh", "login", SERVICE_MANAGER, "authd", "/bin/unitrun", ""] {
+            assert_eq!(manager_may_start(program, Some(uid)), Err(Deny::Manager));
+        }
+    }
+    for uid in [
+        Some(0),
+        Some(50),
+        Some(52),
+        Some(999),
+        Some(10_000),
+        Some(NO_UID),
+        None,
+    ] {
+        assert_eq!(manager_may_start(UNIT_LAUNCHER, uid), Err(Deny::Manager));
+    }
+}

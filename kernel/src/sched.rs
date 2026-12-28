@@ -737,6 +737,14 @@ fn admit(s: &Sched, name: &str, origin: Origin) -> Result<sandbox::Identity, Spa
             _ => live_of_user(s, p.ident.uid, false),
         },
     };
+    // `svcd` is a system program: no other process has that name
+    if p.name == sandbox::SERVICE_MANAGER {
+        let uid = match origin {
+            Origin::ProcessAs(uid) => Some(uid),
+            _ => None,
+        };
+        sandbox::manager_may_start(name, uid).map_err(SpawnFail::Denied)?;
+    }
     match origin {
         Origin::ProcessAs(uid) => sandbox::spawn_check_as(&p.ident, name, &load, uid),
         _ => sandbox::spawn_check(&p.ident, name, &load),

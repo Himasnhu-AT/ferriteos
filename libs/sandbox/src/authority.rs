@@ -23,6 +23,8 @@ pub enum Gate {
     FileService,
     /// The caller must be the program that writes the audit log, [AUDIT_SERVICE].
     AuditService,
+    /// The caller must be the service manager, [crate::SERVICE_MANAGER].
+    ServiceManager,
 }
 
 /// What the dispatch arm of a call checks itself. Declared here, not enforced from here.
@@ -75,7 +77,7 @@ const fn rule(call: u64, name: &'static str, gate: Gate, checks: &'static [Check
 }
 
 use Check::*;
-use Gate::{AuditService, FileService, Open};
+use Gate::{AuditService, FileService, Open, ServiceManager};
 
 /// Every system call there is, by number. No checks and an open gate mean that the call grants no
 /// authority over anything but the caller itself (or creates something only the caller holds).
@@ -236,7 +238,12 @@ pub const TABLE: &[Rule] = &[
     rule(51, "CLOCK", Open, &[]),
     rule(52, "PEER_DEAD", Open, &[Held("endpoint, send")]),
     rule(53, "FORK", Open, &[SpawnPolicy]),
-    rule(54, "EXEC", Open, &[SpawnPolicy]),
+    rule(
+        54,
+        "EXEC",
+        Open,
+        &[SpawnPolicy, Relation("not the service manager")],
+    ),
     rule(55, "SIGACTION", Open, &[]),
     rule(56, "SIGRETURN", Open, &[]),
     rule(57, "SIGPROCMASK", Open, &[]),
@@ -273,6 +280,7 @@ pub const TABLE: &[Rule] = &[
         Open,
         &[Relation("the process that heads the job")],
     ),
+    rule(108, "UNIT_RECORD", ServiceManager, &[]),
     rule(
         120,
         "PROCESS_GROUP",
@@ -386,6 +394,7 @@ pub fn admit(call: u64, caller: &Caller<'_>) -> Result<(), Refusal> {
         Gate::Network => caller.network,
         Gate::FileService => caller.program == FILE_SERVICE,
         Gate::AuditService => caller.program == AUDIT_SERVICE,
+        Gate::ServiceManager => caller.program == crate::SERVICE_MANAGER,
     };
     if pass {
         Ok(())
@@ -404,7 +413,16 @@ mod tests {
         let mut all = Vec::new();
         for confined in [false, true] {
             for network in [false, true] {
-                for program in [FILE_SERVICE, AUDIT_SERVICE, "sh", "vfsd2", "/bin/vfsd", ""] {
+                for program in [
+                    FILE_SERVICE,
+                    AUDIT_SERVICE,
+                    crate::SERVICE_MANAGER,
+                    "sh",
+                    "vfsd2",
+                    "/bin/vfsd",
+                    "/bin/svcd",
+                    "",
+                ] {
                     all.push(Caller {
                         confined,
                         network,
@@ -438,6 +456,7 @@ mod tests {
             ["BLK_OPEN", "BLK_READ", "BLK_WRITE", "BLK_FLUSH"]
         );
         assert_eq!(gated(Gate::AuditService), ["AUDIT"]);
+        assert_eq!(gated(Gate::ServiceManager), ["UNIT_RECORD"]);
     }
 
     #[test]
@@ -450,6 +469,7 @@ mod tests {
                     Gate::Network => c.network,
                     Gate::FileService => c.program == "vfsd",
                     Gate::AuditService => c.program == "auditd",
+                    Gate::ServiceManager => c.program == "svcd",
                 };
                 let want = if pass {
                     Ok(())

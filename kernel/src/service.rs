@@ -44,8 +44,8 @@ pub fn register(scope: &Scope, class: Class, name: Name, offer: Cap) -> Result<(
 }
 
 /// A capability to send to the provider of `name`; `grant`: the caller may pass it on.
-pub fn connect(scope: &Scope, name: &Name, grant: bool) -> Result<Cap, Refused> {
-    let mut cap = locked(|r| r.find(scope, name).cloned())?;
+pub fn connect(scope: &Scope, class: Class, name: &Name, grant: bool) -> Result<Cap, Refused> {
+    let mut cap = locked(|r| r.find(scope, class, name).cloned())?;
     cap.rights = if grant { R_SEND | R_GRANT } else { R_SEND };
     Ok(cap)
 }
@@ -56,6 +56,12 @@ pub fn owner_gone(owner: u32) {
         crate::ipc::offer_ends(&offer, true);
         drop(offer);
     }
+}
+
+/// The capability to connect to the services of this one name; None if it is no service name.
+pub fn client_cap(name: &str) -> Option<Cap> {
+    let scope = Scope::Only(Name::new(name.as_bytes())?);
+    Some(Cap::new(Obj::Registry(scope), R_SEND))
 }
 
 /// The capability for the whole registry, which the kernel gives the programs that start services.

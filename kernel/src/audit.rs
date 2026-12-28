@@ -52,6 +52,35 @@ pub fn record(kind: Kind, call: u64, detail: u64) {
     }
 }
 
+/// Records that the process `pid` of the unit `name` was started or has ended, as the service manager (the
+/// caller) says. What a person asked for is always recorded. What the service manager did on its own is held
+/// to its gate, so that a unit that ends again and again does not fill the log.
+pub fn unit(started: bool, name: &str, pid: u32, uid: u32, by: u64) {
+    let at_ms = crate::desktop::uptime_ms();
+    let call = u16::from(started);
+    let gate = |t: &sched::Thread| {
+        let gate: &Gate = t.meter.audit(Kind::Unit);
+        match by {
+            audit::NOBODY => gate.admit(at_ms, call.into()),
+            _ => Some(gate.take_skipped()),
+        }
+    };
+    if let Some(skipped) = sched::with_process(|t| gate(t)) {
+        push(Event {
+            at_ms,
+            kind: Kind::Unit,
+            class: sandbox::Class::Session as u8,
+            call,
+            pid,
+            job: pid,
+            uid,
+            skipped,
+            detail: by,
+            name: audit::name(name),
+        });
+    }
+}
+
 /// A record about the process of `t` that says nothing yet.
 pub fn of(t: &sched::Thread) -> Event {
     Event {

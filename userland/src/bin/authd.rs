@@ -503,16 +503,7 @@ impl Service {
             .collect();
         let mut failed = false;
         for badge in ending {
-            match self.control.unbind(badge) {
-                Ok(()) => self.live.retain(|l| l.badge != badge),
-                Err(e) => {
-                    print(&alloc::format!(
-                        "authd: unbind failed: {}\n",
-                        fsproto::wire::status_msg(e.0)
-                    ));
-                    failed = true;
-                }
-            }
+            failed |= !self.unbind(badge);
         }
         let status = if failed {
             Status::Failed
@@ -520,6 +511,23 @@ impl Service {
             Status::LoggedOut
         };
         reply(ep, status, 0, "", NO_CAP);
+    }
+
+    /// Ends the identity of a session. If that fails the session goes on, and with it the hold on its account.
+    fn unbind(&mut self, badge: u64) -> bool {
+        match self.control.unbind(badge) {
+            Ok(()) => {
+                self.live.retain(|l| l.badge != badge);
+                true
+            }
+            Err(e) => {
+                print(&alloc::format!(
+                    "authd: unbind failed: {}\n",
+                    fsproto::wire::status_msg(e.0)
+                ));
+                false
+            }
+        }
     }
 
     /// Ends what the session was lent.
@@ -552,8 +560,7 @@ impl Service {
             .map(|l| l.badge)
             .collect();
         for badge in of_units {
-            let _ = self.control.unbind(badge);
-            self.live.retain(|l| l.badge != badge);
+            self.unbind(badge);
         }
     }
 

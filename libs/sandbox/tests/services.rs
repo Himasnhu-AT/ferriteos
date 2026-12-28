@@ -65,7 +65,10 @@ fn a_reserved_name_is_for_system_processes_whatever_the_capability() {
                 let mut r = Registry::new();
                 let got = r.register(&scope, class, n, alone(1), 7);
                 assert_eq!(got, Err((Refused::Reserved, 7)), "{s} {class:?}");
-                assert_eq!(r.find(&Scope::Any, &n), Err(Refused::Unknown));
+                assert_eq!(
+                    r.find(&Scope::Any, Class::System, &n),
+                    Err(Refused::Unknown)
+                );
             }
         }
         let mut r = Registry::new();
@@ -73,7 +76,7 @@ fn a_reserved_name_is_for_system_processes_whatever_the_capability() {
             r.register(&Scope::Any, Class::System, n, alone(1), 7),
             Ok(())
         );
-        assert_eq!(r.find(&Scope::Any, &n), Ok(&7));
+        assert_eq!(r.find(&Scope::Any, Class::System, &n), Ok(&7));
     }
 }
 
@@ -94,10 +97,10 @@ fn a_capability_for_one_name_is_good_for_no_other() {
     r.register(&Scope::Any, Class::App, other, alone(1), ())
         .unwrap();
     // not even whether the other one exists
-    assert_eq!(r.find(&only, &other), Err(Refused::Scope));
-    assert_eq!(r.find(&only, &mine), Err(Refused::Unknown));
+    assert_eq!(r.find(&only, Class::System, &other), Err(Refused::Scope));
+    assert_eq!(r.find(&only, Class::System, &mine), Err(Refused::Unknown));
     assert_eq!(r.register(&only, Class::App, mine, alone(2), ()), Ok(()));
-    assert_eq!(r.find(&only, &mine), Ok(&()));
+    assert_eq!(r.find(&only, Class::System, &mine), Ok(&()));
 }
 
 #[test]
@@ -114,16 +117,19 @@ fn a_name_belongs_to_its_provider_until_that_ends() {
         let again = r.register(&any, Class::System, name("authd"), alone(owner), "thief");
         assert_eq!(again, Err((Refused::Taken, "thief")));
     }
-    assert_eq!(r.find(&any, &name("authd")), Ok(&"first"));
+    assert_eq!(r.find(&any, Class::System, &name("authd")), Ok(&"first"));
     let mut gone = [r.take_from(1).unwrap(), r.take_from(1).unwrap()];
     gone.sort_unstable();
     assert_eq!(gone, ["first", "second"]);
     assert_eq!(r.take_from(1), None);
-    assert_eq!(r.find(&any, &name("authd")), Err(Refused::Unknown));
-    assert_eq!(r.find(&any, &name("notes")), Ok(&"third"));
+    assert_eq!(
+        r.find(&any, Class::System, &name("authd")),
+        Err(Refused::Unknown)
+    );
+    assert_eq!(r.find(&any, Class::System, &name("notes")), Ok(&"third"));
     r.register(&any, Class::System, name("authd"), alone(3), "next")
         .unwrap();
-    assert_eq!(r.find(&any, &name("authd")), Ok(&"next"));
+    assert_eq!(r.find(&any, Class::System, &name("authd")), Ok(&"next"));
 }
 
 /// Applications can fill the places that are theirs, and every system service still finds its own.
@@ -190,4 +196,26 @@ fn a_job_that_is_not_the_systems_provides_a_few_services_at_most() {
             assert_eq!(r.register(&any, Class::System, n, alone(3), i), Ok(()));
         }
     }
+}
+
+#[test]
+fn a_private_name_is_found_by_system_processes_only() {
+    for s in PRIVATE_SERVICES {
+        let n = name(s);
+        assert!(n.is_reserved(), "{s}");
+        let mut r = Registry::new();
+        let done = r.register(&Scope::Any, Class::System, n, alone(1), 7);
+        assert_eq!(done, Ok(()));
+        for scope in [Scope::Any, Scope::Only(n)] {
+            assert_eq!(r.find(&scope, Class::System, &n), Ok(&7));
+            for class in UNPRIVILEGED {
+                assert_eq!(r.find(&scope, class, &n), Err(Refused::Reserved));
+            }
+        }
+    }
+    // the others are for everybody who holds a way to them
+    let mut r = Registry::new();
+    let done = r.register(&Scope::Any, Class::System, name("authd"), alone(1), 7);
+    assert_eq!(done, Ok(()));
+    assert_eq!(r.find(&Scope::Any, Class::App, &name("authd")), Ok(&7));
 }

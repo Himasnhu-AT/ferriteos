@@ -465,6 +465,9 @@ impl Daemon {
         if service_register(REGISTRY, "authd", auth_ep) != 0 {
             die("cannot register the login service")
         }
+        if !offer_to_manager(REGISTRY, auth_ep) {
+            die("cannot offer the login service to the service manager")
+        }
         let users = db
             .users()
             .iter()

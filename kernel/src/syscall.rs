@@ -72,6 +72,11 @@ pub const SYS_LEND: u64 = 106;
 /// may have, NONE to leave one as it is; a number that is not lower changes nothing. What the job has
 /// already stays. EPERM unless the caller heads its job, EINVAL for 0.
 pub const SYS_JOB_LOWER: u64 = 107;
+/// Leaves a record about a unit for the audit log. a0 = 1 if its process was started, 0 if it has ended,
+/// a1/a2 = the unit's name, a3 = that process's id in the low half and its uid in the high half, a4 = the
+/// login session that asked for it or NONE. EINVAL for a name that is no service name. Only for the
+/// program `svcd`.
+pub const SYS_UNIT_RECORD: u64 = 108;
 /// Takes records of what was refused (see libs/audit), oldest first. a0 = buffer, a1 = its size in
 /// bytes (room for 1 to [AUDIT_MAX] records), a2 = the longest time to wait for one in milliseconds
 /// (FOREVER = no limit). Returns how many records it wrote, and in x1 how many were lost since the last
@@ -335,6 +340,7 @@ const _: () = {
         SYS_AUDIT,
         SYS_LEND,
         SYS_JOB_LOWER,
+        SYS_UNIT_RECORD,
     );
 };
 
@@ -488,7 +494,9 @@ fn spawn_error(name: &str, e: crate::proc::SpawnError) -> u64 {
                 Shown(name)
             ));
             match d {
-                sandbox::Deny::SystemProgram | sandbox::Deny::SetUid => EPERM,
+                sandbox::Deny::SystemProgram | sandbox::Deny::SetUid | sandbox::Deny::Manager => {
+                    EPERM
+                }
                 sandbox::Deny::BadUid => EINVAL,
                 _ => EAGAIN,
             }
@@ -895,7 +903,12 @@ fn service(op: u64, registry: u64, (ptr, len): (u64, u64), offer: u64) -> u64 {
                 }
             }
         }
-        1 => match crate::service::connect(&scope, &name, rights & ipc::R_GRANT != 0) {
+        1 => match crate::service::connect(
+            &scope,
+            sched::with_process(|t| t.ident.class),
+            &name,
+            rights & ipc::R_GRANT != 0,
+        ) {
             Ok(cap) => add_cap_emfile(Cap { loan, ..cap }),
             Err(why) => refused(why),
         },
@@ -2010,6 +2023,20 @@ fn dispatch(f: &mut Frame) {
             Err(e) => e,
         },
         SYS_SERVICE => service(a0, a1, (a2, a3), f.x[4]),
+        SYS_UNIT_RECORD => {
+            if a0 > 1 || a2 > sandbox::services::MAX_NAME as u64 {
+                return f.x[0] = EINVAL;
+            }
+            let Some(raw) = user_read(a1, a2) else {
+                return f.x[0] = EFAULT;
+            };
+            let name = sandbox::services::Name::new(&raw);
+            let Some(name) = name.and(core::str::from_utf8(&raw).ok()) else {
+                return f.x[0] = EINVAL;
+            };
+            crate::audit::unit(a0 == 1, name, a3 as u32, (a3 >> 32) as u32, f.x[4]);
+            0
+        }
         SYS_AUDIT => {
             let max = a1 as usize / audit::Event::SIZE;
             if !(1..=AUDIT_MAX).contains(&max) {
@@ -2480,6 +2507,10 @@ fn exec_current(f: &mut Frame) -> u64 {
     };
     let system = sched::with_current(|t| t.ident.class == sandbox::Class::System);
     if sandbox::is_system_program(name) && !system {
+        return EPERM;
+    }
+    // under another name it would not be held to what it may start
+    if sched::with_process(|t| t.name == sandbox::SERVICE_MANAGER) {
         return EPERM;
     }
     let _permit = match crate::mm::heap::admit_copy(len as usize, system) {

@@ -41,6 +41,7 @@ mod sys;
 mod syscall;
 mod trap;
 mod tty;
+mod units;
 mod virtio;
 mod virtio_blk;
 mod virtio_net;
@@ -138,12 +139,15 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
             .unwrap_or_else(|e| panic!("spawn login-demo: {e}"));
         println!("login: started on the console");
     }
+    // polled only where somebody can sign in
+    let mut units = units::ServiceManager::start();
     let Some(mut disp) = display::Display::init() else {
         println!("no display device: headless mode");
         println!("Hello Ferrite");
         if sys::login() {
             // the login on the serial console is the session: stay up, asleep, until the machine is stopped
             loop {
+                units.poll();
                 sched::sleep_ms(1000);
             }
         }
@@ -169,6 +173,7 @@ pub extern "C" fn kmain(dtb: usize) -> ! {
             desk.resize(w, h, disp.scale as i32);
         }
         desk.tick();
+        units.poll();
         // repaint only what changed and present just those rectangles
         let damaged = desk.render(&mut canvas);
         if !damaged.is_empty() {

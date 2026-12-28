@@ -1098,6 +1098,19 @@ pub fn audit_take(buf: &mut [u8], ms: u64) -> (i64, u64) {
     (n, lost as u64)
 }
 
+/// Leaves the service manager its way to the login service at `auth_ep`, over which that one knows it. Only a
+/// system process can find it. The registry keeps it until the caller ends.
+pub fn offer_to_manager(registry: u64, auth_ep: u64) -> bool {
+    let rights = R_SEND | R_RECV | R_GRANT; // what the registry wants to see of who offers a service
+    let way = cap_derive_badged(auth_ep, rights, authproto::MANAGER_BADGE);
+    if way < 0 {
+        return false;
+    }
+    let done = service_register(registry, authproto::MANAGER_SERVICE, way as u64) == 0;
+    cap_close(way as u64);
+    done
+}
+
 /// How often the boot test's flood of the audit log is refused at least.
 pub const AUDIT_FLOOD: u64 = 200_000;
 
